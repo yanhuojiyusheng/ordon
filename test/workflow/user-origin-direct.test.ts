@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { isUserDirectDispatch, isUserOriginLabel } from "../../src/workflow/user-origin.ts";
 import { seedLedger } from "./_ledger-fixture.ts";
 import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
@@ -48,7 +48,7 @@ const closeRootWithLegacyRow = async (
 	assigner: string,
 	assignerLabel: string,
 ): Promise<{ ok: boolean; message: string }> => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-user-origin-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-user-origin-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		seedLedger(paths, [
@@ -71,7 +71,7 @@ const closeRootWithLegacyRow = async (
 				state: "active",
 			},
 		]);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "Conclusion: delivered" });
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};

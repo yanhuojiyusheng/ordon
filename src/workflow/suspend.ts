@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { assertSafeName, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, type OrdonPaths } from "../project/paths.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import type { Member } from "../team/types.js";
 import { clipText, redactCommandSecrets } from "./report.js";
@@ -54,27 +54,27 @@ export interface ArchiveFile {
 }
 
 /** Archive file name: `<name>-<timestamp>.md` (md is directly readable; good enough for machines too). */
-export function archiveFile(paths: StewardPaths, name: string, firedAt: number): string {
+export function archiveFile(paths: OrdonPaths, name: string, firedAt: number): string {
 	const safe = assertSafeName(name, "member name");
 	return join(paths.archive, `${safe}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
 /** Archive of a department dissolution (one file per department; the path is returned to boss). */
-export function departmentArchiveFile(paths: StewardPaths, department: string, firedAt: number): string {
+export function departmentArchiveFile(paths: OrdonPaths, department: string, firedAt: number): string {
 	const label = department.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
 	const key = createHash("sha256").update(department).digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
 /** Temporary snapshot file for restoring a department board inside the recall window (lives in archive, never mixed into the active boards/). */
-export function departmentBoardSnapshotFile(paths: Pick<StewardPaths, "archive">, department: string): string {
+export function departmentBoardSnapshotFile(paths: Pick<OrdonPaths, "archive">, department: string): string {
 	const key = createHash("sha256").update(department.trim(), "utf8").digest("hex").slice(0, 16);
 	return join(paths.archive, `dept-board-${key}.json`);
 }
 
 /** Save the board snapshot of a dissolved department (shares the same recall deadline with member suspensions). */
 export function saveDepartmentBoardSnapshot(
-	paths: Pick<StewardPaths, "archive">,
+	paths: Pick<OrdonPaths, "archive">,
 	department: string,
 	content: string,
 	deadline: number,
@@ -97,7 +97,7 @@ export function saveDepartmentBoardSnapshot(
  * the department name matches.
  */
 export function takeDepartmentBoardSnapshot(
-	paths: Pick<StewardPaths, "archive">,
+	paths: Pick<OrdonPaths, "archive">,
 	department: string,
 	now = Date.now(),
 ): string | undefined {
@@ -125,7 +125,7 @@ export function takeDepartmentBoardSnapshot(
 }
 
 /** Remove a suspended department board snapshot that is no longer needed (called when an empty department is dissolved or no board content exists). */
-export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive">, department: string): void {
+export function removeDepartmentBoardSnapshot(paths: Pick<OrdonPaths, "archive">, department: string): void {
 	const name = department.trim();
 	if (!name) return;
 	try {
@@ -197,12 +197,12 @@ export function renderArchive(file: ArchiveFile): string {
 		for (const report of file.reports) lines.push(`- ${report}`);
 	}
 	lines.push("");
-	lines.push("> Recall: `/steward recall " + file.name + "` (or whole department `/steward recall --dept " + (file.department || "…") + "`).");
+	lines.push("> Recall: `/ordon recall " + file.name + "` (or whole department `/ordon recall --dept " + (file.department || "…") + "`).");
 	return lines.join("\n");
 }
 
 /** Write one archive and return its path (boss must be able to get the path). */
-export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
+export function writeArchive(paths: OrdonPaths, file: ArchiveFile): string {
 	mkdirSync(paths.archive, { recursive: true });
 	const path = archiveFile(paths, file.name, file.firedAt);
 	replaceFileAtomic(`${path}.${process.pid}.tmp`, path, (tmpPath) => {
@@ -213,7 +213,7 @@ export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
 
 /** Department dissolution: one archive per department, combining everyone's scene in one file. */
 export function writeDepartmentArchive(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	department: string,
 	entries: Array<{ file: ArchiveFile; path: string }>,
 	reason: string,
@@ -235,7 +235,7 @@ export function writeDepartmentArchive(
 		lines.push("", "## Department board snapshot", "", redactCommandSecrets(board));
 	}
 	lines.push("");
-	lines.push(`> Recall whole department: \`/steward recall --dept ${department}\``);
+	lines.push(`> Recall whole department: \`/ordon recall --dept ${department}\``);
 	replaceFileAtomic(`${path}.${process.pid}.tmp`, path, (tmpPath) => {
 		writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
 	});

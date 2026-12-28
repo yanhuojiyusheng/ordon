@@ -16,7 +16,7 @@ import {
 	parseTaskBrief,
 	toStoredBrief,
 } from "../../src/workflow/brief.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, TaskStore } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import {
@@ -143,9 +143,9 @@ it("task-ledger-persist/E1-Contract merge: real format→merge round-trip preser
 		"New fields should be written into the contract",
 	).toBe("add some background");
 
-	// Legacy `[dispatch contract]` / `<steward-map>` sections: the whole section belongs to the contract, never to goal, and legacy Chinese field names are not read as new fields.
+	// Legacy `[dispatch contract]` / `<ordon-map>` sections: the whole section belongs to the contract, never to goal, and legacy Chinese field names are not read as new fields.
 	const oldStyle =
-		"Old body\n[派活契约]\n- Entry path: src/x.ts\n\n<steward-map>\nsrc/x.ts\n\tts\n</steward-map>";
+		"Old body\n[派活契约]\n- Entry path: src/x.ts\n\n<ordon-map>\nsrc/x.ts\n\tts\n</ordon-map>";
 	const oldParsed = parseTaskBrief(oldStyle);
 	expect(
 		oldParsed.goal,
@@ -164,7 +164,7 @@ it("task-ledger-persist/E2-Real entry: boss revises pending_review task dispatch
 	const fixture = freshProject("ledger-rework-manager");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
+		new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
 	);
 	stubPool(rt);
 	try {
@@ -285,7 +285,7 @@ it("task-ledger-persist/F1-Ledger body boundary: records with missing/non-string
 		}),
 	);
 	const rt = runtimeInternals(
-		new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
+		new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
 	);
 	stubPool(rt);
 	try {

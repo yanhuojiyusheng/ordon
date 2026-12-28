@@ -3,7 +3,7 @@ import { type RackEvent } from "../../src/rack/rack-protocol.ts";
 import { saveApproval } from "../../src/team/approval.ts";
 import { authorize, hireDepartment, verifyActorGeneration } from "../../src/team/authz.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { fixtureTeam } from "../helpers/team-factory.ts";
 
@@ -71,7 +71,7 @@ describe("Authorization: who may do what to whom", () => {
 			...Array.from({ length: 8 }, (_, i) => ({ name: `staff-${i}`, role: "worker" as const, department: "" })),
 		]);
 		saveTeam(paths, team);
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		// This case only exercises the authorization/approval state machine and never really starts a rack.
 		runtime.pool.insert = async () => "";
 		const request = async (sender: string, members: DelegateHire, tag: string, generation = 1) => {
@@ -114,7 +114,7 @@ describe("Authorization: who may do what to whom", () => {
 			expect(runtime.pendingApproval()?.members[0]?.name, "the seeded pending request belongs to m1").toBe("valid4");
 			expect((await runtime.fire(["m1"])).ok, "the original manager is suspended while the request is pending").toBe(true);
 			runtime.stop();
-			const reopened = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+			const reopened = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			trackRuntime(reopened);
 			try {
 				expect((await reopened.appointManager("docs", "m2")).ok, "replace the manager").toBe(true);

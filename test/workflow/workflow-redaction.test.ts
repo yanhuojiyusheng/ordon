@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import * as pathsModule from "../../src/project/paths.ts";
-import { bossBufferFile, pauseStateFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferFile, pauseStateFile, ordonPaths } from "../../src/project/paths.ts";
 import { RackNotSentError } from "../../src/rack/host.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { buildSharedFact, formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
@@ -13,7 +13,7 @@ import { handoverFile } from "../../src/workflow/handover.ts";
 import * as metricsModule from "../../src/workflow/metrics.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { redactCommandSecrets } from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 import { buildTeam, freshGitProject, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
 
@@ -21,8 +21,8 @@ describe("facts-redaction", () => {
 	const SECRET = "{{SECRET_r3td7m4k}}";
 
 	function freshFactsPaths(tag: string) {
-		const dir = mkdtempSync(join(tmpdir(), `steward-facts-redaction-${tag}-`));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), `ordon-facts-redaction-${tag}-`));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		return { dir, paths };
 	}
@@ -117,7 +117,7 @@ describe("finish-merge-message-redaction", () => {
 	}
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -131,14 +131,14 @@ describe("finish-merge-message-redaction", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -190,7 +190,7 @@ describe("finish-merge-message-redaction", () => {
 	}
 
 	it("redacts the finish_wf(merge:true) squash commit message before writing git history", async () => {
-		const h = makeHarness("steward-merge-msg-squash-");
+		const h = makeHarness("ordon-merge-msg-squash-");
 		const created = await h.rt.createWf("boss", {
 			nodes: { write: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
 		});
@@ -213,7 +213,7 @@ describe("finish-merge-message-redaction", () => {
 	});
 
 	it("redacts snapshot and no-ff merge commit messages of finish_wf(merge:true)", async () => {
-		const h = makeHarness("steward-merge-msg-noff-");
+		const h = makeHarness("ordon-merge-msg-noff-");
 		const created = await h.rt.createWf("boss", {
 			nodes: { write: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] } },
 		});
@@ -261,9 +261,9 @@ describe("metrics-redaction", () => {
 
 	it("metrics persistence: a secret pattern in a model-supplied task title is redacted on disk and on read", () => {
 		const { appendTaskMetric, readTaskMetrics } = metricsModule;
-		const dir = mkdtempSync(join(tmpdir(), "steward-metrics-redact-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-redact-"));
 		try {
-			const paths = pathsModule.stewardPaths(dir);
+			const paths = pathsModule.ordonPaths(dir);
 			const rawTitle = "Fix GITHUB_TOKEN=ghp_abcdefghijklmnop leak";
 			const expectedTitle = "Fix GITHUB_TOKEN=[REDACTED] leak";
 			appendTaskMetric(paths, metricRecord({ taskId: "t-secret", title: rawTitle }));
@@ -289,9 +289,9 @@ describe("metrics-redaction", () => {
 
 	it("metrics reads: pre-existing detail and rollup rows with unredacted titles are redacted without double-redaction", () => {
 		const { readTaskMetrics, rollupRows } = metricsModule;
-		const dir = mkdtempSync(join(tmpdir(), "steward-metrics-legacy-redact-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-legacy-redact-"));
 		try {
-			const paths = pathsModule.stewardPaths(dir);
+			const paths = pathsModule.ordonPaths(dir);
 			mkdirSync(dirname(paths.metrics), { recursive: true });
 			const rawTitle = "Legacy sk-abcdef1234567890 title";
 			const expectedTitle = "Legacy [REDACTED] title";
@@ -316,7 +316,7 @@ describe("metrics-redaction", () => {
 describe("pause-reason-redaction", () => {
 	/**
 	 * M13 regression: the pause reason (user/model-supplied text) must be redacted before it is persisted to `pause.json`
-	 * and before it is injected into the `[STEWARD ACTIVE]` state block, including when an older build already wrote a
+	 * and before it is injected into the `[ORDON ACTIVE]` state block, including when an older build already wrote a
 	 * raw reason to disk.
 	 */
 
@@ -324,7 +324,7 @@ describe("pause-reason-redaction", () => {
 
 	/** A runtime whose member turn stays "running" until `release()` is called, so the team has real work to pause. */
 	function makeBusyRuntime(dir: string, sessionId: string) {
-		const runtime = runtimeInternals(new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} }));
+		const runtime = runtimeInternals(new OrdonRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} }));
 		stubPool(runtime);
 		let release = () => {};
 		const hold = new Promise<void>((resolve) => {
@@ -371,7 +371,7 @@ describe("pause-reason-redaction", () => {
 		expect(fileText, "pause.json must not persist the raw secret").not.toContain(RAW_SECRET);
 		expect(JSON.parse(fileText).reason).toBe(expected);
 
-		const block = busy.runtime.stewardState()?.state ?? "";
+		const block = busy.runtime.ordonState()?.state ?? "";
 		expect(block, "the injected state block must carry the redacted reason").toContain(expected);
 		expect(block, "the injected state block must not leak the raw secret").not.toContain(RAW_SECRET);
 		expect(paused.message, "the pause summary must not echo the raw secret").not.toContain(RAW_SECRET);
@@ -398,28 +398,28 @@ describe("pause-reason-redaction", () => {
 			"utf8",
 		);
 
-		const runtime = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-legacy", deliverToBoss: () => {} }));
+		const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-pause-legacy", deliverToBoss: () => {} }));
 		stubPool(runtime);
 		runtime.start();
 		expect(runtime.isPaused, "precondition: the legacy pause state is restored").toBe(true);
-		const block = runtime.stewardState()?.state ?? "";
+		const block = runtime.ordonState()?.state ?? "";
 		expect(block, "a legacy raw reason must be redacted at injection").toContain(redactCommandSecrets(`legacy pause TOKEN=${RAW_SECRET}`));
 		expect(block).not.toContain(RAW_SECRET);
 
 		// A benign reason keeps its exact text; whitespace-only reasons still collapse to "no reason".
-		const benign = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-benign", deliverToBoss: () => {} }));
+		const benign = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-pause-benign", deliverToBoss: () => {} }));
 		stubPool(benign);
 		benign.start();
 		expect(benign.isPaused).toBe(true);
 		writeFileSync(file, JSON.stringify({ version: 1, paused: true, reason: "  waiting for user input  ", tasks: [], talkMembers: [], updatedAt: Date.now() }), "utf8");
 		benign.reload();
-		const benignBlock = benign.stewardState()?.state ?? "";
+		const benignBlock = benign.ordonState()?.state ?? "";
 		expect(benignBlock).toContain("reason: waiting for user input");
 		expect(benignBlock).not.toContain("reason:  ");
 
 		writeFileSync(file, JSON.stringify({ version: 1, paused: true, reason: "   ", tasks: [], talkMembers: [], updatedAt: Date.now() }), "utf8");
 		benign.reload();
-		const emptyBlock = benign.stewardState()?.state ?? "";
+		const emptyBlock = benign.ordonState()?.state ?? "";
 		expect(emptyBlock).toContain("Team work is paused");
 		expect(emptyBlock).not.toContain("reason:");
 	});
@@ -436,7 +436,7 @@ describe("talk-redaction", () => {
 	const TALK_TEXT = `please check GITHUB_TOKEN=${GHP} before retry`;
 	const REDACTED_MARK = "[REDACTED]";
 
-	function stubRuntimePool(runtime: StewardRuntime): void {
+	function stubRuntimePool(runtime: OrdonRuntime): void {
 		runtime.tracker.hydrate();
 		runtime.pool.setMemberDir = async () => {};
 		runtime.pool.releaseMemberDir = async () => {};
@@ -456,7 +456,7 @@ describe("talk-redaction", () => {
 			saveTeam(paths, team);
 
 			const inserted: Array<{ target: string; text: string }> = [];
-			const runtime = new StewardRuntime({
+			const runtime = new OrdonRuntime({
 				cwd: dir,
 				deliverToBoss: () => false,
 			});

@@ -10,14 +10,14 @@
  * argv: [root, prefix, count, doneFile]
  */
 import { writeFileSync } from "node:fs";
-import { stewardPaths } from "../../../src/project/paths.ts";
+import { ordonPaths } from "../../../src/project/paths.ts";
 import { TaskStore } from "../../../src/workflow/task-store.ts";
 
 const [root, prefix, rawCount, doneFile] = process.argv.slice(2);
 if (!root || !prefix || !rawCount || !doneFile) throw new Error("missing arguments");
 const count = Number(rawCount);
 
-const store = new TaskStore(stewardPaths(root));
+const store = new TaskStore(ordonPaths(root));
 store.load();
 const sleep = (ms: number) =>
 	new Promise<void>((resolve) => setTimeout(resolve, ms));

@@ -14,10 +14,10 @@
  */
 
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
@@ -35,7 +35,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "con
 
 type GateFn = (outcome: { status: "done" | "failed"; text: string }) => void;
 
-function stubRuntimePool(rt: StewardRuntime): {
+function stubRuntimePool(rt: OrdonRuntime): {
 	started: Map<string, number>;
 	gates: Map<string, GateFn[]>;
 	releaseOne: (member: string, outcome?: { status: "done" | "failed"; text: string }) => void;
@@ -87,7 +87,7 @@ function stubRuntimePool(rt: StewardRuntime): {
 
 it("1. auto-completed read-only workflow mid-turn deliver never leaks a ghost [READY] ACCEPT row", async () => {
 	const dir = freshGitRepo("lc-autocomplete");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -97,7 +97,7 @@ it("1. auto-completed read-only workflow mid-turn deliver never leaks a ghost [R
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-autocomplete",
 		idleCoalesceMs: 0,
@@ -178,7 +178,7 @@ it("1. auto-completed read-only workflow mid-turn deliver never leaks a ghost [R
 
 it("2. temporary member auto-release completes BEFORE the turn-end / workflow notification footer renders", async () => {
 	const dir = freshGitRepo("lc-temp-member");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -189,7 +189,7 @@ it("2. temporary member auto-release completes BEFORE the turn-end / workflow no
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-temp-member",
 		idleCoalesceMs: 0,
@@ -230,7 +230,7 @@ it("2. temporary member auto-release completes BEFORE the turn-end / workflow no
 
 it("3. workflow cancellation settles temporary participants before emitting [WF CANCELLED]", async () => {
 	const dir = freshGitRepo("lc-cancel");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -241,7 +241,7 @@ it("3. workflow cancellation settles temporary participants before emitting [WF 
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-cancel",
 		idleCoalesceMs: 0,
@@ -283,7 +283,7 @@ it("3. workflow cancellation settles temporary participants before emitting [WF 
 
 it("4. pool reassignment and temporary pool auto-dissolve are reflected before the notification footer renders", async () => {
 	const dir = freshGitRepo("lc-pool");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -293,7 +293,7 @@ it("4. pool reassignment and temporary pool auto-dissolve are reflected before t
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-pool",
 		idleCoalesceMs: 0,
@@ -359,7 +359,7 @@ it("4. pool reassignment and temporary pool auto-dissolve are reflected before t
 
 it("5. temporary department auto-dissolve is reflected in the [WF COMPLETED] footer", async () => {
 	const dir = freshGitRepo("lc-temp-dept");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -369,7 +369,7 @@ it("5. temporary department auto-dissolve is reflected in the [WF COMPLETED] foo
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-temp-dept",
 		idleCoalesceMs: 0,
@@ -417,14 +417,14 @@ it("5. temporary department auto-dissolve is reflected in the [WF COMPLETED] foo
 
 it("6. rework round N+1 invalidates old deliveries from [READY] and evicts stale prior-round notifications", async () => {
 	const dir = freshGitRepo("lc-rework");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "yan", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const bossDeliveries: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-lc-rework",
 		idleCoalesceMs: 0,

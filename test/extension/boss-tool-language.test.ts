@@ -4,7 +4,7 @@
  * `ViewFeed` defaults to `"en"` and is normally told the language by the view's `setLanguage` on
  * every render — but the foreground hydrates boss history and records closed-view tool summaries
  * long before any render happens. The extension must therefore push the configured language into
- * the feed as soon as the runtime loads it (and again when `/steward settings` hot-switches it),
+ * the feed as soon as the runtime loads it (and again when `/ordon settings` hot-switches it),
  * otherwise a `zh` config silently loses its `、` list separator in those summaries.
  */
 
@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import install from "../../src/extension/steward.js";
+import install from "../../src/extension/ordon.js";
 import { ViewFeed } from "../../src/tui/view/feed.ts";
 
 type Handler = (...args: unknown[]) => unknown;
@@ -36,10 +36,10 @@ afterEach(() => {
 
 /** Spin up the real extension against a temp project whose config pins `language`. */
 function harness(language: "zh" | "en") {
-	const dir = mkdtempSync(join(tmpdir(), `steward-boss-tool-lang-${language}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-boss-tool-lang-${language}-`));
 	leftoverDirs.push(dir);
-	mkdirSync(join(dir, ".pi/steward"), { recursive: true });
-	writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ language }), "utf8");
+	mkdirSync(join(dir, ".pi/ordon"), { recursive: true });
+	writeFileSync(join(dir, ".pi/ordon/config.json"), JSON.stringify({ language }), "utf8");
 
 	// The feed instance is private to the extension: capture it (and the language it had at that moment) through hydration.
 	let feed: ViewFeed | undefined;
@@ -84,7 +84,7 @@ function harness(language: "zh" | "en") {
 		},
 	};
 	const runCommand = async (args: string): Promise<void> => {
-		await commands.get("steward")?.handler(args, ctx);
+		await commands.get("ordon")?.handler(args, ctx);
 	};
 	const toolStart = (toolName: string, toolArgs: unknown): void => {
 		handlers.get("tool_execution_start")?.({ toolName, args: toolArgs }, ctx);
@@ -102,7 +102,7 @@ function harness(language: "zh" | "en") {
 it("zh config: the feed is already zh when hydration runs, and closed-view tool summaries keep the Chinese separator", async () => {
 	const h = harness("zh");
 	try {
-		// Nothing renders the view here: /steward status is the first thing that builds the runtime.
+		// Nothing renders the view here: /ordon status is the first thing that builds the runtime.
 		await h.runCommand("status");
 		expect(h.langAtHydrate(), "the configured language must be pushed into the feed before hydrateBossFromEntries").toBe("zh");
 		expect(h.snapshot().recent.join("\n")).toContain("▸ finish_task t-1、t-2 done ok");
@@ -134,7 +134,7 @@ it("en config: the feed is already en when hydration runs, and closed-view tool 
 	}
 });
 
-it("hot-switching config.language via /steward settings re-syncs the feed for later closed-view tool summaries", async () => {
+it("hot-switching config.language via /ordon settings re-syncs the feed for later closed-view tool summaries", async () => {
 	const h = harness("zh");
 	try {
 		await h.runCommand("status");

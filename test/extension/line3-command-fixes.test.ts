@@ -1,14 +1,14 @@
 import { expect, it } from "vitest";
 import { parseRecallDepartment, parseWorktreeMergeArgs, renderRoster } from "../../src/extension/commands.js";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import * as dialogMod from "../../src/tui/dialog.js";
 import { freshProject } from "../helpers/fixture.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 function fakeDeps(dir: string, runtime: Record<string, unknown>, notify: string[] = []): CommandDeps {
 	return {
-		runtime: { config: { bossDelivery: "steer", language: "en" }, paths: stewardPaths(dir), ...runtime },
+		runtime: { config: { bossDelivery: "steer", language: "en" }, paths: ordonPaths(dir), ...runtime },
 		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 		ctx: {
 			cwd: dir,
@@ -21,7 +21,7 @@ function fakeDeps(dir: string, runtime: Record<string, unknown>, notify: string[
 	} as unknown as CommandDeps;
 }
 
-it("/steward hire under English UI reports parseHireArgs errors in English", async () => {
+it("/ordon hire under English UI reports parseHireArgs errors in English", async () => {
 	const { dir } = freshProject("line3-hire-lang");
 	const notices: string[] = [];
 	const deps = fakeDeps(
@@ -32,14 +32,14 @@ it("/steward hire under English UI reports parseHireArgs errors in English", asy
 		},
 		notices,
 	);
-	await runStewardCommand("hire w1 --dept", deps);
+	await runOrdonCommand("hire w1 --dept", deps);
 	expect(
 		notices.some((text) => text.includes("--dept needs a department name")),
 		`the English UI must receive the English parse error, actual: ${notices.join(" | ")}`,
 	).toBe(true);
 });
 
-it("/steward status renders the roster through the configured language", async () => {
+it("/ordon status renders the roster through the configured language", async () => {
 	const { dir } = freshProject("line3-status-lang");
 	const rows = [
 		{ name: "w1", codename: "Alex", role: "worker", department: "docs", state: "idle" },
@@ -56,7 +56,7 @@ it("/steward status renders the roster through the configured language", async (
 		notices,
 	);
 	(deps as unknown as { reviewPendingHire: () => Promise<void> }).reviewPendingHire = async () => {};
-	await runStewardCommand("status", deps);
+	await runOrdonCommand("status", deps);
 	const expected = renderRoster(rows, undefined, undefined, "zh").join("\n");
 	expect(notices, `status must use renderRoster with the zh language, actual: ${notices.join(" | ")}`).toContain(expected);
 });
@@ -81,7 +81,7 @@ it("worktree merge -m keeps flag-like words inside an open quote as message text
 });
 
 it("worktree merge --message= accepts quoted multi-word messages split by command tokenization", async () => {
-	// `parseStewardCommand` splits on whitespace, so `--message="fix typo"` reaches the parser as two tokens.
+	// `parseOrdonCommand` splits on whitespace, so `--message="fix typo"` reaches the parser as two tokens.
 	const split = parseWorktreeMergeArgs(["t-123", '--message="fix', 'typo"'], "en");
 	expect(split.error, `a split quoted --message= must parse: ${JSON.stringify(split)}`).toBe(undefined);
 	expect(split.taskId, "the taskId must still parse before the message").toBe("t-123");
@@ -109,7 +109,7 @@ it("worktree merge --message= accepts quoted multi-word messages split by comman
 		dir,
 		{
 			config: { bossDelivery: "steer", language: "en" },
-			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: dir, root: dir }],
+			worktreeList: () => [{ taskId: "t-123", branch: "ordon/t-123", base: "main", path: dir, root: dir }],
 			settleWorktree: async (taskId: string, _action: string, options?: { message?: string }) => {
 				settles.push({ taskId, ...(options ? { options } : {}) });
 				return { ok: true, message: "ok" };
@@ -117,7 +117,7 @@ it("worktree merge --message= accepts quoted multi-word messages split by comman
 		},
 		notices,
 	);
-	await runStewardCommand('worktree merge t-123 --message="fix typo"', deps);
+	await runOrdonCommand('worktree merge t-123 --message="fix typo"', deps);
 	expect(notices.some((text) => text.includes("one task id at a time")), `the split message must not be read as an extra task id: ${notices.join(" | ")}`).toBe(false);
 	expect(settles.length === 1 && settles[0]?.taskId === "t-123" && settles[0]?.options?.message === "fix typo", `the joined --message= must reach settle: ${JSON.stringify({ notices, settles })}`).toBeTruthy();
 });
@@ -151,7 +151,7 @@ it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => 
 	});
 	try {
 		// 1) dept suspend
-		await runStewardCommand(
+		await runOrdonCommand(
 			"dept suspend core",
 			fakeDeps(dir, {
 				departmentLines: () => [{ name: "core", members: [], manager: "", parent: undefined, depth: 1 }],
@@ -162,7 +162,7 @@ it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => 
 
 		// 2) worktree drop --all
 		events.length = 0;
-		await runStewardCommand(
+		await runOrdonCommand(
 			"worktree drop --all",
 			fakeDeps(dir, {
 				worktreeList: () => [{ taskId: "t-1", branch: "b1", base: "main", path: dir, root: dir }],
@@ -173,7 +173,7 @@ it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => 
 
 		// 3) worktree merge / single drop
 		events.length = 0;
-		await runStewardCommand(
+		await runOrdonCommand(
 			"worktree merge t-1",
 			fakeDeps(dir, {
 				worktreeList: () => [{ taskId: "t-1", branch: "b1", base: "main", path: dir, root: dir }],

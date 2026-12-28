@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { VERSION } from "../../src/extension/steward.js";
+import { VERSION } from "../../src/extension/ordon.js";
 // @ts-expect-error ESM script without .d.ts declaration
 import { promoteChangelog, readRootVersion, SEMVER_RE, syncVersion } from "../../scripts/sync-version.mjs";
 
@@ -33,16 +33,16 @@ function runSync(args: string[]): { ok: boolean; output: string } {
 }
 
 function makeFixture(pkgVersion: string, readmeEn: string, readmeZh: string): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-sync-version-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sync-version-"));
 	tmpDirs.push(dir);
-	writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "pi-steward", version: pkgVersion }, null, 2));
+	writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "ordon", version: pkgVersion }, null, 2));
 	writeFileSync(join(dir, "README.md"), readmeEn, "utf8");
 	writeFileSync(join(dir, "README.zh-CN.md"), readmeZh, "utf8");
 	return dir;
 }
 
 describe("single-source version management", () => {
-	it("derives steward.ts VERSION directly from package.json", () => {
+	it("derives ordon.ts VERSION directly from package.json", () => {
 		const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
 		expect(VERSION).toBe(pkg.version);
 	});
@@ -50,8 +50,8 @@ describe("single-source version management", () => {
 	it("syncs README.md and README.zh-CN.md to package.json and stays idempotent", () => {
 		const dir = makeFixture(
 			"1.2.3-rc.1",
-			"# pi-steward\n\nStatus: **v0.7.0** — English summary.\n",
-			"# pi-steward\n\nStatus: **v0.6.9** — Localized summary.\n",
+			"# ordon\n\nStatus: **v0.7.0** — English summary.\n",
+			"# ordon\n\nStatus: **v0.6.9** — Localized summary.\n",
 		);
 
 		const drift = runSync(["--check", "--root", dir]);
@@ -77,14 +77,14 @@ describe("single-source version management", () => {
 		expect(shownSynced.ok).toBe(true);
 		expect(shownSynced.output.trim()).toBe("v1.2.3-rc.1 (package.json, README.md, README.zh-CN.md in sync)");
 
-		writeFileSync(join(dir, "README.md"), "# pi-steward\n\nStatus: **v0.7.0** — drifted.\n", "utf8");
+		writeFileSync(join(dir, "README.md"), "# ordon\n\nStatus: **v0.7.0** — drifted.\n", "utf8");
 		const shownDrifted = runSync(["--show", "--root", dir]);
 		expect(shownDrifted.ok).toBe(true);
 		expect(shownDrifted.output.trim()).toContain("v1.2.3-rc.1 (package.json; drift: README.md=v0.7.0");
 	});
 
 	it("fails closed when a README is missing its status version marker or package.json has an invalid version", () => {
-		const missingMarker = makeFixture("0.7.2", "# pi-steward\n\nNo status badge here.\n", "Status: **v0.7.1**\n");
+		const missingMarker = makeFixture("0.7.2", "# ordon\n\nNo status badge here.\n", "Status: **v0.7.1**\n");
 		const resMissing = runSync(["--root", missingMarker]);
 		expect(resMissing.ok).toBe(false);
 		expect(resMissing.output).toContain("README.md");
@@ -171,7 +171,7 @@ describe("single-source version management", () => {
 				"",
 				"### New Features",
 				"",
-				"- **Pool queue view**: inspect FIFO queue order directly inside `/steward view`.",
+				"- **Pool queue view**: inspect FIFO queue order directly inside `/ordon view`.",
 				"",
 				"## [0.8.7] - 2026-12-24",
 				"",

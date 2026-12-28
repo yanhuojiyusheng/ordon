@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
@@ -58,8 +58,8 @@ interface HandoverBook {
 	departments: Record<string, DepartmentInbox>;
 }
 
-/** Handover file path in the active team root (`.pi/steward/teams/<name>/handover.json`). */
-export function handoverFile(paths: StewardPaths): string {
+/** Handover file path in the active team root (`.pi/ordon/teams/<name>/handover.json`). */
+export function handoverFile(paths: OrdonPaths): string {
 	return join(paths.root, "handover.json");
 }
 
@@ -76,7 +76,7 @@ function normalizeDepartmentKey(department: string): string {
 }
 
 /** Read the handover book; only ENOENT returns an empty book, while corruption or read failure throws, so a later write-back cannot silently wipe undelivered receipts. */
-export function loadHandover(paths: StewardPaths): HandoverBook {
+export function loadHandover(paths: OrdonPaths): HandoverBook {
 	const file = handoverFile(paths);
 	const read = readRegularFileDetailedSync(file);
 	if (!read.ok) {
@@ -131,7 +131,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function save(paths: StewardPaths, book: HandoverBook): void {
+function save(paths: OrdonPaths, book: HandoverBook): void {
 	mkdirSync(paths.root, { recursive: true });
 	writeJsonAtomic(handoverFile(paths), book);
 }
@@ -158,7 +158,7 @@ export function departmentOfVacated(book: HandoverBook, name: string): string | 
 }
 
 /** Record "this department's manager departed". Until a replacement is appointed it stays the messages' landing place. */
-export function vacate(paths: StewardPaths, department: string, manager: string): void {
+export function vacate(paths: OrdonPaths, department: string, manager: string): void {
 	const cleanDepartment = normalizeDepartmentKey(department);
 	if (!cleanDepartment) return;
 	// `manager` is a key of `vacated` (a member-name index): check the character set first to block odd JSON-key characters.
@@ -181,7 +181,7 @@ export function vacate(paths: StewardPaths, department: string, manager: string)
  * nonexistent department.
  */
 export function push(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	department: string,
 	item: Omit<HandoverItem, "id" | "at">,
 ): HandoverItem | undefined {
@@ -203,7 +203,7 @@ export function push(
 }
 
 /** How many messages are still piled up in a department (for panels and injection blocks). */
-export function backlog(paths: StewardPaths): Array<{ department: string; count: number; vacated: string[] }> {
+export function backlog(paths: OrdonPaths): Array<{ department: string; count: number; vacated: string[] }> {
 	const book = loadHandover(paths);
 	return Object.entries(book.departments)
 		.filter(([, box]) => box.items.length > 0 || Object.keys(box.vacated).length > 0)
@@ -215,7 +215,7 @@ export function backlog(paths: StewardPaths): Array<{ department: string; count:
 }
 
 /** Read in persisted order; a message is removed only after a session confirmation arrives. */
-export function readHandover(paths: StewardPaths, department: string): HandoverItem[] {
+export function readHandover(paths: OrdonPaths, department: string): HandoverItem[] {
 	const cleanDepartment = normalizeDepartmentKey(department);
 	if (!cleanDepartment) return [];
 	const departments = loadHandover(paths).departments;
@@ -225,7 +225,7 @@ export function readHandover(paths: StewardPaths, department: string): HandoverI
 	return departments[cleanDepartment]?.items ?? [];
 }
 
-export function acknowledgeHandover(paths: StewardPaths, department: string, id: string): boolean {
+export function acknowledgeHandover(paths: OrdonPaths, department: string, id: string): boolean {
 	const cleanDepartment = normalizeDepartmentKey(department);
 	if (!cleanDepartment) return false;
 	return withStateLock(paths, () => {
@@ -240,7 +240,7 @@ export function acknowledgeHandover(paths: StewardPaths, department: string, id:
 }
 
 /** Remove stale entries from a department's handover book by task id (e.g. a proxy superior already accepted and closed, so a newly appointed manager does not receive a duplicate old receipt). */
-export function removeHandoverByTaskId(paths: StewardPaths, department: string, taskId: string): number {
+export function removeHandoverByTaskId(paths: OrdonPaths, department: string, taskId: string): number {
 	const cleanDept = normalizeDepartmentKey(department);
 	const cleanId = taskId.trim();
 	if (!cleanDept || !cleanId) return 0;
@@ -258,7 +258,7 @@ export function removeHandoverByTaskId(paths: StewardPaths, department: string, 
 }
 
 /** Remove a dissolved temporary department's handover inbox completely so no stale backlog lingers after permanent auto-dissolve. */
-export function clearDepartmentHandover(paths: StewardPaths, department: string): void {
+export function clearDepartmentHandover(paths: OrdonPaths, department: string): void {
 	const cleanDept = normalizeDepartmentKey(department);
 	if (!cleanDept) return;
 	withStateLock(paths, () => {
@@ -277,7 +277,7 @@ export function clearDepartmentHandover(paths: StewardPaths, department: string)
  * Roster and handover book are read under the same state lock, so a concurrent department create/recall is serialized
  * against the sweep, and re-running it after a crash between expiry persistence and cleanup converges (idempotent).
  */
-export function clearOrphanedDepartmentHandovers(paths: StewardPaths): string[] {
+export function clearOrphanedDepartmentHandovers(paths: OrdonPaths): string[] {
 	return withStateLock(paths, () => {
 		const team = loadTeam(paths);
 		const book = loadHandover(paths);

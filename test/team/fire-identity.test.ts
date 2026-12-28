@@ -4,7 +4,7 @@ import type { Team } from "../../src/team/types.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
 import { renderArchive } from "../../src/workflow/suspend.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 /**
  * Migration-period "loosely structured type" replacing JS dynamic access: consolidated here only, with no explicit any (biome forbids it).
@@ -22,7 +22,7 @@ type RuntimeView = {
 	retryMembers: Map<string, number>;
 };
 
-const view = (runtime: StewardRuntime): RuntimeView => runtime as unknown as RuntimeView;
+const view = (runtime: OrdonRuntime): RuntimeView => runtime as unknown as RuntimeView;
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -67,7 +67,7 @@ const makeRuntime = (tag: string, hires: Parameters<typeof hireMembers>[2]) => {
 	saveTeam(paths, team);
 
 	const inserts: { name: string; text: string }[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: () => {} });
 	trackRuntime(runtime);
 	runtime.tracker.hydrate();
 	runtime.pool.setMemberDir = async () => {};
@@ -292,7 +292,7 @@ it("Fire protection: while a member still has unsettled tasks dispatched by some
 	]);
 	saveTeam(paths, team);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
 	let releaseBossTask: (() => void) | undefined;
 	const bossTaskStarted = new Promise<void>((resolve) => {

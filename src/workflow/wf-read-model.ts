@@ -419,7 +419,7 @@ export function parsePauseStateJson(
 }
 
 /**
- * Disk-side mirror of `StewardRuntime.pausedTarget` using `pause-state.json`, live `status.json`, and
+ * Disk-side mirror of `OrdonRuntime.pausedTarget` using `pause-state.json`, live `status.json`, and
  * the open task id set from `tasks.json`.
  */
 export function isMemberPausedFromDisk(

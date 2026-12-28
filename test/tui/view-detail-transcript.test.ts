@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { sliceByColumn, stripTerminalSequences, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it } from "vitest";
 import { loadConfig } from "../../src/project/config.js";
-import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js";
+import { memberDeliverableFile, ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
 	buildTranscriptFromEntries,
@@ -17,14 +17,14 @@ import {
 	readSessionTranscriptFile,
 	renderViewLines,
 	roleTasksOf,
-	StewardViewComponent,
+	OrdonViewComponent,
 	ViewFeed,
 	type RenderState,
 	type TranscriptEntry,
 	type ViewHostBridge,
 } from "../../src/tui/view/index.js";
 import { wrapLogLineDetailed } from "../../src/tui/view/render.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { describeTool, redactStatus, StatusTracker } from "../../src/workflow/status.js";
 import type { TaskHistoryRecord, InFlightTaskRecord } from "../../src/workflow/task-history.js";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture } from "./_view-helpers.js";
@@ -48,7 +48,7 @@ it("view/transcript: extracts inputs, full replies, full multi-line tool args, a
 			timestamp: 1_700_000_001_000,
 			message: {
 				role: "user",
-				content: "[from boss]\nFix login validation and run targeted tests.\n\n[STEWARD ACTIVE team=2]\n[TEAM]\nsecret-internal-block\n[/STEWARD ACTIVE]",
+				content: "[from boss]\nFix login validation and run targeted tests.\n\n[ORDON ACTIVE team=2]\n[TEAM]\nsecret-internal-block\n[/ORDON ACTIVE]",
 			},
 		},
 		// Dead side branch that must be skipped because leaf `e4` descends from `e2` -> `e3` -> `e4`
@@ -63,7 +63,7 @@ it("view/transcript: extracts inputs, full replies, full multi-line tool args, a
 			type: "custom_message",
 			id: "e1b",
 			parentId: "e1",
-			customType: "steward-staffing",
+			customType: "ordon-staffing",
 			display: false,
 			content: "INTERNAL STAFFING GUIDE",
 		},
@@ -152,7 +152,7 @@ it("view/transcript: extracts inputs, full replies, full multi-line tool args, a
 });
 
 it("view/detail: renders wrapped inputs, replies, tool args & results without right-clipping, and toggles expansion via `e`", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-view-transcript-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-view-transcript-"));
 	tmpDirs.push(dir);
 	const sessionPath = join(dir, "session.jsonl");
 	const longReplyTail = "UNIQUE_TAIL_MARKER_NEVER_CLIPPED_END";
@@ -205,7 +205,7 @@ it("view/detail: renders wrapped inputs, replies, tool args & results without ri
 	expect(secondRead).toBe(firstRead);
 	expect(firstRead).toHaveLength(4);
 
-	// 2) Render detail pane via StewardViewComponent and verify full wrapping + `e` expand toggle + `g`/`G` navigation
+	// 2) Render detail pane via OrdonViewComponent and verify full wrapping + `e` expand toggle + `g`/`G` navigation
 	const feed = new ViewFeed();
 	const baseSource = makeSnapshotSource(makeTeamFixture());
 	const source = {
@@ -217,7 +217,7 @@ it("view/detail: renders wrapped inputs, replies, tool args & results without ri
 		requestRender: () => {},
 	} as unknown as TUI;
 
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
@@ -337,9 +337,9 @@ it("describeTool & formatToolCallArgs: summarize deliver/note/dept accurately an
 });
 
 it("view/role-tasks & deliverables: role detail `t` lists tasks one-by-one and opens full task + deliverable details; `k` task tree detail also shows concrete on-disk deliverables", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-view-role-tasks-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-view-role-tasks-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	// Seed two deliverable versions (v1 + v2) for a delivered in-flight task, and one v1 deliverable for a closed history task
@@ -472,7 +472,7 @@ it("view/role-tasks & deliverables: role detail `t` lists tasks one-by-one and o
 		terminal: { rows: 42, columns: 100 },
 		requestRender: () => {},
 	} as unknown as TUI;
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
@@ -557,15 +557,15 @@ it("view/role-tasks & deliverables: role detail `t` lists tasks one-by-one and o
 	}
 
 	// 4) Runtime `inFlightTasks()` propagates `deliverableVersion` and `deliverablePath` after `deliverDeliverable`
-	const rtDir = mkdtempSync(join(tmpdir(), "steward-rt-inflight-deliv-"));
+	const rtDir = mkdtempSync(join(tmpdir(), "ordon-rt-inflight-deliv-"));
 	tmpDirs.push(rtDir);
-	const rtPaths = stewardPaths(rtDir);
+	const rtPaths = ordonPaths(rtDir);
 	ensureDirs(rtPaths);
 	const rtTeam = loadTeam(rtPaths);
 	hireMembers(rtTeam, rtPaths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 	saveTeam(rtPaths, rtTeam);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: rtDir,
 		sessionId: "sess-inflight-deliv",
 		idleCoalesceMs: 0,
@@ -596,7 +596,7 @@ it("view/role-tasks & deliverables: role detail `t` lists tasks one-by-one and o
 });
 
 it("view/regressions: preserves explorer transcript across resetLeaf, recovers oversized trailing JSONL lines, prefers newer rework fallback report over stale v1, and redacts live/task secrets", () => {
-	// 1) Explorer `resetLeaf()` (`parentId: null` with `steward-explorer-seed` or `steward-explorer-reset`) keeps the completed task's branch visible
+	// 1) Explorer `resetLeaf()` (`parentId: null` with `ordon-explorer-seed` or `ordon-explorer-reset`) keeps the completed task's branch visible
 	const explorerEntriesWithSeed = [
 		{ type: "session", version: 3, id: "s-exp", cwd: "/tmp/exp" },
 		{
@@ -644,9 +644,9 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 			type: "custom_message",
 			id: "seed-root",
 			parentId: null,
-			customType: "steward-explorer-seed",
+			customType: "ordon-explorer-seed",
 			display: true,
-			content: "[steward explorer project map]\nsrc/project/lock.ts",
+			content: "[ordon explorer project map]\nsrc/project/lock.ts",
 		},
 	];
 	const afterSeedReset = buildTranscriptFromEntries(explorerEntriesWithSeed);
@@ -660,7 +660,7 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 			type: "custom",
 			id: "empty-reset-root",
 			parentId: null,
-			customType: "steward-explorer-reset",
+			customType: "ordon-explorer-reset",
 			data: { reason: "empty" },
 		},
 	];
@@ -669,7 +669,7 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 	expect(afterEmptyReset.at(-1)).toMatchObject({ kind: "system", label: "context-reset" });
 
 	// 2) Oversized trailing JSONL line exceeding initial `maxBytes` expands window instead of returning empty transcript
-	const dir = mkdtempSync(join(tmpdir(), "steward-view-oversized-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-view-oversized-"));
 	tmpDirs.push(dir);
 	const bigSession = join(dir, "session.jsonl");
 	const hugeOutput = `START_HUGE_RESULT_${"x".repeat(12_000)}_END`;
@@ -698,7 +698,7 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 	expect(recovered.some((e) => e.lines.join("\n").includes("START_HUGE_RESULT_"))).toBe(true);
 
 	// 3) Rework fallback `<taskId>.md` newer than stale `.v1.md` wins in DeliverableContentCache, and file removal evicts cacheKey
-	const paths3 = stewardPaths(dir);
+	const paths3 = ordonPaths(dir);
 	ensureDirs(paths3);
 	const delDir3 = join(paths3.members, "m1", "deliverables");
 	mkdirSync(delDir3, { recursive: true });
@@ -760,7 +760,7 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 		terminal: { rows: 36, columns: 100 },
 		requestRender: () => {},
 	} as unknown as TUI;
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
@@ -1232,11 +1232,11 @@ it("view/transcript: chains sequential root-reset task branches even after new t
 		{ type: "message", id: "t1-dead", parentId: "t1-u", message: { role: "assistant", content: [{ type: "text", text: "DEAD_MID_TREE_FORK" }] } },
 		{ type: "message", id: "t1-a", parentId: "t1-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_1_HISTORICAL_REPLY" }] } },
 		// Context reset -> Task 2 (active messages present!)
-		{ type: "custom", id: "reset-2", parentId: null, customType: "steward-context-reset", data: { reason: "fresh" } },
+		{ type: "custom", id: "reset-2", parentId: null, customType: "ordon-context-reset", data: { reason: "fresh" } },
 		{ type: "message", id: "t2-u", parentId: "reset-2", message: { role: "user", content: "Task 2 prompt" } },
 		{ type: "message", id: "t2-a", parentId: "t2-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_2_HISTORICAL_REPLY" }] } },
 		// Context reset -> Task 3 (current task with messages)
-		{ type: "custom", id: "reset-3", parentId: null, customType: "steward-context-reset", data: { reason: "fresh" } },
+		{ type: "custom", id: "reset-3", parentId: null, customType: "ordon-context-reset", data: { reason: "fresh" } },
 		{ type: "message", id: "t3-u", parentId: "reset-3", message: { role: "user", content: "Task 3 prompt" } },
 		{ type: "message", id: "t3-a", parentId: "t3-u", message: { role: "assistant", content: [{ type: "text", text: "TASK_3_LATEST_REPLY" }] } },
 	];
@@ -1253,7 +1253,7 @@ it("view/transcript: chains sequential root-reset task branches even after new t
 });
 
 it("view/detail-scroll: progressively loads older history past 512KB when scrolling up and pins scrolled-up view during live streaming", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-view-scroll-history-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-view-scroll-history-"));
 	tmpDirs.push(dir);
 	const sessionPath = join(dir, "session.jsonl");
 
@@ -1343,7 +1343,7 @@ it("view/detail-scroll: progressively loads older history past 512KB when scroll
 		getBossUsage: () => ({ cost: 0, tokens: 0 }),
 		getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 	};
-	const comp = new StewardViewComponent(tui, fakeTheme("dark"), feed, bridge, [], () => {});
+	const comp = new OrdonViewComponent(tui, fakeTheme("dark"), feed, bridge, [], () => {});
 	const plain = () => stripTerminalSequences(comp.render(100).join("\n"));
 
 	// Open member detail view -> latest reply is visible at bottom.
@@ -1396,7 +1396,7 @@ it("view/detail-scroll: progressively loads older history past 512KB when scroll
 });
 
 it("DetailTranscriptCache appends growing session.jsonl incrementally from byte offset without duplicating partial lines and falls back on branch switch or truncation", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-transcript-inc-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-transcript-inc-"));
 	tmpDirs.push(dir);
 	const sessionPath = join(dir, "session.jsonl");
 	const line = (obj: Record<string, unknown>) => `${JSON.stringify(obj)}\n`;
@@ -1468,9 +1468,9 @@ it("DetailTranscriptCache appends growing session.jsonl incrementally from byte 
 });
 
 it("view/detail: renders thinking blocks in light green and streams multi-line live thinking/reply smoothly across newlines without jumping or persisting secrets", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-detail-live-smooth-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-detail-live-smooth-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	// 1) StatusTracker accumulates multi-line liveThinking & liveReply across newlines and strips both in redactStatus (M13).

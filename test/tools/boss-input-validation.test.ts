@@ -9,7 +9,7 @@ import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { createFireTool } from "../../src/tools/boss/fire.js";
 import { assertSafeName, InvalidNameError } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject, trackRuntime } from "../helpers/fixture.js";
 
 /**
@@ -38,12 +38,12 @@ const call = async (tool: unknown, params: unknown) =>
 	};
 const text = (result: { content: { type: "text"; text: string }[] }) => result.content.map((part) => part.text).join("\n");
 
-/** Real StewardRuntime fixture with one worker on the roster, nothing started (no rack, no timers). */
+/** Real OrdonRuntime fixture with one worker on the roster, nothing started (no rack, no timers). */
 function fixture(tag: string) {
 	const { dir, paths, team } = freshProject(`input-${tag}`);
 	hireMembers(team, paths, [{ name: "w1", codename: "Al", role: "worker", department: "core" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
 	return { dir, paths, runtime };
 }
@@ -63,7 +63,7 @@ function snapshot(dir: string): Record<string, string> {
 }
 
 it("fire schema rejects an empty names batch before execute can reload the roster", () => {
-	const fire = createFireTool(() => ({}) as unknown as StewardRuntime);
+	const fire = createFireTool(() => ({}) as unknown as OrdonRuntime);
 	expect(Value.Check(fire.parameters, { names: [] }), "names: [] must be rejected by the tool schema (minItems: 1)").toBe(false);
 	expect(Value.Check(fire.parameters, { names: ["w1"] }), "a single name still validates").toBe(true);
 	expect(Value.Check(fire.parameters, {}), "names itself stays required").toBe(false);
@@ -102,7 +102,7 @@ it("fire rejects all-blank and empty batches before calling runtime.fire", async
 			calls += 1;
 			return { ok: true, message: "should not run" };
 		},
-	} as unknown as StewardRuntime;
+	} as unknown as OrdonRuntime;
 	const fire = createFireTool(() => runtime);
 
 	const blank = await call(fire, { names: ["   ", "\t"] });
@@ -167,7 +167,7 @@ it("dept move with a whitespace-only or missing department refuses and leaves th
 		{ name: "w1", codename: "Yan", role: "worker", department: "ops", manager: "m1" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
 	const dept = createDeptTool(() => runtime);
 	const before = snapshot(dir);
@@ -212,6 +212,6 @@ it("fire only converts InvalidNameError, not an unrelated error whose message ha
 		fire: async () => {
 			throw new Error('invalid member name: "x" (allowed: A-Z a-z 0-9 . _ -)');
 	},
-	} as unknown as StewardRuntime;
+	} as unknown as OrdonRuntime;
 	await expect(call(createFireTool(() => runtime), { names: ["x"] }), "message-prefix matching must be gone; only the tagged type is converted").rejects.toThrow(/invalid member name/);
 });

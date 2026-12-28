@@ -1,9 +1,9 @@
 import { join } from "node:path";
-import { stewardPaths } from "../../../src/project/paths.ts";
+import { ordonPaths } from "../../../src/project/paths.ts";
 import { alignDepartments } from "../../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../../src/team/team.ts";
 
-import { StewardRuntime } from "../../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../../src/workflow/task-store.ts";
 
 /**
@@ -15,12 +15,12 @@ export const CRASH_PROBE_TASK_ID = "t-crash-kill";
 export const CRASH_PROBE_SIBLING_ID = "t-crash-kill-b";
 export const CRASH_PROBE_BODY = "Recovered body: the real submission text, not a bare path pointer.";
 
-const dir = process.env.STEWARD_PROBE_DIR;
+const dir = process.env.ORDON_PROBE_DIR;
 if (!dir) {
-	console.error("STEWARD_PROBE_DIR missing");
+	console.error("ORDON_PROBE_DIR missing");
 	process.exit(2);
 }
-const paths = stewardPaths(dir);
+const paths = ordonPaths(dir);
 ensureDirs(paths);
 const team = loadTeam(paths);
 hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
@@ -33,7 +33,7 @@ const record: UnifiedTaskRecord = {
 	state: "active",
 	createdAt: Date.now(),
 	generation: 1,
-	reportPath: join(paths.projectRoot, ".pi/steward", "crash-report.md"),
+	reportPath: join(paths.projectRoot, ".pi/ordon", "crash-report.md"),
 	taskId: CRASH_PROBE_TASK_ID,
 	target: "w1",
 	assigner: "boss",
@@ -45,7 +45,7 @@ ledger.set(sibling.taskId, sibling);
 writeTaskLedger(paths, ledger);
 
 const bossMsgs: string[] = [];
-const rt = new StewardRuntime({
+const rt = new OrdonRuntime({
 	cwd: dir,
 	sessionId: "sess-crash-probe",
 	deliverToBoss: (text: string) => {

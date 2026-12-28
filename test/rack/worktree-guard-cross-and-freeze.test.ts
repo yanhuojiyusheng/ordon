@@ -26,21 +26,21 @@ afterEach(() => {
 });
 
 function createWorktreeFixture() {
-	const root = mkdtempSync(join(tmpdir(), "steward-wt-guard-"));
+	const root = mkdtempSync(join(tmpdir(), "ordon-wt-guard-"));
 	cleanupDirs.push(root);
 	const repo = join(root, "repo");
 	copyTemplateRepoInto(repo, { branch: "master", files: { "README.md": "base\n" }, userName: "Test", userEmail: "test@example.com" });
 
-	const stewardBase = join(repo, ".pi", "steward", "teams", "default");
-	const ownWt = join(stewardBase, "members", "w1", "worktrees", "t-own");
-	const siblingWt = join(stewardBase, "members", "w2", "worktrees", "t-sib");
-	const deptWt = join(stewardBase, "departments", "dept-u-abc123", "worktree");
-	mkdirSync(join(stewardBase, "members", "w1", "worktrees"), { recursive: true });
-	mkdirSync(join(stewardBase, "members", "w2", "worktrees"), { recursive: true });
-	mkdirSync(join(stewardBase, "departments", "dept-u-abc123"), { recursive: true });
-	execFileSync("git", ["worktree", "add", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["worktree", "add", "-b", "steward/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
-	execFileSync("git", ["worktree", "add", "-b", "steward/dept-u-abc123", deptWt], { cwd: repo, stdio: "pipe" });
+	const ordonBase = join(repo, ".pi", "ordon", "teams", "default");
+	const ownWt = join(ordonBase, "members", "w1", "worktrees", "t-own");
+	const siblingWt = join(ordonBase, "members", "w2", "worktrees", "t-sib");
+	const deptWt = join(ordonBase, "departments", "dept-u-abc123", "worktree");
+	mkdirSync(join(ordonBase, "members", "w1", "worktrees"), { recursive: true });
+	mkdirSync(join(ordonBase, "members", "w2", "worktrees"), { recursive: true });
+	mkdirSync(join(ordonBase, "departments", "dept-u-abc123"), { recursive: true });
+	execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["worktree", "add", "-b", "ordon/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
+	execFileSync("git", ["worktree", "add", "-b", "ordon/dept-u-abc123", deptWt], { cwd: repo, stdio: "pipe" });
 
 	return { root, repo, ownWt, siblingWt, deptWt };
 }
@@ -176,7 +176,7 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`cd "${deptWt}" && rg base README.md`,
 			`cat "${deptWt}/README.md"`,
 			`rg '>' "${repo}/README.md"`,
-			`git merge --no-ff steward/t-sib`,
+			`git merge --no-ff ordon/t-sib`,
 			`git reset --hard HEAD`,
 			`git commit --allow-empty -m local-ok`,
 			`echo ok > ./local.txt`,
@@ -231,7 +231,7 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`awk '{print}' "${deptWt}/README.md"`,
 			`cd "${repo}" && tar -tf /tmp/a.tar`,
 			`cd "${repo}" && unzip -l /tmp/a.zip`,
-			`echo note > "${repo}/.pi/steward/tmp/note.md"`,
+			`echo note > "${repo}/.pi/ordon/tmp/note.md"`,
 			`echo scratch > "${outsideScratch}"`,
 		];
 		for (const command of allowedCommands) {
@@ -293,7 +293,7 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 	it("allows quoted heredoc probe scripts mentioning guarded commands while blocking foreign redirects and unquoted substitutions", () => {
 		const { repo, ownWt } = createWorktreeFixture();
 		const allowedHeredoc = [
-			`cat > "${repo}/.pi/steward/tmp/probe.ts" <<'EOF'`,
+			`cat > "${repo}/.pi/ordon/tmp/probe.ts" <<'EOF'`,
 			`// test fixture strings that look like shell commands`,
 			`const cmds = [`,
 			`  "ln -s ${repo}/node_modules node_modules",`,
@@ -347,7 +347,7 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 	it("extracts taskId only for isolated task worktrees (never department worktrees or main repo)", () => {
 		const { repo, ownWt, deptWt } = createWorktreeFixture();
 		expect(worktreeTaskIdFromCwd(ownWt)).toBe("t-own");
-		expect(worktreeTaskIdFromCwd(join(repo, ".pi", "steward", "worktrees", "t-legacy"))).toBe("t-legacy");
+		expect(worktreeTaskIdFromCwd(join(repo, ".pi", "ordon", "worktrees", "t-legacy"))).toBe("t-legacy");
 		expect(worktreeTaskIdFromCwd(deptWt)).toBeUndefined();
 		expect(worktreeTaskIdFromCwd(repo)).toBeUndefined();
 	});
@@ -410,7 +410,7 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 			).toEqual({ block: true, reason: ownFrozenReason });
 		}
 
-		// Frozen: read-only inspection and `.pi/steward/tmp/` scratch notes stay allowed.
+		// Frozen: read-only inspection and `.pi/ordon/tmp/` scratch notes stay allowed.
 		for (const command of ["git status", "git diff", "git log -n 3", "cat README.md", "rg base"]) {
 			expect(
 				checkWorktreeToolCall(
@@ -423,7 +423,7 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 		}
 		expect(
 			checkWorktreeToolCall(
-				{ toolName: "write", input: { path: join(repo, ".pi", "steward", "tmp", "review-note.md") } },
+				{ toolName: "write", input: { path: join(repo, ".pi", "ordon", "tmp", "review-note.md") } },
 				ownWt,
 				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
 			),
@@ -475,7 +475,7 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 	it("handles rsync -t/-m/-o/-g without false positives, blocks tar -f/--file archive writes to foreign paths, and catches gawk inplace.awk", () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-wt-guard-audit-"));
 		const repo = join(root, "repo");
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-1");
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "worktrees", "wf-1");
 		mkdirSync(join(repo, "src"), { recursive: true });
 		mkdirSync(ownWt, { recursive: true });
 		try {

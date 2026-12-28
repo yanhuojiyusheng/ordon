@@ -1,6 +1,6 @@
 # scripts
 
-Owns pi-steward's automated quality gates: parallel unit tests, source-document-prompt contract checks, offline Token-consumption diagnostics, real-subprocess probes and tmux end-to-end tests.
+Owns ordon's automated quality gates: parallel unit tests, source-document-prompt contract checks, offline Token-consumption diagnostics, real-subprocess probes and tmux end-to-end tests.
 
 ## Responsibilities and entry points
 

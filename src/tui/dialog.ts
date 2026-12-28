@@ -6,7 +6,7 @@
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import type { HireRequest } from "../team/approval.js";
 import { departmentLabel } from "../team/department.js";
 import { sanitizeCellText } from "./view/canvas.js";
@@ -58,7 +58,7 @@ export async function hireApprovalDialog(
 	ctx: ExtensionContext,
 	request: HireRequest,
 	signal: AbortSignal,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): Promise<boolean | undefined> {
 	if (!ctx.hasUI || signal.aborted) return undefined;
 	// The title is rendered straight into the terminal, so each dynamic field (request id/reason, member codename/name/role/department) is
@@ -88,7 +88,7 @@ export async function hireApprovalDialog(
 				zh: `${code}（${name}） · ${role}${tempNote} · ${dept}${clone}`,
 			});
 		}),
-		pickLang(lang, { en: "Esc to defer · reopen with /steward status", zh: "Esc 暂缓 · /steward status 可重新打开" }),
+		pickLang(lang, { en: "Esc to defer · reopen with /ordon status", zh: "Esc 暂缓 · /ordon status 可重新打开" }),
 	].join("\n");
 	const approve = pickLang(lang, { en: "Approve hire", zh: "同意雇佣" });
 	const refuse = pickLang(lang, { en: "Refuse hire", zh: "拒绝雇佣" });

@@ -9,7 +9,7 @@ import type { TUI } from "@earendil-works/pi-tui";
 import type { Team } from "../../src/team/types.js";
 import type { RenderState } from "../../src/tui/view/render.js";
 import type { SnapshotSource } from "../../src/tui/view/snapshot.js";
-import type { StewardViewComponent } from "../../src/tui/view/view.js";
+import type { OrdonViewComponent } from "../../src/tui/view/view.js";
 
 export type { RenderState, TUI, SnapshotSource, Team };
 
@@ -41,7 +41,7 @@ export function peek<T>(target: unknown): T {
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** The theme shape the component actually accepts (the test only uses `appearance` / `getFgAnsi` / `getColorMode`). */
-export type ViewTheme = ConstructorParameters<typeof StewardViewComponent>[1];
+export type ViewTheme = ConstructorParameters<typeof OrdonViewComponent>[1];
 
 export function fakeTheme(appearance = "dark"): ViewTheme {
 	const map: Record<string, string> = {

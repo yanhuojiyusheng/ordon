@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { safeHostGitEnv } from "../project/git-env.ts";
-import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/paths.js";
+import { LEGACY_ORDON_DIR, ORDON_DIR, ORDON_LOCK_DIR } from "../project/paths.js";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { normalizeLiteralPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
@@ -18,7 +18,7 @@ import {
 	type WorktreeRecord,
 } from "./worktree.js";
 
-const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
+const STATE_PATHS = [ORDON_DIR, ORDON_LOCK_DIR, LEGACY_ORDON_DIR];
 const PROJECT_PATHS = [
 	".",
 	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
@@ -32,7 +32,7 @@ function splitNul(text: string): string[] {
 	return text.split("\0").filter(Boolean);
 }
 
-/** Convenience: task name → worktree directory (used by unit tests and `/steward worktrees`). */
+/** Convenience: task name → worktree directory (used by unit tests and `/ordon worktrees`). */
 export function worktreeName(path: string): string {
 	return basename(path);
 }
@@ -593,18 +593,18 @@ export function normalizeWorktreeShowFiles(
 			};
 		}
 		if (
-			segments.some((seg) => seg === ".steward") ||
-			normalized === ".pi/steward" ||
-			normalized.startsWith(".pi/steward/") ||
-			normalized.includes("/.pi/steward/") ||
-			normalized === ".pi/steward-locks" ||
-			normalized.startsWith(".pi/steward-locks/") ||
-			normalized.includes("/.pi/steward-locks/")
+			segments.some((seg) => seg === ".ordon") ||
+			normalized === ".pi/ordon" ||
+			normalized.startsWith(".pi/ordon/") ||
+			normalized.includes("/.pi/ordon/") ||
+			normalized === ".pi/ordon-locks" ||
+			normalized.startsWith(".pi/ordon-locks/") ||
+			normalized.includes("/.pi/ordon-locks/")
 		) {
 			return {
 				ok: false,
-				message: `Refused: "${trimmed}" points inside Steward's internal state directory.`,
-				messageZh: `已拒绝："${trimmed}" 指向 Steward 内部状态目录。`,
+				message: `Refused: "${trimmed}" points inside Ordon's internal state directory.`,
+				messageZh: `已拒绝："${trimmed}" 指向 Ordon 内部状态目录。`,
 			};
 		}
 		if (!seen.has(normalized)) {
@@ -1139,7 +1139,7 @@ export function mergeStat(
 	};
 }
 
-/** List every actual change relative to baseRef (default HEAD) plus untracked files under the directory, automatically excluding Steward state directories. */
+/** List every actual change relative to baseRef (default HEAD) plus untracked files under the directory, automatically excluding Ordon state directories. */
 export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	const found = new Set<string>();
 	// Always `-z`: without NUL git octal-escapes a non-ASCII name such as `naïve.ts` into `"\\344\\270\\255..."` with quotes,

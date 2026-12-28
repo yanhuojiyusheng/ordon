@@ -12,7 +12,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readd
 import { join, relative, resolve, sep } from "node:path";
 import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import {
 	containsWorktreeNodeModulesSymlinkCommand,
 	isPureSleepCommand,
@@ -378,7 +378,7 @@ export function extractBgCheckSummary(rawOutput: string, exitCode: number | null
 		});
 	}
 
-	// 9) Steward `check:docs`
+	// 9) Ordon `check:docs`
 	const docsPass = /check:docs:\s+(\d+)\s+of\s+(\d+)\s+checks?\s+passed/i.exec(clean);
 	const docsFail = /check:docs:\s+(\d+)\s+passed,\s+(\d+)\s+failed/i.exec(clean);
 	if (docsFail) {
@@ -587,7 +587,7 @@ interface PersistedBgTaskLedger {
 	tasks: PersistedBgTaskRecord[];
 }
 
-export function bgTasksStateFile(paths: Pick<StewardPaths, "root">): string {
+export function bgTasksStateFile(paths: Pick<OrdonPaths, "root">): string {
 	return join(paths.root, BG_TASKS_STATE_FILE);
 }
 
@@ -664,11 +664,11 @@ function readRegularFileTailSync(filePath: string, maxBytes: number): { text: st
 	}
 }
 
-/** Matches the exact footer Steward writes in `finishTask`; user output that merely starts with `# finished: ` must survive. */
+/** Matches the exact footer Ordon writes in `finishTask`; user output that merely starts with `# finished: ` must survive. */
 const BG_LOG_FOOTER_RE =
 	/^# finished: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z status=(?:passed|failed|timed_out|cancelled) exit=-?\d* signal=\S*$/;
 
-/** Strip Steward's own `# bg_task ...` header block (bounded by the exact `# started:` timestamp) and real `# finished:` footer from raw log output. */
+/** Strip Ordon's own `# bg_task ...` header block (bounded by the exact `# started:` timestamp) and real `# finished:` footer from raw log output. */
 function stripBgLogFraming(text: string, startedAt: number): string[] {
 	const lines = text.split(/\r?\n/);
 	let start = 0;
@@ -1086,12 +1086,12 @@ function toView(task: InternalBgTask): BgTaskView {
 }
 
 export class BgTaskManager {
-	private readonly paths: StewardPaths;
+	private readonly paths: OrdonPaths;
 	private readonly onComplete: (event: BgTaskCompletionEvent) => void;
 	private readonly tasks = new Map<string, InternalBgTask>();
 	private seq = 0;
 
-	constructor(paths: StewardPaths, onComplete: (event: BgTaskCompletionEvent) => void) {
+	constructor(paths: OrdonPaths, onComplete: (event: BgTaskCompletionEvent) => void) {
 		this.paths = paths;
 		this.onComplete = onComplete;
 		this.hydrate();
@@ -1437,15 +1437,15 @@ export class BgTaskManager {
 	markDirectoryMutated(targetDir: string, reason: string): number {
 		if (!targetDir) return 0;
 		const canonicalTarget = canonicalPath(targetDir);
-		const stewardSubtree = join(canonicalTarget, ".pi", "steward");
+		const ordonSubtree = join(canonicalTarget, ".pi", "ordon");
 		const safeReason = clipText(redactCommandSecrets(reason).replace(/\s+/g, " ").trim(), 80, "…");
 		let tainted = 0;
 		for (const task of this.tasks.values()) {
 			if (task.status !== "running") continue;
 			if (!isSameOrDescendantPath(task.canonicalDir, canonicalTarget)) continue;
-			// Isolated worktrees (`wf-*`, `dept-*`, `snap-*`) live physically under `<repo>/.pi/steward/...`,
-			// so mutating the outer root checkout never mutates a separate isolated checkout inside `.pi/steward/`.
-			if (task.canonicalDir !== canonicalTarget && isSameOrDescendantPath(task.canonicalDir, stewardSubtree)) {
+			// Isolated worktrees (`wf-*`, `dept-*`, `snap-*`) live physically under `<repo>/.pi/ordon/...`,
+			// so mutating the outer root checkout never mutates a separate isolated checkout inside `.pi/ordon/`.
+			if (task.canonicalDir !== canonicalTarget && isSameOrDescendantPath(task.canonicalDir, ordonSubtree)) {
 				continue;
 			}
 			task.taintedByMerge = true;
@@ -1633,7 +1633,7 @@ export class BgTaskManager {
 		task.timeoutTimer = setTimeout(() => {
 			if (task.settled || task.status !== "running") return;
 			task.status = "timed_out";
-			this.recordOutputLine(task, `[steward] bg_task timed out after ${timeoutSec}s — terminating process group.`);
+			this.recordOutputLine(task, `[ordon] bg_task timed out after ${timeoutSec}s — terminating process group.`);
 			const pid = task.pid;
 			const child = task.child;
 			killProcessGroup(pid, child);
@@ -1731,7 +1731,7 @@ export class BgTaskManager {
 			if (task.logBytes + bytes > BG_TASK_MAX_LOG_BYTES) {
 				task.logTruncated = true;
 				try {
-					writeSync(task.logFd, "\n[steward] log truncated at 2 MiB limit\n", null, "utf8");
+					writeSync(task.logFd, "\n[ordon] log truncated at 2 MiB limit\n", null, "utf8");
 				} catch {
 					// Best-effort log write.
 				}
@@ -1929,7 +1929,7 @@ export class BgTaskManager {
 		if (!task) {
 			return {
 				ok: false,
-				text: `Background task not found: "${id}" (run /steward bg --plain to list tasks).`,
+				text: `Background task not found: "${id}" (run /ordon bg --plain to list tasks).`,
 			};
 		}
 		const res = this.status(task.owner, id, tailLinesRaw);
@@ -2149,7 +2149,7 @@ export class BgTaskManager {
 			clearTimeout(task.timeoutTimer);
 			task.timeoutTimer = undefined;
 		}
-		this.recordOutputLine(task, `[steward] bg_task cancelled (${safeReason}).`);
+		this.recordOutputLine(task, `[ordon] bg_task cancelled (${safeReason}).`);
 		// Persist synchronously before signaling the child (with `finishedAtFallback` so in-memory `task.finishedAt`
 		// still waits for `finishTask()` to close `logFd`) so an immediate `/reload` sees the terminal record and
 		// `[INTERRUPTED]` notice even before the old child emits `close`.

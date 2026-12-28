@@ -137,7 +137,7 @@ export class TaskController {
 			const bossAfter = this.host.options.getBossUsage?.();
 			if (!bossAfter) {
 				console.warn(
-					`[pi-steward] boss metric of ${pending.taskId} could not be written: Boss usage is unavailable; pending state is kept for retry`,
+					`[ordon] boss metric of ${pending.taskId} could not be written: Boss usage is unavailable; pending state is kept for retry`,
 				);
 				return "failed";
 			}
@@ -175,7 +175,7 @@ export class TaskController {
 		} catch (error) {
 			// A failed Boss metrics persist does not block finish or settle, but keep the delta for a later retry.
 			console.warn(
-				`[pi-steward] boss metric of ${pending.taskId} could not be written: ${error instanceof Error ? error.message : String(error)}; pending state is kept for retry`,
+				`[ordon] boss metric of ${pending.taskId} could not be written: ${error instanceof Error ? error.message : String(error)}; pending state is kept for retry`,
 			);
 			return "failed";
 		}
@@ -338,12 +338,12 @@ export class TaskController {
 				.map((entry) => `${entry.taskId} (${this.host.codenameOf(entry.target)})`)
 				.join(", ");
 			const tail = remainingCount > 0 ? `${remainingCount} task(s) of yours are still in flight; decide whether to adjust or keep waiting.` : "No other in-flight tasks remain; decide the next action.";
-			const notice = `[steward] The task(s) ${summary} you dispatched are now ${label}${reasonNote}. ${tail}`;
+			const notice = `[ordon] The task(s) ${summary} you dispatched are now ${label}${reasonNote}. ${tail}`;
 			if (owner === "boss") {
 				this.host.deliverBossDirect(notice, true);
 			} else {
 				this.host.deliverMemberDirect(owner, notice, {
-					from: "steward",
+					from: "ordon",
 					taskId: stoppedList[0]!.taskId,
 					department: this.host.team.members[owner]?.department,
 				});

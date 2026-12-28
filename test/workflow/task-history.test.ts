@@ -1,4 +1,4 @@
-// Close history (`.pi/steward/task-history.jsonl`): appending and threshold compaction must happen inside **task history's own short lock**.
+// Close history (`.pi/ordon/task-history.jsonl`): appending and threshold compaction must happen inside **task history's own short lock**.
 // Defect background: (1) the old implementation kept "read everything -> keep the last 500 -> write <taskHistory>.<pid>.tmp -> renameSync"
 // outside the lock, so another process's appendFileSync during the rename window wrote into the replaced old inode and was lost forever;
 // (2) the previous version put it inside the main `state.sqlite` withStateLock, which lost no line but dragged history writes into the main chain's sync latency.
@@ -20,8 +20,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.js";
-import type { StewardPaths } from "../../src/project/paths.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import type { OrdonPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import {
 	ensureDirs,
 	hireMembers,
@@ -40,8 +40,8 @@ import {
 import { readTasks } from "../../src/workflow/task-journal.js";
 import { freshProject } from "../helpers/fixture.js";
 
-const { StewardRuntime } = runtimeModule;
-type StewardRuntimeInstance = InstanceType<typeof StewardRuntime>;
+const { OrdonRuntime } = runtimeModule;
+type OrdonRuntimeInstance = InstanceType<typeof OrdonRuntime>;
 
 /** Run `.ts` sources in a child process: strip-types plus a resolve hook mapping relative `.js` imports inside `src/` back to `.ts`. */
 const TS_LOADER = fileURLToPath(
@@ -87,13 +87,13 @@ const record = (
 	...overrides,
 });
 
-const rawLines = (paths: StewardPaths): string[] =>
+const rawLines = (paths: OrdonPaths): string[] =>
 	readFileSync(paths.taskHistory, "utf8")
 		.split(/\r?\n/)
 		.filter((line) => line.trim().length > 0);
-const historyLines = (paths: StewardPaths) =>
+const historyLines = (paths: OrdonPaths) =>
 	rawLines(paths).map((line): TaskHistoryRecord => JSON.parse(line));
-const stateDirFiles = (paths: StewardPaths): string[] =>
+const stateDirFiles = (paths: OrdonPaths): string[] =>
 	readdirSync(dirname(paths.taskHistory));
 
 // ---------------------------------------------------------------- A: appending 1 entry can be read back
@@ -104,7 +104,7 @@ it("close history: appending one record persists one line, readTaskHistory retur
 		record("t-single", {
 			text: "A".repeat(3_000),
 			summary: "B".repeat(2_000),
-			worktreeBranch: "steward/t-1",
+			worktreeBranch: "ordon/t-1",
 			reportPath: "/tmp/r.md",
 		}),
 	);
@@ -127,7 +127,7 @@ it("close history: appending one record persists one line, readTaskHistory retur
 		`the summary should truncate to 1500 chars with an ellipsis, actual ${row.summary.length}`,
 	).toBeTruthy();
 	expect(
-		row.worktreeBranch === "steward/t-1" && row.reportPath === "/tmp/r.md",
+		row.worktreeBranch === "ordon/t-1" && row.reportPath === "/tmp/r.md",
 		"optional fields should be preserved verbatim",
 	).toBeTruthy();
 	const back = readTaskHistory(paths);
@@ -192,8 +192,8 @@ it("close history: past threshold lines it compacts to the latest MAX_TASK_HISTO
 const CHILD_SOURCE = `
 const { existsSync } = await import("node:fs");
 const { appendTaskHistory } = await import(process.env.HIST_MOD);
-const { stewardPaths } = await import(process.env.HIST_PATHS);
-const paths = stewardPaths(process.env.HIST_DIR);
+const { ordonPaths } = await import(process.env.HIST_PATHS);
+const paths = ordonPaths(process.env.HIST_DIR);
 const gate = process.env.HIST_GATE;
 // Start both processes at the same instant (a real cross-process race, not injected).
 if (gate) {
@@ -271,7 +271,7 @@ const runChild = (
 	});
 
 // Preseed valid records with a sizeable body to stretch the "read all -> write tmp -> rename" window.
-const seedHistory = (paths: StewardPaths, count: number, bodyLen = 400): void => {
+const seedHistory = (paths: OrdonPaths, count: number, bodyLen = 400): void => {
 	const seedText = "C".repeat(bodyLen);
 	const seed = Array.from({ length: count }, (_, i) =>
 		JSON.stringify(
@@ -430,7 +430,7 @@ it("close history: lock contention beyond the retry budget warns explicitly inst
 			`the warning must include the taskId: ${messages[0]!}`,
 		).toBeTruthy();
 		expect(
-			/Another Steward process/.test(messages[0]!),
+			/Another Ordon process/.test(messages[0]!),
 			`the warning must include the reason: ${messages[0]!}`,
 		).toBeTruthy();
 		expect(
@@ -642,14 +642,14 @@ const withTimeout = async <T>(
 };
 
 /**
- * Fixture with the real `StewardRuntime` plus a stub pool. `pool.runTask` blocks the turn on an **explicit gate**,
+ * Fixture with the real `OrdonRuntime` plus a stub pool. `pool.runTask` blocks the turn on an **explicit gate**,
  * keeping the task in the "running" state: only then can finishTask / stopWork really write the close history inside the lock-busy window.
  * Never poll `runtime.pending` — it shrinks only during the settlement after runTask returns, which is just spinning.
  */
 interface RuntimeFixture {
 	dir: string;
-	paths: StewardPaths;
-	runtime: StewardRuntimeInstance;
+	paths: OrdonPaths;
+	runtime: OrdonRuntimeInstance;
 	warnings: string[];
 	started: number;
 	release: () => void;
@@ -659,15 +659,15 @@ const makeRuntime = (
 	tag: string,
 	hires: Parameters<typeof hireMembers>[2],
 ): RuntimeFixture => {
-	const dir = mkdtempSync(join(tmpdir(), `steward-hist-warn-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-hist-warn-${tag}-`));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, hires);
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		deliverToBoss: () => {},
@@ -716,7 +716,7 @@ const waitForStart = async (
 };
 
 /** Hold the history lock (a real SQLite exclusive lock) so the next `appendTaskHistory` exhausts its synchronous retry budget. */
-const holdHistoryLock = (paths: StewardPaths): (() => void) => {
+const holdHistoryLock = (paths: OrdonPaths): (() => void) => {
 	mkdirSync(paths.locks, { recursive: true });
 	const holder = new DatabaseSync(join(paths.locks, HISTORY_LOCK_FILE), {
 		timeout: 0,
@@ -764,7 +764,7 @@ it("close-history warning 1: when finishTask hits the retry budget on a busy loc
 				`an abandoned history write on close should warn exactly once via host.onWarning, actual ${hits.length}: ${f.warnings.join(" | ")}`,
 			).toBe(1);
 			expect(
-				/Another Steward process/.test(hits[0]!),
+				/Another Ordon process/.test(hits[0]!),
 				`the warning must include the reason: ${hits[0]!}`,
 			).toBeTruthy();
 			expect(
@@ -810,7 +810,7 @@ it("close-history warning 2: when stopping a member and clearing the ledger hits
 				`an abandoned history write on stop should warn exactly once via host.onWarning, actual ${hits.length}: ${f.warnings.join(" | ")}`,
 			).toBe(1);
 			expect(
-				/Another Steward process/.test(hits[0]!),
+				/Another Ordon process/.test(hits[0]!),
 				`the warning must include the reason: ${hits[0]!}`,
 			).toBeTruthy();
 			expect(
@@ -874,7 +874,7 @@ it("close history: when the history parent cannot be created (ENOTDIR) it warns 
 	const historyPaths = {
 		...paths,
 		locks: join(dir, "history-locks"),
-		taskHistory: join(blocker, "steward", "task-history.jsonl"),
+		taskHistory: join(blocker, "ordon", "task-history.jsonl"),
 	};
 
 	const messages: string[] = [];
@@ -1026,8 +1026,8 @@ const RACE_CHILD_SOURCE = `
 const { existsSync } = await import("node:fs");
 const { writeFileSync } = await import("node:fs");
 const { appendTaskHistory } = await import(process.env.HIST_MOD);
-const { stewardPaths } = await import(process.env.HIST_PATHS);
-const paths = stewardPaths(process.env.RACE_DIR);
+const { ordonPaths } = await import(process.env.HIST_PATHS);
+const paths = ordonPaths(process.env.RACE_DIR);
 const cell = new Int32Array(new SharedArrayBuffer(4));
 while (!existsSync(process.env.RACE_GATE)) Atomics.wait(cell, 0, 0, 1);
 appendTaskHistory(paths, {
@@ -1260,9 +1260,9 @@ it("close history: three processes appending 5 records each lose no line, never 
 	ensureDirs(fixture.paths);
 	mkdirSync(dirname(fixture.paths.taskHistory), { recursive: true });
 	const probe = `const [root, prefix, count] = process.argv.slice(2);
-const { stewardPaths } = await import(process.env.HIST_PATHS);
+const { ordonPaths } = await import(process.env.HIST_PATHS);
 const { appendTaskHistory } = await import(process.env.HIST_MOD);
-const paths = stewardPaths(root);
+const paths = ordonPaths(root);
 for (let i = 0; i < Number(count); i += 1) {
 	appendTaskHistory(paths, {
 		version: 1,

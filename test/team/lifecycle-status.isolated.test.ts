@@ -1,16 +1,16 @@
 import type { MemberStatus } from "../../src/team/types.js";
-import type { StewardCommandDeps } from "../../src/extension/steward.js";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.js";
 import { expect, it, vi } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
+import { runOrdonCommand } from "../../src/index.js";
 import * as __load0 from "../../src/project/config.js";
 import * as __load1 from "../../src/project/paths.js";
 import * as hostModule from "../../src/rack/host.js";
 import { getStatus, hireMembers, loadTeam, saveTeam, setStatus } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as uiModule from "../../src/tui/ui.js";
-import { buildStewardState } from "../../src/workflow/inject.js";
+import { buildOrdonState } from "../../src/workflow/inject.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import * as statusModule from "../../src/workflow/status.js";
 import { freshProject } from "../helpers/fixture.js";
 import { hireApproved } from "../helpers/team-factory.js";
@@ -232,7 +232,7 @@ it("M2: clear cancels running and queued tasks and waits for the rack to exit be
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "repair" }]);
 	saveTeam(paths, team);
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => {
 			receipts.push(text);
 		} });
 	const lateReply = deferred<void>();
@@ -261,11 +261,11 @@ it("M2: clear cancels running and queued tasks and waits for the rack to exit be
 		tasks.push(runtime.executeTask("t-running", "w1", "slow job", __load1.reportFile(paths, "t-running", "w1")));
 		const signal = requireOne(await launch.promise, "abort signal");
 		tasks.push(runtime.executeTask("t-queued", "w1", "queued job", __load1.reportFile(paths, "t-queued", "w1")));
-		clear = runStewardCommand("team clear", {
+		clear = runOrdonCommand("team clear", {
 			runtime,
 			ctx: { cwd: dir, ui: { notify() {}, confirm: async () => true } },
 			resetAll() {},
-		} as unknown as StewardCommandDeps);
+		} as unknown as OrdonCommandDeps);
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(stopping && signal.aborted && runtime.isClosing, "clear should cancel tasks immediately and start stopping the rack").toBeTruthy();
 		expect(existsSync(paths.root), "while the rack has not exited the state directory must be kept").toBeTruthy();
@@ -301,7 +301,7 @@ it("M2: clear cancels running and queued tasks and waits for the rack to exit be
  * (hydrate only rewrites running/stuck/waiting).
  */
 it("state: after a failed round the member returns to idle (not dead) and the failure reason stays in the note", async () => {
-	const { StewardRuntime: Runtime } = runtimeModule;
+	const { OrdonRuntime: Runtime } = runtimeModule;
 	const { paths, dir } = freshProject("fail-idle");
 	const team0 = loadTeam(paths);
 	hireMembers(team0, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "repair" }]);
@@ -326,7 +326,7 @@ it("state: after a failed round the member returns to idle (not dead) and the fa
 	expect(!runtime.tracker.get("w1")?.note?.includes(diagnostic), "the panel state should keep only a safe failure summary").toBeTruthy();
 	expect(readFileSync(__load1.reportFile(paths, "t-other-fail", "w1"), "utf8").includes(diagnostic), "the report still keeps the diagnostic detail").toBeTruthy();
 	const legacyStatus = { ...runtime.tracker.get("w1"), note: diagnostic };
-	expect(!buildStewardState({ team: team0, statuses: [legacyStatus as unknown as MemberStatus] })?.state.includes(diagnostic), "the raw text of a legacy state must not enter the boss state block either").toBeTruthy();
+	expect(!buildOrdonState({ team: team0, statuses: [legacyStatus as unknown as MemberStatus] })?.state.includes(diagnostic), "the raw text of a legacy state must not enter the boss state block either").toBeTruthy();
 	runtime.stop();
 });
 
@@ -446,10 +446,10 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 
 // 1) Secret redaction keeps test paths and ordinary env vars while masking sensitive tokens, passwords and credentials.
 	const redacted = redactCommandSecrets(
-		"export API_TOKEN=sk-secret-999 PASSWORD='abc 123' STEWARD_UNIT_BUILD=/tmp/b26 && curl -H 'Authorization: Bearer eyJhbGci1234' https://alice:pass99@example.com/api && node scripts/unit.mjs worktree",
+		"export API_TOKEN=sk-secret-999 PASSWORD='abc 123' ORDON_UNIT_BUILD=/tmp/b26 && curl -H 'Authorization: Bearer eyJhbGci1234' https://alice:pass99@example.com/api && node scripts/unit.mjs worktree",
 	);
 	expect(!redacted.includes("sk-secret-999") && !redacted.includes("abc 123") && !redacted.includes("eyJhbGci1234") && !redacted.includes("pass99"), `keys/passwords/tokens must be redacted: ${redacted}`).toBeTruthy();
-	expect(redacted.includes("STEWARD_UNIT_BUILD=/tmp/b26") && redacted.includes("node scripts/unit.mjs worktree"), `ordinary paths and test env vars should be kept: ${redacted}`).toBeTruthy();
+	expect(redacted.includes("ORDON_UNIT_BUILD=/tmp/b26") && redacted.includes("node scripts/unit.mjs worktree"), `ordinary paths and test env vars should be kept: ${redacted}`).toBeTruthy();
 
 // 2) RackPool snapshots the executing tool and command summary before abort() clears the state (stripping the worktree pnpm env prefix).
 	const { dir: poolDir } = freshProject("timeout-diag-pool");
@@ -468,8 +468,8 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 	try {
 		const stuckCmd =
 			"export pnpm_config_verify_deps_before_run=false\n" +
-			"export PATH='/repo/.pi/steward/worktrees/t-1/node_modules/.bin':\"$PATH\"\n" +
-			"export TOKEN=sk-secret-888 && cd /repo/.pi/steward/worktrees/t-1 && STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build 2>&1 | tail -30";
+			"export PATH='/repo/.pi/ordon/worktrees/t-1/node_modules/.bin':\"$PATH\"\n" +
+			"export TOKEN=sk-secret-888 && cd /repo/.pi/ordon/worktrees/t-1 && ORDON_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build 2>&1 | tail -30";
 		const p1 = pool.runTask("w1", "run the unit tests", 80);
 		setTimeout(() => emit({ kind: "tool_start", tool: "bash", args: { command: stuckCmd } }), 15);
 		const out1 = await p1;
@@ -502,11 +502,11 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 		pool.shutdown();
 	}
 
-// 3) StewardRuntime end to end: failure receipts, reports and the next-round resume hints all carry the timeout scene, consumed once and never leaking across generations.
+// 3) OrdonRuntime end to end: failure receipts, reports and the next-round resume hints all carry the timeout scene, consumed once and never leaking across generations.
 	const { dir } = freshProject("timeout-diag-rt");
 	const delivered: string[] = [];
 	const capturedPrompts: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => { delivered.push(text); },
 	});
@@ -526,7 +526,7 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 						kind: "idle",
 						elapsedSeconds: 900,
 						toolName: "bash",
-						toolSummary: "bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build",
+						toolSummary: "bash: ORDON_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build",
 						toolActive: true,
 						toolRunningSeconds: 900,
 					},
@@ -541,10 +541,10 @@ it("timeout scene: the stuck tool and redacted command are captured before abort
 		await runtime.settlePending();
 		const receipt1 = delivered.find((msg) => msg.includes(t1.taskId)) ?? "";
 		expect(receipt1.includes(`[task ${t1.taskId} failed] no settle (idle 900s)`) &&
-				receipt1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the failure receipt must carry the timeout scene: ${receipt1}`).toBeTruthy();
+				receipt1.includes("Timeout scene: stuck in bash: ORDON_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the failure receipt must carry the timeout scene: ${receipt1}`).toBeTruthy();
 		const report1 = readFileSync(t1.reportPath, "utf8");
 		expect(report1.includes("error: no settle (idle 900s)") &&
-				report1.includes("Timeout scene: stuck in bash: STEWARD_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the task report must record the timeout scene: ${report1}`).toBeTruthy();
+				report1.includes("Timeout scene: stuck in bash: ORDON_UNIT_BUILD=/tmp/b26 node scripts/unit.mjs worktree --skip-build"), `the task report must record the timeout scene: ${report1}`).toBeTruthy();
 		const diskStatus = getStatus(runtime.paths, "w1");
 		expect(diskStatus?.note === "last task failed: no settle (idle 900s)" && !diskStatus.currentTool, `the persisted status.json must still follow M13 redaction: ${JSON.stringify(diskStatus)}`).toBeTruthy();
 
@@ -596,9 +596,9 @@ it("state: an idle member hired inside this session does not enter the local tab
 	hireMembers(seeded, paths, [{ name: "old", codename: "Owen", role: "worker", department: "review" }]);
 	saveTeam(paths, seeded);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { statusFile } = __load1;
-	const { StewardPanel } = uiModule;
+	const { OrdonPanel } = uiModule;
 	const theme = { fg: (_c: string, text: string) => text, bold: (text: string) => text };
 
 	try {
@@ -614,7 +614,7 @@ it("state: an idle member hired inside this session does not enter the local tab
 		runtime.lines();
 		const freshHits = await countReads(freshFile, () => {
 // The panel hangs off the per-frame render chain: `lines()` plus the real panel `render()` for 50 frames each.
-			const panel = new StewardPanel(runtime, theme as unknown as ConstructorParameters<typeof StewardPanel>[1], () => false, () => "zh");
+			const panel = new OrdonPanel(runtime, theme as unknown as ConstructorParameters<typeof OrdonPanel>[1], () => false, () => "zh");
 			for (let i = 0; i < 50; i += 1) {
 				runtime.lines();
 				panel.render(120);
@@ -822,7 +822,7 @@ it("P1 regression: stop() settles and persists totalActiveMs for running members
 	hireMembers(team0, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "core" }]);
 	saveTeam(paths, team0);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 // Put w1 into the running state and shift the start time 2 seconds earlier
 	const st = runtime.tracker.begin("w1", "t-run");
 	st.runStartedAt = Date.now() - 2_000;
@@ -832,7 +832,7 @@ it("P1 regression: stop() settles and persists totalActiveMs for running members
 	expect((afterStop.members.w1?.totalActiveMs ?? 0), `stop() should settle and persist totalActiveMs before closing is set, got ${afterStop.members.w1?.totalActiveMs}`).toBeGreaterThanOrEqual(1_500);
 
 // Cross-generation check: if w1 on disk has been swapped to generation=2 (totalActiveMs=0), the old generation=1's delayed persist must not pollute the new one.
-	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const diskTeam = loadTeam(paths);
 		requireOne(diskTeam.members.w1, "members.w1").generation = 2;
@@ -858,7 +858,7 @@ async function closingFinishBody(outcome: "done" | "cancelled") {
 		hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "repair" }]);
 		saveTeam(paths, team);
 		const buildRuntime = () => {
-			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+			const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
 // Dispatch never settles: the order stays pending/active and finish_task works directly.
@@ -916,7 +916,7 @@ it("closing-finish: a cancelled finish during closing must not report success (l
 it("startup-dirs: when status/reports are occupied by regular files construction reports the path and reason via onWarning, while normal directories do not warn", () => {
 	const { dir, paths } = freshProject("startup-dirs-");
 	const normal: string[] = [];
-	const clean = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => normal.push(message) });
+	const clean = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => normal.push(message) });
 	try {
 		expect(normal.length, `normal directories must not warn during construction: ${JSON.stringify(normal)}`).toBe(0);
 	} finally {
@@ -928,7 +928,7 @@ it("startup-dirs: when status/reports are occupied by regular files construction
 		writeFileSync(subdir, "occupied", "utf8");
 	}
 	const degraded: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => degraded.push(message) });
 	try {
 		expect(degraded.length, `both directory degradations must be reported: ${JSON.stringify(degraded)}`).toBeGreaterThanOrEqual(2);
 		expect(degraded.some((message) => message.includes("member directories directory unusable") && message.includes(paths.members)), `the members directory warning must carry the path: ${JSON.stringify(degraded)}`).toBeTruthy();
@@ -936,8 +936,8 @@ it("startup-dirs: when status/reports are occupied by regular files construction
 	} finally {
 		rt.stop();
 	}
-// A throwing callback only loses its notification; the whole constructor must not fail (one bad callback would otherwise shut steward out entirely).
-	const throwing = new StewardRuntime({
+// A throwing callback only loses its notification; the whole constructor must not fail (one bad callback would otherwise shut ordon out entirely).
+	const throwing = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onWarning: () => {
@@ -958,7 +958,7 @@ it("startup-dirs: when the root board is occupied by a directory construction re
 	rmSync(paths.board, { force: true });
 	mkdirSync(paths.board, { recursive: true });
 	const warned: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => warned.push(message) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onWarning: (message) => warned.push(message) });
 	try {
 		expect(warned.length, `an occupied board must report exactly one degradation: ${JSON.stringify(warned)}`).toBe(1);
 		expect(warned[0]?.includes("shared board unusable") && warned[0]?.includes(paths.board) && warned[0]?.includes("directory"), `the warning must carry both "shared board unusable", the real path and the occupation reason: ${warned[0]}`).toBeTruthy();

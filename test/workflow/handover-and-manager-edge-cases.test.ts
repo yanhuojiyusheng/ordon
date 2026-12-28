@@ -2,14 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments, appointManager, departmentBy } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { type Department, type MemberUsage, type Team, ZERO_USAGE } from "../../src/team/types.ts";
 import { handoverFile, loadHandover, readHandover } from "../../src/workflow/handover.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
 import { isUpstreamApiOrPolicyError } from "../../src/workflow/runtime-tasks.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, type TaskStore } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 import { runtimeInternals } from "./_ledger-fixture.ts";
@@ -17,7 +17,7 @@ import { buildSampleTeam, initGitRepo, rtOf, type TestRuntime, waitFor } from ".
 
 describe("appoint-manager-handover", () => {
 	/** The follow-up batch and the wait barriers are private on the runtime; the test only drives them, never relaxing production visibility. */
-	const followUpsOf = (runtime: StewardRuntime) =>
+	const followUpsOf = (runtime: OrdonRuntime) =>
 		(runtime as unknown as {
 			followUpBatcher: {
 				enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
@@ -25,7 +25,7 @@ describe("appoint-manager-handover", () => {
 			};
 		}).followUpBatcher;
 
-	const barriersOf = (runtime: StewardRuntime) =>
+	const barriersOf = (runtime: OrdonRuntime) =>
 		(
 			runtime as unknown as {
 				waitBarriers: {
@@ -37,8 +37,8 @@ describe("appoint-manager-handover", () => {
 		).waitBarriers;
 
 	it("appointManager: a cross-department transfer vacates the old department and parks its in-flight manager notices there", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-appoint-handover-")));
-		const paths = stewardPaths(dir);
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-appoint-handover-")));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -51,7 +51,7 @@ describe("appoint-manager-handover", () => {
 		saveTeam(paths, team);
 
 		const inserts: Array<{ name?: string; text: string }> = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-appoint-handover",
 			idleCoalesceMs: 0,
@@ -118,7 +118,7 @@ describe("handover-silent-leak", () => {
 	 * the item in the member's own buffer, so the message stays with its recipient and cannot leak to boss.
 	 */
 
-	const stubRuntimePool = (runtime: StewardRuntime): void => {
+	const stubRuntimePool = (runtime: OrdonRuntime): void => {
 		runtime.tracker.hydrate();
 		runtime.pool.setMemberDir = async () => {};
 		runtime.pool.releaseMemberDir = async () => {};
@@ -128,7 +128,7 @@ describe("handover-silent-leak", () => {
 		runtime.pool.insert = async () => "";
 	};
 
-	const internalsOf = (runtime: StewardRuntime) =>
+	const internalsOf = (runtime: OrdonRuntime) =>
 		runtime as unknown as {
 			team: { members: Record<string, { department?: string }> };
 			followUpBatcher: {
@@ -151,7 +151,7 @@ describe("handover-silent-leak", () => {
 			saveTeam(paths, team);
 
 			const bossMsgs: string[] = [];
-			const runtime = new StewardRuntime({
+			const runtime = new OrdonRuntime({
 				cwd: dir,
 				deliverToBoss: (text) => {
 					bossMsgs.push(text);
@@ -189,7 +189,7 @@ describe("handover-silent-leak", () => {
 			saveTeam(paths, team);
 
 			const bossMsgs: string[] = [];
-			const runtime = new StewardRuntime({
+			const runtime = new OrdonRuntime({
 				cwd: dir,
 				deliverToBoss: (text) => {
 					bossMsgs.push(text);
@@ -240,7 +240,7 @@ describe("member-rpc-silent-handover-requeue", () => {
 
 		const warnings: string[] = [];
 		const bossMsgs: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMsgs.push(text);
@@ -274,7 +274,7 @@ describe("member-rpc-silent-handover-requeue", () => {
 			).followUpBatcher.items("m1");
 			expect(buffered, "the failed silent handover must leave the receipt in the member's own buffer").toHaveLength(1);
 			expect(buffered[0]?.kind).toBe("receipt");
-			expect(buffered[0]?.from).toBe("steward");
+			expect(buffered[0]?.from).toBe("ordon");
 			expect(buffered[0]?.text).toContain("receipt: paused write failure");
 			expect(warnings.join("\n")).toContain("re-queued");
 			expect(runtimeInternals(runtime).delivery.flushFollowUps("boss"), "boss must not receive the member's receipt").toBe(false);
@@ -316,12 +316,12 @@ describe("manager-api-error-resilience", () => {
 	});
 
 	it("manager-api-error: manager coordination task stays active on cyber_policy / 400 error while recording failed round metrics and allowing talk/cancel without rework_task", async () => {
-		const dir = initGitRepo("steward-mgr-api-error-");
+		const dir = initGitRepo("ordon-mgr-api-error-");
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const bossReceipts: string[] = [];
 			const rt: TestRuntime = rtOf(
-				new StewardRuntime({
+				new OrdonRuntime({
 					cwd: dir,
 					sessionId: "sess-mgr-api-error",
 					deliverToBoss: (text) => {
@@ -418,14 +418,14 @@ describe("task-update-manager-race", () => {
 	];
 
 	it("org-change transfer notices reference get_wf rather than the removed get_task", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-org-notice-")));
-		const paths = stewardPaths(dir);
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-org-notice-")));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, MEMBERS);
 		saveTeam(paths, team);
 		const said: Array<{ name: string; text: string }> = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		trackRuntime(runtime);
 		runtime.pool.insert = async () => "";
 		runtime.pool.say = async (name, text) => {
@@ -450,15 +450,15 @@ describe("task-update-manager-race", () => {
 	});
 
 	it("a demoted manager must not edit a task that a concurrent hand-over moved to the new manager", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-update-handover-")));
-		const paths = stewardPaths(dir);
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-update-handover-")));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, MEMBERS);
 		saveTeam(paths, team);
 		// Two foreground processes on one project: the demoted manager's runtime (`a`) and the foreground that performs the hand-over (`b`).
-		const make = (): StewardRuntime => {
-			const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const make = (): OrdonRuntime => {
+			const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			trackRuntime(runtime);
 			runtime.pool.insert = async () => "";
 			runtime.pool.say = async () => {};
@@ -471,7 +471,7 @@ describe("task-update-manager-race", () => {
 		const originalMutate = store.mutate.bind(store);
 		let armed = false;
 		// Controlled timing: the other foreground's hand-over lands in the window between this runtime's lock-free authorization
-		// snapshot and the state lock, which is exactly the interleaving a concurrent `pnpm steward` hand-over produces.
+		// snapshot and the state lock, which is exactly the interleaving a concurrent `pnpm ordon` hand-over produces.
 		store.mutate = ((mutate, options) => {
 			if (armed) {
 				armed = false;

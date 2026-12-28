@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { clipDisplay } from "../workflow/status.js";
 import { sanitizeCellText } from "./view/canvas.js";
 
@@ -38,7 +38,7 @@ function firstLine(text: string): string {
  * language still emit English; existing callers (the error screen in `view/view.ts`, `cost/controller.ts`, the failure
  * bar in `ui.ts`) all pass `config.language` explicitly.
  */
-export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS, lang: StewardLanguage = "en"): string {
+export function summarizeTuiError(error: unknown, maxCols = MAX_ERROR_COLS, lang: OrdonLanguage = "en"): string {
 	// Non-strings always take the fixed copy: `JSON.stringify(undefined)` yields undefined,
 	// and objects may serialize into multiple lines or throw outright — neither belongs in the render path.
 	let head = "";

@@ -6,7 +6,7 @@
  */
 
 /** Team UI language: `en` (default) or `zh`. */
-export type StewardLanguage = "en" | "zh";
+export type OrdonLanguage = "en" | "zh";
 
 /** The English and Chinese versions of one copy; `pickLang` selects by language. */
 export interface BilingualText {
@@ -15,6 +15,6 @@ export interface BilingualText {
 }
 
 /** Pick copy by language: `zh` uses Chinese, everything else (including unset) uses English. */
-export function pickLang(lang: StewardLanguage | undefined, text: BilingualText): string {
+export function pickLang(lang: OrdonLanguage | undefined, text: BilingualText): string {
 	return lang === "zh" ? text.zh : text.en;
 }

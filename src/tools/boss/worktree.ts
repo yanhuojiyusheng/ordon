@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import type { WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import { activeManagerOfDepartment } from "../../team/department.js";
 import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../../workflow/graph-store.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { inspectWorktreeDeliveryState, isDepartmentWorktree, isSnapshotWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
 
@@ -86,7 +86,7 @@ export const bossWorktreeParametersSchema = Type.Object({
 });
 const parameters = bossWorktreeParametersSchema;
 
-export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
+export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonRuntime): ToolDefinition<typeof parameters> {
 	return {
 		name: "worktree",
 		label: "Worktree",

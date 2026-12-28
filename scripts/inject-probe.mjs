@@ -1,7 +1,7 @@
 /**
  * Run it for real and count "how many copies of the status block get appended within one task".
  *
- * Criterion: within the same run (the requests produced by a chain of tool calls) the `[STEWARD ACTIVE` block
+ * Criterion: within the same run (the requests produced by a chain of tool calls) the `[ORDON ACTIVE` block
  * is observed at least once and appears at most once per request -- the block is pinned at its anchor and replayed,
  * instead of being appended to the tail on every request.
  *
@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
-const work = mkdtempSync(join(tmpdir(), "steward-inject-"));
+const work = mkdtempSync(join(tmpdir(), "ordon-inject-"));
 const log = join(work, "sniff.log");
 
 writeFileSync(join(work, "README.md"), "# demo\n\nhello world\n", "utf8");
@@ -31,20 +31,20 @@ const run = (args) =>
 
 try {
 	// One task: boss opens the root workflow with create_wf (target boss), then calls finish_wf in a chain, and every tool call triggers a request.
-	// pi's -e only accepts one flag, so the steward extension and the context observer are packed into the same temp extension: its index.ts
+	// pi's -e only accepts one flag, so the ordon extension and the context observer are packed into the same temp extension: its index.ts
 	// imports the real extension and registers an observation hook.
 	const wrapper = join(work, "ext");
 	mkdirSync(wrapper, { recursive: true });
 	writeFileSync(
 		join(wrapper, "index.ts"),
-		`import steward from ${JSON.stringify(join(repo, "src/index.ts"))};
+		`import ordon from ${JSON.stringify(join(repo, "src/index.ts"))};
 import { appendFileSync } from "node:fs";
 export default function (pi: any) {
-	steward(pi);
+	ordon(pi);
 	let n = 0;
 	pi.on("context_with_system", (event: any) => {
 		const s = JSON.stringify(event.messages ?? []);
-		const blocks = [...s.matchAll(/\\[STEWARD (ACTIVE|WRAPPING UP)/g)].length;
+		const blocks = [...s.matchAll(/\\[ORDON (ACTIVE|WRAPPING UP)/g)].length;
 		appendFileSync(${JSON.stringify(log)}, \`ctx#\${++n} msgs=\${event.messages.length} blocks=\${blocks}\n\`);
 	});
 }
@@ -56,7 +56,7 @@ export default function (pi: any) {
 		"-e",
 		wrapper,
 		"-p",
-		"/steward use bash to read the first two lines of README.md, then call create_wf with target boss to open the root workflow, then call finish_wf to wrap up; do nothing else",
+		"/ordon use bash to read the first two lines of README.md, then call create_wf with target boss to open the root workflow, then call finish_wf to wrap up; do nothing else",
 	]);
 	const lines = readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
 	const stats = lines.map((line) => ({

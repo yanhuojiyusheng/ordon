@@ -10,7 +10,7 @@ import { freshRepo } from "./_worktree-fixture.ts";
 
 /** The symlink entry lives in its own temp parent dir so it cannot collide with parallel cases or historical leftovers. */
 function symlinkAlias(target: string): string {
-	const parent = trackTempDir(mkdtempSync(join(tmpdir(), "steward-wt-alias-")));
+	const parent = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-wt-alias-")));
 	const alias = join(parent, "worktree-alias");
 	symlinkSync(target, alias);
 	return alias;

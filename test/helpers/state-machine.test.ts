@@ -77,6 +77,6 @@ describe("state-machine helper", () => {
 					},
 				],
 			}),
-		).rejects.toThrow(/INV-drift[\s\S]*STEWARD_SM_SEED=777[\s\S]*#1 drift\(bad\)/);
+		).rejects.toThrow(/INV-drift[\s\S]*ORDON_SM_SEED=777[\s\S]*#1 drift\(bad\)/);
 	});
 });

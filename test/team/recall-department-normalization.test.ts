@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { departmentBy, departmentOf, membersOf } from "../../src/team/department.js";
 import { ensureDirs, loadTeam, restoreMember } from "../../src/team/team.js";
 import { recallsForHost } from "../../src/workflow/roster/recall.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.js";
 
 /**
@@ -20,9 +20,9 @@ afterEach(() => {
 });
 
 function legacyPaths(raw: unknown) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-recall-dept-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-recall-dept-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
 	return { dir, paths };
@@ -112,7 +112,7 @@ it("whole-department recall matches a legacy padded recall department and restor
 		members: {},
 		recalls: [recalled("lead", "manager", " Research "), recalled("w1", "worker", " Research ")],
 	});
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const result = await runtime.recall("Research", { department: true });
 		expect(result.ok, result.message).toBe(true);
@@ -135,7 +135,7 @@ it("whole-department recall recreates missing legacy departments under canonical
 			recalled("p1", "worker", " Night Ops "),
 		],
 	});
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		expect((await runtime.recall("Temp Squad", { department: true })).ok).toBe(true);
 		expect((await runtime.recall("Night Ops", { department: true })).ok).toBe(true);

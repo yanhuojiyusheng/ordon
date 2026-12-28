@@ -11,7 +11,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findOutOfScopePaths } from "../../src/workflow/brief.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 it("worktree: a non-git repo / a single writer falls back to the main directory, only parallel writes get isolation", () => {
 	const plain = freshRepo("wt-plain", false);
@@ -61,13 +61,13 @@ it("worktree: a parallel write builds an independent checkout and cleans up comp
 	const dir = freshRepo("wt-merge");
 	const record = wt.createWorktree({ root: dir, taskId: "t-par-1" });
 	expect(existsSync(record.path), "the worktree directory should exist").toBeTruthy();
-	expect(record.base === "main" && record.branch === "steward/t-par-1", `branch and baseline: ${JSON.stringify(record)}`).toBeTruthy();
+	expect(record.base === "main" && record.branch === "ordon/t-par-1", `branch and baseline: ${JSON.stringify(record)}`).toBeTruthy();
 	// The member edits files inside the isolated dir (without committing, like a real model).
 	writeFileSync(join(record.path, "README.md"), "edited in isolation\n");
 	expect(wt.hasChanges(record), "changes inside the isolation should be visible").toBeTruthy();
 	// The main dir cannot see it yet (that is the proof that parallel work does not trample).
 	expect(readFileSync(join(dir, "README.md"), "utf8"), "before the merge the main directory must not change").toBe("hello\n");
-	const localFiles: [string, ...string[]] = [".pi/steward/approval.json", ".pi/steward-locks/task.sqlite", ".steward/board.md"];
+	const localFiles: [string, ...string[]] = [".pi/ordon/approval.json", ".pi/ordon-locks/task.sqlite", ".ordon/board.md"];
 	for (const file of localFiles) {
 		mkdirSync(join(record.path, file, ".."), { recursive: true });
 		writeFileSync(join(record.path, file), "local state fixture\n");
@@ -76,13 +76,13 @@ it("worktree: a parallel write builds an independent checkout and cleans up comp
 	writeFileSync(join(record.path, ".pi/project-rules.md"), "project configuration\n");
 	const inspected = wt.mergeStat(record.path, record.base);
 	expect(/README.md/.test(inspected.summary) || /README/.test(inspected.diff), "the review should show what changed").toBeTruthy();
-	expect(!`${inspected.summary}\n${inspected.diff}`.includes("local state fixture") && localFiles.every((file) => !inspected.summary.includes(file)), "the preview should exclude staged and untracked Steward state").toBeTruthy();
+	expect(!`${inspected.summary}\n${inspected.diff}`.includes("local state fixture") && localFiles.every((file) => !inspected.summary.includes(file)), "the preview should exclude staged and untracked Ordon state").toBeTruthy();
 	const merged = wt.mergeWorktree(record);
 	expect(merged.ok, `the merge should succeed: ${JSON.stringify(merged)}`).toBeTruthy();
 	expect(readFileSync(join(dir, "README.md"), "utf8"), "after the merge the main directory should hold the member's changes").toBe("edited in isolation\n");
 	expect(existsSync(join(dir, ".pi/project-rules.md")), "other project .pi files should still merge").toBeTruthy();
 	const tracked = wt.git(dir, ["ls-files"]).stdout;
-	expect(localFiles.every((file) => !tracked.includes(file)), "local Steward state must not reach the main branch").toBeTruthy();
+	expect(localFiles.every((file) => !tracked.includes(file)), "local Ordon state must not reach the main branch").toBeTruthy();
 	const cleaned = wt.removeWorktree(record);
 	expect(cleaned.ok, `the clean-up should succeed: ${JSON.stringify(cleaned)}`).toBeTruthy();
 	expect(!existsSync(record.path), "the worktree directory should be deleted").toBeTruthy();
@@ -141,7 +141,7 @@ it("worktree: zero commits and unknown status must yield a neutral receipt and n
 		// A synthetic PATH shim: make only the specified `rev-parse` fail without disturbing the real merge.
 		const makeGitShim = (mode: "full" | "short") => {
 			// Placed outside the repo: a dir inside it would count as an uncommitted change and refuse the merge.
-			const shimDir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-git-shim-${mode}-`)));
+			const shimDir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-git-shim-${mode}-`)));
 			const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
 			const guard = mode === "full" ? '[ "$2" = "HEAD" ]' : '[ "$2" = "--short" ] && [ "$3" = "HEAD" ]';
 			writeFileSync(join(shimDir, "git"), `#!/bin/sh\nif [ "$1" = "rev-parse" ] && ${guard}; then echo "shim: cannot read HEAD" >&2; exit 128; fi\nexec "${realGit}" "$@"\n`);
@@ -155,7 +155,7 @@ it("worktree: zero commits and unknown status must yield a neutral receipt and n
 		};
 
 		// 4) Normal entry receipt: a zero-commit squash uses neutral wording, carries the current HEAD and the actual cleanup result, and never claims the history was merged.
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		wt.createWorktree({ root: dir, taskId: "t-zero-squash-receipt" });
 		const receipt = runtime.mergeWorktree("t-zero-squash-receipt");
 		expect(receipt.ok, `the merge should succeed: ${receipt.message}`).toBeTruthy();
@@ -224,7 +224,7 @@ it("worktree: the unique history of a zero-commit squash is kept by the normal m
 		writeFileSync(join(dir, ".gitignore"), "dist/\n");
 		wt.git(dir, ["add", ".gitignore"], false);
 		wt.git(dir, ["commit", "-m", "ignore rules"], false);
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const mainHead = wt.git(dir, ["rev-parse", "--short", "HEAD"]).stdout.trim();
 
 		// 1) Empty commit: squash stages a zero diff but exclusive history remains -> keep the site and explain the basis and the next step.
@@ -305,33 +305,33 @@ it("worktree: the unique history of a zero-commit squash is kept by the normal m
 		const priorHistory = wt.git(dir, ["log", "--format=%s", "HEAD"]).stdout;
 		expect(priorHistory.includes("prior squash work"), "after no-ff that branch's history must really be in the baseline").toBeTruthy();
 
-		// 6) The main branch pre-staged `.pi/steward/*` (dirtyProjectFiles treats them as not dirty):
+		// 6) The main branch pre-staged `.pi/ordon/*` (dirtyProjectFiles treats them as not dirty):
 		// the squash commit must only take project paths and never swallow state files the user had not meant to commit.
 		const stagedState = wt.createWorktree({ root: dir, taskId: "t-squash-staged-state" });
 		writeFileSync(join(stagedState.path, "NOTES.md"), "squash with a pre-staged state file\n");
 		// Stage after the worktree is built: a manual createWorktree refuses a dirty main dir (state files included),
-		// but the pre-merge dirtyProjectFiles excludes `.pi/steward/*` -- that is the entry point of the defect.
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
-		writeFileSync(join(dir, ".pi/steward/board.md"), "staged-only\n");
-		wt.git(dir, ["add", ".pi/steward/board.md"], false);
+		// but the pre-merge dirtyProjectFiles excludes `.pi/ordon/*` -- that is the entry point of the defect.
+		mkdirSync(join(dir, ".pi/ordon"), { recursive: true });
+		writeFileSync(join(dir, ".pi/ordon/board.md"), "staged-only\n");
+		wt.git(dir, ["add", ".pi/ordon/board.md"], false);
 		const stagedReceipt = runtime.mergeWorktree("t-squash-staged-state");
 		expect(stagedReceipt.ok, `the merge itself should succeed: ${stagedReceipt.message}`).toBeTruthy();
 		expect(stagedReceipt.message.includes("merged back into main ("), `a real squash should report a new commit: ${stagedReceipt.message}`).toBeTruthy();
 		const commitFiles = wt.git(dir, ["show", "--name-only", "--format=", "HEAD"]).stdout;
 		expect(commitFiles.includes("NOTES.md"), `the squash must include the project change: ${commitFiles}`).toBeTruthy();
-		expect(!commitFiles.includes(".pi/steward/board.md"), `the squash commit must not include pre-staged state files: ${commitFiles}`).toBeTruthy();
-		expect(wt.git(dir, ["diff", "--cached", "--name-only"]).stdout.includes(".pi/steward/board.md"), "the state file should remain the user's own staged change and not be stolen by the squash commit").toBeTruthy();
+		expect(!commitFiles.includes(".pi/ordon/board.md"), `the squash commit must not include pre-staged state files: ${commitFiles}`).toBeTruthy();
+		expect(wt.git(dir, ["diff", "--cached", "--name-only"]).stdout.includes(".pi/ordon/board.md"), "the state file should remain the user's own staged change and not be stolen by the squash commit").toBeTruthy();
 	} finally {
 		runtime?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("worktree: refuse to merge automatically when the branch history contains Steward state", () => {
+it("worktree: refuse to merge automatically when the branch history contains Ordon state", () => {
 	const dir = freshRepo("wt-state-history");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-state-history" });
-		const file = ".pi/steward/approval.json";
+		const file = ".pi/ordon/approval.json";
 		mkdirSync(join(record.path, file, ".."), { recursive: true });
 		writeFileSync(join(record.path, file), "committed local state fixture\n");
 		wt.git(record.path, ["add", "--", file], false);
@@ -340,7 +340,7 @@ it("worktree: refuse to merge automatically when the branch history contains Ste
 		wt.git(record.path, ["commit", "-m", "remove local state fixture"], false);
 		writeFileSync(join(record.path, "README.md"), "keep for review\n");
 		const result = wt.mergeWorktree(record);
-		expect(!result.ok && result.reason?.includes("touch Steward state"), "even if the state file was deleted later, the merge must not bring in history containing state").toBeTruthy();
+		expect(!result.ok && result.reason?.includes("touch Ordon state"), "even if the state file was deleted later, the merge must not bring in history containing state").toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "after the refusal the main branch stays as it was").toBe(baseCommitOf(record, "record baseline"));
 		expect(readFileSync(join(record.path, "README.md"), "utf8"), "keep the working tree for handling").toBe("keep for review\n");
 	} finally {
@@ -348,10 +348,10 @@ it("worktree: refuse to merge automatically when the branch history contains Ste
 	}
 });
 
-it("worktree: nested Steward state under a subdirectory cwd stays out of the change list and the merge commit", () => {
+it("worktree: nested Ordon state under a subdirectory cwd stays out of the change list and the merge commit", () => {
 	const dir = freshRepo("wt-nested-state");
 	// Nested state files already tracked in the baseline: the easiest class to leak (the pathspec only excluded the repo top level).
-	const trackedNested = ["pkg/a/.pi/steward/team.json", "pkg/a/.steward/board.md"];
+	const trackedNested = ["pkg/a/.pi/ordon/team.json", "pkg/a/.ordon/board.md"];
 	for (const file of trackedNested) {
 		mkdirSync(join(dir, file, ".."), { recursive: true });
 		writeFileSync(join(dir, file), "baseline tracked state\n");
@@ -365,7 +365,7 @@ it("worktree: nested Steward state under a subdirectory cwd stays out of the cha
 		// Tracked nested state: change its content inside the isolated dir.
 		for (const file of trackedNested) writeFileSync(join(record.path, file), "changed nested state\n");
 		// Untracked nested state: create it under the sub-dir cwd.
-		const untrackedNested = ["pkg/.pi/steward/team.json", "pkg/a/.pi/steward/new.json", "pkg/.pi/steward-locks/task.sqlite"];
+		const untrackedNested = ["pkg/.pi/ordon/team.json", "pkg/a/.pi/ordon/new.json", "pkg/.pi/ordon-locks/task.sqlite"];
 		for (const file of untrackedNested) {
 			mkdirSync(join(record.path, file, ".."), { recursive: true });
 			writeFileSync(join(record.path, file), "local state fixture\n");
@@ -378,7 +378,7 @@ it("worktree: nested Steward state under a subdirectory cwd stays out of the cha
 		}
 		const nested = [...trackedNested, ...untrackedNested];
 		// (a)(b)(c): all three states in one look (tracked modification, untracked addition, user's real change).
-		// This time only the Steward state dirs are excluded (.pi/steward, .pi/steward-locks, .steward),
+		// This time only the Ordon state dirs are excluded (.pi/ordon, .pi/ordon-locks, .ordon),
 		// while other files under `.pi/` still count as user content and must be listed as usual.
 		const listed = wt.listChangedFiles(record.path);
 		expect(listedSorted(listed), `only the user's real changes should be listed: ${JSON.stringify(listed)}`).toBe(listedSorted(userFiles));
@@ -386,13 +386,13 @@ it("worktree: nested Steward state under a subdirectory cwd stays out of the cha
 		const inspected = wt.mergeStat(record.path, record.base);
 		const preview = `${inspected.summary}\n${inspected.diff}`;
 		expect(userFiles.every((file) => preview.includes(file)), `the preview should keep the user's real changes: ${preview}`).toBeTruthy();
-		expect(!nested.some((file) => preview.includes(file)), `the preview must not contain nested Steward state: ${preview}`).toBeTruthy();
+		expect(!nested.some((file) => preview.includes(file)), `the preview must not contain nested Ordon state: ${preview}`).toBeTruthy();
 		expect(!preview.includes("changed nested state") && !preview.includes("local state fixture"), "nested state content must not enter the preview").toBeTruthy();
 		const merged = wt.mergeWorktree(record);
 		expect(merged.ok, `the merge should succeed: ${JSON.stringify(merged)}`).toBeTruthy();
 		const committed = wt.git(dir, ["diff", "--name-only", baseCommitOf(record, "record baseline"), "HEAD"]).stdout.split("\n").filter(Boolean);
 		expect(userFiles.every((file) => committed.includes(file)), `the merge commit should contain the user's changes: ${JSON.stringify(committed)}`).toBeTruthy();
-		expect(!nested.some((file) => committed.includes(file)), `the merge commit must not carry nested Steward state: ${JSON.stringify(committed)}`).toBeTruthy();
+		expect(!nested.some((file) => committed.includes(file)), `the merge commit must not carry nested Ordon state: ${JSON.stringify(committed)}`).toBeTruthy();
 		// Tracked nested state returns to the baseline content in the main dir: the pathspec only affects later add/commit and does not rewrite history.
 		for (const file of trackedNested) expect(readFileSync(join(dir, file), "utf8"), `main directory ${file} should keep the baseline content`).toBe("baseline tracked state\n");
 		expect(!wt.git(dir, ["status", "--porcelain", "--", ...nested]).stdout, "the main directory must not end up with pending changes because of nested state").toBeTruthy();

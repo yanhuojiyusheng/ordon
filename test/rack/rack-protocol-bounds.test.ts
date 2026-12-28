@@ -37,19 +37,19 @@ async function until(
 
 /** Each case gets its own crash log, so the assertions see only this case's entries. */
 function crashScope() {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-bounds-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-bounds-"));
 	trackTempDir(dir);
 	const file = join(dir, "crash.log");
-	const saved = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = file;
+	const saved = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = file;
 	return {
 		file,
 		text: (): string => {
-			process.env.PI_STEWARD_CRASH_LOG = file;
+			process.env.PI_ORDON_CRASH_LOG = file;
 			return readFileText(file);
 		},
 		entries: (source: string): string[] => {
-			process.env.PI_STEWARD_CRASH_LOG = file;
+			process.env.PI_ORDON_CRASH_LOG = file;
 			const text = readFileText(file);
 			return text
 				.split("\n")
@@ -58,8 +58,8 @@ function crashScope() {
 				);
 		},
 		restore: () => {
-			if (saved === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-			else process.env.PI_STEWARD_CRASH_LOG = saved;
+			if (saved === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+			else process.env.PI_ORDON_CRASH_LOG = saved;
 		},
 	};
 }
@@ -96,7 +96,7 @@ const fakeChild = (stdin: FakeStdin, killed: string[] = []) => ({
 it("rack-protocol-bounds: an over-limit inbound frame is rejected as a protocol violation, fails the in-flight RPCs naming the limit and closes the connection", async () => {
 	const scope = crashScope();
 	const dir = trackTempDir(
-		mkdtempSync(join(tmpdir(), "steward-rack-overflow-host-")),
+		mkdtempSync(join(tmpdir(), "ordon-rack-overflow-host-")),
 	);
 	const rack = new RackProcess("rack-overflow", dir);
 	const killed: string[] = [];
@@ -181,7 +181,7 @@ it("rack-protocol-bounds: an over-limit inbound frame is rejected as a protocol 
 });
 
 it("rack-protocol-bounds: a 512KB single frame and several long lines still arrive intact (the cap never rejects legitimate traffic)", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-large-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-large-")));
 	const rack = new RackProcess("rack-large", dir);
 	const ids: string[] = [];
 	rackState(rack).child = fakeChild({
@@ -222,7 +222,7 @@ it("rack-protocol-bounds: a 512KB single frame and several long lines still arri
 });
 
 it("rack-protocol-bounds: while the child's stdin is full later frames wait for drain instead of queueing, and a closed pipe releases the gate at once", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-drain-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-drain-")));
 	const rack = new RackProcess("rack-drain", dir);
 	const written: string[] = [];
 	const listeners = new Map<string, Set<() => void>>();
@@ -328,7 +328,7 @@ it("rack-protocol-bounds: while the child's stdin is full later frames wait for 
 
 it("rack-protocol-bounds: a frame whose RPC timed out while waiting for drain is cancelled and never reaches the child, and the waiting queue is bounded", async () => {
 	const dir = trackTempDir(
-		mkdtempSync(join(tmpdir(), "steward-rack-drain-timeout-")),
+		mkdtempSync(join(tmpdir(), "ordon-rack-drain-timeout-")),
 	);
 	const rack = new RackProcess("rack-drain-timeout", dir);
 	const written: string[] = [];
@@ -406,7 +406,7 @@ it("rack-protocol-bounds: a frame whose RPC timed out while waiting for drain is
 
 it("rack-protocol-bounds: the waiting queue stops at its depth bound and refuses the frames past it with an explicit backpressure error", async () => {
 	const dir = trackTempDir(
-		mkdtempSync(join(tmpdir(), "steward-rack-backlog-")),
+		mkdtempSync(join(tmpdir(), "ordon-rack-backlog-")),
 	);
 	const rack = new RackProcess("rack-backlog", dir);
 	const written: string[] = [];
@@ -506,7 +506,7 @@ it("rack-protocol-bounds: the waiting queue stops at its depth bound and refuses
 it("rack-protocol-bounds: a member_rpc reply whose process generation was replaced is dropped and reported instead of reaching the new child", async () => {
 	const scope = crashScope();
 	const dir = trackTempDir(
-		mkdtempSync(join(tmpdir(), "steward-rack-stale-reply-")),
+		mkdtempSync(join(tmpdir(), "ordon-rack-stale-reply-")),
 	);
 	const rack = new RackProcess("rack-stale-reply", dir);
 	// One frame list per generation: a reply that leaks across must show up in the wrong one.
@@ -625,7 +625,7 @@ it("rack-protocol-bounds: a member_rpc reply whose process generation was replac
 it("rack-protocol-bounds: the rack side rejects an over-limit frame itself (diagnosable fatal, then a closed connection), and a 512KB frame still works end to end", async () => {
 	const scope = crashScope();
 	const dir = trackTempDir(
-		mkdtempSync(join(tmpdir(), "steward-rack-overflow-rack-")),
+		mkdtempSync(join(tmpdir(), "ordon-rack-overflow-rack-")),
 	);
 	const rack = new RackProcess("rack-overflow-rack", dir);
 	try {

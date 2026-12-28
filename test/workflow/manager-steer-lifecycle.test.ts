@@ -2,19 +2,19 @@ import { expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { loadHandover } from "../../src/workflow/handover.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { hireStaff, internals } from "../extension/_receipt-fixture.ts";
 import type { InsertRecord } from "../extension/_receipt-fixture.ts";
 
 type Handler = (...args: unknown[]) => unknown;
 
 // The report channel is the real pool event channel the runtime subscribes to at `start()`; the sender is resolved by codename.
-const eventHandlerOf = (runtime: StewardRuntime): Handler => {
+const eventHandlerOf = (runtime: OrdonRuntime): Handler => {
 	const handler = runtime.pool.eventHandlers.find((fn) => typeof fn === "function" && fn.length >= 2);
 	if (!handler) throw new Error("runtime should subscribe to member events");
 	return handler as Handler;
@@ -33,7 +33,7 @@ const sendReport = (handler: Handler, reportKind: "blocker" | "progress", text: 
 	});
 };
 
-const pendingInDocs = (paths: ReturnType<typeof stewardPaths>): Array<{ text: string; kind?: string; from?: string; to?: string }> => {
+const pendingInDocs = (paths: ReturnType<typeof ordonPaths>): Array<{ text: string; kind?: string; from?: string; to?: string }> => {
 	const book = loadHandover(paths);
 	return book?.departments.docs?.items ?? [];
 };
@@ -42,9 +42,9 @@ const tick = (ms = 0): Promise<void> => new Promise((resolve) => setTimeout(reso
 
 // ---------------------------------------------------------------- Shutdown: the idle coalesce window must not drop a manager steer
 it("shutdown: an idle manager's buffered steer and follow-up both land in the department handover book and replay exactly once", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-shutdown-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-shutdown-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -55,7 +55,7 @@ it("shutdown: an idle manager's buffered steer and follow-up both land in the de
 		saveTeam(paths, team);
 
 		const inserts: InsertRecord[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
 		runtime.tracker.hydrate();
 		runtime.pool.setContext = async () => {};
 		runtime.pool.insert = async (name, text) => {
@@ -85,7 +85,7 @@ it("shutdown: an idle manager's buffered steer and follow-up both land in the de
 
 		// A fresh runtime replays the book exactly once to the incumbent manager.
 		const replayed: InsertRecord[] = [];
-		const next = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		const next = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
 		next.tracker.hydrate();
 		next.pool.setContext = async () => {};
 		next.pool.insert = async (name, text) => {
@@ -107,9 +107,9 @@ it("shutdown: an idle manager's buffered steer and follow-up both land in the de
 
 // ---------------------------------------------------------------- Pause: a pure steer queue must be handed over, never delivered
 it("pause: a manager holding only steers is handed over silently and the idle coalesce timer never wakes it", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-pause-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-pause-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -121,7 +121,7 @@ it("pause: a manager holding only steers is handed over silently and the idle co
 		saveTeam(paths, team);
 
 		const inserts: InsertRecord[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
 		runtime.tracker.hydrate();
 		runtime.pool.setContext = async () => {};
 		runtime.pool.insert = async (name, text) => {
@@ -166,9 +166,9 @@ it("pause: a manager holding only steers is handed over silently and the idle co
 it("deliver: a deliverable receipt parked in the idle steer batch clears its pending marker once and never recovers a second copy", async () => {
 	// Red/green: the idle-coalesce branch returned right after `steerBatcher.enqueue` without clearing the durable marker, so the next identical retry
 	// recovered the same submission a second time into the manager's queue (insert 1 -> 2).
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-deliver-receipt-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-deliver-receipt-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -188,11 +188,11 @@ it("deliver: a deliverable receipt parked in the idle steer batch clears its pen
 			state: "active",
 			createdAt: Date.now(),
 			generation: 1,
-			reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+			reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		};
 		writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([[taskId, seeded]]));
 		const inserts: InsertRecord[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
 		runtime.tracker.hydrate();
 		runtime.pool.setContext = async () => {};
 		runtime.pool.insert = async (name, text) => {
@@ -221,9 +221,9 @@ it("deliver: a deliverable receipt parked in the idle steer batch clears its pen
 it("useConfigNotifyCoalesce: an idle manager still merges an urgent blocker and a progress note within idleCoalesceMs while boss blockers stay immediate", async () => {
 	// Red/green: with `useConfigNotifyCoalesce: true` the foreground extension also sets `idleCoalesceMs: 120`, but the config branch returned
 	// 0ms for every non-ordinary delivery, so the manager idle steer batch never armed and each report became its own immediate insert.
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-config-coalesce-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-config-coalesce-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -235,7 +235,7 @@ it("useConfigNotifyCoalesce: an idle manager still merges an urgent blocker and 
 
 		const inserts: InsertRecord[] = [];
 		const bossDelivered: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossDelivered.push(text);
@@ -282,9 +282,9 @@ it("useConfigNotifyCoalesce: an idle manager still merges an urgent blocker and 
 
 // ---------------------------------------------------------------- 0 semantics: notifyCoalesceMs=0 is boss-config off, never an idleCoalesceMs fallback
 it("notifyCoalesceMs 0: boss ordinary deliveries go out at 0ms while manager idle coalescing still honors idleCoalesceMs", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-zero-notify-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-zero-notify-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -296,7 +296,7 @@ it("notifyCoalesceMs 0: boss ordinary deliveries go out at 0ms while manager idl
 
 		const inserts: InsertRecord[] = [];
 		const delivered: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				delivered.push(text);
@@ -342,9 +342,9 @@ it("notifyCoalesceMs 0: boss ordinary deliveries go out at 0ms while manager idl
 
 // ---------------------------------------------------------------- 0 semantics: idleCoalesceMs=0 disables the manager idle window
 it("idleCoalesceMs 0: an idle manager's urgent blocker delivers immediately as a steer even with useConfigNotifyCoalesce", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-steer-zero-idle-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-steer-zero-idle-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -355,7 +355,7 @@ it("idleCoalesceMs 0: an idle manager's urgent blocker delivers immediately as a
 		saveTeam(paths, team);
 
 		const inserts: InsertRecord[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => {},
 			idleCoalesceMs: 0,
@@ -386,9 +386,9 @@ it("idleCoalesceMs 0: an idle manager's urgent blocker delivers immediately as a
 it("deliver: a receipt that never reached the superior keeps the durable marker, and the replay recovers it exactly once", async () => {
 	// Red/green: the marker written inside the in-lock registration is the only thing that lets an interrupted submission's notice be recovered.
 	// Deleting that line leaves the ledger "pending_review" with no trace that the superior was never told, so every replay silently loses the notice.
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-receipt-marker-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-receipt-marker-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
@@ -408,12 +408,12 @@ it("deliver: a receipt that never reached the superior keeps the durable marker,
 			state: "active",
 			createdAt: Date.now(),
 			generation: 1,
-			reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+			reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		};
 		writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([[taskId, seeded]]));
 		const inserts: string[] = [];
 		let failNextInsert = true;
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, idleCoalesceMs: 120 });
 		runtime.tracker.hydrate();
 		runtime.pool.setContext = async () => {};
 		runtime.pool.insert = async (name, text) => {

@@ -3,7 +3,7 @@
  * authorization can be fed directly.
  */
 
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import type { Member, Role, Team } from "../../src/team/types.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { HireInput, HireResult } from "../../src/workflow/runtime-types.ts";
@@ -42,7 +42,7 @@ export function fixtureTeam(): Team {
 }
 
 /** Persist a batch of members into the real roster and save it. */
-export function buildSampleTeam(team: Team, paths: StewardPaths, inputs: SampleMemberInput[]): Member[] {
+export function buildSampleTeam(team: Team, paths: OrdonPaths, inputs: SampleMemberInput[]): Member[] {
 	const hired = hireMembers(team, paths, inputs);
 	saveTeam(paths, team);
 	return hired;

@@ -1,14 +1,14 @@
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/extension/retention.ts";
-import * as __load4 from "../../src/extension/steward.ts";
+import * as __load4 from "../../src/extension/ordon.ts";
 import * as __load2 from "../../src/tools/boss/pause.ts";
 import * as __load3 from "../../src/tools/boss/resume.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ContextSync, MemberMessage, NoticeRecord, PhaseCall, RunRecord, TOOL_CTX, deferred, errorMessage, hireStaff, internals, mustOwn, taskInternals, toolText, type WaitSignal } from "./_receipt-fixture.ts";
 import type { ReloadTask } from "../../src/workflow/runtime-types.ts";
@@ -18,9 +18,9 @@ import { NOTE_PAUSED } from "../../src/workflow/status.ts";
 
 it("pause / resume: pausing saves task and worktree state without touching idle members; resuming re-anchors the state block to wake the original working members, leaving idle ones idle", async () => {
 	const { execFileSync } = await import("node:child_process");
-	const { LiveContext, STEWARD_CONTEXT_TYPE } = __load0;
+	const { LiveContext, ORDON_CONTEXT_TYPE } = __load0;
 	const { readTasks } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-pause-resume-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pause-resume-"));
 	try {
 		execFileSync("git", ["init", "-q"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "test"], { cwd: dir });
@@ -29,7 +29,7 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		execFileSync("git", ["add", "a.txt"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -38,7 +38,7 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-pause-1", deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-pause-1", deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 
 		const abortedMembers: string[] = [];
@@ -99,7 +99,7 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		if (!wtBefore) throw new Error("w1's isolated worktree should already exist before pausing");
 		expect(wtBefore && existsSync(wtBefore.path), "w1's isolated worktree should already exist before pausing").toBeTruthy();
 		expect(runtime.tracker.get("w2")?.state, "precondition: w2 should be idle").toBe("idle");
-		const bossBefore = runtime.stewardState();
+		const bossBefore = runtime.ordonState();
 
 		// 1) Call pauseWork: pause w1 and r1, leave w2 alone, and keep tasks.json / assigned-tasks.json / worktree.
 		const paused = await runtime.pauseWork("temporary switching work");
@@ -127,7 +127,7 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		expect(!talkBlocked.ok && talkBlocked.message.includes("is paused"), `sendTalk should be rejected while paused: ${JSON.stringify(talkBlocked)}`).toBeTruthy();
 		const waitBlocked = runtime.checkBossWait({ mode: "any" }, false);
 		expect(!waitBlocked.allowed && waitBlocked.reason.includes("is paused"), `wait should be rejected while paused: ${JSON.stringify(waitBlocked)}`).toBeTruthy();
-		const bossPaused = runtime.stewardState();
+		const bossPaused = runtime.ordonState();
 		if (!bossPaused) throw new Error("the boss state block should exist after pausing");
 		expect(bossPaused && bossPaused.state.includes("paused=yes") && bossPaused.lazyScope !== bossBefore?.lazyScope, `after pausing the boss state block should say paused=yes and change lazyScope: ${JSON.stringify(bossPaused)}`).toBeTruthy();
 
@@ -158,12 +158,12 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		// Verify LiveContext really removed the stale status block, leaving exactly one fresh block at the newest tail.
 		for (const member of ["w1", "r1"]) {
 			const msgs = appliedMessagesByMember.get(`resumed:${member}`) ?? [];
-			const blocks = msgs.filter((m: { customType?: string }) => m.customType === STEWARD_CONTEXT_TYPE);
+			const blocks = msgs.filter((m: { customType?: string }) => m.customType === ORDON_CONTEXT_TYPE);
 			expect(blocks.length, `${member} should have exactly 1 current state block after resuming (the old one removed), actual ${blocks.length}`).toBe(1);
-			expect(msgs.at(-1)?.customType, `${member} state block should be re-anchored at the newest tail after resuming`).toBe(STEWARD_CONTEXT_TYPE);
+			expect(msgs.at(-1)?.customType, `${member} state block should be re-anchored at the newest tail after resuming`).toBe(ORDON_CONTEXT_TYPE);
 		}
 
-		const bossResumed = runtime.stewardState();
+		const bossResumed = runtime.ordonState();
 		expect(bossResumed && !bossResumed.state.includes("paused=yes") && bossResumed.lazyScope !== bossPaused.lazyScope, "after resuming the boss state block should switch back to active").toBeTruthy();
 		runtime.stop();
 
@@ -172,7 +172,7 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		//    and one macrotask is yielded with setImmediate to judge "the later one has not finished" instead of timed polling or racing.
 		/** FIFO latch fixture: an independent runtime + an event order table + the two gates ("gate hit" / "may proceed"). */
 	interface Fifo {
-		rt: StewardRuntime;
+		rt: OrdonRuntime;
 		seq: string[];
 		at(event: string): number;
 		entered: WaitSignal;
@@ -182,12 +182,12 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 	const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 		// Events only record order (`abort:`, `release:`, `markPaused:`, `insert:`); assertions look at indexes, and the real implementation decides who goes first.
 		const makeFifo = (tag: string, gate: string): Fifo => {
-			const repo = mkdtempSync(join(tmpdir(), `steward-fifo-${tag}-`));
-			const fifoPaths = stewardPaths(repo);
+			const repo = mkdtempSync(join(tmpdir(), `ordon-fifo-${tag}-`));
+			const fifoPaths = ordonPaths(repo);
 			const fifoTeam = loadTeam(fifoPaths);
 			hireStaff(fifoTeam, fifoPaths, [{ name: "m1", codename: "Ada", role: "manager", department: "core" }]);
 			saveTeam(fifoPaths, fifoTeam);
-			const rt = new StewardRuntime({ cwd: repo, sessionId: `sess-fifo-${tag}`, deliverToBoss: () => {} });
+			const rt = new OrdonRuntime({ cwd: repo, sessionId: `sess-fifo-${tag}`, deliverToBoss: () => {} });
 			rt.tracker.hydrate();
 			const seq: string[] = [];
 			const at = (event: string) => seq.indexOf(event);
@@ -307,14 +307,14 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		});
 
 		// (5) A failed wake of a talk-only member must leave a retryable record: the state stays interrupted with the pause copy and must not become "stopped".
-		const retryRepo = mkdtempSync(join(tmpdir(), "steward-retry-talk-"));
+		const retryRepo = mkdtempSync(join(tmpdir(), "ordon-retry-talk-"));
 		try {
-			const retryPaths = stewardPaths(retryRepo);
+			const retryPaths = ordonPaths(retryRepo);
 			const retryTeam = loadTeam(retryPaths);
 			hireStaff(retryTeam, retryPaths, [{ name: "m1", codename: "Ada", role: "manager", department: "core" }]);
 			saveTeam(retryPaths, retryTeam);
 			const retryWarnings: string[] = [];
-			const retryRt = new StewardRuntime({
+			const retryRt = new OrdonRuntime({
 				cwd: retryRepo,
 				sessionId: "sess-retry-talk",
 				deliverToBoss: () => {},
@@ -372,14 +372,14 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 		}
 
 		// (8) No sessionId: when task recovery fails there is no snapshot on disk, so the entry must stay in memory for the next resume retry.
-		const noSessRepo = mkdtempSync(join(tmpdir(), "steward-retry-nosess-"));
+		const noSessRepo = mkdtempSync(join(tmpdir(), "ordon-retry-nosess-"));
 		try {
-			const noSessPaths = stewardPaths(noSessRepo);
+			const noSessPaths = ordonPaths(noSessRepo);
 			const noSessTeam = loadTeam(noSessPaths);
 			hireStaff(noSessTeam, noSessPaths, [{ name: "w5", codename: "Nia", role: "worker", department: "core" }]);
 			saveTeam(noSessPaths, noSessTeam);
 			const noSessWarnings: string[] = [];
-			const noSessRt = new StewardRuntime({
+			const noSessRt = new OrdonRuntime({
 				cwd: noSessRepo,
 				deliverToBoss: () => {},
 				onWarning: (msg) => noSessWarnings.push(msg),
@@ -437,13 +437,13 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 
 		// (9) Snapshot union (an edge case boss proved at 19:25): A recovered and is running again while B's recovery registration failed and awaits a retry,
 		// so another pause must not overwrite B wholesale — the second resume has to start both A and B.
-		const carryRepo = mkdtempSync(join(tmpdir(), "steward-carry-"));
+		const carryRepo = mkdtempSync(join(tmpdir(), "ordon-carry-"));
 		try {
-			const carryPaths = stewardPaths(carryRepo);
+			const carryPaths = ordonPaths(carryRepo);
 			const carryTeam = loadTeam(carryPaths);
 			hireStaff(carryTeam, carryPaths, [{ name: "w6", codename: "Lee", role: "worker", department: "core" }]);
 			saveTeam(carryPaths, carryTeam);
-			const carryRt = new StewardRuntime({ cwd: carryRepo, sessionId: "sess-carry-1", deliverToBoss: () => {}, onWarning: () => {} });
+			const carryRt = new OrdonRuntime({ cwd: carryRepo, sessionId: "sess-carry-1", deliverToBoss: () => {}, onWarning: () => {} });
 			carryRt.tracker.hydrate();
 			const carryRuns: RunRecord[] = [];
 			const carryAborts: PhaseCall[] = [];
@@ -525,16 +525,16 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 
 		// (9b) Negative control: swap B for another member (a different target) — it is not in the second pause's in-flight set,
 		// so it must be neither aborted nor released, yet the second resume still has to start it.
-		const crossRepo = mkdtempSync(join(tmpdir(), "steward-carry-cross-"));
+		const crossRepo = mkdtempSync(join(tmpdir(), "ordon-carry-cross-"));
 		try {
-			const crossPaths = stewardPaths(crossRepo);
+			const crossPaths = ordonPaths(crossRepo);
 			const crossTeam = loadTeam(crossPaths);
 			hireStaff(crossTeam, crossPaths, [
 				{ name: "w6", codename: "Lee", role: "worker", department: "core" },
 				{ name: "w7", codename: "Kim", role: "worker", department: "core" },
 			]);
 			saveTeam(crossPaths, crossTeam);
-			const crossRt = new StewardRuntime({ cwd: crossRepo, sessionId: "sess-carry-2", deliverToBoss: () => {}, onWarning: () => {} });
+			const crossRt = new OrdonRuntime({ cwd: crossRepo, sessionId: "sess-carry-2", deliverToBoss: () => {}, onWarning: () => {} });
 			crossRt.tracker.hydrate();
 			const crossRuns: RunRecord[] = [];
 			const crossAborts: PhaseCall[] = [];
@@ -603,13 +603,13 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 
 		// (9c) Early-exit edge: pausing again when only leftover retry entries remain and nothing is running must not answer "nothing to pause" and drop the snapshot.
 		// (In retry-queued-repause's second pause A is still running, so that case never reaches this branch; a dedicated fixture is required here.)
-		const idleRetryRepo = mkdtempSync(join(tmpdir(), "steward-retry-idle-"));
+		const idleRetryRepo = mkdtempSync(join(tmpdir(), "ordon-retry-idle-"));
 		try {
-			const idlePaths = stewardPaths(idleRetryRepo);
+			const idlePaths = ordonPaths(idleRetryRepo);
 			const idleTeam = loadTeam(idlePaths);
 			hireStaff(idleTeam, idlePaths, [{ name: "w8", codename: "Otis", role: "worker", department: "core" }]);
 			saveTeam(idlePaths, idleTeam);
-			const idleRt = new StewardRuntime({ cwd: idleRetryRepo, sessionId: "sess-idle-retry", deliverToBoss: () => {}, onWarning: () => {} });
+			const idleRt = new OrdonRuntime({ cwd: idleRetryRepo, sessionId: "sess-idle-retry", deliverToBoss: () => {}, onWarning: () => {} });
 			idleRt.tracker.hydrate();
 			let idlePhase = "first";
 			let idleRunNo = 0;
@@ -682,9 +682,9 @@ it("pause / resume: pausing saves task and worktree state without touching idle 
 });
 
 it("pause / resume: only working members in a talk conversation pause and get woken by a re-anchored state block, while idle members stay idle", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-pause-talk-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pause-talk-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -692,7 +692,7 @@ it("pause / resume: only working members in a talk conversation pause and get wo
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 		const events: string[] = [];
 		runtime.pool.abort = async (name) => {
@@ -732,9 +732,9 @@ it("pause / resume: only working members in a talk conversation pause and get wo
 
 it("pause / resume: after finish_task closes or cancels work while paused, only members without in-flight work reset while normally continuing members stay unaffected (F1)", async () => {
 	const { readTasks } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-pause-settle-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pause-settle-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		// Read raw tasks.json: `readTasks()` itself filters out settled reports, so it cannot show whether the finished entry was cleared.
 		const rawTasksOf = () => JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? [];
 		const team = loadTeam(paths);
@@ -746,7 +746,7 @@ it("pause / resume: after finish_task closes or cancels work while paused, only 
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-pause-settle", deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-pause-settle", deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 
 		const abortedMembers: string[] = [];
@@ -960,20 +960,20 @@ it("pause / resume: after finish_task closes or cancels work while paused, only 
 	}
 });
 
-it("pause / resume tool and /steward pause|resume subcommands end to end", async () => {
+it("pause / resume tool and /ordon pause|resume subcommands end to end", async () => {
 	const { createPauseTool } = __load2;
 	const { createResumeTool } = __load3;
-	const { runStewardCommand } = __load4;
-	const dir = mkdtempSync(join(tmpdir(), "steward-pause-tools-"));
+	const { runOrdonCommand } = __load4;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pause-tools-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 		runtime.pool.abort = async () => {};
 		runtime.pool.setContext = async () => {};
@@ -999,7 +999,7 @@ it("pause / resume tool and /steward pause|resume subcommands end to end", async
 		const resumeText = toolText(resumeRes, "resume tool text");
 		expect(!runtime.isPaused && resumeText.includes("Alex"), `the resume tool should restore the original working members: ${resumeText}`).toBeTruthy();
 
-		// 3) End-to-end for the /steward pause and /steward resume subcommands.
+		// 3) End-to-end for the /ordon pause and /ordon resume subcommands.
 		const notices: NoticeRecord[] = [];
 		let cmdCancelWait = 0;
 		const deps = {
@@ -1017,12 +1017,12 @@ it("pause / resume tool and /steward pause|resume subcommands end to end", async
 			onPause: () => { cmdCancelWait += 1; },
 		};
 		runtime.tracker.begin("w1");
-		await runStewardCommand("pause lunch break", deps);
-		expect(cmdCancelWait === 1 && runtime.isPaused, "/steward pause should cancel the boss wait and pause work").toBeTruthy();
-		expect(notices.at(-1)?.text.includes("lunch break"), `/steward pause should notify the reason: ${JSON.stringify(notices)}`).toBeTruthy();
+		await runOrdonCommand("pause lunch break", deps);
+		expect(cmdCancelWait === 1 && runtime.isPaused, "/ordon pause should cancel the boss wait and pause work").toBeTruthy();
+		expect(notices.at(-1)?.text.includes("lunch break"), `/ordon pause should notify the reason: ${JSON.stringify(notices)}`).toBeTruthy();
 
-		await runStewardCommand("resume", deps);
-		expect(!runtime.isPaused && notices.at(-1)?.text.includes("Work resumed"), `/steward resume should restore work: ${JSON.stringify(notices)}`).toBeTruthy();
+		await runOrdonCommand("resume", deps);
+		expect(!runtime.isPaused && notices.at(-1)?.text.includes("Work resumed"), `/ordon resume should restore work: ${JSON.stringify(notices)}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

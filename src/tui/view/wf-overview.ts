@@ -11,7 +11,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Canvas, CellStyle } from "./canvas.js";
 import { formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWorkflow } from "./types.js";
 import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
@@ -30,7 +30,7 @@ type Segment = [text: string, style: CellStyle];
 
 export interface OverviewPaneOpts {
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	motion: boolean;
 	state: WfPaneState;

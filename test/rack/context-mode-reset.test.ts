@@ -102,7 +102,7 @@ function textOf(content: unknown): string {
 }
 
 it("live distilled reset with model compaction parks deliveries until the new root branch is final", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-ctx-reset-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ctx-reset-"));
 	trackTempDir(dir);
 	const agentDir = join(dir, "agent");
 	const workdir = join(dir, "wt");
@@ -322,7 +322,7 @@ async function startCompactionStub(): Promise<CompactionStub> {
 }
 
 it("a handover arriving during distilled compaction lands after the parked steer replay without an already-processing failure", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-ctx-reset-handover-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ctx-reset-handover-"));
 	trackTempDir(dir);
 	const agentDir = join(dir, "agent");
 	const workdir = join(dir, "wt");
@@ -375,7 +375,7 @@ it("a handover arriving during distilled compaction lands after the parked steer
 		expect(resetResult.ok, `distilled reset must succeed: ${JSON.stringify(resetResult)}`).toBe(true);
 
 		await until(
-			() => readFileSync(sessionPath, "utf8").includes("[steward-handover handover-1]"),
+			() => readFileSync(sessionPath, "utf8").includes("[ordon-handover handover-1]"),
 			10_000,
 			"handover written into the clean root branch",
 		);

@@ -13,8 +13,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = mkdtempSync(join(tmpdir(), "steward-insert-build-"));
-const workdir = mkdtempSync(join(tmpdir(), "steward-insert-probe-"));
+const buildDir = mkdtempSync(join(tmpdir(), "ordon-insert-build-"));
+const workdir = mkdtempSync(join(tmpdir(), "ordon-insert-probe-"));
 const cleanup = () => {
 	rmSync(workdir, { recursive: true, force: true });
 	rmSync(buildDir, { recursive: true, force: true });
@@ -43,8 +43,8 @@ try {
 	});
 
 	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-	const { stewardPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-	const paths = stewardPaths(workdir);
+	const { ordonPaths } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = ordonPaths(workdir);
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	// First job: slow work (count to 60); second: quick work. The second must be sent while the first is still running.
 	const first = pool.insertAndWait("w1", "Count from 1 to 60, one number per line, nothing omitted.", 240_000);

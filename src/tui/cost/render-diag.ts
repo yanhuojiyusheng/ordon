@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { formatDuration } from "../../workflow/metrics.js";
 import { hasAnyOpsCounters } from "../../workflow/ops-counters.js";
 import type { CacheMissCause } from "../../workflow/token-trace.js";
@@ -47,7 +47,7 @@ export function renderDiagTab(
 	bodyH: number,
 	palette: ViewPalette,
 	lookup: ReadonlyMap<string, string>,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const { bili, cacheHealth, byTool, byEdge, byTrigger, costSplit } = snapshot.traceSummary;
@@ -82,8 +82,8 @@ export function renderDiagTab(
 			pickLang(
 				lang,
 				bi(
-					"No turn-level traces yet (needs .pi/steward/logs/token-trace.jsonl); scheduling, cache, tool and comm diagnostics are computed from traces.",
-					"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），调度成本、缓存、工具与沟通诊断依赖 trace 数据。",
+					"No turn-level traces yet (needs .pi/ordon/logs/token-trace.jsonl); scheduling, cache, tool and comm diagnostics are computed from traces.",
+					"暂无回合级追踪记录（需 .pi/ordon/logs/token-trace.jsonl），调度成本、缓存、工具与沟通诊断依赖 trace 数据。",
 				),
 			),
 			palette.style("muted"),
@@ -406,7 +406,7 @@ export function renderDiagTab(
 		});
 	}
 
-	const causeKeys: CacheMissCause[] = ["postCompression", "stewardReanchor", "coldStart", "ttlExpired", "other"];
+	const causeKeys: CacheMissCause[] = ["postCompression", "ordonReanchor", "coldStart", "ttlExpired", "other"];
 	const activeCauses = causeKeys.filter((k) => cacheHealth.causes[k].count > 0);
 	if (activeCauses.length > 0) {
 		const causeW = Math.max(14, ...activeCauses.map((k) => visibleWidth(causeLabel(k, lang))));

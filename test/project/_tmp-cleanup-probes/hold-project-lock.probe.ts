@@ -1,5 +1,5 @@
 /**
- * Probe: acquire an exclusive Steward lock and keep it until the parent kills the process.
+ * Probe: acquire an exclusive Ordon lock and keep it until the parent kills the process.
  *
  * argv: `<lockPath> <readyFile>`; the ready file is written only after the lock is really held, so the parent
  * can synchronize without racing. POSIX fcntl locks are per-process, so the lock must be held from another

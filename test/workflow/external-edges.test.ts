@@ -1,11 +1,11 @@
 import { utimesSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import type { GraphNodeState, GraphWorkflowStatus } from "../../src/workflow/graph-model.ts";
 import { appendWorkflowHistory, mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -21,7 +21,7 @@ describe("external-direct-task-deliver", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -35,8 +35,8 @@ describe("external-direct-task-deliver", () => {
 
 	interface Harness {
 		dir: string;
-		paths: ReturnType<typeof stewardPaths>;
-		rt: StewardRuntime;
+		paths: ReturnType<typeof ordonPaths>;
+		rt: OrdonRuntime;
 		runPrompts: Array<{ member: string; prompt: string }>;
 		deliverAs: (
 			memberName: string,
@@ -52,7 +52,7 @@ describe("external-direct-task-deliver", () => {
 		members: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "manager" }>,
 	): Harness {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(
@@ -65,7 +65,7 @@ describe("external-direct-task-deliver", () => {
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -137,7 +137,7 @@ describe("external-direct-task-deliver", () => {
 
 	describe("external direct-task edge wakes on deliver (no finish_task)", () => {
 		it("dispatches the downstream node as soon as the upstream direct task delivers a pass verdict", async () => {
-			const h = makeHarness("steward-direct-deliver-wake-", [
+			const h = makeHarness("ordon-direct-deliver-wake-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -173,7 +173,7 @@ describe("external-direct-task-deliver", () => {
 		});
 
 		it("routes a fail verdict at deliver time: fail edge fires, pass edge is skipped", async () => {
-			const h = makeHarness("steward-direct-deliver-fail-", [
+			const h = makeHarness("ordon-direct-deliver-fail-", [
 				{ name: "r1", codename: "Chen", role: "reviewer" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -248,7 +248,7 @@ describe("external-edge-recovery", () => {
 			},
 		]);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-ext-1",
 			deliverToBoss: () => {},
@@ -256,7 +256,7 @@ describe("external-edge-recovery", () => {
 		});
 		stubPool(rt);
 		runtimeInternals(rt).tasks.reloadAssignedTasks();
-		let rt2: StewardRuntime | undefined;
+		let rt2: OrdonRuntime | undefined;
 		try {
 			const created = await rt.createWf("boss", {
 				nodes: { join: { target: "w2", goal: "continue after source" } },
@@ -288,7 +288,7 @@ describe("external-edge-recovery", () => {
 		}
 
 		// Restart: before start/recovery, the terminal-history source must already count as progressable (the workflow is not inactive).
-		rt2 = new StewardRuntime({
+		rt2 = new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-ext-2",
 			deliverToBoss: () => {},
@@ -433,7 +433,7 @@ describe("external-edge-recovery", () => {
 		});
 
 		const prompts: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: fixture.dir,
 			deliverToBoss: () => {},
 			onWarning: () => {},
@@ -494,7 +494,7 @@ describe("external-fail-edge-closeout", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -508,8 +508,8 @@ describe("external-fail-edge-closeout", () => {
 
 	interface Harness {
 		dir: string;
-		paths: ReturnType<typeof stewardPaths>;
-		rt: StewardRuntime;
+		paths: ReturnType<typeof ordonPaths>;
+		rt: OrdonRuntime;
 		runPrompts: Array<{ member: string; prompt: string }>;
 		deliverAs: (
 			memberName: string,
@@ -525,7 +525,7 @@ describe("external-fail-edge-closeout", () => {
 		members: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "manager" }>,
 	): Harness {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(
@@ -538,7 +538,7 @@ describe("external-fail-edge-closeout", () => {
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -608,7 +608,7 @@ describe("external-fail-edge-closeout", () => {
 
 	describe("external task fail-edge routing across task closeout", () => {
 		it("fires the fail edge after closeout when the upstream task delivered verdict=fail (scenario A)", async () => {
-			const h = makeHarness("steward-ext-fail-closeout-a-", [
+			const h = makeHarness("ordon-ext-fail-closeout-a-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -639,7 +639,7 @@ describe("external-fail-edge-closeout", () => {
 		});
 
 		it("fires the fail edge before closeout when the upstream task is still pending_review (scenario B)", async () => {
-			const h = makeHarness("steward-ext-fail-closeout-b-", [
+			const h = makeHarness("ordon-ext-fail-closeout-b-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -661,7 +661,7 @@ describe("external-fail-edge-closeout", () => {
 		});
 
 		it("keeps legacy history semantics (no verdict) and pass/always edges working", async () => {
-			const h = makeHarness("steward-ext-fail-closeout-legacy-", [
+			const h = makeHarness("ordon-ext-fail-closeout-legacy-", [
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
 			const legacyId = "t-legacy-verdictless";
@@ -722,7 +722,7 @@ describe("external-step-task-deliver", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -735,8 +735,8 @@ describe("external-step-task-deliver", () => {
 	}
 
 	it("wakes a downstream workflow referencing a workflow step task id when that step delivers", async () => {
-		const dir = initGitRepo("steward-step-external-wake-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-step-external-wake-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -747,7 +747,7 @@ describe("external-step-task-deliver", () => {
 
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -926,7 +926,7 @@ describe("external-step-task-deliver", () => {
 			markDirty();
 		});
 
-		const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: SESSION_ID, deliverToBoss: () => {}, onWarning: () => {} });
+		const rt = new OrdonRuntime({ cwd: fixture.dir, sessionId: SESSION_ID, deliverToBoss: () => {}, onWarning: () => {} });
 		stubPool(rt);
 		rt.pool.runTask = async (_member, _prompt, _timeoutMs, signal) =>
 			await new Promise((resolve) => {
@@ -962,7 +962,7 @@ describe("external-step-task-failure-wake", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -976,7 +976,7 @@ describe("external-step-task-failure-wake", () => {
 
 	function makeHarness(prefix: string, members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: "" })));
@@ -987,7 +987,7 @@ describe("external-step-task-failure-wake", () => {
 			string,
 			(outcome: { status: "done" | "failed"; text: string; error?: string }) => void
 		>();
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -1047,7 +1047,7 @@ describe("external-step-task-failure-wake", () => {
 
 	describe("external edge wake-up when a workflow step task fails or ends undelivered", () => {
 		it("a failed upstream step task wakes the downstream workflow instead of leaving it stuck running", async () => {
-			const h = makeHarness("steward-ext-step-fail-", [
+			const h = makeHarness("ordon-ext-step-fail-", [
 				{ name: "r1", codename: "Rhea", role: "reviewer" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -1091,7 +1091,7 @@ describe("external-step-task-failure-wake", () => {
 		});
 
 		it("a workflow step turn ending without deliver also wakes the downstream workflow", async () => {
-			const h = makeHarness("steward-ext-step-undelivered-", [
+			const h = makeHarness("ordon-ext-step-undelivered-", [
 				{ name: "r1", codename: "Rhea", role: "reviewer" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -1122,7 +1122,7 @@ describe("external-step-task-failure-wake", () => {
 		});
 
 		it("the successful pass edge still wakes the downstream workflow exactly once (no regression)", async () => {
-			const h = makeHarness("steward-ext-step-pass-", [
+			const h = makeHarness("ordon-ext-step-pass-", [
 				{ name: "r1", codename: "Rhea", role: "reviewer" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 			]);
@@ -1156,7 +1156,7 @@ describe("external-step-task-failure-wake", () => {
 
 	describe("failed step notification must not rewrite the owning workflow's blocked node", () => {
 		it("keeps a failed parallel-branch node blocked with its real reason and still wakes an external downstream workflow", async () => {
-			const h = makeHarness("steward-ext-step-parallel-fail-", [
+			const h = makeHarness("ordon-ext-step-parallel-fail-", [
 				{ name: "r1", codename: "Rhea", role: "reviewer" },
 				{ name: "r2", codename: "Rin", role: "reviewer" },
 				{ name: "w2", codename: "Bob", role: "worker" },

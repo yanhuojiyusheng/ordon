@@ -1,11 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { StewardPaths } from "./paths.js";
+import type { OrdonPaths } from "./paths.js";
 
 export class ProjectBusyError extends Error {
 	constructor(path: string) {
-		super(`Another Steward process is using ${path}; try again shortly.`);
+		super(`Another Ordon process is using ${path}; try again shortly.`);
 	}
 }
 
@@ -17,7 +17,7 @@ export class ProjectBusyError extends Error {
  */
 export class LockUnavailableError extends Error {
 	constructor(path: string, detail: string) {
-		super(`Cannot use the Steward state lock file (${path}): ${detail}. Make sure the path exists and is writable, or switch to a writable directory.`);
+		super(`Cannot use the Ordon state lock file (${path}): ${detail}. Make sure the path exists and is writable, or switch to a writable directory.`);
 		this.name = "LockUnavailableError";
 	}
 }
@@ -182,7 +182,7 @@ function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY, ti
  * same path.
  */
 export function withPathLock<T>(
-	paths: Pick<StewardPaths, "locks">,
+	paths: Pick<OrdonPaths, "locks">,
 	lockFileName: string,
 	run: () => T & NotPromise<T>,
 	options?: { timeoutMs?: number },
@@ -220,7 +220,7 @@ export function withFileLock<T>(lockFile: string, run: () => T & NotPromise<T>, 
  * Non-blocking short lock on an arbitrary **absolute path** lock file (`undefined` = busy right now).
  *
  * The lock key is the protected file's own path, so different projects pointing at the same custom file (e.g. the same
- * `PI_STEWARD_TOKEN_TRACE`) still exclude each other; exceptions from the callback propagate unchanged and are never
+ * `PI_ORDON_TOKEN_TRACE`) still exclude each other; exceptions from the callback propagate unchanged and are never
  * mistaken for contention. Re-entrant on the same path: a re-entrant call runs directly without contending with itself.
  */
 export function tryFileLock<T>(lockFile: string, run: () => T & NotPromise<T>): T | undefined {
@@ -237,7 +237,7 @@ export function tryFileLock<T>(lockFile: string, run: () => T & NotPromise<T>): 
  * makes such code fail `pnpm typecheck`.
  */
 export function withStateLock<T>(
-	paths: Pick<StewardPaths, "locks">,
+	paths: Pick<OrdonPaths, "locks">,
 	run: () => T & NotPromise<T>,
 	options?: { timeoutMs?: number },
 ): T {

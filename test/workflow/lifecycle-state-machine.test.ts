@@ -7,14 +7,14 @@
  *
  * Part B runs a deterministic, seeded model-driven state machine (`runStateMachine`) that generates
  * valid cross-module operation sequences and asserts all 8 long-term system invariants after every step.
- * Override seeds with `STEWARD_SM_SEED=101` to replay any specific trace deterministically.
+ * Override seeds with `ORDON_SM_SEED=101` to replay any specific trace deterministically.
  */
 
 import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { pauseStateFile, stewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { checkWorktreeToolCall } from "../../src/rack/worktree-guard.ts";
 import { departmentBy } from "../../src/team/department.ts";
@@ -22,7 +22,7 @@ import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance
 import { renderDeliverableBody } from "../../src/workflow/deliverable.ts";
 import { readHandover } from "../../src/workflow/handover.ts";
 import { profileKey, readMemberProfiles } from "../../src/workflow/member-profile.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { findReusableVerificationPass, formatVerificationBlock } from "../../src/workflow/verification.ts";
@@ -44,7 +44,7 @@ function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(`sm-${tag}`, {
 		branch: "master",
 		files: {
-			".gitignore": ".steward-tmp-owner.json\n.pi/\n",
+			".gitignore": ".ordon-tmp-owner.json\n.pi/\n",
 			"src/index.ts": "export const version = 1;\n",
 			"package.json": '{"name":"sm-demo","version":"1.0.0"}\n',
 		},
@@ -55,7 +55,7 @@ function freshGitRepo(tag: string): string {
 }
 
 interface ControlledRuntime {
-	rt: StewardRuntime;
+	rt: OrdonRuntime;
 	bossInbox: string[];
 	/** Keep member turns alive in-flight until explicitly released (or resolved on deliver/abort). */
 	holdTurns: boolean;
@@ -68,7 +68,7 @@ interface ControlledRuntime {
 }
 
 function attachStubPool(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	state: {
 		holdTurns: boolean;
 		gates: Map<string, { resolve: () => void; promise: Promise<void> }>;
@@ -127,10 +127,10 @@ function createControlledRuntime(
 		startedMembers: new Set<string>(),
 	};
 
-	const boot = (): StewardRuntime => {
+	const boot = (): OrdonRuntime => {
 		poolState.gates.clear();
 		poolState.startedMembers.clear();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			idleCoalesceMs: 0,
@@ -210,7 +210,7 @@ function nextReqId(prefix = "rpc"): string {
 }
 
 async function deliverTaskViaRpc(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	memberName: string,
 	taskId: string,
 	summary: string,
@@ -237,7 +237,7 @@ async function deliverTaskViaRpc(
 }
 
 async function writePlanViaRpc(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	memberName: string,
 	taskId: string,
 	steps: Array<{ title: string; status: "pending" | "in_progress" | "done" }>,
@@ -254,7 +254,7 @@ async function writePlanViaRpc(
 	});
 }
 
-async function advancePlanViaRpc(rt: StewardRuntime, memberName: string, taskId: string) {
+async function advancePlanViaRpc(rt: OrdonRuntime, memberName: string, taskId: string) {
 	const member = rt.reload().members[memberName];
 	if (!member) throw new Error(`unknown member for advance plan: ${memberName}`);
 	return rt.handleMemberRpc(memberName, {
@@ -268,7 +268,7 @@ async function advancePlanViaRpc(rt: StewardRuntime, memberName: string, taskId:
 }
 
 function recordObservedVerification(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	memberName: string,
 	command: string,
 	cwd: string,
@@ -294,7 +294,7 @@ function recordObservedVerification(
 }
 
 /** Check rack-side frozen worktree guard using the real disk ledger + `checkWorktreeToolCall`. */
-function assertDeliveredWorktreeIsFrozen(rt: StewardRuntime, memberName: string, taskId: string): void {
+function assertDeliveredWorktreeIsFrozen(rt: OrdonRuntime, memberName: string, taskId: string): void {
 	const member = rt.reload().members[memberName];
 	expect(member, `member ${memberName} should exist while holding pending_review task ${taskId}`).toBeDefined();
 	const wt = rt.worktreeOf(taskId);
@@ -400,7 +400,7 @@ describe("Cross-module lifecycle composite scenarios", () => {
 
 		const paused = await ctrl.rt.pauseWork("mid-audit pause");
 		expect(paused.ok && ctrl.rt.isPaused, paused.message).toBe(true);
-		expect(existsSync(pauseStateFile(stewardPaths(dir)))).toBe(true);
+		expect(existsSync(pauseStateFile(ordonPaths(dir)))).toBe(true);
 		expect(ctrl.rt.bgTasks.hasRunning("tf_mgr"), "pauseWork must cancel running bg_tasks").toBe(false);
 		const bgStatusAfterPause = ctrl.rt.runBgTask("tf_mgr", { action: "status", id: bgStart.task!.id });
 		expect(bgStatusAfterPause.ok && bgStatusAfterPause.task?.status === "cancelled", bgStatusAfterPause.text).toBe(true);
@@ -1164,8 +1164,8 @@ describe("Model-driven randomized cross-module state machine", () => {
 
 	afterAll(() => {
 		// Only assert aggregate coverage when the full default seed set ran; filtering (-t) or
-		// single-seed replay (STEWARD_SM_SEED=...) intentionally runs a subset of traces.
-		if (process.env.STEWARD_SM_SEED?.trim() || coverage.seedsRun !== seeds.length) return;
+		// single-seed replay (ORDON_SM_SEED=...) intentionally runs a subset of traces.
+		if (process.env.ORDON_SM_SEED?.trim() || coverage.seedsRun !== seeds.length) return;
 		expect(coverage.seedsRun).toBe(seeds.length);
 		expect(coverage.totalSteps).toBeGreaterThan(0);
 		// Ensure the randomized traces actually covered the critical cross-module transitions.

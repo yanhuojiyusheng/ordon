@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { acquireProjectLock } from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { RackPool, type RackProcess } from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
@@ -33,7 +33,7 @@ interface GhostRack {
  */
 it("ghost lock: a timed-out cwd switch stays registered and is releasable, so the blocked merge recovers", async () => {
 	const dir = freshRepo("wt-ghost-lock-sync");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -100,7 +100,7 @@ it("ghost lock: a timed-out cwd switch stays registered and is releasable, so th
 });
 
 /** The shared lock of a checkout that is still bound in memory: `busy()` is true exactly while it is held. */
-function checkoutLock(record: WorktreeRecord, paths: ReturnType<typeof stewardPaths>): { release: () => void; busy: () => boolean } {
+function checkoutLock(record: WorktreeRecord, paths: ReturnType<typeof ordonPaths>): { release: () => void; busy: () => boolean } {
 	const lockFile = worktreeLockFile(record.stateRoot ?? record.root, record.taskId, paths.teamName);
 	const release = acquireProjectLock(lockFile, "shared");
 	let closed = false;
@@ -131,7 +131,7 @@ function checkoutLock(record: WorktreeRecord, paths: ReturnType<typeof stewardPa
  */
 it("isolate: replacing a live binding keeps the previous checkout's shared lock releasable", () => {
 	const dir = freshRepo("wt-isolate-displace");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -161,7 +161,7 @@ it("isolate: replacing a live binding keeps the previous checkout's shared lock 
  */
 it("isolate: a failed rebind releases the new lock and keeps the old checkout's lock intact", () => {
 	const dir = freshRepo("wt-isolate-mismatch");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -203,7 +203,7 @@ it("isolate: a failed rebind releases the new lock and keeps the old checkout's 
  */
 it("release: an unregistered isolate binding is dropped instead of confirmed through the wrong directory", async () => {
 	const dir = freshRepo("wt-isolate-unregistered");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	const coord = new WorktreeCoordinator(dir, paths, pool);
 	const oldDir = join(dir, "old-checkout");
@@ -230,7 +230,7 @@ it("release: an unregistered isolate binding is dropped instead of confirmed thr
  */
 it("isolate: rebinding the same checkout path releases the previous binding's shared lock", () => {
 	const dir = freshRepo("wt-isolate-same-path");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);

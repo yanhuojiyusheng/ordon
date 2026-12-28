@@ -3,14 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	checkWorktreeToolCall,
 	isWorktreeOutOfBoundsWritePath,
 } from "../../src/rack/worktree-guard.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import {
 	checkpointWorktreeCommit,
@@ -24,7 +24,7 @@ import {
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -56,8 +56,8 @@ function freshGitRepo(prefix: string): string {
 }
 
 it("ensureWorkflowWorktree creates team-level <state>/worktrees/<wfId> without owner, checkpoints steps incrementally, and squashes cleanly into master", () => {
-	const dir = freshGitRepo("steward-wf-wt");
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wf-wt", deliverToBoss: () => true });
+	const dir = freshGitRepo("ordon-wf-wt");
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-wf-wt", deliverToBoss: () => true });
 	runtimes.push(rt);
 	hireMembers(rt.team, rt.paths, [
 		{ name: "w1", codename: "W1", role: "worker", department: "" },
@@ -74,8 +74,8 @@ it("ensureWorkflowWorktree creates team-level <state>/worktrees/<wfId> without o
 	expect(first.created).toBe(true);
 	expect(first.record.owner).toBeUndefined();
 	expect(first.record.taskId).toBe("wf-demo1");
-	expect(first.record.branch).toBe("steward/wf-demo1");
-	expect(first.record.path).toContain(join(".pi", "steward", "teams", "default", "worktrees", "wf-demo1"));
+	expect(first.record.branch).toBe("ordon/wf-demo1");
+	expect(first.record.path).toContain(join(".pi", "ordon", "teams", "default", "worktrees", "wf-demo1"));
 
 	// Re-calling ensureWorkflowWorktree reuses the exact same checkout idempotently.
 	const second = rt.ensureWorkflowWorktree("wf-demo1", {
@@ -95,13 +95,13 @@ it("ensureWorkflowWorktree creates team-level <state>/worktrees/<wfId> without o
 	const step1Start = headCommitOf(wtPath)!;
 	expect(step1Start).toMatch(/^[a-f0-9]{40}$/);
 
-	// Step 1 (w1) edits src/a.ts and writes a stray .pi/steward file (which checkpoint must ignore).
+	// Step 1 (w1) edits src/a.ts and writes a stray .pi/ordon file (which checkpoint must ignore).
 	writeFileSync(join(wtPath, "src", "a.ts"), "export const a = 2;\n", "utf8");
-	mkdirSync(join(wtPath, ".pi", "steward"), { recursive: true });
-	writeFileSync(join(wtPath, ".pi", "steward", "scratch.txt"), "state-ignored\n", "utf8");
+	mkdirSync(join(wtPath, ".pi", "ordon"), { recursive: true });
+	writeFileSync(join(wtPath, ".pi", "ordon", "scratch.txt"), "state-ignored\n", "utf8");
 	expect(listChangedFiles(wtPath, step1Start)).toEqual(["src/a.ts"]);
 
-	const cp1 = checkpointWorktreeCommit(wtPath, "steward(wf-demo1): step1 with token=sk-secret-12345678901234567890");
+	const cp1 = checkpointWorktreeCommit(wtPath, "ordon(wf-demo1): step1 with token=sk-secret-12345678901234567890");
 	expect(cp1.ok).toBe(true);
 	if (!cp1.ok) throw new Error(cp1.reason);
 	expect(cp1.committed).toBe(true);
@@ -118,7 +118,7 @@ it("ensureWorkflowWorktree creates team-level <state>/worktrees/<wfId> without o
 	const step2Start = headCommitOf(wtPath)!;
 	writeFileSync(join(wtPath, "src", "b.ts"), "export const b = 2;\n", "utf8");
 	expect(listChangedFiles(wtPath, step2Start)).toEqual(["src/b.ts"]);
-	const cp2 = checkpointWorktreeCommit(wtPath, "steward(wf-demo1): step2");
+	const cp2 = checkpointWorktreeCommit(wtPath, "ordon(wf-demo1): step2");
 	expect(cp2.ok).toBe(true);
 
 	// Merging wf-demo1 into master squashes both step checkpoints into ONE single commit.
@@ -129,12 +129,12 @@ it("ensureWorkflowWorktree creates team-level <state>/worktrees/<wfId> without o
 	expect(commitsAdded).toBe("1");
 	expect(readFileSync(join(dir, "src", "a.ts"), "utf8")).toBe("export const a = 2;\n");
 	expect(readFileSync(join(dir, "src", "b.ts"), "utf8")).toBe("export const b = 2;\n");
-	expect(existsSync(join(dir, ".pi", "steward", "scratch.txt"))).toBe(false);
+	expect(existsSync(join(dir, ".pi", "ordon", "scratch.txt"))).toBe(false);
 });
 
 it("worktree-guard permits personal scratch-* writes from shared <state>/worktrees/<wfId> when ownWorktreesDir is passed, while still blocking siblings and main repo", () => {
-	const dir = freshGitRepo("steward-wf-scratch-guard");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-wf-scratch-guard");
+	const paths = ordonPaths(dir);
 	const sharedWt = createWorktree({ root: dir, taskId: "wf-shared", teamName: "default", allowDirty: true });
 	const scratchWt = createWorktree({
 		root: dir,
@@ -196,8 +196,8 @@ it("worktree-guard permits personal scratch-* writes from shared <state>/worktre
 });
 
 it("pruneWorktrees and dropWorktree respect step worktreeId claims and running workflow records", async () => {
-	const dir = freshGitRepo("steward-wf-liveness");
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wf-live", deliverToBoss: () => true });
+	const dir = freshGitRepo("ordon-wf-liveness");
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-wf-live", deliverToBoss: () => true });
 	runtimes.push(rt);
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
 	saveTeam(rt.paths, rt.team);
@@ -275,8 +275,8 @@ it("pruneWorktrees and dropWorktree respect step worktreeId claims and running w
 });
 
 it("loadWorktreeById resolves single-record index hits and misses cleanly while preserving orphan checkout fallback", () => {
-	const dir = freshGitRepo("steward-wt-by-id");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-wt-by-id");
+	const paths = ordonPaths(dir);
 	const created = createWorktree({ root: dir, taskId: "wf-fast-hit", teamName: "default", allowDirty: true });
 
 	// 1) Direct single-file hit matches full loadWorktreesDetailed record.
@@ -297,7 +297,7 @@ it("loadWorktreeById resolves single-record index hits and misses cleanly while 
 	expect(orphan?.path).toBe(created.path);
 
 	// 4) Non-Git directory cleanly returns undefined.
-	const nonGitDir = mkdtempSync(join(tmpdir(), "steward-wt-nongit-"));
+	const nonGitDir = mkdtempSync(join(tmpdir(), "ordon-wt-nongit-"));
 	tmpDirs.push(nonGitDir);
 	expect(loadWorktreeById(nonGitDir, "wf-anything", "default")).toBeUndefined();
 });

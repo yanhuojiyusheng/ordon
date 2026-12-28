@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnProbe, type Probe } from "../helpers/child-probe.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs } from "../../src/team/team.ts";
 import { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
@@ -20,8 +20,8 @@ const waitForOutput = async (probe: Probe, marker: string): Promise<void> => {
 const waitForLocked = (probe: Probe): Promise<void> => waitForOutput(probe, "locked");
 
 it("receipt routes and deferred follow-ups keep entries from a concurrent locked writer", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-lock-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-receipt-routes-lock-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const warnings: string[] = [];
 	const controller = new DeliveryController({
@@ -60,8 +60,8 @@ it("receipt routes and deferred follow-ups keep entries from a concurrent locked
 });
 
 it("recoverDeferredFollowUps reports a busy state lock as retryable instead of unreadable", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-busy-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-receipt-routes-busy-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	mkdirSync(paths.locks, { recursive: true });
 	const warnings: string[] = [];
@@ -92,8 +92,8 @@ it("recoverDeferredFollowUps reports a busy state lock as retryable instead of u
 });
 
 it("recoverDeferredFollowUps keeps the unreadable warning for a corrupt deferred file", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-corrupt-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-receipt-routes-corrupt-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const warnings: string[] = [];
 	const deferredFile = join(paths.root, "deferred-followups.json");

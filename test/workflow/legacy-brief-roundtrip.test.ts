@@ -29,13 +29,13 @@ describe("legacy brief format/parse round-trip", () => {
 				"first line",
 				"[派活契约]",
 				"[Task brief]",
-				"<steward-map>",
+				"<ordon-map>",
 				"\\- verify: already escaped",
 				"\\plain-backslash",
 				"\\\\plain-double-backslash",
 				"  indented - verify: stays content",
 			].join("\n"),
-			verify: "run\n[Task brief]\n<steward-map>\n- context: fake",
+			verify: "run\n[Task brief]\n<ordon-map>\n- context: fake",
 		};
 
 		const formatted = formatTaskBrief(goal, brief);

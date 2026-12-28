@@ -3,7 +3,7 @@ import { actingVacantDeptsOf } from "../../src/rack/member-tasks.js";
 import { addRecall, cloneTeam, dissolveDepartment, expireRecalls, fireMembers, hireMembers, loadTeam, mergeTeam, restoreMember, saveTeam, validateHireMembers } from "../../src/team/team.js";
 import type { RecallEntry, Team } from "../../src/team/types.js";
 import { ViewFeed } from "../../src/tui/view/index.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject, trackRuntime } from "../helpers/fixture.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -137,7 +137,7 @@ it("prototype keys: restoreMember does not mistake an inherited member for an ac
 
 it("prototype keys: a real runtime admits a prototype-key name into a fresh team directly, and persists it", async () => {
 	const { dir } = freshProject("proto-runtime-first");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(runtime);
 	const asked = await runtime.hire([{ name: "constructor", codename: "Ct", role: "worker" }]);
 	expect(asked.ok && asked.status === "admitted", `first hire within maxTeamSize joins directly: ${asked.message}`).toBeTruthy();
@@ -152,7 +152,7 @@ it("prototype keys: a real runtime auto-admits a prototype-key name into an exis
 		{ name: "w2", codename: "Vee", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(runtime);
 	const joined = await runtime.hire([{ name: "toString", codename: "Ts", role: "worker" }]);
 	expect(joined.ok, `an existing team must join directly instead of failing the clone check: ${joined.message}`).toBeTruthy();

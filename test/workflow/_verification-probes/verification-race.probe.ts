@@ -6,7 +6,7 @@
  * signal: with a lock around read-modify-write it waits, reloads the child's ledger and keeps both entries;
  * without one it writes first and the child's stale snapshot overwrites it.
  *
- * argv: `<stewardRoot> <taskId> <signalFile> <delayMs>`
+ * argv: `<ordonRoot> <taskId> <signalFile> <delayMs>`
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";

@@ -13,7 +13,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	ensureDirs,
 	hireMembers,
@@ -21,7 +21,7 @@ import {
 	saveTeam,
 } from "../../src/team/team.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { copyTemplateRepoInto, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 async function waitFor(
@@ -42,8 +42,8 @@ const RECORD_CWD = `printf '%s' "$PWD" > gate.pwd`;
 
 interface Harness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	gates: Map<
 		string,
 		(outcome: { status: "done" | "failed"; text: string }) => void
@@ -64,7 +64,7 @@ function makeHarness(prefix: string): Harness {
 		commitMessage: "init",
 	});
 
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -77,7 +77,7 @@ function makeHarness(prefix: string): Harness {
 		string,
 		(outcome: { status: "done" | "failed"; text: string }) => void
 	>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -132,7 +132,7 @@ function makeHarness(prefix: string): Harness {
 
 describe("run nodes execute inside the pipeline worktree for write pipelines", () => {
 	it("manager with an existing department worktree runs a run-only workflow in its own pipeline worktree", async () => {
-		const h = makeHarness("steward-run-wt-manager-dept-");
+		const h = makeHarness("ordon-run-wt-manager-dept-");
 		const dept = h.rt.ensureDepartmentWorktree("dev", {
 			owner: "m1",
 			assigner: "m1",
@@ -169,7 +169,7 @@ describe("run nodes execute inside the pipeline worktree for write pipelines", (
 	});
 
 	it("manager gate -> write runs the gate inside the pipeline worktree shared with the write step", async () => {
-		const h = makeHarness("steward-run-wt-manager-gate-write-");
+		const h = makeHarness("ordon-run-wt-manager-gate-write-");
 		const dept = h.rt.ensureDepartmentWorktree("dev", {
 			owner: "m1",
 			assigner: "m1",
@@ -205,7 +205,7 @@ describe("run nodes execute inside the pipeline worktree for write pipelines", (
 	});
 
 	it("boss gate -> write runs the gate inside the pipeline worktree instead of the repository root", async () => {
-		const h = makeHarness("steward-run-wt-boss-gate-write-");
+		const h = makeHarness("ordon-run-wt-boss-gate-write-");
 		const created = await h.rt.createWf("boss", {
 			overrideManager: true,
 			nodes: {
@@ -233,7 +233,7 @@ describe("run nodes execute inside the pipeline worktree for write pipelines", (
 	});
 
 	it("parallel gate + write allocates the pipeline worktree before launching runs and shares it with the write step", async () => {
-		const h = makeHarness("steward-run-wt-parallel-");
+		const h = makeHarness("ordon-run-wt-parallel-");
 		const created = await h.rt.createWf("boss", {
 			overrideManager: true,
 			nodes: {
@@ -272,7 +272,7 @@ describe("run nodes execute inside the pipeline worktree for write pipelines", (
 	});
 
 	it("department manager write -> { run } -> fail loop executes verify gate immediately after writer deliver() without deliveredFrozen false-block", async () => {
-		const h = makeHarness("steward-run-dept-fix-verify-");
+		const h = makeHarness("ordon-run-dept-fix-verify-");
 		const deptInit = h.rt.ensureDepartmentWorktree("dev");
 		expect(deptInit.ok, deptInit.message).toBe(true);
 

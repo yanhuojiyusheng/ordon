@@ -15,7 +15,7 @@ import type { DismissedFinding, WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 import type { WaitEventType, WaitMode, WaitRequest } from "../workflow/wait-barrier.js";
 import { readRegularFileSync } from "../workflow/report.ts";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
@@ -370,25 +370,25 @@ export function serializeBoundedProtocolFrame(message: unknown, maxChars = MAX_P
 }
 
 /**
- * Derive the member-side `.pi/steward` path from the spawn frame (the root `get_task` reads the ledger from).
+ * Derive the member-side `.pi/ordon` path from the spawn frame (the root `get_task` reads the ledger from).
  *
- * Prefer the `stewardRoot` the foreground explicitly sends; when missing, infer from the **layout shape** of `sessionFile` only,
+ * Prefer the `ordonRoot` the foreground explicitly sends; when missing, infer from the **layout shape** of `sessionFile` only,
  * without reading file contents and without guessing other levels:
  * - `sessions/<name>.jsonl`, `sessions/<name>.<generation>.jsonl` (flat layout) → two levels up;
  * - `sessions/<name>/<generation>.jsonl` (per-directory layout) → three levels up.
  */
 /**
  * Member-side UI language: the subprocess cannot reach the host runtime config, so it reads from disk (same order as `loadConfig`:
- * team `config.json` → project `.pi/steward/config.json` → user-global `~/.pi/steward/config.json`,
- * the former overriding the latter; `PI_STEWARD_GLOBAL_CONFIG` matches the environment override, and an empty string or `none` disables the global layer).
+ * team `config.json` → project `.pi/ordon/config.json` → user-global `~/.pi/ordon/config.json`,
+ * the former overriding the latter; `PI_ORDON_GLOBAL_CONFIG` matches the environment override, and an empty string or `none` disables the global layer).
  * It only affects human-visible text (e.g. model fallback warnings); an unreadable config counts as English and is not treated as an error.
  */
-export function memberLanguageOf(stewardRoot: string): StewardLanguage {
-	// Only a `teams/<name>` root sits two levels below the project `.pi/steward`; a project-level root must never climb
-	// into the repo root and read a stray `<repo>/config.json` as steward config.
+export function memberLanguageOf(ordonRoot: string): OrdonLanguage {
+	// Only a `teams/<name>` root sits two levels below the project `.pi/ordon`; a project-level root must never climb
+	// into the repo root and read a stray `<repo>/config.json` as ordon config.
 	const projectConfig =
-		basename(dirname(stewardRoot)) === "teams" ? join(stewardRoot, "..", "..", "config.json") : undefined;
-	const candidates = [join(stewardRoot, "config.json"), projectConfig, globalConfigCandidate()];
+		basename(dirname(ordonRoot)) === "teams" ? join(ordonRoot, "..", "..", "config.json") : undefined;
+	const candidates = [join(ordonRoot, "config.json"), projectConfig, globalConfigCandidate()];
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {
@@ -406,13 +406,13 @@ export function memberLanguageOf(stewardRoot: string): StewardLanguage {
 
 /**
  * Member-side wait fallback timeout (ms): reads the same three-layer config hierarchy as `memberLanguageOf`
- * (team → project → user-global) so changes made in `/steward settings` take effect immediately on the next `wait()` call
+ * (team → project → user-global) so changes made in `/ordon settings` take effect immediately on the next `wait()` call
  * without restarting running rack sessions. Unreadable or invalid values fall back to 60 minutes (`3_600_000` ms).
  */
-export function memberWaitTimeoutMsOf(stewardRoot: string): number {
+export function memberWaitTimeoutMsOf(ordonRoot: string): number {
 	const projectConfig =
-		basename(dirname(stewardRoot)) === "teams" ? join(stewardRoot, "..", "..", "config.json") : undefined;
-	const candidates = [join(stewardRoot, "config.json"), projectConfig, globalConfigCandidate()];
+		basename(dirname(ordonRoot)) === "teams" ? join(ordonRoot, "..", "..", "config.json") : undefined;
+	const candidates = [join(ordonRoot, "config.json"), projectConfig, globalConfigCandidate()];
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {
@@ -434,17 +434,17 @@ export function memberWaitTimeoutMsOf(stewardRoot: string): number {
  * Global config path (same as `globalConfigPath`, but without value-importing `paths.ts`: the rack subprocess's strip-types chain must not pull in SQLite locks or other heavy dependencies).
  */
 function globalConfigCandidate(): string | undefined {
-	const override = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	const override = process.env.PI_ORDON_GLOBAL_CONFIG;
 	if (override !== undefined) {
 		const trimmed = override.trim();
 		if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
 		return trimmed;
 	}
-	return join(homedir(), ".pi", "steward", "config.json");
+	return join(homedir(), ".pi", "ordon", "config.json");
 }
 
 /**
- * Member-side model resolution (the real call site in the rack subprocess): the language is decided by the config the member reads from its own `.pi/steward`,
+ * Member-side model resolution (the real call site in the rack subprocess): the language is decided by the config the member reads from its own `.pi/ordon`,
  * so a zh user's fallback warning stays Chinese; unreadable configs default to en (see `memberLanguageOf`).
  */
 export function resolveConfiguredModelForMember<T extends ModelLike>(
@@ -452,13 +452,13 @@ export function resolveConfiguredModelForMember<T extends ModelLike>(
 	explicitThinking: ThinkingLevel | undefined,
 	models: readonly T[],
 	hasAuth: (provider: string) => boolean,
-	stewardRoot: string,
+	ordonRoot: string,
 ): ResolvedModelResult<T> {
-	return resolveConfiguredModel(spec, explicitThinking, models, hasAuth, memberLanguageOf(stewardRoot));
+	return resolveConfiguredModel(spec, explicitThinking, models, hasAuth, memberLanguageOf(ordonRoot));
 }
 
-export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?: unknown; cwd: string }): string {
-	if (typeof input.stewardRoot === "string" && input.stewardRoot.trim()) return input.stewardRoot.trim();
+export function resolveOrdonRoot(input: { ordonRoot?: unknown; sessionFile?: unknown; cwd: string }): string {
+	if (typeof input.ordonRoot === "string" && input.ordonRoot.trim()) return input.ordonRoot.trim();
 	if (typeof input.sessionFile === "string" && input.sessionFile.trim()) {
 		const parent = dirname(input.sessionFile);
 		const grandParent = dirname(parent);
@@ -467,7 +467,7 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 		if (basename(parent) === "sessions") return grandParent;
 		return dirname(grandParent);
 	}
-	return join(input.cwd, ".pi", "steward");
+	return join(input.cwd, ".pi", "ordon");
 }
 
 /**
@@ -696,7 +696,7 @@ export function buildWaitBarrierEvent(input: {
  * Only managers need this hint: after sending `wait_barrier` they await subordinate receipts and must explicitly close out on an empty convergence;
  * worker/reviewer/explorer have no convergence notion — a real receipt arriving naturally wakes them via the rack-delivery `cancelWait`,
  * so injecting "all tasks finished" would instantly interrupt their wait with misleading text.
- * Boss's skipped path is returned straight to the wait tool by the foreground `src/extension/steward.ts` and never passes through here.
+ * Boss's skipped path is returned straight to the wait tool by the foreground `src/extension/ordon.ts` and never passes through here.
  */
 export function waitSkippedNotice(role: string | undefined): boolean {
 	return role === "manager";
@@ -728,7 +728,7 @@ export interface RoleDistillSpec {
 	inlineTokenLimit?: number;
 }
 
-/** Payload of the member's dynamic `[STEWARD ACTIVE]` status block (aligned with `LiveContext`'s `FreshBlock`). */
+/** Payload of the member's dynamic `[ORDON ACTIVE]` status block (aligned with `LiveContext`'s `FreshBlock`). */
 
 export interface MemberContextBlock {
 	state: string;
@@ -736,7 +736,7 @@ export interface MemberContextBlock {
 	lazyScope?: string;
 	taskScopeBase?: string;
 	taskScopeEntries?: Record<string, string>;
-	/** Visible project-notes fragment inside the `[NOTES]` budget (see `StewardState.notesSig`). */
+	/** Visible project-notes fragment inside the `[NOTES]` budget (see `OrdonState.notesSig`). */
 	notesSig?: string;
 	reanchor?: boolean;
 }
@@ -749,7 +749,7 @@ export type RackCommand =
 			type: "spawn" | "cwd" | "rebind";
 			name: string;
 			cwd: string;
-			stewardRoot?: string;
+			ordonRoot?: string;
 			worktreeLock?: string;
 			sessionFile?: string;
 			/** The foreground marked this member unusable (its recorded session path cannot be used); the rack must refuse to start it. */
@@ -774,7 +774,7 @@ export type RackCommand =
 			/** Declared `writeScope` patterns of the current task (empty/absent = unrestricted; passed through spawn/rebind so relaunches keep the guard). */
 			writeScope?: WriteScopeEntry[];
 	  }
-	/** Update the member's dynamic `[STEWARD ACTIVE]` status block (not persisted; injected by the rack-side LiveContext). */
+	/** Update the member's dynamic `[ORDON ACTIVE]` status block (not persisted; injected by the rack-side LiveContext). */
 	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }
 	/** Toggle the read-only analysis guard and/or declared `writeScope` of the member's current task live (no session rebuild, so the prefix cache is kept). */
 	| { id: string; type: "task-mode"; name: string; readOnly?: boolean; writeScope?: WriteScopeEntry[] | null }
@@ -1290,13 +1290,13 @@ export function isMcpToolName(name: string): boolean {
 const READ_ONLY_MEMBER_ROLES = new Set(["reviewer", "explorer"]);
 
 /** Custom session entry type storing an explorer's distilled project understanding on a clean root branch (`parentId: null`). */
-export const EXPLORER_SEED_TYPE = "steward-explorer-seed";
+export const EXPLORER_SEED_TYPE = "ordon-explorer-seed";
 
 /** Custom session marker appended when an explorer resets to a clean root branch with no prior/distilled seed. */
-export const EXPLORER_RESET_TYPE = "steward-explorer-reset";
+export const EXPLORER_RESET_TYPE = "ordon-explorer-reset";
 
 /** Custom session marker appended when a member's context is explicitly reset via `contextMode: "fresh" | "distilled"` onto a clean root branch (`parentId: null`) while preserving all historical billing entries. */
-export const CONTEXT_RESET_TYPE = "steward-context-reset";
+export const CONTEXT_RESET_TYPE = "ordon-context-reset";
 
 /** Allowed values for the orthogonal Context dimension (`create_task` / `rework_task`). */
 export const CONTEXT_MODES = ["continue", "fresh", "distilled"] as const;
@@ -1393,7 +1393,7 @@ export function buildExplorerDistillPrompt(maxChars: number = EXPLORER_SEED_MAX_
 			? `aim for ~${Math.floor(limit * EXPLORER_SEED_SOFT_RATIO)} characters, hard limit: ${limit} characters; plain markdown, do NOT call any tools`
 			: `hard limit: ${limit} characters; plain markdown, do NOT call any tools`;
 	return [
-		"[steward explorer context distillation]",
+		"[ordon explorer context distillation]",
 		`Before clearing this session for the next task, output ONLY a concise reusable **project-structure map** (${budgetClause}).`,
 		"Merge any prior project-structure map with newly verified structural facts: directory/corpus layout, key file paths and entry points (`path:line`), module/section boundaries, check/test commands, and static contracts.",
 		"HARD EXCLUSION — preserve ZERO conclusions or verdicts: do NOT keep any task verdict, acceptance outcome, root-cause finding, bug list, claim that anything is fixed/working/clean, hypothesis, dead end, or command output. The next task must start with zero-bias newcomer eyes.",
@@ -1550,7 +1550,7 @@ export interface InflightPrompt {
 	from: number;
 	/**
 	 * Registered by `resume-wait`: the member is idle in a restored `wait`, so there is no user turn to match by text
-	 * and the wake comes from a custom (`steward-receipt` / talk) message. Its answer is the assistant replies right
+	 * and the wake comes from a custom (`ordon-receipt` / talk) message. Its answer is the assistant replies right
 	 * after `from`, stopping before the next user turn so a task dispatched afterwards still owns its own turn.
 	 */
 	resumeWait?: boolean;
@@ -1592,7 +1592,7 @@ function userTurnClaimedByOtherJob(
 /**
  * Slice every tracked assignment in this turn into its replies and terminal error by delivery range.
  *
- * - only genuine `role === "user"` messages count as task boundaries (`steward-receipt` and other `role === "custom"` messages do not split ranges);
+ * - only genuine `role === "user"` messages count as task boundaries (`ordon-receipt` and other `role === "custom"` messages do not split ranges);
  * - if untracked `user` notifications are interleaved after the start offset (e.g. an `insert` without `promptId`) and a later `user` message matches the current task's original text,
  *   jump to that `user` turn to avoid attributing the wrong reply;
  * - if the last `assistant` message inside that task range ended with `stopReason === "error"` (e.g. an upstream stream cut,
@@ -1641,7 +1641,7 @@ export function sliceInflightAnswers(
 			while (end < messages.length && !isUserTurn(messages[end]!)) end += 1;
 		} else if (job.resumeWait) {
 			// A resume-wait sentinel has no user turn to anchor on: it was registered while the member was idle in `wait`
-			// and is woken by a custom (`steward-receipt` / talk) message. Collect assistant replies from `from` up to the
+			// and is woken by a custom (`ordon-receipt` / talk) message. Collect assistant replies from `from` up to the
 			// next user turn, and leave that turn (and its reply) for a later tracked job to claim.
 			start = cursor;
 			end = start;
@@ -1752,7 +1752,7 @@ export function createSteerQueue(): {
 }
 
 /** Human-readable description of a role, for errors and the panel. `lang` defaults to `zh`, so existing callers' output is unchanged. */
-export function roleLabel(role: string, lang: StewardLanguage = "zh"): string {
+export function roleLabel(role: string, lang: OrdonLanguage = "zh"): string {
 	if (lang !== "zh") {
 		switch (role) {
 			case "manager":

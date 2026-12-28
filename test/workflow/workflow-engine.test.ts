@@ -17,13 +17,13 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { notesFile, stewardPaths } from "../../src/project/paths.ts";
+import { notesFile, ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readFacts } from "../../src/workflow/facts.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { recordTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/worktree-fingerprint.ts";
@@ -34,7 +34,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-$/, ""), {
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-$/, ""), {
 		branch: "master",
 		files: {
 			"a.ts": "export const a = 1;\n",
@@ -57,8 +57,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface Harness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	bossMessages: string[];
 	runMemberDir: Map<string, string>;
 	runPrompts: Array<{ member: string; prompt: string }>;
@@ -77,7 +77,7 @@ function makeHarness(
 	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" | "explorer" | "manager"; department?: string; parentDepartment?: string }>,
 ): Harness {
 	const dir = initGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -98,7 +98,7 @@ function makeHarness(
 	const runPrompts: Array<{ member: string; prompt: string }> = [];
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossMessages.push(text);
@@ -190,7 +190,7 @@ function makeHarness(
 
 describe("unified v3 workflow engine E2E", () => {
 	it("runs nested audit -> fix -> check -> audit loop with inner-counter reset, auto-closing steps, shared worktree, and squash merge", async () => {
-		const h = makeHarness("steward-v3-nested-loop-", [
+		const h = makeHarness("ordon-v3-nested-loop-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
@@ -298,7 +298,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("blocks immediately with zero wasted extra fix when audit -> fix (fail, max=2) exhausts its bound", async () => {
-		const h = makeHarness("steward-v3-bound-", [
+		const h = makeHarness("ordon-v3-bound-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
@@ -345,7 +345,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("auto-completes pure read-only pipelines with zero finish_wf calls and zero worktree allocation", async () => {
-		const h = makeHarness("steward-v3-ro-", [
+		const h = makeHarness("ordon-v3-ro-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
@@ -372,7 +372,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("splits disjoint components into independent pipelines with component-level single shortcuts, distinct names, and immediate return", async () => {
-		const h = makeHarness("steward-v3-disjoint-", [
+		const h = makeHarness("ordon-v3-disjoint-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "r2", codename: "Lin", role: "reviewer" },
 		]);
@@ -420,7 +420,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("shares one pipeline worktree across sequential writeA -> writeB with checkpoint commits and incremental writeScope enforcement", async () => {
-		const h = makeHarness("steward-v3-seq-writes-", [
+		const h = makeHarness("ordon-v3-seq-writes-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -436,7 +436,7 @@ describe("unified v3 workflow engine E2E", () => {
 		const wfId = created.wfId!;
 		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
 
-		// Step 1: writeA edits a.ts -> checkpoint commit lands on steward/<wfId>
+		// Step 1: writeA edits a.ts -> checkpoint commit lands on ordon/<wfId>
 		await h.waitForMemberRunning("w1");
 		const wtPath = h.rt.worktreeOf(wfId)!.path;
 		const headBeforeA = git(wtPath, ["rev-parse", "HEAD"]);
@@ -480,7 +480,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("supports same-wfId rework rounds reusing wt/<wfId>, refuses rework while running, and gates update_wf to running workflows", async () => {
-		const h = makeHarness("steward-v3-rework-update-", [
+		const h = makeHarness("ordon-v3-rework-update-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 
@@ -560,7 +560,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("enforces Boss root closure guard, batch conflict rollback isolation, and blocks failed step turns cleanly", async () => {
-		const h = makeHarness("steward-v3-root-fail-", [
+		const h = makeHarness("ordon-v3-root-fail-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -637,7 +637,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("wait mode=all barrier converges wf-* workflows (explicit targets and bare omitted targets) and formats wf-* in-flight progress", async () => {
-		const h = makeHarness("steward-v3-wait-wf-barrier-", [
+		const h = makeHarness("ordon-v3-wait-wf-barrier-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -704,7 +704,7 @@ describe("unified v3 workflow engine E2E", () => {
 	});
 
 	it("workflow-scoped notes survive inner loops and awaiting_settlement rework rounds, surface in [NOTES] & get_wf, and auto-clean on finish_wf; bg_task resolves wfId & step taskId worktrees and binds verification", async () => {
-		const h = makeHarness("steward-v3-wf-notes-bg-", [
+		const h = makeHarness("ordon-v3-wf-notes-bg-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 		mkdirSync(join(h.dir, "scripts"), { recursive: true });
@@ -887,7 +887,7 @@ describe("unified v3 workflow engine E2E", () => {
 
 describe("persistent note seated-member validation", () => {
 	it("rejects unknown and off-duty targets without creating orphan note files, and keeps seated-member notes working", async () => {
-		const h = makeHarness("steward-note-seated-", [
+		const h = makeHarness("ordon-note-seated-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -924,7 +924,7 @@ describe("persistent note seated-member validation", () => {
 
 describe("workflow step auto-close outcome and FACTS", () => {
 	it("does not record an undelivered workflow write step as done or write a completion FACT", async () => {
-		const h = makeHarness("steward-v3-undelivered-write-", [
+		const h = makeHarness("ordon-v3-undelivered-write-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 		const created = await h.rt.createWf("boss", {
@@ -957,7 +957,7 @@ describe("workflow step auto-close outcome and FACTS", () => {
 	});
 
 	it("keeps implicit read-only/explorer deliveries recorded as done with a completion FACT", async () => {
-		const h = makeHarness("steward-v3-implicit-readonly-", [
+		const h = makeHarness("ordon-v3-implicit-readonly-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "e1", codename: "Eli", role: "explorer" },
 		]);
@@ -988,7 +988,7 @@ describe("workflow step auto-close outcome and FACTS", () => {
 
 describe("writable verdict gate routing", () => {
 	it("blocks on fail when a writable gate node has only a pass edge, while pass still routes", async () => {
-		const h = makeHarness("steward-v3-write-gate-", [
+		const h = makeHarness("ordon-v3-write-gate-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -1310,7 +1310,7 @@ describe("writable verdict gate routing", () => {
 	});
 
 	it("Parallel same-round pool shards run concurrently across idle pool members (never serialized by workflow-level poolRoutes) and (always) read-only fan-in delivers without verdict", async () => {
-		const h = makeHarness("steward-wf-parallel-shards-", [
+		const h = makeHarness("ordon-wf-parallel-shards-", [
 			{ name: "r1", codename: "Rev1", role: "reviewer" },
 			{ name: "r2", codename: "Rev2", role: "reviewer" },
 			{ name: "r3", codename: "Rev3", role: "reviewer" },

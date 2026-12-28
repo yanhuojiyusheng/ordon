@@ -16,9 +16,9 @@ import {
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { ProjectBusyError } from "../../src/project/lock.ts";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	readTaskLedger,
 	TaskLedgerUnpersistedError,
@@ -65,7 +65,7 @@ it("task-ledger-persist/I1-Real write failure (EACCES): formal report bytes unch
 	const warnings: string[] = [];
 	const delivered: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-eacces",
 			deliverToBoss: (text) => {
@@ -89,7 +89,7 @@ it("task-ledger-persist/I1-Real write failure (EACCES): formal report bytes unch
 	};
 	// The ledger cannot be written: the account root dir (holding both tasks.json and its .tmp) is read+execute only.
 	// The reports/ subdirectory stays writable — that is what proves the "zero-byte change in the formal report" comes from it never being written, not from a failed write.
-	const stewardDir = dirname(fixture.paths.tasks);
+	const ordonDir = dirname(fixture.paths.tasks);
 	try {
 		const created = await rt.createTask(
 			"w1",
@@ -114,12 +114,12 @@ it("task-ledger-persist/I1-Real write failure (EACCES): formal report bytes unch
 			"Precondition: active on disk",
 		).toBe("active");
 		const ledgerBefore = ledgerBytes(fixture.paths);
-		chmodSync(stewardDir, 0o555);
+		chmodSync(ordonDir, 0o555);
 		try {
 			runsGate.resolve();
 			await rt.settlePending(8000);
 		} finally {
-			chmodSync(stewardDir, 0o755);
+			chmodSync(ordonDir, 0o755);
 		}
 		expect(
 			sha256(reportPath),
@@ -194,7 +194,7 @@ it("task-ledger-persist/I1-Real write failure (EACCES): formal report bytes unch
 		).toBeTruthy();
 	} finally {
 		try {
-			chmodSync(stewardDir, 0o755);
+			chmodSync(ordonDir, 0o755);
 		} catch {}
 		await rt.stopAndWait();
 		rt.stop();
@@ -206,7 +206,7 @@ it("task-ledger-persist/I2-stale/other terminal row change: ledger row already a
 	const warnings: string[] = [];
 	const delivered: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-stale",
 			deliverToBoss: (text) => {
@@ -330,7 +330,7 @@ it("task-ledger-persist/I3-Receipt registration not persisted: body delivered as
 	const delivered = [];
 	const announced: ObservedAnnouncement[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-report-unpersisted",
 			deliverToBoss: (text) => {
@@ -457,7 +457,7 @@ it("task-ledger-persist/I3-Receipt registration not persisted: body delivered as
 
 it("task-ledger-persist/H1-Callback lock contention: callback throwing ProjectBusyError executes only once, never retries; strict throws reason=callback, non-strict returns applied:false", async () => {
 	const fixture = freshProject("ledger-callback-busy");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-seed-callback",
@@ -571,7 +571,7 @@ it("task-ledger-persist/H1-Callback lock contention: callback throwing ProjectBu
 });
 it("task-ledger-persist/H2-Write failure return value: non-strict write failure returns applied:false(reason write), memory does not advance, retry possible after recovery", async () => {
 	const fixture = freshProject("ledger-writefail-typed");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-seed-write",
@@ -648,7 +648,7 @@ it("task-ledger-persist/H3-Finish strict write failure: public finishTask return
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-finish-strict-write",
 			deliverToBoss: () => {},
@@ -729,7 +729,7 @@ it("task-ledger-persist/H3-Finish strict write failure: public finishTask return
 });
 it("task-ledger-persist/H4-Callback misses markDirty: memory and disk must still be consistent; must not treat ghost changes as successful sync", async () => {
 	const fixture = freshProject("ledger-mutation-forgot-dirty");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-forgot-dirty",
@@ -765,7 +765,7 @@ it("task-ledger-persist/H4-Callback misses markDirty: memory and disk must still
 });
 it("task-ledger-persist/H4b-Forgot markDirty on nested fields/array members: the write is still detected and persisted", () => {
 	const fixture = freshProject("ledger-mutation-tracked-nested");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-forgot-nested",
@@ -816,7 +816,7 @@ it("task-ledger-persist/H4b-Forgot markDirty on nested fields/array members: the
 });
 it("task-ledger-persist/H4c-Forgot markDirty on map-level set/delete: the row move is still persisted", () => {
 	const fixture = freshProject("ledger-mutation-tracked-map");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-moved-from",
@@ -855,7 +855,7 @@ it("task-ledger-persist/H4c-Forgot markDirty on map-level set/delete: the row mo
 });
 it("task-ledger-persist/H4d-Read-only callback: no ledger rewrite, and iteration/mutation views stay consistent with disk", () => {
 	const fixture = freshProject("ledger-mutation-readonly-callback");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-read-a",
@@ -912,7 +912,7 @@ it("task-ledger-persist/H4d-Read-only callback: no ledger rewrite, and iteration
 });
 it("task-ledger-persist/H4e-Callback throws after mutating: nothing is persisted, memory is not half-updated, and the next mutation stays consistent", () => {
 	const fixture = freshProject("ledger-mutation-rollback");
-	const paths = stewardPaths(fixture.dir);
+	const paths = ordonPaths(fixture.dir);
 	seedLedger(paths, [
 		{
 			taskId: "t-rollback",
@@ -973,7 +973,7 @@ it("task-ledger-persist/I4a-Other terminal already finished (row deleted): done 
 	]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-noop-boss",
 			deliverToBoss: () => {},
@@ -1088,7 +1088,7 @@ it("task-ledger-persist/I4a2-Other terminal already finished (row deleted) + ori
 	]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-noop-mgr",
 			deliverToBoss: () => {},
@@ -1162,7 +1162,7 @@ it("task-ledger-persist/I4b-Reassignment (target changed to w2): must not misdel
 	seedLedger(fixture.paths, [original, other]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-noop-reassign",
 			deliverToBoss: () => {},
@@ -1242,7 +1242,7 @@ it("task-ledger-persist/I6-Registration succeeded but reload snapshot lacks this
 	seedLedger(fixture.paths, [other]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-rework-rebuild",
 			deliverToBoss: () => {},

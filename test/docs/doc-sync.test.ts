@@ -105,8 +105,8 @@ describe("bidirectional code <-> docs single-source-of-truth contract", () => {
 			}
 
 			for (const sub of liveSubcommands) {
-				expect(commandsBlock, `${file} COMMANDS block missing /steward subcommand "${sub}"`).toContain(
-					`\`/steward ${sub}\``,
+				expect(commandsBlock, `${file} COMMANDS block missing /ordon subcommand "${sub}"`).toContain(
+					`\`/ordon ${sub}\``,
 				);
 			}
 

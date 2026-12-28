@@ -66,7 +66,7 @@ it("process-tree helper: finds direct children and grandchildren from the parent
 		ctx.skip(`platform has no child-enumeration capability (${mode}); tree reaping path disabled`);
 		return;
 	}
-	const dir = mkdtempSync(join(tmpdir(), "steward-pt-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pt-"));
 	const pidFile = join(dir, "grandchild.pid");
 	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	const shellPid = shell.pid ?? 0;
@@ -122,7 +122,7 @@ it("process-tree helper: a recycled pid is rejected by a stale identity, while t
 		expect(killDescendantTree(process.pid, { identity: identity ?? { pid: process.pid, startTime: "0" } }), "none mode must not walk a tree").toBe(0);
 		return;
 	}
-	const dir = mkdtempSync(join(tmpdir(), "steward-pt-identity-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-pt-identity-"));
 	const pidFile = join(dir, "grandchild.pid");
 	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	const shellPid = shell.pid ?? 0;

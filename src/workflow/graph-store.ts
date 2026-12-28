@@ -9,10 +9,10 @@
 
 import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { withStateLock, type NotPromise } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { sanitizeDeliverableDecisionBrief } from "./deliverable.js";
 import { readRegularFileDetailedSync } from "./safe-read-file.js";
@@ -346,7 +346,7 @@ function reportReadFault(filePath: string, error: WorkflowLedgerCorruptError, on
 		}
 		return;
 	}
-	console.warn(`[pi-steward] ${message}`);
+	console.warn(`[ordon] ${message}`);
 }
 
 function readLedgerUnlocked(filePath: string): GraphWorkflowLedger {
@@ -389,7 +389,7 @@ export type DegradedWorkflowLedgerRead =
  * worktree guards, doctor/reconcile, and `get_wf` queries.
  * Missing file => empty ledger; corrupt/unreadable file => throws `WorkflowLedgerCorruptError`.
  */
-export function readWorkflowLedgerStrict(paths: Pick<StewardPaths, "workflows">): GraphWorkflowLedger {
+export function readWorkflowLedgerStrict(paths: Pick<OrdonPaths, "workflows">): GraphWorkflowLedger {
 	try {
 		const ledger = readLedgerUnlocked(paths.workflows);
 		readFaults.delete(paths.workflows);
@@ -410,7 +410,7 @@ export function readWorkflowLedgerStrict(paths: Pick<StewardPaths, "workflows">)
  * status-block sync, best-effort compaction pinning) that must remain responsive while handling `fault` explicitly.
  */
 export function readWorkflowLedgerDegraded(
-	paths: Pick<StewardPaths, "workflows"> | undefined,
+	paths: Pick<OrdonPaths, "workflows"> | undefined,
 	options: { onFault?: (message: string) => void } = {},
 ): DegradedWorkflowLedgerRead {
 	if (!paths?.workflows) {
@@ -434,14 +434,14 @@ export function readWorkflowLedgerDegraded(
  * `readWorkflowLedgerDegraded(paths)` (explicit `{ ok, ledger, fault }` for UI/display surfaces).
  */
 export function readWorkflowLedger(
-	paths: Pick<StewardPaths, "workflows">,
+	paths: Pick<OrdonPaths, "workflows">,
 	options: ReadWorkflowLedgerOptions = {},
 ): GraphWorkflowLedger {
 	if (options.strict) return readWorkflowLedgerStrict(paths);
 	return readWorkflowLedgerDegraded(paths, options).ledger;
 }
 
-export function workflowLedgerReadFault(paths: Pick<StewardPaths, "workflows">): Error | undefined {
+export function workflowLedgerReadFault(paths: Pick<OrdonPaths, "workflows">): Error | undefined {
 	return readFaults.get(paths.workflows);
 }
 
@@ -450,13 +450,13 @@ const ACTIVE_WORKFLOW_OWNERSHIP_STATUSES = new Set(["running", "awaiting_settlem
 /**
  * Fail-closed guard refusing direct `worktree(merge | drop)` operations on a worktree owned by an active/unsettled
  * workflow in `workflows.json` (matched by `wf.id` or `wf.worktreeId`), directing the caller to `finish_wf`.
- * Defaults to English so model-facing callers (tools, member RPC) keep their language-neutral copy; the human `/steward`
+ * Defaults to English so model-facing callers (tools, member RPC) keep their language-neutral copy; the human `/ordon`
  * command path passes the UI language for its localized notice.
  */
 export function workflowWorktreeOwnershipBlockReason(
-	paths: Pick<StewardPaths, "workflows"> | undefined,
+	paths: Pick<OrdonPaths, "workflows"> | undefined,
 	targetId: string,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string | undefined {
 	if (!paths?.workflows) return undefined;
 	const cleanId = targetId.trim();
@@ -490,7 +490,7 @@ export function workflowWorktreeOwnershipBlockReason(
  * Never pass an `async` callback.
  */
 export function mutateWorkflowLedger<T>(
-	paths: Pick<StewardPaths, "locks" | "workflows">,
+	paths: Pick<OrdonPaths, "locks" | "workflows">,
 	fn: (ledger: GraphWorkflowLedger, markDirty: () => void) => T & NotPromise<T>,
 ): T {
 	let result!: T;
@@ -553,7 +553,7 @@ export interface WorkflowHistoryCompactOptions {
 }
 
 function collectLiveReferencedWorkflowIds(
-	paths: Pick<StewardPaths, "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
+	paths: Pick<OrdonPaths, "workflowHistory"> & Partial<Pick<OrdonPaths, "workflows">>,
 ): Set<string> | undefined {
 	const pinned = new Set<string>();
 	if (!paths.workflows) return pinned;
@@ -610,7 +610,7 @@ function compactWorkflowHistoryEntries(
 }
 
 function appendHistoryRecordLocked(
-	paths: Pick<StewardPaths, "locks" | "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
+	paths: Pick<OrdonPaths, "locks" | "workflowHistory"> & Partial<Pick<OrdonPaths, "workflows">>,
 	record: GraphWorkflowHistoryRecord,
 	options?: WorkflowHistoryCompactOptions,
 ): boolean {
@@ -649,7 +649,7 @@ function appendHistoryRecordLocked(
 
 /** Append an archived completed/cancelled workflow record to `logs/workflow-history.jsonl` (M13 redacted, idempotent, auto-compacted). */
 export function appendWorkflowHistory(
-	paths: Pick<StewardPaths, "locks" | "workflowHistory"> & Partial<Pick<StewardPaths, "workflows">>,
+	paths: Pick<OrdonPaths, "locks" | "workflowHistory"> & Partial<Pick<OrdonPaths, "workflows">>,
 	record: GraphWorkflowHistoryRecord,
 	options?: WorkflowHistoryCompactOptions,
 ): void {
@@ -666,7 +666,7 @@ export function appendWorkflowHistory(
  * ledger write (a failing append throws while the ledger row is still intact instead of losing the archive).
  */
 export function archiveWorkflowRecord(
-	paths: Pick<StewardPaths, "locks" | "workflows" | "workflowHistory">,
+	paths: Pick<OrdonPaths, "locks" | "workflows" | "workflowHistory">,
 	record: GraphWorkflowHistoryRecord,
 ): { appended: boolean; deletedRow: boolean } {
 	const safe = redactHistoryRecord(record);
@@ -981,32 +981,32 @@ function loadWorkflowHistoryCache(filePath: string): CachedWorkflowHistory {
 	return entry;
 }
 
-export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
+export function readWorkflowHistory(paths: Pick<OrdonPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
 	return [...loadWorkflowHistoryCache(paths.workflowHistory).records];
 }
 
 /** O(1) cached `wfId -> GraphWorkflowHistoryRecord` hash map (incrementally updated on append, rebuilt on compaction). */
 export function readWorkflowHistoryMap(
-	paths: Pick<StewardPaths, "workflowHistory">,
+	paths: Pick<OrdonPaths, "workflowHistory">,
 ): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
 	return loadWorkflowHistoryCache(paths.workflowHistory).byId;
 }
 
 /** O(1) cached archived workflow lookup by `wfId`. */
 export function lookupWorkflowHistoryById(
-	paths: Pick<StewardPaths, "workflowHistory">,
+	paths: Pick<OrdonPaths, "workflowHistory">,
 	wfId: string,
 ): GraphWorkflowHistoryRecord | undefined {
 	return loadWorkflowHistoryCache(paths.workflowHistory).byId.get(wfId);
 }
 
 /**
- * Read-only, stat-cached reader of the live ledger and the archive for display surfaces (`/steward view`):
+ * Read-only, stat-cached reader of the live ledger and the archive for display surfaces (`/ordon view`):
  * each file is re-parsed only when its `mtimeMs`/`size` changes, so a 20fps render loop never re-reads unchanged JSON.
  * Corrupt ledgers degrade to an empty list (non-strict read); never writes.
  */
 export function createWorkflowViewReader(
-	paths: Pick<StewardPaths, "workflows" | "workflowHistory">,
+	paths: Pick<OrdonPaths, "workflows" | "workflowHistory">,
 ): () => { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[]; fault?: WorkflowLedgerCorruptError } {
 	const stamp = (file: string): string => {
 		try {

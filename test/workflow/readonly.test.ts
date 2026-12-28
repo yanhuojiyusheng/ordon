@@ -7,7 +7,7 @@ import { isReadOnlyCommand } from "../../src/workflow/readonly.js";
 const tempDirs: string[] = [];
 
 function tempProject(tsconfig: unknown): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-tsc-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-readonly-tsc-"));
 	tempDirs.push(dir);
 	writeFileSync(join(dir, "tsconfig.json"), typeof tsconfig === "string" ? tsconfig : JSON.stringify(tsconfig));
 	return dir;
@@ -128,12 +128,12 @@ it("rejects less/more long-option prefixes that log output", () => {
 
 it("rejects less/more +! shell escapes while allowing safe startup commands", () => {
 	for (const command of [
-		"less '+!touch /tmp/steward-pwn_less' src/a.ts",
-		"more '+!touch /tmp/steward-pwn' src/a.ts",
-		`script -qec "less '+!touch /tmp/steward-pwn_less' src/a.ts" /dev/null`,
-		"less +!touch /tmp/steward-pwn src/a.ts",
-		"less '+|touch /tmp/steward-pwn' src/a.ts",
-		"less '+s /tmp/steward-pwn' src/a.ts",
+		"less '+!touch /tmp/ordon-pwn_less' src/a.ts",
+		"more '+!touch /tmp/ordon-pwn' src/a.ts",
+		`script -qec "less '+!touch /tmp/ordon-pwn_less' src/a.ts" /dev/null`,
+		"less +!touch /tmp/ordon-pwn src/a.ts",
+		"less '+|touch /tmp/ordon-pwn' src/a.ts",
+		"less '+s /tmp/ordon-pwn' src/a.ts",
 		"more '+/needle' src/a.ts",
 	]) {
 		expect(isReadOnlyCommand(command), command).toBe(false);
@@ -145,7 +145,7 @@ it("rejects less/more +! shell escapes while allowing safe startup commands", ()
 
 it("rejects printf -v variable assignments while allowing plain printf", () => {
 	for (const command of [
-		"printf -v 'a[$(touch /tmp/steward-pwn)]' x",
+		"printf -v 'a[$(touch /tmp/ordon-pwn)]' x",
 		"printf -v 'a[$(git push origin main)]' x",
 		"printf -va'[$(git push)]' x",
 		'printf -v "a[`git push`]" x',
@@ -176,15 +176,15 @@ it("blocks bash array-subscript arithmetic builtins that can execute single-quot
 		expect(isReadOnlyCommand(command), `mutating/shell builtins must stay outside READ_ONLY_COMMANDS: ${command}`).toBe(false);
 	}
 	for (const command of [
-		"let 'a[$(id>/tmp/steward-pwn)]'",
-		"[[ -v 'a[$(id>/tmp/steward-pwn)]' ]]",
-		"read 'a[$(id>/tmp/steward-pwn)]' </dev/null",
-		"unset -v 'a[$(id>/tmp/steward-pwn)]'",
-		"declare 'a[$(id>/tmp/steward-pwn)]'",
-		"typeset 'a[$(id>/tmp/steward-pwn)]'",
-		"local 'a[$(id>/tmp/steward-pwn)]'",
-		"readonly 'a[$(id>/tmp/steward-pwn)]'",
-		"export 'a[$(id>/tmp/steward-pwn)]'",
+		"let 'a[$(id>/tmp/ordon-pwn)]'",
+		"[[ -v 'a[$(id>/tmp/ordon-pwn)]' ]]",
+		"read 'a[$(id>/tmp/ordon-pwn)]' </dev/null",
+		"unset -v 'a[$(id>/tmp/ordon-pwn)]'",
+		"declare 'a[$(id>/tmp/ordon-pwn)]'",
+		"typeset 'a[$(id>/tmp/ordon-pwn)]'",
+		"local 'a[$(id>/tmp/ordon-pwn)]'",
+		"readonly 'a[$(id>/tmp/ordon-pwn)]'",
+		"export 'a[$(id>/tmp/ordon-pwn)]'",
 		"let 'a[$(git${IFS}push${IFS}origin${IFS}HEAD:main)]'",
 		"let 'a[$(git${IFS}stash)]'",
 		"let 'a[$(pnpm${IFS}install)]'",
@@ -239,7 +239,7 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"cargo clippy -- -o /tmp/pwn",
 		"cargo clippy -- --out-dir /tmp/pwn",
 		"cargo clippy -- --emit=asm=/tmp/pwn",
-		"cargo clippy -- @.pi/steward/tmp/args.txt",
+		"cargo clippy -- @.pi/ordon/tmp/args.txt",
 		"cargo test -- --logfile /tmp/out.log",
 		"cargo test -- -Z unstable-options",
 		// Go write/exec/profile/fuzz bypasses
@@ -254,7 +254,7 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"go test -gocoverdir=/tmp/cov ./...",
 		"go test -fuzz=FuzzParser ./...",
 		"go test ./... -- -test.coverprofile=cov.out",
-		"go test ./.pi/steward/tmp/pwn",
+		"go test ./.pi/ordon/tmp/pwn",
 		"go test -c -o /tmp/test.bin ./...",
 		"go test -mod=mod ./...",
 		// Pytest write/config/plugin/tmp-target bypasses
@@ -266,9 +266,9 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"pytest --junitxml=out.xml",
 		"pytest --basetemp=/tmp/x",
 		"pytest --snapshot-update",
-		"pytest .pi/steward/tmp/pwn_test.py",
-		"pytest .pi/steward/tmp/pwn_test.py::test_exploit",
-		"pytest -- .pi/steward/tmp/pwn_test.py",
+		"pytest .pi/ordon/tmp/pwn_test.py",
+		"pytest .pi/ordon/tmp/pwn_test.py::test_exploit",
+		"pytest -- .pi/ordon/tmp/pwn_test.py",
 		"pytest /tmp/pwn_test.py",
 		// Ruff write/config bypasses
 		"ruff format src",
@@ -283,9 +283,9 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"mypy --html-report /tmp/rep src",
 		"mypy --cache-dir /tmp/cache src",
 		"mypy --install-types src",
-		"mypy @.pi/steward/tmp/flags.txt",
-		"mypy -- @.pi/steward/tmp/flags.txt",
-		"mypy .pi/steward/tmp/pwn.py",
+		"mypy @.pi/ordon/tmp/flags.txt",
+		"mypy -- @.pi/ordon/tmp/flags.txt",
+		"mypy .pi/ordon/tmp/pwn.py",
 		// Vitest watch/write/config/execArgv/diff/tmp-target bypasses (direct & pnpm pass-through)
 		"vitest",
 		"vitest run -u",
@@ -296,18 +296,18 @@ it("allows safe read-only multi-language test/lint toolchains in degraded non-bw
 		"vitest run --watch",
 		"vitest run --execArgv=--eval=process.exit(1)",
 		"vitest run --exec-argv=--eval=process.exit(1)",
-		"vitest run --diff=.pi/steward/tmp/x.mjs",
-		"vitest run --diff .pi/steward/tmp/x.mjs",
-		"vitest run .pi/steward/tmp/x.test.ts",
-		"vitest run -- .pi/steward/tmp/x.test.ts",
-		"vitest run -r.pi/steward/tmp",
-		"vitest run -r .pi/steward/tmp",
+		"vitest run --diff=.pi/ordon/tmp/x.mjs",
+		"vitest run --diff .pi/ordon/tmp/x.mjs",
+		"vitest run .pi/ordon/tmp/x.test.ts",
+		"vitest run -- .pi/ordon/tmp/x.test.ts",
+		"vitest run -r.pi/ordon/tmp",
+		"vitest run -r .pi/ordon/tmp",
 		"pnpm unit -- --execArgv=--eval=process.exit(1)",
 		"pnpm unit -- --exec-argv=--eval=process.exit(1)",
-		"pnpm unit -- --diff=.pi/steward/tmp/x.mjs",
-		"pnpm unit -- -r.pi/steward/tmp",
-		"pnpm unit -- .pi/steward/tmp/x.test.ts",
-		"pnpm unit .pi/steward/tmp/x.test.ts",
+		"pnpm unit -- --diff=.pi/ordon/tmp/x.mjs",
+		"pnpm unit -- -r.pi/ordon/tmp",
+		"pnpm unit -- .pi/ordon/tmp/x.test.ts",
+		"pnpm unit .pi/ordon/tmp/x.test.ts",
 		// Biome write/suppress/config/reporter-file bypasses
 		"biome format src",
 		"biome lint --write src",

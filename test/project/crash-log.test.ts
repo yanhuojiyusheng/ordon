@@ -11,8 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
-import type { StewardCommandDeps } from "../../src/extension/steward.js";
-import * as __load0 from "../../src/extension/steward.js";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.js";
+import * as __load0 from "../../src/extension/ordon.js";
 import {
 	appendCrashLog,
 	clearCrashLog,
@@ -49,7 +49,7 @@ interface RackHandle {
 }
 
 it("crash-log: appendCrashLog writes structured crash records, rotates when over the limit, and fails gracefully without throwing", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-crashlog-"));
 	const file = join(dir, "logs", "crash.log");
 	try {
 		const written = appendCrashLog(
@@ -217,10 +217,10 @@ it("crash-log: appendCrashLog writes structured crash records, rotates when over
 	}
 });
 
-it("crash-log: extractErrorHeadline accurately extracts the first error line, and /steward logs supports viewing and clearing", async () => {
-	const { runStewardCommand } = __load0;
+it("crash-log: extractErrorHeadline accurately extracts the first error line, and /ordon logs supports viewing and clearing", async () => {
+	const { runOrdonCommand } = __load0;
 	const sampleStderr = [
-		"file:///home/user/pi-steward/src/extension/retention.ts:80",
+		"file:///home/user/ordon/src/extension/retention.ts:80",
 		"        readonly length: number,",
 		"        ^^^^^^^^",
 		"",
@@ -247,13 +247,13 @@ it("crash-log: extractErrorHeadline accurately extracts the first error line, an
 		`the crash first line must not split an emoji when truncated to budget, actual: ${JSON.stringify(wideHeadline)}`,
 	).toBeTruthy();
 
-	// Point the crash log at a temp file through an env var to verify /steward logs viewing and /steward logs clear.
-	const dir = mkdtempSync(join(tmpdir(), "steward-logs-cmd-"));
+	// Point the crash log at a temp file through an env var to verify /ordon logs viewing and /ordon logs clear.
+	const dir = mkdtempSync(join(tmpdir(), "ordon-logs-cmd-"));
 	const logPath = join(dir, "crash.log");
-	const prevEnv = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = logPath;
+	const prevEnv = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = logPath;
 	try {
-		expect(globalCrashLogPath(), "PI_STEWARD_CRASH_LOG should override the global path").toBe(
+		expect(globalCrashLogPath(), "PI_ORDON_CRASH_LOG should override the global path").toBe(
 			logPath,
 		);
 		const notices: { text: string; level?: string }[] = [];
@@ -270,8 +270,8 @@ it("crash-log: extractErrorHeadline accurately extracts the first error line, an
 			},
 			resetAll: () => {},
 			reviewPendingHire: async () => {},
-		} as unknown as StewardCommandDeps;
-		await runStewardCommand("logs", deps);
+		} as unknown as OrdonCommandDeps;
+		await runOrdonCommand("logs", deps);
 		expect(
 			notices.at(-1)?.text.includes("No crash log yet") &&
 				notices.at(-1)?.text.includes(logPath),
@@ -288,32 +288,32 @@ it("crash-log: extractErrorHeadline accurately extracts the first error line, an
 			"readCrashLogTail should read the latest crash record",
 		).toBeTruthy();
 
-		await runStewardCommand("logs 30", deps);
+		await runOrdonCommand("logs 30", deps);
 		expect(
 			notices.at(-1)?.text.includes("demo crash") &&
 				notices.at(-1)?.text.includes("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
-			`/steward logs should print crash details: ${notices.at(-1)?.text}`,
+			`/ordon logs should print crash details: ${notices.at(-1)?.text}`,
 		).toBeTruthy();
 
-		await runStewardCommand("logs clear", deps);
+		await runOrdonCommand("logs clear", deps);
 		expect(
 			!existsSync(logPath) && notices.at(-1)?.text.includes("Crash log cleared"),
-			`/steward logs clear should empty the log: ${notices.at(-1)?.text}`,
+			`/ordon logs clear should empty the log: ${notices.at(-1)?.text}`,
 		).toBeTruthy();
 		expect(clearCrashLog(logPath), "clearing again should return undefined").toBe(undefined);
 	} finally {
-		if (prevEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevEnv;
+		if (prevEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("crash-log: captures stderr into the global crash log when a rack child exits abnormally, clears the half-line buffer, and does not report death twice", async () => {
 	const { RackPool, RackProcess } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crashlog-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-crashlog-"));
 	const logPath = join(dir, "global-crash.log");
-	const prevEnv = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = logPath;
+	const prevEnv = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = logPath;
 	const pool = new RackPool({
 		cwd: dir,
 		rackSize: 2,
@@ -444,14 +444,14 @@ it("crash-log: captures stderr into the global crash log when a rack child exits
 		).toBe(0);
 	} finally {
 		pool.shutdown();
-		if (prevEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevEnv;
+		if (prevEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("crash-log: M13 - credentials in summary/detail/error must be redacted before persisting, while stack and reason stay intact", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-m13-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-crashlog-m13-"));
 	const file = join(dir, "crash.log");
 	try {
 		const bearer = "ghp_abcdefghij1234567890";

@@ -11,13 +11,13 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pauseStateFile } from "../../src/project/paths.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { ReloadTask } from "../../src/workflow/runtime-types.ts";
 import { appendLedger, buildTeam, freshGitProject, runSnapshot, runtimeInternals, stubPool, type RuntimeInternals } from "./_ledger-fixture.ts";
 
 /** A runtime whose member turn stays "running" until `release()` is called, so the team has real work to pause. */
 function makeBusyRuntime(dir: string, sessionId: string) {
-	const runtime = runtimeInternals(new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} }));
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} }));
 	stubPool(runtime);
 	let release = () => {};
 	const hold = new Promise<void>((resolve) => {
@@ -85,7 +85,7 @@ it("a foreground that read a pause drops it once the owning foreground resumes (
 	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is shared through the file").toBe(true);
 
 	// The second foreground reads the shared state (exactly what a fresh start or `canTakeUserInput` does).
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-pause-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	b.start();
 	expect(b.isPaused, "precondition: the second foreground must see the shared pause").toBe(true);
@@ -105,7 +105,7 @@ it("a foreground that never paused refuses talk as soon as another foreground pa
 	const fixture = freshGitProject("pause-cross-talk");
 	buildTeam(fixture);
 	const a = await busyTeam(fixture.dir, "sess-pause-talk-a", "work the other foreground pauses");
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-pause-talk-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-pause-talk-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	b.start();
 	expect(b.isPaused, "precondition: nothing is paused yet").toBe(false);
@@ -133,7 +133,7 @@ it("an instance whose local pending/tracker say idle still pauses when another f
 	const fixture = freshGitProject("pause-foreign-running");
 	buildTeam(fixture);
 	const b = await busyTeam(fixture.dir, "sess-running-b", "work running in the other foreground");
-	const a = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-idle-a", deliverToBoss: () => {} }));
+	const a = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-idle-a", deliverToBoss: () => {} }));
 	stubPool(a);
 	a.start();
 	expect(a.isPaused, "precondition: this instance is not paused and owns nothing").toBe(false);
@@ -155,7 +155,7 @@ it("two foregrounds pausing different members merge into one shared pause file i
 	const fixture = freshGitProject("pause-merge-owners");
 	buildTeam(fixture);
 	const a = await busyTeam(fixture.dir, "sess-merge-a", "turn running under foreground a");
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-merge-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-merge-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	let releaseB = () => {};
 	const holdB = new Promise<void>((resolve) => {
@@ -187,7 +187,7 @@ it("two foregrounds pausing different members merge into one shared pause file i
 	expect(targets, `both foregrounds' members must survive the merge: ${JSON.stringify(shared.tasks)}`).toEqual(["w1", "w2"]);
 
 	// A fresh runtime (the fourth foreground after a restart) reads the union and can resume both.
-	const c = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-merge-c", deliverToBoss: () => {} }));
+	const c = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-merge-c", deliverToBoss: () => {} }));
 	stubPool(c);
 	c.start();
 	expect(c.isPaused, "a fresh runtime sees the merged pause").toBe(true);
@@ -206,7 +206,7 @@ it("a pause request after another foreground resumed is written again instead of
 	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the first pause is on disk").toBe(true);
 
 	// Another foreground resumes: it owns no work, so it just clears the shared switch and removes the file.
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-repause-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-repause-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	b.start();
 	const resumed = await b.resumeWork();
@@ -230,7 +230,7 @@ it("firing a member keeps the other legacy talk-only pause entries instead of de
 		JSON.stringify({ version: 1, paused: false, talkMembers: ["w1", "w2"], updatedAt: Date.now() }),
 		"utf8",
 	);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-fire-legacy", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-fire-legacy", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.start();
 	expect(rt.hasPausedTasks(), "precondition: the legacy talk-only pause record is loaded").toBe(true);
@@ -261,7 +261,7 @@ it("an unrelated persist keeps a legacy talk entry's owner tag", async () => {
 		}),
 		"utf8",
 	);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-new-owner", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-new-owner", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.start();
 	await rt.fire(["w1"]);
@@ -282,7 +282,7 @@ it("a task aborted by this foreground's own pause is not reported as another for
 
 	// Another foreground resumes (removing the shared file), so the next pause reloads an empty snapshot and can no longer
 	// use `pausedTasks` as ownership evidence.
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-local-abort-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-local-abort-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	b.start();
 	expect((await b.resumeWork()).ok).toBe(true);
@@ -308,7 +308,7 @@ function holdStateLock(locks: string): () => void {
 	};
 }
 
-it("/steward stop all clears the tasks on disk too instead of leaving them for the next foreground to resume", async () => {
+it("/ordon stop all clears the tasks on disk too instead of leaving them for the next foreground to resume", async () => {
 	const fixture = freshGitProject("pause-stop-all-persist");
 	buildTeam(fixture);
 	const a = await busyTeam(fixture.dir, "sess-stop-all", "work cancelled by stop all");
@@ -408,7 +408,7 @@ it("failed pause write does not resurrect a pause after another foreground pause
 	const fixture = freshGitProject("pause-retry-no-resurrect");
 	buildTeam(fixture);
 	const a = await busyTeam(fixture.dir, "sess-retry-a", "work in A");
-	const b = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-retry-b", deliverToBoss: () => {} });
+	const b = new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-retry-b", deliverToBoss: () => {} });
 	b.start();
 	const teamDir = fixture.paths.root;
 	chmodSync(teamDir, 0o500);
@@ -444,7 +444,7 @@ it("a failed resume clear does not resurrect the pause after another foreground 
 	expect((await a.runtime.pauseWork("A pauses before the failing resume")).ok).toBe(true);
 	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is on disk").toBe(true);
 
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-failed-clear-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-failed-clear-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	b.start();
 	expect(b.isPaused, "precondition: B reads the shared pause").toBe(true);
@@ -480,7 +480,7 @@ it("a third foreground resuming a cross-foreground pause does not count other se
 	const fixture = freshGitProject("pause-foreign-session-resume");
 	buildTeam(fixture);
 	const a = await busyTeam(fixture.dir, "sess-foreign-a", "turn running under foreground a");
-	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-b", deliverToBoss: () => {} }));
+	const b = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-b", deliverToBoss: () => {} }));
 	stubPool(b);
 	let releaseB = () => {};
 	const holdB = new Promise<void>((resolve) => {
@@ -508,7 +508,7 @@ it("a third foreground resuming a cross-foreground pause does not count other se
 	expect((await b.pauseWork("b pauses its own work")).ok, "the second pause succeeds").toBe(true);
 
 	// A third foreground owns no work of its own but reads the merged pause and is asked to resume.
-	const c = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-c", deliverToBoss: () => {} }));
+	const c = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-foreign-c", deliverToBoss: () => {} }));
 	stubPool(c);
 	c.start();
 	expect(c.isPaused, "precondition: the third foreground sees the shared pause").toBe(true);
@@ -559,7 +559,7 @@ it("a foreign-only shared pause snapshot still recovers this session's crashed o
 
 	// This session's fresh runtime resumes the team-wide pause: it must recover its own crashed disk task at once, leave the
 	// foreign task untouched, and not claim anything is still awaiting retry.
-	const own = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	const own = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
 	stubPool(own);
 	const turns = holdResumedTurns(own);
 	own.start();
@@ -616,7 +616,7 @@ it("one resume recovers this session's snapshot task and crashed disk task while
 	// Simulate this session's previous process having exited: release its task-session lock before the fresh runtime takes over.
 	ownBefore.runtime.stop();
 
-	const own = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	const own = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
 	stubPool(own);
 	const turns = holdResumedTurns(own);
 	const passedIds: Array<readonly string[] | undefined> = [];

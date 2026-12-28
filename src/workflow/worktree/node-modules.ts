@@ -305,7 +305,7 @@ const WORKSPACE_SCAN_SKIP = new Set([
 	"node_modules",
 	".git",
 	".pi",
-	".steward",
+	".ordon",
 	"dist",
 	"build",
 	"out",

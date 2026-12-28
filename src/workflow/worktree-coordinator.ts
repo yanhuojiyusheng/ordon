@@ -11,7 +11,7 @@
  */
 
 import type { NotPromise } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import type { DepartmentDeliveryReport, LinearDepartmentMergeResult } from "./dept-delivery-units.js";
@@ -120,11 +120,11 @@ export class WorktreeCoordinator {
 	private activeSettles = 0;
 
 	private readonly cwd: string;
-	private readonly paths: StewardPaths;
+	private readonly paths: OrdonPaths;
 	private readonly pool: RackPool;
 	private readonly state: CoordinatorState;
 
-	constructor(cwd: string, paths: StewardPaths, pool: RackPool) {
+	constructor(cwd: string, paths: OrdonPaths, pool: RackPool) {
 		this.cwd = cwd;
 		this.paths = paths;
 		this.pool = pool;
@@ -209,7 +209,7 @@ export class WorktreeCoordinator {
 	}
 
 	/**
-	 * Ensure the team-level pipeline worktree (`<state>/worktrees/<wfId>`, branch `steward/<wfId>`, no `owner` field) exists.
+	 * Ensure the team-level pipeline worktree (`<state>/worktrees/<wfId>`, branch `ordon/<wfId>`, no `owner` field) exists.
 	 * Idempotent: if already created for an earlier step or round on the same `wfId`, refreshes its `node_modules` projection and reuses it.
 	 */
 	ensureWorkflowWorktree(
@@ -429,7 +429,7 @@ export class WorktreeCoordinator {
 		return this.holdersOf(dir);
 	}
 
-	/** Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`). */
+	/** Create an explicit host-proxied commit inside a Ordon-managed worktree (`wf-*`, `dept-*`, or `scratch-*`). */
 	commitWorktree(
 		taskId: string,
 		message: string,
@@ -500,7 +500,7 @@ export class WorktreeCoordinator {
 		return settleAllWorktrees(this.state, dropOne, options);
 	}
 
-	/** Safely clean invalid worktrees and optionally merged orphan `steward/*` branches. */
+	/** Safely clean invalid worktrees and optionally merged orphan `ordon/*` branches. */
 	pruneWorktrees(options: Parameters<typeof pruneWorktrees>[1] = {}): ReturnType<typeof pruneWorktrees> {
 		return pruneWorktrees(this.state, options);
 	}

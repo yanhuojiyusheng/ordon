@@ -1,13 +1,13 @@
 /**
- * `/steward profile --module=` with an empty value must fail closed with the usage hint (same as the bare
+ * `/ordon profile --module=` with an empty value must fail closed with the usage hint (same as the bare
  * `--module` form) instead of silently dropping the filter and listing the whole team.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 function profileDeps(dir: string, language: "en" | "zh" = "en") {
@@ -17,7 +17,7 @@ function profileDeps(dir: string, language: "en" | "zh" = "en") {
 		runtime: {
 			members: () => [],
 			config: { bossDelivery: "auto", language },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			getMemberProfilesText: (query: { member?: string; module?: string }) => {
 				queries.push({ ...query });
 				return "PROFILES";
@@ -36,21 +36,21 @@ function profileDeps(dir: string, language: "en" | "zh" = "en") {
 }
 
 it("profile --module= (empty) warns with usage and never lists everyone", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-profile-args-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-profile-args-"));
 	try {
 		const en = profileDeps(dir, "en");
-		await runStewardCommand("profile --module=", en.deps);
+		await runOrdonCommand("profile --module=", en.deps);
 		expect(en.notes.length, `en: must emit exactly one usage warning, actual: ${JSON.stringify(en.notes)}`).toBe(1);
 		expect(en.notes[0]?.level, "en: level").toBe("warning");
-		expect(en.notes[0]?.text, "en: usage hint").toContain("Usage: /steward profile --module <module>");
+		expect(en.notes[0]?.text, "en: usage hint").toContain("Usage: /ordon profile --module <module>");
 		expect(en.queries.length, "en: no unfiltered profile query may run").toBe(0);
 
 		// zh follows the same fail-closed path with its own localized copy.
 		const zh = profileDeps(dir, "zh");
-		await runStewardCommand("profile --module=", zh.deps);
+		await runOrdonCommand("profile --module=", zh.deps);
 		expect(zh.notes.length, `zh: must emit exactly one usage warning, actual: ${JSON.stringify(zh.notes)}`).toBe(1);
 		expect(zh.notes[0]?.level, "zh: level").toBe("warning");
-		expect(zh.notes[0]?.text, "zh: usage hint").toContain("/steward profile --module");
+		expect(zh.notes[0]?.text, "zh: usage hint").toContain("/ordon profile --module");
 		expect(zh.notes[0]?.text === en.notes[0]?.text, "zh copy must be localized, not the en string").toBe(false);
 		expect(zh.queries.length, "zh: no unfiltered profile query may run").toBe(0);
 	} finally {
@@ -59,10 +59,10 @@ it("profile --module= (empty) warns with usage and never lists everyone", async 
 });
 
 it("profile --module=<mod> still filters by that module", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-profile-args-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-profile-args-"));
 	try {
 		const { deps, notes, queries } = profileDeps(dir);
-		await runStewardCommand("profile --module=workflow", deps);
+		await runOrdonCommand("profile --module=workflow", deps);
 		expect(queries.length, "the filtered query runs once").toBe(1);
 		expect(queries[0]?.module, "module filter is forwarded").toBe("workflow");
 		expect(notes.at(-1)?.text, "the profile body is printed").toBe("PROFILES");
@@ -83,7 +83,7 @@ function resetDeps(
 		runtime: {
 			lines: () => rows,
 			config: { bossDelivery: "auto", language },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			resetMemberProfiles: (target: string) => {
 				calls.push(target);
 				onReset(target);
@@ -103,7 +103,7 @@ function resetDeps(
 }
 
 it("profile reset resolves quoted and multi-space identifiers, and keeps quoted \"all\" off the wipe-all keyword", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-profile-reset-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-profile-reset-"));
 	try {
 		const rows = [
 			{ name: "w1", codename: "Ada Lovelace" },
@@ -112,23 +112,23 @@ it("profile reset resolves quoted and multi-space identifiers, and keeps quoted 
 		];
 		const { deps, notes, calls } = resetDeps(rows, dir);
 
-		await runStewardCommand('profile reset "Ada Lovelace"', deps);
-		await runStewardCommand("profile reset Ada Lovelace", deps);
-		await runStewardCommand('profile reset "Grace Hopper"', deps);
-		await runStewardCommand('profile reset "w1"', deps);
-		await runStewardCommand('profile reset "all"', deps);
+		await runOrdonCommand('profile reset "Ada Lovelace"', deps);
+		await runOrdonCommand("profile reset Ada Lovelace", deps);
+		await runOrdonCommand('profile reset "Grace Hopper"', deps);
+		await runOrdonCommand('profile reset "w1"', deps);
+		await runOrdonCommand('profile reset "all"', deps);
 		expect(
 			calls.join("|"),
 			`quoted/codename targets must resolve to internal ids and quoted "all" must target the codename-all member: ${calls.join("|")}`,
 		).toBe("w1|w1|w3|w1|w4");
 		expect(notes.at(-1)?.level, `quoted all codename reset should succeed: ${JSON.stringify(notes.at(-1))}`).toBe("info");
 
-		await runStewardCommand("profile reset all", deps);
+		await runOrdonCommand("profile reset all", deps);
 		expect(calls.at(-1), "an unquoted all must keep the wipe-all keyword semantics").toBe("all");
 
 		const beforeUnclosed = calls.length;
 		notes.length = 0;
-		await runStewardCommand('profile reset "Ada Lovelace', deps);
+		await runOrdonCommand('profile reset "Ada Lovelace', deps);
 		expect(calls.length, "an unclosed quote must not reset anyone").toBe(beforeUnclosed);
 		expect(notes.at(-1)?.level, `an unclosed quote must warn: ${JSON.stringify(notes.at(-1))}`).toBe("warning");
 	} finally {
@@ -137,11 +137,11 @@ it("profile reset resolves quoted and multi-space identifiers, and keeps quoted 
 });
 
 it('profile reset "all" with no such member refuses instead of clearing everyone', async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-profile-reset-all-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-profile-reset-all-"));
 	try {
 		const rows = [{ name: "w1", codename: "Ada Lovelace" }];
 		const { deps, notes, calls } = resetDeps(rows, dir);
-		await runStewardCommand('profile reset "all"', deps);
+		await runOrdonCommand('profile reset "all"', deps);
 		expect(calls.length, "quoted all without a matching member must never reach resetMemberProfiles").toBe(0);
 		expect(
 			notes.at(-1)?.level === "warning" && (notes.at(-1)?.text ?? "").includes("all"),
@@ -153,9 +153,9 @@ it('profile reset "all" with no such member refuses instead of clearing everyone
 });
 
 it("profile reset quoted \"all\" clears only a member literally named all, never every profile", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-profile-reset-literal-all-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-profile-reset-literal-all-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const record = (name: string) => ({
 			name,
@@ -179,7 +179,7 @@ it("profile reset quoted \"all\" clears only a member literally named all, never
 		const { deps, notes, calls } = resetDeps(rows, dir, "en", (target) => {
 			throw new Error(`runtime.resetMemberProfiles(${target}) must not be called for a literal member named all`);
 		});
-		await runStewardCommand('profile reset "all"', deps);
+		await runOrdonCommand('profile reset "all"', deps);
 		expect(calls.length, "literal member all must bypass the runtime wipe-all branch").toBe(0);
 		expect(notes.at(-1)?.level, `literal member all reset must succeed: ${JSON.stringify(notes.at(-1))}`).toBe("info");
 		const store = JSON.parse(readFileSync(paths.memberProfiles, "utf8")) as { profiles: Record<string, unknown> };

@@ -8,7 +8,7 @@ import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as __load7 from "../../src/tui/dialog.ts";
 import * as __load6 from "../../src/workflow/clone-seed.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	mkdirSync,
 	readFileSync,
@@ -150,13 +150,13 @@ it("config fallback: a broken global config still boots, is reported once, and p
 			return undefined;
 		},
 		async () => {
-			const previous = process.env.PI_STEWARD_GLOBAL_CONFIG;
-			process.env.PI_STEWARD_GLOBAL_CONFIG = badGlobal;
+			const previous = process.env.PI_ORDON_GLOBAL_CONFIG;
+			process.env.PI_ORDON_GLOBAL_CONFIG = badGlobal;
 			try {
-				return new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+				return new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			} finally {
-				if (previous === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-				else process.env.PI_STEWARD_GLOBAL_CONFIG = previous;
+				if (previous === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+				else process.env.PI_ORDON_GLOBAL_CONFIG = previous;
 			}
 		},
 	);
@@ -177,13 +177,13 @@ it("config fallback: a broken global config still boots, is reported once, and p
 			return undefined;
 		},
 		async () => {
-			const previous = process.env.PI_STEWARD_GLOBAL_CONFIG;
-			process.env.PI_STEWARD_GLOBAL_CONFIG = badGlobal;
+			const previous = process.env.PI_ORDON_GLOBAL_CONFIG;
+			process.env.PI_ORDON_GLOBAL_CONFIG = badGlobal;
 			try {
-				return new StewardRuntime({ cwd: bare.dir, deliverToBoss: () => {} });
+				return new OrdonRuntime({ cwd: bare.dir, deliverToBoss: () => {} });
 			} finally {
-				if (previous === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-				else process.env.PI_STEWARD_GLOBAL_CONFIG = previous;
+				if (previous === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+				else process.env.PI_ORDON_GLOBAL_CONFIG = previous;
 			}
 		},
 	);
@@ -237,7 +237,7 @@ it("config fallback: a project-level error must be thrown as-is instead of being
 });
 
 // hire's "new manager fills the vacant department in place": applyHire rewrites existing members' up, so publishHireResult must refresh them too.
-const hireBindingProbe = (rt: StewardRuntime, sink: Array<Record<string, unknown>>) => {
+const hireBindingProbe = (rt: OrdonRuntime, sink: Array<Record<string, unknown>>) => {
 	const originalBindRole = rt.pool.bindRole.bind(rt.pool);
 	rt.pool.bindRole = (
 		name: string,
@@ -268,9 +268,9 @@ const vacantHireFixture = async (tag: string) => {
 };
 
 it("hire: after an approval-free manager fills a vacant department, the bindings of remaining members and vacant sub-department members follow", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir } = await vacantHireFixture("hire-bind-auto");
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const bound: Array<Record<string, unknown>> = [];
 	hireBindingProbe(rt, bound);
 	const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
@@ -286,7 +286,7 @@ it("hire: after an approval-free manager fills a vacant department, the bindings
 });
 
 it("hire: after an approval-gated manager fills a vacant department, remaining members and vacant sub-department members are refreshed the same way", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths } = await vacantHireFixture("hire-bind-approval");
 	const { saveApproval } = __load5;
 	const disk = loadTeam(paths);
@@ -302,7 +302,7 @@ it("hire: after an approval-gated manager fills a vacant department, remaining m
 		first: false,
 		members: [{ name: "m1", codename: "NewLead", role: "manager", department: "d" }],
 	});
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const bound: Array<Record<string, unknown>> = [];
 	hireBindingProbe(rt, bound);
 	const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
@@ -359,15 +359,15 @@ it("clone-seed: user messages, thinking, injected blocks and special/bili tools 
 			type: "custom_message",
 			id: "e2",
 			parentId: "e1",
-			customType: "steward-context",
-			content: "[STEWARD ACTIVE]\n[TEAM]\nSECRET_INJECTED_TEAM\n[/STEWARD ACTIVE]",
+			customType: "ordon-context",
+			content: "[ORDON ACTIVE]\n[TEAM]\nSECRET_INJECTED_TEAM\n[/ORDON ACTIVE]",
 			display: false,
 		},
 		{
 			type: "custom_message",
 			id: "e3",
 			parentId: "e2",
-			customType: "steward-staffing",
+			customType: "ordon-staffing",
 			content: "SECRET_STAFFING_GUIDE",
 			display: false,
 		},
@@ -375,7 +375,7 @@ it("clone-seed: user messages, thinking, injected blocks and special/bili tools 
 			type: "custom",
 			id: "e4",
 			parentId: "e3",
-			customType: "steward-plan",
+			customType: "ordon-plan",
 			data: { task: "SECRET_BOSS_PLAN" },
 		},
 		{
@@ -466,7 +466,7 @@ it("clone-seed: user messages, thinking, injected blocks and special/bili tools 
 					{ type: "thinking", thinking: "MORE_SECRET_THINKING" },
 					{
 						type: "text",
-						text: "[STEWARD ACTIVE]\nSHOULD_BE_SCRUBBED\n[/STEWARD ACTIVE]\n<system-reminder>DROP_ME</system-reminder>\n📦 [ACP] folded #3\nCore conclusion: SteerBatcher and pendingSteers merge injections at the turn_end boundary.",
+						text: "[ORDON ACTIVE]\nSHOULD_BE_SCRUBBED\n[/ORDON ACTIVE]\n<system-reminder>DROP_ME</system-reminder>\n📦 [ACP] folded #3\nCore conclusion: SteerBatcher and pendingSteers merge injections at the turn_end boundary.",
 					},
 				],
 			},
@@ -568,7 +568,7 @@ it("clone-seed: user messages, thinking, injected blocks and special/bili tools 
 
 it("hire(cloneFrom): boss/member/chained clones work, manager authority boundaries hold, approval is persisted and a departed source degrades gracefully", async () => {
 	const { join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { CLONE_SEED_TYPE } = __load6;
 	const { loadApproval, saveApproval } = __load5;
 	const { hireApprovalDialog } = __load7;
@@ -616,7 +616,7 @@ it("hire(cloneFrom): boss/member/chained clones work, manager authority boundari
 	]);
 	saveTeam(paths, seedTeam);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onChange: () => {},
@@ -818,7 +818,7 @@ it("role-switch distillation: a new root branch fully drops the old conversation
 				id: "u1",
 				parentId: null,
 				timestamp: "2026-12-08T00:00:01.000Z",
-				message: { role: "user", content: "[from boss] SECRET_OLD_USER_PROMPT\n[STEWARD ACTIVE]\nold injected block", timestamp: 1 },
+				message: { role: "user", content: "[from boss] SECRET_OLD_USER_PROMPT\n[ORDON ACTIVE]\nold injected block", timestamp: 1 },
 			},
 			{
 				type: "message",
@@ -889,7 +889,7 @@ it("role-switch distillation: a new root branch fully drops the old conversation
 			!seedText.includes("SECRET_OLD_USER_PROMPT") &&
 			!seedText.includes("PRIVATE_THINKING_SHOULD_VANISH") &&
 			!seedText.includes("BASH_OUTPUT_MUST_NOT_LEAK") &&
-			!seedText.includes("[STEWARD ACTIVE]"), `the distilled seed content is malformed: ${seedText}`).toBeTruthy();
+			!seedText.includes("[ORDON ACTIVE]"), `the distilled seed content is malformed: ${seedText}`).toBeTruthy();
 		const afterBilling1 = sumUsage(mgr1.getEntries());
 		expect(afterBilling1.input === beforeBilling1.input &&
 			afterBilling1.output === beforeBilling1.output &&
@@ -1005,7 +1005,7 @@ it("role-switch distillation: a new root branch fully drops the old conversation
 it("cross-role distillation on org changes: department creation promotes and manager replacement demotes both distill the old session, a same-role move does not, and a running member defers via pendingRoleDistill", async () => {
 	const { writeFileSync } = await import("node:fs");
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { CLONE_SEED_TYPE } = __load6;
 	const { dir, paths } = freshProject("dept-role-switch-distill");
 
@@ -1055,7 +1055,7 @@ it("cross-role distillation on org changes: department creation promotes and man
 	writeMemberHistory(team.members.w2!.sessionFile, "w2", "OLD_W2_CHAT", "src/w2.ts", "export const W2 = 2;", 0.06);
 	writeMemberHistory(team.members.w3!.sessionFile, "w3", "OLD_W3_CHAT", "src/w3.ts", "export const W3 = 3;", 0.07);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	type RoleChangeCall = { name: string; distill?: Parameters<typeof rt.pool.rebindRole>[1] };
 	const rebindCalls: RoleChangeCall[] = [];
 	const dirtyCalls: RoleChangeCall[] = [];
@@ -1118,7 +1118,7 @@ it("memberCompaction: defaults to bili on with a 70% native-compaction cap, supp
 	} = __load4;
 	const { shouldCompact } = await import("@earendil-works/pi-coding-agent");
 	const { dir, paths } = freshProject("member-compaction-config");
-	const globalDir = join(dir, "fake-global-steward");
+	const globalDir = join(dir, "fake-global-ordon");
 	mkdirSync(globalDir, { recursive: true });
 	const globalConfigFile = join(globalDir, "config.json");
 
@@ -1190,7 +1190,7 @@ it("memberCompaction: defaults to bili on with a 70% native-compaction cap, supp
 	}
 });
 
-it("team/clone-seed seed-header stripping: both legacy Chinese and new English headers are stripped while the steward-handover machine prefix is kept", () => {
+it("team/clone-seed seed-header stripping: both legacy Chinese and new English headers are stripped while the ordon-handover machine prefix is kept", () => {
 	const meta = {
 		sourceName: "w1",
 		sourceCodename: "Yan",
@@ -1206,28 +1206,28 @@ it("team/clone-seed seed-header stripping: both legacy Chinese and new English h
 			id: "seed",
 			parentId: null,
 			customType: __load6.CLONE_SEED_TYPE,
-			content: [...headers, "[steward-handover h-42]", core].join("\n"),
+			content: [...headers, "[ordon-handover h-42]", core].join("\n"),
 		},
 	];
 	const zh = __load6.extractCloneKnowledge(
-		build(["[steward 继承认知快照 · 来源：boss]", "说明：仅继承事实。", "【独立审查要求】必须亲自核实。"], "ZH_INHERITED_CORE"),
+		build(["[ordon 继承认知快照 · 来源：boss]", "说明：仅继承事实。", "【独立审查要求】必须亲自核实。"], "ZH_INHERITED_CORE"),
 		meta,
 	);
 	expect(zh.seedText.includes("ZH_INHERITED_CORE"), "core content after the Chinese header must be kept").toBeTruthy();
-	expect(zh.seedText.includes("[steward-handover h-42]"), "the machine prefix [steward-handover <id>] is never stripped").toBeTruthy();
-	expect(!zh.seedText.includes("[steward 继承认知快照"), "the legacy Chinese seed header should be stripped").toBeTruthy();
+	expect(zh.seedText.includes("[ordon-handover h-42]"), "the machine prefix [ordon-handover <id>] is never stripped").toBeTruthy();
+	expect(!zh.seedText.includes("[ordon 继承认知快照"), "the legacy Chinese seed header should be stripped").toBeTruthy();
 	expect(!zh.seedText.includes("说明：仅继承事实。") && !zh.seedText.includes("【独立审查要求】"), "the legacy Chinese note/review headers should be stripped").toBeTruthy();
 
 	const en = __load6.extractCloneKnowledge(
 		build([
-			"[steward role-switch snapshot · Yan(manager → worker)]",
+			"[ordon role-switch snapshot · Yan(manager → worker)]",
 			"Note: inherited facts only.",
 			"[Independent review requirement] verify everything yourself.",
 		], "EN_INHERITED_CORE"),
 		meta,
 	);
 	expect(en.seedText.includes("EN_INHERITED_CORE"), "core content after the English header must be kept").toBeTruthy();
-	expect(en.seedText.includes("[steward-handover h-42]"), "the machine prefix [steward-handover <id>] is never stripped").toBeTruthy();
+	expect(en.seedText.includes("[ordon-handover h-42]"), "the machine prefix [ordon-handover <id>] is never stripped").toBeTruthy();
 	expect(!en.seedText.includes("· Yan(manager → worker)]"), "the English role-switch seed header should be stripped").toBeTruthy();
 	expect(!en.seedText.includes("Note: inherited facts only.") && !en.seedText.includes("[Independent review requirement]"), "the English Note/review headers should be stripped").toBeTruthy();
 });

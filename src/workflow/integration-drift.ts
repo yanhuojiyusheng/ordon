@@ -3,7 +3,7 @@
  * (`acceptance-runner.ts`, `graph-query.ts`, `graph-engine.ts`, `worktree-coordinator.ts`)
  * and Rack disk queries (`src/rack/member-tasks.ts`).
  *
- * Uses canonical `PROJECT_PATHS` so nested/legacy Steward state directories are excluded
+ * Uses canonical `PROJECT_PATHS` so nested/legacy Ordon state directories are excluded
  * identically across both processes. Relative value imports keep the `.ts` suffix for Node
  * `--experimental-strip-types`.
  */

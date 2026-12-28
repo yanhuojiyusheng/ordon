@@ -8,7 +8,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import {
@@ -45,7 +45,7 @@ function stageSettledRow(
 			run: { sessionId, sender: "boss", generation: 1, acceptedAt },
 		},
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} }));
 	stubPool(rt);
 	const reportPath = reportFile(fixture.paths, taskId);
 	mkdirSync(dirname(reportPath), { recursive: true });
@@ -92,7 +92,7 @@ it("ghost re-queue C: the public stop path's recovery must not revive a row sett
 	const fixture = freshProject("recover-stop-flow");
 	const sessionId = "sess-stop-flow";
 	const taskId = "t-stop-flow";
-	const text = "task settled by another front-end while /steward stop is winding the member down";
+	const text = "task settled by another front-end while /ordon stop is winding the member down";
 	const { rt, reportPath } = stageSettledRow(fixture, sessionId, taskId, "w1", text);
 	const pendingEntry = { taskId, target: "w1", assigner: "boss", text, cancellation: new AbortController() };
 	rt.pending.set(taskId, pendingEntry);
@@ -176,7 +176,7 @@ it("ghost re-queue E: recoverQuiesced surfaces an async queue failure through on
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-recover-async",
 			deliverToBoss: () => {},
@@ -200,7 +200,7 @@ it("ghost re-queue F: recoverQuiesced awaits queued successes and returns the re
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-recover-success",
 			deliverToBoss: () => {},
@@ -227,7 +227,7 @@ it("ghost re-queue G: recoverQuiesced counts queue-accepted attempts upfront and
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-recover-count",
 			deliverToBoss: () => {},

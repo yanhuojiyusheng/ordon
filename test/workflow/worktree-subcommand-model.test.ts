@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import * as __load0 from "../../src/extension/steward.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import * as __load0 from "../../src/extension/ordon.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as __load3 from "../../src/tools/boss/create-wf.ts";
@@ -21,23 +21,23 @@ import {
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
-it("worktree: the /steward worktree subcommand is parsed (list/show/merge/drop)", async () => {
-	const { parseStewardCommand } = __load0;
-	expect(parseStewardCommand("worktree").sub, "worktree should be recognized as a subcommand").toBe("worktree");
-	expect(parseStewardCommand("worktree merge t-1").rest.join(" "), "the arguments should be handed to the subcommand").toBe("merge t-1");
+it("worktree: the /ordon worktree subcommand is parsed (list/show/merge/drop)", async () => {
+	const { parseOrdonCommand } = __load0;
+	expect(parseOrdonCommand("worktree").sub, "worktree should be recognized as a subcommand").toBe("worktree");
+	expect(parseOrdonCommand("worktree merge t-1").rest.join(" "), "the arguments should be handed to the subcommand").toBe("merge t-1");
 	// A whole sentence that does not fall inside a subcommand is still treated as a task.
-	expect(parseStewardCommand("fix the worktree").sub, "a first word that is not a subcommand is treated as a task").toBe("");
+	expect(parseOrdonCommand("fix the worktree").sub, "a first word that is not a subcommand is treated as a task").toBe("");
 });
 
 it("worktree: boss worktree tools support list/show/merge/drop with the draft gate and sync the fact state", async () => {
 	const { createWorktreeTool } = __load1;
 	const { recordFact, readFacts } = __load2;
 	const dir = freshRepo("wt-boss-tool");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	try {
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			runtime.setTask("acceptance worktree");
 
 		const recMerge = wt.createWorktree({ root: dir, taskId: "t-wt-merge", allowDirty: true });
@@ -156,7 +156,7 @@ it("model layering: a real rack resolves different models and thinking levels by
 		saveTeam(paths, team);
 
 		process.env.PI_CODING_AGENT_DIR = agentDir;
-		runtime = new StewardRuntime({
+		runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => {},
 			onWarning: (msg) => warnings.push(msg),
@@ -235,7 +235,7 @@ it("model following: members without a configured model follow the boss's curren
 		saveTeam(paths, team);
 
 		process.env.PI_CODING_AGENT_DIR = agentDir;
-		runtime = new StewardRuntime({
+		runtime = new OrdonRuntime({
 			cwd: dir,
 			defaultModel: { model: "stub/boss-model-a", thinkingLevel: "high" },
 			deliverToBoss: () => {},
@@ -292,7 +292,7 @@ it("worktree: lazily exiting the isolated directory goes through a release-dir f
 			expect(frames.length === 3 && rack.spawnedNames.includes("w1"), "when already in the main directory releaseDir should not release a warm session").toBeTruthy();
 
 		// RackPool.setMemberDir(member, undefined) delegates to rack.releaseDir.
-		const pool = new RackPool({ cwd: dir, rackSize: 4, sessionsDir: stewardPaths(dir).members });
+		const pool = new RackPool({ cwd: dir, rackSize: 4, sessionsDir: ordonPaths(dir).members });
 		const r = poolInternals(pool).rackFor("w1");
 		let released = 0;
 		r.releaseDir = async () => { released += 1; };
@@ -308,14 +308,14 @@ it("worktree: lazily exiting the isolated directory goes through a release-dir f
 
 it("worktree: talk with an explicit isolate=true skips the main-directory writer queue and allocates an isolated worktree directly", async () => {
 	const dir = freshRepo("wt-explicit-isolate");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 			{ name: "w1", codename: "Abe", role: "worker", department: "" },
 			{ name: "w2", codename: "Bo", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const soloEntered = withResolvers();
 	const releaseSolo = withResolvers();
 	const isolatedEntered = withResolvers();
@@ -359,7 +359,7 @@ it("worktree: talk with an explicit isolate=true skips the main-directory writer
 it("dispatch warning: parallel write tasks declaring overlapping writeScope paths or parent/child directories return a non-blocking warning, while pure files pointers, same-member serial tasks, and read-only members do not", async () => {
 	const { createCreateWfTool } = __load3;
 	const dir = freshRepo("wt-file-overlap");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 			{ name: "w1", codename: "Abe", role: "worker", department: "" },
@@ -367,7 +367,7 @@ it("dispatch warning: parallel write tasks declaring overlapping writeScope path
 			{ name: "r1", codename: "Rev", role: "reviewer", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const hold = withResolvers();
 	try {
 		runtime.pool.runTask = async () => {

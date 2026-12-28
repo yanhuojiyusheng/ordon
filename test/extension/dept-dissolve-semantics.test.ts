@@ -54,9 +54,9 @@ describe("CLI dept dissolve semantics", () => {
 			expect(count(), `dept dissolve must not call suspendDepartment (${language})`).toBe(0);
 			expect(out?.level, `dept dissolve must warn instead of acting (${language})`).toBe("warning");
 			if (language === "zh") {
-				expect(out?.msg.includes("没有 `dept dissolve`") && out?.msg.includes("/steward dept suspend"), `zh warning must point at suspend: ${out?.msg}`).toBe(true);
+				expect(out?.msg.includes("没有 `dept dissolve`") && out?.msg.includes("/ordon dept suspend"), `zh warning must point at suspend: ${out?.msg}`).toBe(true);
 			} else {
-				expect(out?.msg.includes("no `dept dissolve`") && out?.msg.includes("/steward dept suspend") && !cjk.test(out?.msg ?? ""), `en warning must point at suspend and carry no CJK: ${out?.msg}`).toBe(true);
+				expect(out?.msg.includes("no `dept dissolve`") && out?.msg.includes("/ordon dept suspend") && !cjk.test(out?.msg ?? ""), `en warning must point at suspend and carry no CJK: ${out?.msg}`).toBe(true);
 			}
 		}
 	});
@@ -127,9 +127,9 @@ describe("help and tool descriptions keep the two actions apart", () => {
 	it("model-side dept tools describe dissolve as empty-shell only and point live leave at the CLI suspend", () => {
 		const boss = createDeptTool((() => ({})) as unknown as Parameters<typeof createDeptTool>[0]);
 		const action = (boss.parameters.properties.action as unknown as { description?: string }).description ?? "";
-		expect(action.includes("empty-shell") && action.includes("CLI-only /steward dept suspend"), `boss dept action must state the boundary: ${action}`).toBe(true);
+		expect(action.includes("empty-shell") && action.includes("CLI-only /ordon dept suspend"), `boss dept action must state the boundary: ${action}`).toBe(true);
 		const member = createMemberDeptTool(1, (() => false) as unknown as EmitMemberEvent, undefined);
 		const memberAction = (member.parameters.properties.action as unknown as { description?: string }).description ?? "";
-		expect(memberAction.includes("empty-shell") && memberAction.includes("CLI-only /steward dept suspend"), `member dept action must state the boundary: ${memberAction}`).toBe(true);
+		expect(memberAction.includes("empty-shell") && memberAction.includes("CLI-only /ordon dept suspend"), `member dept action must state the boundary: ${memberAction}`).toBe(true);
 	});
 });

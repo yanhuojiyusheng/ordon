@@ -116,7 +116,7 @@ describe("task-store-v1-member-escape", () => {
 		const fixture = freshProject("v1-member-escape");
 		buildTeam(fixture);
 
-		const victim = trackTempDir(mkdtempSync(join(tmpdir(), "steward-v1-victim-")));
+		const victim = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-v1-victim-")));
 		writeFileSync(join(victim, "keep.txt"), "must survive\n");
 		const normal = ["w1", "m_fix"] as const;
 		for (const name of normal) {

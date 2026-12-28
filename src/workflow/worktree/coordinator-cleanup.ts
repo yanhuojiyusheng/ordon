@@ -10,7 +10,7 @@ import {
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
-	pruneOrphanStewardBranches,
+	pruneOrphanOrdonBranches,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
@@ -409,7 +409,7 @@ export async function settleAllWorktrees(
 }
 
 /**
- * Safely clean invalid worktrees (no uncommitted changes, no unmerged commits, or the directory is gone), optionally cleaning merged orphan `steward/*` branches.
+ * Safely clean invalid worktrees (no uncommitted changes, no unmerged commits, or the directory is gone), optionally cleaning merged orphan `ordon/*` branches.
  * Worktrees that are executing, locked, have uncommitted changes or have unmerged commits are always kept.
  */
 export function pruneWorktrees(
@@ -667,7 +667,7 @@ export function pruneWorktrees(
 				.map((r) => r.branch)
 				.filter(Boolean),
 		);
-		const branchRes = pruneOrphanStewardBranches(state.cwd, activeBranches, state.paths.teamName, {
+		const branchRes = pruneOrphanOrdonBranches(state.cwd, activeBranches, state.paths.teamName, {
 			includeDeletedTeams: options.includeDeletedTeams ?? true,
 			allTeams: options.allTeams ?? false,
 			includeSquashed: options.includeSquashed ?? false,

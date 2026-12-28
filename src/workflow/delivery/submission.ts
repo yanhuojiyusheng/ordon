@@ -1502,7 +1502,7 @@ export function deliverReportForHost(
 	// The old form of "no task attached" has no exceptions any more: done + taskId must really register, otherwise it is unregistered.
 	const unregistered = isDone && Boolean(event.taskId) && registeredRecord === undefined;
 	const unregisteredNote = unregistered
-		? `\n[steward] The delivery of this turn was not registered (reason=${unregisteredReason ?? "unknown"}), so this report/done was not settled; the body is only the delivery content.`
+		? `\n[ordon] The delivery of this turn was not registered (reason=${unregisteredReason ?? "unknown"}), so this report/done was not settled; the body is only the delivery content.`
 		: "";
 
 	const directToBoss = !dept || (sender.role === "manager" && !parentDept);
@@ -1547,7 +1547,7 @@ export function deliverReportForHost(
 				})
 			: undefined;
 	const writeFailNote = deliverableWriteError
-		? `\n[steward] Deliverable file could not be persisted (${deliverableWriteError}); full deliverable text is included inline above.`
+		? `\n[ordon] Deliverable file could not be persisted (${deliverableWriteError}); full deliverable text is included inline above.`
 		: "";
 	const deliveredBody = deliverableReceipt
 		? redactCommandSecrets(deliverableReceipt.text)

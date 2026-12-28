@@ -15,8 +15,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = mkdtempSync(join(tmpdir(), "steward-generation-build-"));
-const workdir = mkdtempSync(join(tmpdir(), "steward-generation-probe-"));
+const buildDir = mkdtempSync(join(tmpdir(), "ordon-generation-build-"));
+const workdir = mkdtempSync(join(tmpdir(), "ordon-generation-probe-"));
 const cleanup = () => {
 	rmSync(workdir, { recursive: true, force: true });
 	rmSync(buildDir, { recursive: true, force: true });
@@ -44,8 +44,8 @@ try {
 	});
 
 	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-	const paths = stewardPaths(workdir);
+	const { ordonPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = ordonPaths(workdir);
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	// Generation 1: hire normally, say one sentence, and leave a trace in the session file.
 	pool.bindSession("lin", sessionFile(paths, "lin", 1));

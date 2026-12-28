@@ -13,7 +13,7 @@ import {
 	createPalette,
 	drawWorkflowCodePane,
 	renderViewLines,
-	StewardViewComponent,
+	OrdonViewComponent,
 	ViewFeed,
 	type SnapshotSource,
 	type ViewHostBridge,
@@ -164,7 +164,7 @@ function makeComponent(
 		getBossUsage: () => ({ cost: 0.12, tokens: 3200 }),
 		getViewConfig: () => ({ motion: "off", ascii: Boolean(opts.ascii), language: opts.lang ?? "en" }),
 	};
-	const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {
+	const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {
 		closed = true;
 	});
 	const plain = (w = 130) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
@@ -357,8 +357,8 @@ describe("k pane [5] Workflows tab", () => {
 	});
 
 	it("opens member output on Enter, toggles bound task with `t`, and opens live/completed Gate output with containment and M13 redaction", () => {
-		const rootDir = mkdtempSync(join(tmpdir(), "steward-wf-view-detail-"));
-		const teamRoot = join(rootDir, ".pi", "steward", "teams", "default");
+		const rootDir = mkdtempSync(join(tmpdir(), "ordon-wf-view-detail-"));
+		const teamRoot = join(rootDir, ".pi", "ordon", "teams", "default");
 		const acceptanceDir = join(teamRoot, "logs", "acceptance");
 		const memberDir = join(teamRoot, "members", "m2");
 		mkdirSync(acceptanceDir, { recursive: true });
@@ -421,7 +421,7 @@ describe("k pane [5] Workflows tab", () => {
 					exitCode: 1,
 					durationMs: 2400,
 					errorSnippet: "FAIL test/cache.test.ts",
-					logPath: ".pi/steward/teams/default/logs/acceptance/wf-wf-alpha-test-v2-gate-check1.log",
+					logPath: ".pi/ordon/teams/default/logs/acceptance/wf-wf-alpha-test-v2-gate-check1.log",
 				},
 				{
 					command: "cat outside",
@@ -486,7 +486,7 @@ describe("k pane [5] Workflows tab", () => {
 				getBossUsage: () => ({ cost: 0.12, tokens: 3200 }),
 				getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 			};
-			const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+			const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 			const internals = peek<WfInternals & { wfDetailMode: string }>(comp);
 			const plain = (w = 130) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
 
@@ -629,7 +629,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		const plain = () => comp.render(130).map((l) => stripTerminalSequences(l)).join("\n");
 
 		comp.render(130);
@@ -707,7 +707,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		const plain = () => comp.render(130).map((l) => stripTerminalSequences(l)).join("\n");
 
 		comp.render(130);
@@ -844,7 +844,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		const internals = peek<WfInternals>(comp);
 		const plain = () => comp.render(124).map((l) => stripTerminalSequences(l)).join("\n");
 
@@ -1314,7 +1314,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		const plain = (w = 132) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
 
 		comp.handleInput("w");
@@ -1417,7 +1417,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		const plain = (w = 96) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
 
 		// 1. Code view (`c`) on a narrow 96-col terminal must wrap line 1 of `goal` cleanly with zero dropped/ellipsized characters.
@@ -1615,7 +1615,7 @@ describe("k pane [5] Workflows tab", () => {
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
 			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
 		};
-		const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+		const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 		comp.handleInput("w"); // open Workflows tab directly
 		comp.render(112);
 		comp.handleInput("\r"); // enter graph

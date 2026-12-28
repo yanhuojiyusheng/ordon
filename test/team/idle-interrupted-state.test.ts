@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { getStatus, setStatus } from "../../src/team/team.js";
 import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import { freshProject } from "../helpers/fixture.js";
@@ -9,7 +9,7 @@ import { hireApproved } from "../helpers/team-factory.js";
 it("handleRackCrash: idle members with no in-flight task are not marked dead; only members whose work was actually interrupted are marked", async () => {
 	const { dir, paths } = freshProject("rack-crash-idle-stays-idle");
 	const vizSummaries: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onViz: (event) => {
@@ -43,7 +43,7 @@ it("handleRackCrash: idle members with no in-flight task are not marked dead; on
 
 it("resumeWork and resumeTasks: interrupted members left by a crash with no in-flight task are reset to idle and their interruption note cleared, while members that still have in-flight work are kept", async () => {
 	const { dir, paths } = freshProject("resume-clears-idle-interrupted");
-	const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(rt1, [
 			{ name: "chen", codename: "Chen", role: "reviewer" },
@@ -98,7 +98,7 @@ it("resumeWork and resumeTasks: interrupted members left by a crash with no in-f
 		]),
 	);
 
-	const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		rt2.start();
 		// 1) resumeWork via the no-paused-task early-exit path: Lao Chen and Xiao Lu (no in-flight tasks) should reset to idle and clear the old interrupted copy; A-yan still has an active task and stays interrupted

@@ -378,7 +378,7 @@ function buildSettlementWorkflowInput(
 	const settlementPrediction = buildHostSettlementPrediction(host, wf, qctx, departmentWorktreeId);
 	const provenance = liveContentDigest?.startsWith("git:")
 		? resolveDeliveryTreeProvenance({
-				stewardRoot: host.paths.root,
+				ordonRoot: host.paths.root,
 				resultTree: liveContentDigest,
 				...(wt?.base ? { baseRevision: wt.baseCommit ? `${wt.base}@${wt.baseCommit.slice(0, 8)}` : wt.base } : {}),
 				sourceRevision: wf.worktreeId ?? wf.id,

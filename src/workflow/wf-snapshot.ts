@@ -62,7 +62,7 @@ export type FactProvenance = "observed" | "reported" | "derived" | "unknown";
 export type FactFreshness = "fresh" | "stale" | "mixed" | "unknown" | "none";
 
 /** Stable machine-readable restriction/error codes surfaced by runtime guards and `get_wf({ section: "capabilities" })`. */
-export type StewardErrorCode =
+export type OrdonErrorCode =
 	| "EMPTY_TEAM_BOOTSTRAP"
 	| "ACTIVE_ISOLATED_WORKTREES"
 	| "PAUSED"
@@ -96,7 +96,7 @@ export interface GetWfJsonCapabilityTool {
 	name: string;
 	status: "available" | "restricted" | "unavailable" | "unknown";
 	exposure: "model-only" | "model + codemode" | "codemode-only" | "none" | "unknown";
-	code?: StewardErrorCode;
+	code?: OrdonErrorCode;
 	reason?: string;
 	related?: string[];
 }
@@ -111,7 +111,7 @@ export interface GetWfJsonCapabilities {
 	/** Process-level runtime version & extension source-checkout drift introspection. */
 	runtime?: RuntimeVersionSnapshot;
 	restrictions: Array<{
-		code: StewardErrorCode;
+		code: OrdonErrorCode;
 		summary: string;
 		related?: string[];
 	}>;
@@ -731,7 +731,7 @@ export function serializeIntegrationPreviewForJson(
 }
 
 /**
- * Strict allowlist for the first team build on an empty roster: only read-only investigation, Steward team control,
+ * Strict allowlist for the first team build on an empty roster: only read-only investigation, Ordon team control,
  * `codemode` (its inner sub-calls still re-enter `tool_call`) and strictly non-writing context-management tools are let
  * through; any unlisted external/third-party tool is blocked before the first members are on the roster.
  * Shared as a single source of truth between `draftToolGate` and `buildCapabilitiesSnapshot`.
@@ -781,7 +781,7 @@ export interface CapabilitiesSnapshotInput {
 	runtime?: RuntimeVersionSnapshot;
 }
 
-const STEWARD_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
+const ORDON_TOOLS_BY_ROLE: Readonly<Record<string, readonly string[]>> = {
 	boss: [
 		"create_wf",
 		"update_wf",
@@ -829,7 +829,7 @@ const BASE_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 const BASE_WRITE_TOOLS = ["write", "edit"] as const;
 const CORE_HOST_TOOLS = ["read", "grep", "find", "ls", "write", "edit", "bash", "powershell", "codemode"] as const;
 
-function applyStewardToolPolicy(
+function applyOrdonToolPolicy(
 	name: string,
 	baseExposure: GetWfJsonCapabilityTool["exposure"],
 	ctx: {
@@ -1001,7 +1001,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 		});
 	}
 
-	const stewardNames = STEWARD_TOOLS_BY_ROLE[role] ?? STEWARD_TOOLS_BY_ROLE.worker!;
+	const ordonNames = ORDON_TOOLS_BY_ROLE[role] ?? ORDON_TOOLS_BY_ROLE.worker!;
 	const policyCtx = {
 		role,
 		isReadOnlyRole,
@@ -1017,7 +1017,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 
 	if (input.liveRegistry) {
 		// Authoritative path: intersect Pi's live registered tool table (`getAllTools`) + active set (`getActiveTools`)
-		// with Pi's codemode reachability rules and Steward's role/dynamic guards.
+		// with Pi's codemode reachability rules and Ordon's role/dynamic guards.
 		const registered = new Map<string, LiveToolRegistryEntry>();
 		for (const entry of input.liveRegistry.allTools) {
 			if (entry && typeof entry.name === "string" && entry.name.trim()) {
@@ -1037,7 +1037,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 				orderedNames.push(name);
 			}
 		};
-		for (const name of stewardNames) pushIfRegistered(name);
+		for (const name of ordonNames) pushIfRegistered(name);
 		for (const name of CORE_HOST_TOOLS) pushIfRegistered(name);
 		const extraNames = [...registered.keys()].filter((n) => !seen.has(n)).sort();
 		for (const name of extraNames) pushIfRegistered(name);
@@ -1066,7 +1066,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 							: "none";
 
 			if (exposure === "none") {
-				const roleBlock = isReadOnlyRole ? applyStewardToolPolicy(name, "none", policyCtx) : undefined;
+				const roleBlock = isReadOnlyRole ? applyOrdonToolPolicy(name, "none", policyCtx) : undefined;
 				if (roleBlock?.status === "unavailable") {
 					tools.push({ name, ...roleBlock });
 				} else if (rawExp === "hidden") {
@@ -1085,7 +1085,7 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 				continue;
 			}
 
-			const policy = applyStewardToolPolicy(name, exposure, policyCtx);
+			const policy = applyOrdonToolPolicy(name, exposure, policyCtx);
 			if (policy) {
 				tools.push({ name, ...policy });
 			} else {
@@ -1107,19 +1107,19 @@ export function buildCapabilitiesSnapshot(input: CapabilitiesSnapshotInput): Get
 
 	// Fallback when no live Pi tool registry is reachable (e.g., headless runtime or host querying a remote member):
 	// never claim `"available"` for tools whose registration/activation cannot be verified; report `"unknown"` honestly
-	// while still surfacing Steward's known role and dynamic restrictions.
+	// while still surfacing Ordon's known role and dynamic restrictions.
 	const codemode = input.codemode !== false;
-	const stewardSet = new Set(stewardNames);
-	const fallbackNames = [...stewardNames, ...BASE_READ_TOOLS, ...BASE_WRITE_TOOLS, "bash"];
+	const ordonSet = new Set(ordonNames);
+	const fallbackNames = [...ordonNames, ...BASE_READ_TOOLS, ...BASE_WRITE_TOOLS, "bash"];
 
 	for (const name of fallbackNames) {
-		const isStewardModelOnly = stewardSet.has(name) && name !== "get_wf";
-		const fallbackExposure: GetWfJsonCapabilityTool["exposure"] = isStewardModelOnly
+		const isOrdonModelOnly = ordonSet.has(name) && name !== "get_wf";
+		const fallbackExposure: GetWfJsonCapabilityTool["exposure"] = isOrdonModelOnly
 			? "model-only"
 			: name === "get_wf" && !codemode
 				? "model-only"
 				: "unknown";
-		const policy = applyStewardToolPolicy(name, fallbackExposure, policyCtx);
+		const policy = applyOrdonToolPolicy(name, fallbackExposure, policyCtx);
 		if (policy) {
 			tools.push({ name, ...policy });
 		} else {

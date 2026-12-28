@@ -1,7 +1,7 @@
 /**
  * Code-driven bilingual reference block renderer for `README.md` (en) and `README.zh-CN.md` (zh).
  *
- * Single source of truth: every `/steward` subcommand, role tool matrix, live Boss & Member tool
+ * Single source of truth: every `/ordon` subcommand, role tool matrix, live Boss & Member tool
  * signature/exposure/enum/snippet, and `DEFAULT_CONFIG` entry is introspected directly from live
  * TypeScript exports (`listPrimarySubcommands`, `ROLE_TOOLS`, `registerBossTools`, `createMemberTools`,
  * `DEFAULT_CONFIG`). Each section renders in place inside its natural README heading — zero duplicate
@@ -11,7 +11,7 @@
 
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { listPrimarySubcommands } from "../extension/command-help.js";
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 import { ROLE_TOOLS } from "../rack/rack-protocol.js";
 import { DEFAULT_CONFIG, ROLES, type Role } from "../team/types.js";
 import { registerBossTools } from "../tools/boss/index.js";
@@ -152,7 +152,7 @@ function collectMemberToolDefs(role: "manager" | "worker" | "reviewer" | "explor
 	);
 }
 
-/** Introspect every registered Steward tool across Boss & all Member roles from live TypeScript definitions. */
+/** Introspect every registered Ordon tool across Boss & all Member roles from live TypeScript definitions. */
 export function collectLiveToolSpecs(): LiveToolSpec[] {
 	const byRole = {
 		boss: collectBossToolDefs(),
@@ -210,7 +210,7 @@ const ROLE_RESPONSIBILITY: Readonly<Record<Role, { en: string; zh: string }>> = 
 	},
 };
 
-function formatScopeLabel(scopes: LiveToolSpec["scopes"], lang: StewardLanguage): string {
+function formatScopeLabel(scopes: LiveToolSpec["scopes"], lang: OrdonLanguage): string {
 	const set = new Set(scopes);
 	if (set.size === ROLES.length) return lang === "zh" ? "全员" : "all";
 	if (set.size === ROLES.length - 1 && !set.has("boss")) return lang === "zh" ? "全部成员" : "members";
@@ -244,7 +244,7 @@ function formatConfigValue(value: unknown): string {
 /** Render one targeted auto-synced block (`COMMANDS` | `ROLES` | `TOOLS` | `CONFIG`) for `README.md` or `README.zh-CN.md`. */
 export function renderAutoDocBlock(
 	kind: AutoDocBlockKind,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	pkg: { version: string; nodeEngine: string },
 ): string {
 	const isZh = lang === "zh";
@@ -263,7 +263,7 @@ export function renderAutoDocBlock(
 			"| --- | --- | --- |",
 		];
 		for (const cmd of subcommands) {
-			lines.push(`| \`/steward ${cmd.name}\` | ${escapePipe(cmd.groupLabel)} | ${escapePipe(cmd.summary)} |`);
+			lines.push(`| \`/ordon ${cmd.name}\` | ${escapePipe(cmd.groupLabel)} | ${escapePipe(cmd.summary)} |`);
 		}
 		lines.push(end);
 		return lines.join("\n");
@@ -346,7 +346,7 @@ export function replaceAutoDocBlock(markdown: string, kind: AutoDocBlockKind, re
 /** Replace all four auto-generated blocks (`COMMANDS`, `ROLES`, `TOOLS`, `CONFIG`) in one pass. */
 export function syncAllAutoDocBlocks(
 	markdown: string,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	pkg: { version: string; nodeEngine: string },
 ): { ok: true; text: string } | { ok: false; missingKind: AutoDocBlockKind } {
 	let current = markdown;

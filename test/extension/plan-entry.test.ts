@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { describe, expect, it } from "vitest";
 import { readPlanEntry, writePlanEntry } from "../../src/extension/plan-entry.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 describe("plan-entry", () => {
@@ -15,9 +15,9 @@ describe("plan-entry", () => {
 		// A newer host may write a version this build does not know. Stopping there would hide an older valid snapshot, so the
 		// walk must continue to the next entry. The other-team entry confirms the team filter still runs first.
 		const branch = [
-			{ type: "custom" as const, customType: "steward-plan", data: { version: 2, teamName: "alpha", taskId: "t-old", task: "older valid" } },
-			{ type: "custom" as const, customType: "steward-plan", data: { version: 3, teamName: "alpha", task: "future format" } },
-			{ type: "custom" as const, customType: "steward-plan", data: { version: 2, teamName: "beta", task: "other team" } },
+			{ type: "custom" as const, customType: "ordon-plan", data: { version: 2, teamName: "alpha", taskId: "t-old", task: "older valid" } },
+			{ type: "custom" as const, customType: "ordon-plan", data: { version: 3, teamName: "alpha", task: "future format" } },
+			{ type: "custom" as const, customType: "ordon-plan", data: { version: 2, teamName: "beta", task: "other team" } },
 		];
 		const restored = readPlanEntry(contextWithBranch(branch), "alpha");
 		expect(restored?.task, `an older same-team snapshot must still be restored: ${restored?.task}`).toBe("older valid");
@@ -26,8 +26,8 @@ describe("plan-entry", () => {
 
 	it("plan-entry: a branch holding only unknown versions yields no snapshot instead of a wrong one", () => {
 		const branch = [
-			{ type: "custom" as const, customType: "steward-plan", data: { version: 4, teamName: "alpha", task: "future only" } },
-			{ type: "other" as const, customType: "steward-plan", data: { version: 2, task: "not a custom entry" } },
+			{ type: "custom" as const, customType: "ordon-plan", data: { version: 4, teamName: "alpha", task: "future only" } },
+			{ type: "other" as const, customType: "ordon-plan", data: { version: 2, task: "not a custom entry" } },
 		];
 		expect(readPlanEntry(contextWithBranch(branch), "alpha"), "unknown versions must not be misread as a snapshot").toBe(undefined);
 	});
@@ -45,9 +45,9 @@ describe("plan-entry-clear", () => {
 		const sm = SessionManager.inMemory(dir);
 		const fakePi = { appendEntry: (customType: string, data?: unknown) => sm.appendCustomEntry(customType, data) };
 		const ctx = { sessionManager: sm };
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
-			const baseLeaf = sm.appendCustomEntry("steward-other", {});
+			const baseLeaf = sm.appendCustomEntry("ordon-other", {});
 			runtime.setTask("branch task title");
 			writePlanEntry(asApi(fakePi), { teamName: "default", task: runtime.currentTask });
 			const taskLeaf = sm.getLeafId();
@@ -89,9 +89,9 @@ describe("plan-entry-clear", () => {
 		const sm = SessionManager.inMemory(dir);
 		const fakePi = { appendEntry: (customType: string, data?: unknown) => sm.appendCustomEntry(customType, data) };
 		const ctx = { sessionManager: sm };
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
-			const baseLeaf = sm.appendCustomEntry("steward-other", {});
+			const baseLeaf = sm.appendCustomEntry("ordon-other", {});
 			const rootTask = await runtime.createTask("boss", "root task on plan branch");
 			runtime.updatePlan("boss", {
 				note: "phase one",

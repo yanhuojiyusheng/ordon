@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { buildBossPrompt } from "../../src/prompts/boss.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
 
@@ -13,7 +13,7 @@ import { departmentBy } from "../../src/team/department.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createHireTool as createBossHireTool } from "../../src/tools/boss/hire.js";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const tempDirs: string[] = [];
 
@@ -44,8 +44,8 @@ function countOf(text: string, marker: string): number {
 function makeRuntime(
 	dir: string,
 	options: { approve?: boolean; autoApprove?: boolean } = {},
-): StewardRuntime {
-	const rt = new StewardRuntime({
+): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		...(options.autoApprove === false
 			? {}
@@ -68,8 +68,8 @@ function makeRuntime(
 
 describe("Department-grouped hire and the soft reminder at 9 direct reports", () => {
 	it("boss hire({ departments, members }) creates multiple departments, nested sub-departments and direct members in one call, and parentDepartment persists across approval", async () => {
-		const dir = makeTempDir("steward-hire-depts-boss-");
-		const paths = stewardPaths(dir);
+		const dir = makeTempDir("ordon-hire-depts-boss-");
+		const paths = ordonPaths(dir);
 
 		// No auto prompt first: verify the pending-approval JSON persists parentDepartment correctly, then approve into the roster
 		const rt = makeRuntime(dir, { autoApprove: false });
@@ -146,7 +146,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 	});
 
 	it("boss hire validation: reject empty batches, a manager into a department that already has a sitting manager, a manager inside dept.members, and exceeding the maximum nesting depth", async () => {
-		const dir = makeTempDir("steward-hire-depts-guard-");
+		const dir = makeTempDir("ordon-hire-depts-guard-");
 		const rt = makeRuntime(dir, { approve: true });
 		try {
 			const bossHire = createBossHireTool(() => rt);
@@ -224,8 +224,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 	});
 
 	it("boss hire tool direct-report soft reminder threshold: no reminder at 7, a reminder (non-blocking) at the 8th, and no false positive for department organization", async () => {
-		const dir = makeTempDir("steward-hire-span-8-");
-		const paths = stewardPaths(dir);
+		const dir = makeTempDir("ordon-hire-span-8-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "w1", codename: "Adam", role: "worker", department: "" },
@@ -254,7 +254,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			expect(countOf(textOf(res7), "[org span warning]"), `7 direct reports must not raise a span warning: ${textOf(res7)}`).toBe(0);
 			expect(countOf(textOf(res7), "[org suggestion]"), `7 direct reports must not raise a roster-level org suggestion: ${textOf(res7)}`).toBe(0);
 
-			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
+			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
 
 			// 8th direct member: still enrolled normally (soft reminder), carrying the org span warning
 			const res8 = await bossHire.execute(
@@ -269,8 +269,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			expect(textOf(res8)).toContain("org span warning");
 			expect(textOf(res8)).toContain("have 8 direct members");
 			expect(textOf(res8)).toContain("Before dispatch");
-			expect(rt.stewardState()?.state).toContain("8 direct reports");
-			expect(rt.stewardState()?.state).toContain("Before dispatch");
+			expect(rt.ordonState()?.state).toContain("8 direct reports");
+			expect(rt.ordonState()?.state).toContain("Before dispatch");
 
 			// Hiring by departments: no department-less direct member was hired, so no tool-side direct-span reminder is appended
 			const deptRes = await bossHire.execute(
@@ -297,8 +297,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 	});
 
 	it("boss hire dedup: a roster-level [org suggestion] is rewritten in place by the tool layer into an [org span warning], so the same reminder is not stacked twice", async () => {
-		const dir = makeTempDir("steward-hire-span-dedupe-");
-		const paths = stewardPaths(dir);
+		const dir = makeTempDir("ordon-hire-span-dedupe-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "w1", codename: "Adam", role: "worker", department: "" },
@@ -345,8 +345,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 	});
 
 	it("manager hire({ departments, members }): an L1 manager can create or expand direct sub-departments in one call, while cross-department overreach and over-deep nesting are rejected", async () => {
-		const dir = makeTempDir("steward-hire-depts-mgr-");
-		const paths = stewardPaths(dir);
+		const dir = makeTempDir("ordon-hire-depts-mgr-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "rd_lead", codename: "Joel", role: "manager", department: "research" },
@@ -470,8 +470,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 	});
 
 	it("directSpanRemindThreshold is hot-configurable: a custom threshold of 4 reminds earlier, 0 disables all direct-report reminders, and the org guidance reflects it in sync", async () => {
-		const dir = makeTempDir("steward-hire-span-config-");
-		const paths = stewardPaths(dir);
+		const dir = makeTempDir("ordon-hire-span-config-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "w1", codename: "Adam", role: "worker", department: "" },
@@ -510,12 +510,12 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			expect(textOf(res4)).toContain("org span warning");
 			expect(textOf(res4)).toContain("have 4 direct members");
 
-			expect(rt.stewardState()?.state).toContain("Before dispatch");
+			expect(rt.ordonState()?.state).toContain("Before dispatch");
 			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
 			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).not.toContain("8+ direct reports");
-			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
+			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
 
 			const res5 = await bossHire.execute(
 				"cfg-5",
@@ -534,8 +534,8 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 });
 
 it("model-side hire tools omit model and thinkingLevel from schemas and ignore raw overrides", async () => {
-	const dir = makeTempDir("steward-hire-no-model-thinking-");
-	const paths = stewardPaths(dir);
+	const dir = makeTempDir("ordon-hire-no-model-thinking-");
+	const paths = ordonPaths(dir);
 	const rt = makeRuntime(dir, { approve: true });
 	try {
 		const bossTool = createBossHireTool(() => rt);
@@ -611,8 +611,8 @@ it("model-side hire tools omit model and thinkingLevel from schemas and ignore r
 });
 
 it("hire({ pools }) rejects pool name colliding with a same-batch new member codename before hiring anyone", async () => {
-	const dir = makeTempDir("steward-hire-pool-codename-");
-	const paths = stewardPaths(dir);
+	const dir = makeTempDir("ordon-hire-pool-codename-");
+	const paths = ordonPaths(dir);
 	const rt = makeRuntime(dir, { approve: true });
 	try {
 		const bossTool = createBossHireTool(() => rt);
@@ -642,8 +642,8 @@ it("hire({ pools }) rejects pool name colliding with a same-batch new member cod
 });
 
 it("hire fails closed on departmentless managers and managerless new departments while still allowing top-ups of existing departments", async () => {
-	const dir = makeTempDir("steward-hire-dept-guard-");
-	const paths = stewardPaths(dir);
+	const dir = makeTempDir("ordon-hire-dept-guard-");
+	const paths = ordonPaths(dir);
 	const rt = makeRuntime(dir, { approve: true });
 	try {
 		const bossTool = createBossHireTool(() => rt);

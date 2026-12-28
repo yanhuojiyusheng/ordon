@@ -3,12 +3,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import * as __load0 from "../../src/project/paths.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { Member } from "../../src/team/types.ts";
 import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { NOTE_PAUSED } from "../../src/workflow/status.ts";
 import * as __load2 from "../../src/workflow/suspend.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
@@ -17,7 +17,7 @@ import { buildSampleTeam, deferred, initGitRepo, type LedgerTask, rtOf, type Tes
 
 describe("task-model-settle-a", () => {
 	it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pre-existing orphans are judged by a failed report plus no in-flight run and no valid journal, and a normal pending_review rework is unaffected by open pending entries", async () => {
-		const dir = initGitRepo("steward-g-unit-");
+		const dir = initGitRepo("ordon-g-unit-");
 		const { reportFile } = __load0;
 		const { readReportDigest: digest } = __load2;
 		const unique = () => `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -49,11 +49,11 @@ describe("task-model-settle-a", () => {
 			});
 		};
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			const team = loadTeam(paths);
 			hireMembers(team, paths, [{ name: "w1", codename: "Ash", role: "worker", department: "fix" }]);
 			saveTeam(paths, team);
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-g-unit", deliverToBoss: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-g-unit", deliverToBoss: () => {} }));
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
 			rt.pool.runTask = async () => {
@@ -113,12 +113,12 @@ describe("task-model-settle-a", () => {
 	});
 
 	it("Settle/H: a same-round failure after a formal report(done) must not overwrite the delivered body (and the report file must survive)", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-h-delivery-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-h-delivery-"));
 		try {
 			buildSampleTeam(dir);
 			const entered = deferred<void>();
 			const holdTurn = deferred<void>();
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-h", deliverToBoss: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-h", deliverToBoss: () => {} }));
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
 			rt.pool.runTask = async () => {
@@ -159,7 +159,7 @@ describe("task-model-settle-a", () => {
 
 			// Consumer 2: a body appearing in the handover book must also appear in the report file (never "the body only lives in handover.json").
 			const handoverTexts: string[] = [];
-			const handoverPath = join(dir, ".pi", "steward", "handover.json");
+			const handoverPath = join(dir, ".pi", "ordon", "handover.json");
 			if (existsSync(handoverPath)) {
 				const walk = (value: unknown): void => {
 					if (Array.isArray(value)) {
@@ -289,9 +289,9 @@ describe("task-model-settle-a", () => {
 				return tmpdir();
 			}
 		};
-		let dir = mkdtempSync(join(writableTmpRoot(), "steward-p1-settle-"));
+		let dir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-settle-"));
 		const createdDirs = [dir];
-		const pathsNow = () => stewardPaths(dir);
+		const pathsNow = () => ordonPaths(dir);
 		const rawRows = (): LedgerTask[] => {
 			try {
 				const data = JSON.parse(readFileSync(pathsNow().tasks, "utf8")) as { version?: number; tasks?: LedgerTask[] };
@@ -383,7 +383,7 @@ describe("task-model-settle-a", () => {
 			};
 		};
 		const mkRuntime = (sessionId?: string) => {
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, ...(sessionId ? { sessionId } : {}), deliverToBoss: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, ...(sessionId ? { sessionId } : {}), deliverToBoss: () => {} }));
 			rt.inserts = [];
 			rt.pool.insert = async (name, text) => {
 				rt.inserts.push({ name, text });
@@ -412,7 +412,7 @@ describe("task-model-settle-a", () => {
 		 * and open tasks/paused rows left by the previous section make the next section's `createTask` be rejected by the gate outright (measured: run1 went red here).
 		 */
 		const freshDir = () => {
-			dir = mkdtempSync(join(writableTmpRoot(), "steward-p1-settle-"));
+			dir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-settle-"));
 			createdDirs.push(dir);
 			buildSampleTeam(dir);
 		};
@@ -581,8 +581,8 @@ describe("task-model-settle-a", () => {
 
 			// ---- (7) reload / shutdown window: a known boundary (no report backfill, ledger kept, reopening relies on the existing resume to redo a round) ----
 			{
-				const closingDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-reload-"));
-				const cp = stewardPaths(closingDir);
+				const closingDir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-reload-"));
+				const cp = ordonPaths(closingDir);
 				ensureDirs(cp);
 				const team = loadTeam(cp);
 				hireMembers(team, cp, [
@@ -590,7 +590,7 @@ describe("task-model-settle-a", () => {
 					{ name: "w1", codename: "Ash", role: "worker", department: "fix" },
 				]);
 				saveTeam(cp, team);
-				const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
+				const rtA: TestRuntime = rtOf(new OrdonRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
 				startedRuntimes.push(rtA);
 				rtA.pool.insert = async () => "";
 				rtA.pool.say = async () => {};
@@ -606,7 +606,7 @@ describe("task-model-settle-a", () => {
 				await rtA.stopAndWait();
 				const cpRows = (): LedgerTask[] => {
 					try {
-						const data = JSON.parse(readFileSync(stewardPaths(closingDir).tasks, "utf8")) as { version?: number; tasks?: LedgerTask[] };
+						const data = JSON.parse(readFileSync(ordonPaths(closingDir).tasks, "utf8")) as { version?: number; tasks?: LedgerTask[] };
 						const tasks = data.tasks ?? [];
 						return data.version === 2 ? tasks.filter((row: LedgerTask) => Boolean(row.run?.sessionId)) : tasks;
 					} catch {
@@ -619,7 +619,7 @@ describe("task-model-settle-a", () => {
 				expect(cpReport(), "no report backfill during the shutdown window (closing): an explicitly retained known boundary").toBe("");
 				expect(cpRows().filter((row) => row.taskId === task.taskId).length, `the shutdown window must keep the journal row (restart recovery depends on it): ${JSON.stringify(cpRows())}`).toBe(1);
 				// Reopen: same cwd + same sessionId, relying on the existing resume to redo a round — "the rerun must happen", it is not that reload was fixed.
-				const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
+				const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: closingDir, sessionId: "sess-p1k", deliverToBoss: () => {} }));
 				startedRuntimes.push(rtB);
 				rtB.pool.insert = async () => "";
 				rtB.pool.say = async () => {};
@@ -633,7 +633,7 @@ describe("task-model-settle-a", () => {
 				const resumed = await rtB.resumeWork();
 				await rtB.settlePending(3000);
 				const bodyB = cpReport();
-				const metrics = metricLines(stewardPaths(closingDir));
+				const metrics = metricLines(ordonPaths(closingDir));
 				console.log(`[7 restart] resumed=${JSON.stringify(resumed)} runsB=${runsB} report=${bodyB.length > 0} metrics=${metrics} result=${JSON.stringify(resultSection(bodyB))}`);
 				expect(resumed.resumedTasks, `after restart this entry must be redone once (a known boundary, not a fix): ${JSON.stringify(resumed)}`).toBeGreaterThanOrEqual(1);
 				expect(runsB, `the rerun must happen, actual ${runsB}`).toBeGreaterThanOrEqual(1);
@@ -773,8 +773,8 @@ describe("task-model-settle-a", () => {
 			// It is not the global pause gate in `sendTalk`/`createTask`, but the two `!pausedTarget(name)` criteria in `deliverMemberDirect` (receipts) and
 			// `deliverReport` (reports).
 			{
-				const gateDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-"));
-				const gatePaths = stewardPaths(gateDir);
+				const gateDir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-gate-"));
+				const gatePaths = ordonPaths(gateDir);
 				ensureDirs(gatePaths);
 				const gateTeam = loadTeam(gatePaths);
 				hireMembers(gateTeam, gatePaths, [
@@ -784,7 +784,7 @@ describe("task-model-settle-a", () => {
 				saveTeam(gatePaths, gateTeam);
 				const gateInserts: Array<{ name: string; text: string }> = [];
 				const gateHandovers: Array<{ department?: string; kind?: string; to?: string }> = [];
-				const gateRt: TestRuntime = rtOf(new StewardRuntime({ cwd: gateDir, deliverToBoss: () => {} }));
+				const gateRt: TestRuntime = rtOf(new OrdonRuntime({ cwd: gateDir, deliverToBoss: () => {} }));
 				const rawQueue = gateRt.roster.queueHandover.bind(gateRt.roster);
 				gateRt.roster.queueHandover = (department, item) => {
 					gateHandovers.push({ department, kind: item?.kind, to: item?.to });
@@ -804,7 +804,7 @@ describe("task-model-settle-a", () => {
 					expect(gatePause.ok, `pause should succeed: ${JSON.stringify(gatePause)}`).toBe(true);
 					gateInserts.length = 0;
 					gateHandovers.length = 0;
-					gateRt.delivery.deliverReceipt("w1", "[from steward] paused-period receipt: please continue later", { from: "m1", department: "core" });
+					gateRt.delivery.deliverReceipt("w1", "[from ordon] paused-period receipt: please continue later", { from: "m1", department: "core" });
 					await new Promise((resolve) => setTimeout(resolve, 40));
 					console.log(`[E1 paused receipt] pausedTarget(w1)=${gateRt.pausedTarget("w1")} state=${gateRt.tracker.get("w1")?.state} note=${JSON.stringify(gateRt.tracker.get("w1")?.note)} inserts=${JSON.stringify(gateInserts)} handovers=${JSON.stringify(gateHandovers)}`);
 					expect(gateInserts.every((entry) => entry.name !== "w1"), `a paused member must not be woken by a real receipt, actual ${JSON.stringify(gateInserts)}`).toBeTruthy();
@@ -820,8 +820,8 @@ describe("task-model-settle-a", () => {
 			}
 			{
 				// Not-paused control: a separate runtime proves the gate is not vacuously true.
-				const liveDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-live-"));
-				const livePaths = stewardPaths(liveDir);
+				const liveDir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-gate-live-"));
+				const livePaths = ordonPaths(liveDir);
 				ensureDirs(livePaths);
 				const liveTeam = loadTeam(livePaths);
 				hireMembers(liveTeam, livePaths, [
@@ -830,7 +830,7 @@ describe("task-model-settle-a", () => {
 				]);
 				saveTeam(livePaths, liveTeam);
 				const liveInserts: Array<{ name: string; text: string }> = [];
-				const liveRt: TestRuntime = rtOf(new StewardRuntime({ cwd: liveDir, deliverToBoss: () => {} }));
+				const liveRt: TestRuntime = rtOf(new OrdonRuntime({ cwd: liveDir, deliverToBoss: () => {} }));
 				liveRt.pool.insert = async (name, text) => {
 					liveInserts.push({ name, text: String(text).slice(0, 40) });
 					return "";
@@ -841,7 +841,7 @@ describe("task-model-settle-a", () => {
 				try {
 					liveRt.tracker.begin("w1");
 					await new Promise((resolve) => setTimeout(resolve, 20));
-					liveRt.delivery.deliverReceipt("w1", "[from steward] normal receipt: run it", { from: "m1", department: "core" });
+					liveRt.delivery.deliverReceipt("w1", "[from ordon] normal receipt: run it", { from: "m1", department: "core" });
 					await new Promise((resolve) => setTimeout(resolve, 40));
 					console.log(`[E2 not-paused control] pausedTarget(w1)=${liveRt.pausedTarget("w1")} state=${liveRt.tracker.get("w1")?.state} inserts=${JSON.stringify(liveInserts)}`);
 					expect(liveInserts.some((entry) => entry.name === "w1"), `when not paused the receipt must be injected directly (the gate is not always true), actual ${JSON.stringify(liveInserts)}`).toBeTruthy();
@@ -856,8 +856,8 @@ describe("task-model-settle-a", () => {
 			}
 			{
 				// Manager side: a paused manager receiving a member's report must hand it to the handover book instead of an insert.
-				const mgrDir = mkdtempSync(join(writableTmpRoot(), "steward-p1-gate-mgr-"));
-				const mgrPaths = stewardPaths(mgrDir);
+				const mgrDir = mkdtempSync(join(writableTmpRoot(), "ordon-p1-gate-mgr-"));
+				const mgrPaths = ordonPaths(mgrDir);
 				ensureDirs(mgrPaths);
 				const mgrTeam = loadTeam(mgrPaths);
 				hireMembers(mgrTeam, mgrPaths, [
@@ -867,7 +867,7 @@ describe("task-model-settle-a", () => {
 				saveTeam(mgrPaths, mgrTeam);
 				const mgrInserts: Array<{ name: string; text: string }> = [];
 				const mgrHandovers: Array<{ department?: string; kind?: string; to?: string }> = [];
-				const mgrRt: TestRuntime = rtOf(new StewardRuntime({ cwd: mgrDir, deliverToBoss: () => {} }));
+				const mgrRt: TestRuntime = rtOf(new OrdonRuntime({ cwd: mgrDir, deliverToBoss: () => {} }));
 				const rawMgrQueue = mgrRt.roster.queueHandover.bind(mgrRt.roster);
 				mgrRt.roster.queueHandover = (department, item) => {
 					mgrHandovers.push({ department, kind: item?.kind, to: item?.to });
@@ -923,12 +923,12 @@ describe("task-model-settle-a", () => {
 	// The ticket then vanished for good: no task-history, no metric, nothing left for `finish_task`. The crash window must instead advance it to
 	// pending_review and release only the credential, so recovery (which filters the same way) neither re-runs the round nor sends a second receipt.
 	it("task-model/journal-keep-settled-active: updateTasks keeps an active row whose report already landed and advances it to pending_review", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-journal-keep-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-journal-keep-"));
 		try {
 			const { reportFile } = __load0;
 			const { isTaskReportSettled, readTasks, updateTasks } = __load1;
 			const { readTaskLedger } = __load3;
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			buildSampleTeam(dir);
 			const taskId = "t-kept-active";
 			updateTasks(paths, (tasks) => [
@@ -966,7 +966,7 @@ describe("task-model-settle-b", () => {
 				return tmpdir();
 			}
 		};
-		const freshDir = () => mkdtempSync(join(writableTmpRoot(), "steward-cancel-delivery-"));
+		const freshDir = () => mkdtempSync(join(writableTmpRoot(), "ordon-cancel-delivery-"));
 		const DELIVERY = "Conclusion: formal delivery body, from report(done)";
 		const resultSection = (md: string) => {
 			const rest = md.split("\n## Result\n\n")[1];
@@ -982,7 +982,7 @@ describe("task-model-settle-b", () => {
 		const started: TestRuntime[] = [];
 		const mk = (dir: string): TestRuntime => {
 			buildSampleTeam(dir);
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 			rt.pool.say = async () => {};
 			rt.pool.insert = async () => "";
 			rt.start();

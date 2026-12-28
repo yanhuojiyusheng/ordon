@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { agentFile, projectStewardRoot } from "../../src/project/paths.ts";
+import { agentFile, projectOrdonRoot } from "../../src/project/paths.ts";
 import { BOSS_PROMPT, buildBossPrompt } from "../../src/prompts/boss.ts";
 import { readCrashLogTail } from "../../src/project/crash-log.ts";
 import { BgTaskManager } from "../../src/workflow/bg-tasks.ts";
@@ -73,7 +73,7 @@ describe("FIFO-safe leftover state and log readers", () => {
 		if (!hasMkfifo()) return ctx.skip("mkfifo is not available");
 		const { paths } = freshProject("fifo-boss-addendum");
 		const teamPrompt = agentFile(paths, "boss");
-		const projectPrompt = join(projectStewardRoot(paths.projectRoot), "agents", "boss.md");
+		const projectPrompt = join(projectOrdonRoot(paths.projectRoot), "agents", "boss.md");
 
 		mkdirSync(dirname(teamPrompt), { recursive: true });
 		writeFileSync(teamPrompt, "Team addendum line", "utf8");

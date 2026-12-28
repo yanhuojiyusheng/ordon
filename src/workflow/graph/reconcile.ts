@@ -243,7 +243,7 @@ export function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: Workfl
 				});
 			}
 		} catch (error) {
-			// A busy/failed state lock during startup must never abort StewardRuntime.start() before pool listeners wire up.
+			// A busy/failed state lock during startup must never abort OrdonRuntime.start() before pool listeners wire up.
 			host.onWarning(
 				`workflow ${wf.id} ghost-node reconciliation for "${node.id}" skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
 			);

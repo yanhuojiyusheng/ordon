@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadConfig, patchConfigFile } from "../../src/project/config.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk, resetDiskMemberWfChangesBaseline } from "../../src/rack/member-tasks.js";
 import { runMemberTasksRequest } from "../../src/rack/member-tasks-worker.js";
 import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.js";
@@ -20,7 +20,7 @@ import {
 } from "../../src/workflow/capacity.js";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
 import { archiveWorkflowRecord, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { TaskStore } from "../../src/workflow/task-store.js";
 import { computeOrchestrationStats, renderOrchestrationSection } from "../../src/workflow/wf-query-core.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
@@ -28,7 +28,7 @@ import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
 import { freshTemplateRepo } from "../helpers/fixture.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	vi.useRealTimers();
@@ -57,11 +57,11 @@ function freshDir(prefix: string): string {
 }
 
 it("config and settings CLI persist notifyCoalesceMs (default 3s, 0=off, 500ms..10s)", () => {
-	const dir = freshDir("steward-coalesce-cfg");
-	const prevGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
-	process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+	const dir = freshDir("ordon-coalesce-cfg");
+	const prevGlobal = process.env.PI_ORDON_GLOBAL_CONFIG;
+	process.env.PI_ORDON_GLOBAL_CONFIG = "none";
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		expect(loadConfig(paths).notifyCoalesceMs).toBe(3_000);
 		expect(DEFAULT_CONFIG.notifyCoalesceMs).toBe(3_000);
 
@@ -79,17 +79,17 @@ it("config and settings CLI persist notifyCoalesceMs (default 3s, 0=off, 500ms..
 		expect(parseSettingCliAssignment("notifyCoalesceMs", "200ms").ok).toBe(false);
 		expect(parseSettingCliAssignment("notifyCoalesceMs", "15s").ok).toBe(false);
 	} finally {
-		if (prevGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobal;
+		if (prevGlobal === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = prevGlobal;
 	}
 });
 
 it("notifyCoalesceMs batches ordinary deferrable deliveries into one wake while blockers and failed bg_tasks deliver immediately at 0ms", () => {
 	vi.useFakeTimers();
-	const dir = freshDir("steward-coalesce-win");
-	const paths = stewardPaths(dir);
+	const dir = freshDir("ordon-coalesce-win");
+	const paths = ordonPaths(dir);
 	const delivered: Array<{ text: string; mode: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-coalesce",
 		useConfigNotifyCoalesce: true,
@@ -110,7 +110,7 @@ it("notifyCoalesceMs batches ordinary deferrable deliveries into one wake while 
 	delivered.length = 0;
 
 	// 1) Three ordinary deferrable deliveries 800ms apart coalesce into ONE wake after 3s debounce,
-	//    and ending the last worker while a coalesced wake is armed does NOT trigger a false `[steward WAIT OVER]`.
+	//    and ending the last worker while a coalesced wake is armed does NOT trigger a false `[ordon WAIT OVER]`.
 	rt.tracker.begin("hai");
 	rt.setBossState("waiting");
 	rt.announceToBoss("[ACCEPT] t-01 ready", false, {
@@ -197,9 +197,9 @@ it("notifyCoalesceMs batches ordinary deferrable deliveries into one wake while 
 });
 
 it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with batch finish_task hint and Plan-A footer gating", () => {
-	const dir = freshDir("steward-decisions-view");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-decisions-view");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-decisions",
 		idleCoalesceMs: 0,
@@ -384,9 +384,9 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 });
 
 it('get_task({ section: "decisions" }) works for both Boss runtime and Manager disk reader', () => {
-	const dir = freshDir("steward-decisions-get-task");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-decisions-get-task");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-dec-query",
 		idleCoalesceMs: 0,
@@ -412,7 +412,7 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 			title: "Root patch A",
 			text: "Root patch A",
 			state: "pending_review",
-			worktreeBranch: "steward/t-boss-1",
+			worktreeBranch: "ordon/t-boss-1",
 			reportPath: join(paths.root, "t-boss-1.md"),
 			createdAt: now - 3_000,
 			deliverableVersion: 1,
@@ -425,7 +425,7 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 			title: "Root patch B",
 			text: "Root patch B",
 			state: "pending_review",
-			worktreeBranch: "steward/t-boss-2",
+			worktreeBranch: "ordon/t-boss-2",
 			reportPath: join(paths.root, "t-boss-2.md"),
 			createdAt: now - 2_000,
 			deliverableVersion: 1,
@@ -439,7 +439,7 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 			title: "Eng patch 1",
 			text: "Eng patch 1",
 			state: "pending_review",
-			worktreeBranch: "steward/t-eng-1",
+			worktreeBranch: "ordon/t-eng-1",
 			reportPath: join(paths.root, "t-eng-1.md"),
 			createdAt: now - 2_500,
 			deliverableVersion: 1,
@@ -453,7 +453,7 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 			title: "Eng patch 2",
 			text: "Eng patch 2",
 			state: "pending_review",
-			worktreeBranch: "steward/t-eng-2",
+			worktreeBranch: "ordon/t-eng-2",
 			reportPath: join(paths.root, "t-eng-2.md"),
 			createdAt: now - 1_500,
 			deliverableVersion: 1,
@@ -479,9 +479,9 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 });
 
 it("[DECISIONS] uses workflowId for step-task finish_wf hints and dedupes multiple steps of one workflow", () => {
-	const dir = freshDir("steward-decisions-workflow-id");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-decisions-workflow-id");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-decisions-workflow-id",
 		idleCoalesceMs: 0,
@@ -547,7 +547,7 @@ it("[DECISIONS] uses workflowId for step-task finish_wf hints and dedupes multip
 				title: task.title,
 				text: task.title ?? task.taskId,
 				state: "pending_review",
-				worktreeBranch: `steward/${task.taskId}`,
+				worktreeBranch: `ordon/${task.taskId}`,
 				reportPath: "",
 				deliverableVersion: 1,
 				createdAt: task.createdAt,
@@ -567,9 +567,9 @@ it("[DECISIONS] uses workflowId for step-task finish_wf hints and dedupes multip
 });
 
 it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides completed reviews from the reviewing gate', () => {
-	const dir = freshDir("steward-decisions-disk-conflict");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-decisions-disk-conflict");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-dec-disk-conflict",
 		idleCoalesceMs: 0,
@@ -597,7 +597,7 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			title: "Healthy patch 1",
 			text: "Healthy patch 1",
 			state: "pending_review",
-			worktreeBranch: "steward/t-ok-1",
+			worktreeBranch: "ordon/t-ok-1",
 			reportPath: join(paths.root, "t-ok-1.md"),
 			deliverableVersion: 1,
 			createdAt: now - 4_000,
@@ -611,7 +611,7 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			title: "Healthy patch 2",
 			text: "Healthy patch 2",
 			state: "pending_review",
-			worktreeBranch: "steward/t-ok-2",
+			worktreeBranch: "ordon/t-ok-2",
 			reportPath: join(paths.root, "t-ok-2.md"),
 			deliverableVersion: 1,
 			createdAt: now - 3_500,
@@ -625,7 +625,7 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			title: "Conflicted patch",
 			text: "Conflicted patch",
 			state: "pending_review",
-			worktreeBranch: "steward/t-conflict",
+			worktreeBranch: "ordon/t-conflict",
 			reportPath: join(paths.root, "t-conflict.md"),
 			deliverableVersion: 1,
 			createdAt: now - 3_000,
@@ -639,7 +639,7 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			title: "Reviewed patch",
 			text: "Reviewed patch",
 			state: "pending_review",
-			worktreeBranch: "steward/t-sub",
+			worktreeBranch: "ordon/t-sub",
 			reportPath: join(paths.root, "t-sub.md"),
 			deliverableVersion: 1,
 			createdAt: now - 2_500,
@@ -702,9 +702,9 @@ it('get_wf({ section: "decisions" }) delivers one-shot objective dashboard (comp
 		userName: "Test",
 		userEmail: "test@example.com",
 	});
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-decisions-dashboard",
 		idleCoalesceMs: 0,
@@ -755,7 +755,7 @@ it('get_wf({ section: "decisions" }) delivers one-shot objective dashboard (comp
 		mergeWorktree(unitWt, {
 			targetDir: maintWt.path,
 			strategy: "no-ff",
-			message: "Maint unit\n\nSteward-Unit: wf-munit1",
+			message: "Maint unit\n\nOrdon-Unit: wf-munit1",
 		}).ok,
 	).toBe(true);
 
@@ -993,7 +993,7 @@ it('get_wf({ section: "decisions" }) delivers one-shot objective dashboard (comp
 			markDirty();
 		});
 		const workerRes = runMemberTasksRequest({
-			stewardRoot: paths.root,
+			ordonRoot: paths.root,
 			memberName: "mmgr",
 			role: "manager",
 			generation: 1,
@@ -1220,9 +1220,9 @@ it("orchestration stats: computes single/multi-node topology, automatic gates/re
 it('get_wf({ section: "decisions" }) exposes symmetric ORCHESTRATION stats across Host (Boss & Manager) and Rack scoped to active task window', async () => {
 	const dir = freshTemplateRepo("orch-decisions");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 
@@ -1386,7 +1386,7 @@ it('get_wf({ section: "decisions" }) exposes symmetric ORCHESTRATION stats acros
 		expect(rackMgrJson.orchestration).toEqual(hostMgrJson.orchestration);
 
 		const rackMgrCompact = runMemberTasksRequest({
-			stewardRoot: paths.root,
+			ordonRoot: paths.root,
 			memberName: "m1",
 			role: "manager",
 			generation: 1,

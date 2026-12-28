@@ -1,7 +1,7 @@
 import { expect, it, } from "vitest";
 import { buildSampleTeam, deferred, initGitRepo, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 import * as __load2 from "../../src/project/paths.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load1 from "../../src/workflow/task-history.ts";
 import * as __load0 from "../../src/workflow/task-store.ts";
 
@@ -10,10 +10,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 it("task-model/p1-1-concurrent-sync-race: when the first review ends while the second is receiving context, the second must not be settled early and its trigger must not be lost", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-p1-1-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-p1-1-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-p1-1", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-p1-1", deliverToBoss: () => {} }));
 		const holdT1 = deferred<void>();
 		const enteredT1 = deferred<void>();
 		const ctxEnteredT2 = deferred<void>();
@@ -84,12 +84,12 @@ it("task-model/p1-1-concurrent-sync-race: when the first review ends while the s
 });
 
 it("task-model/p1-2-multi-foreground-ledger: two front desks dispatching concurrently must not overwrite each other's assigned-tasks.json, and after a restart closing works normally", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-p1-2-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-p1-2-"));
 	try {
 		buildSampleTeam(dir);
 		// Both front desks start at the same time (both see an empty ledger at startup).
-		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
-		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-b", deliverToBoss: () => {} }));
+		const rtA: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
+		const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-fg-b", deliverToBoss: () => {} }));
 		rtA.pool.runTask = async () => ({ status: "done", text: "front desk A finished" });
 		rtB.pool.runTask = async () => ({ status: "done", text: "front desk B finished" });
 
@@ -104,7 +104,7 @@ it("task-model/p1-2-multi-foreground-ledger: two front desks dispatching concurr
 
 		await rtA.stopAndWait();
 		// Reopen front desk A: tA is still visible and can be closed with finish_task, without damaging front desk B's tB.
-		const rtA2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
+		const rtA2: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-fg-a", deliverToBoss: () => {} }));
 		rtA2.pool.say = async () => {};
 		rtA2.pool.insert = async () => "";
 		const restoredA = rtA2.assignedTasksOf("w1");
@@ -128,7 +128,7 @@ it("task-model/finish-race-claim: when another front desk already removed the le
 	// so "does the report file exist" is no reliable criterion at all — the previous version returned ok=true right here and history became [loser A, winner B].
 	// The window is replayed with "disk state" rather than scheduling: after B really closes the task its report is deleted, leaving exactly that instant's state on disk,
 	// independent of inter-process jitter, while the preconditions match the real double-process window item by item.
-	const dir = mkdtempSync(join(tmpdir(), "steward-finish-race-claim-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-finish-race-claim-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const { readTaskLedger } = __load0;
@@ -140,7 +140,7 @@ it("task-model/finish-race-claim: when another front desk already removed the le
 		// A: the member round hangs on the gate -> only a local in-flight task, never settled into pending_review.
 		const holdA = deferred<void>();
 		const enteredA = deferred<void>();
-		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-race-a", deliverToBoss: () => {} }));
+		const rtA: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-race-a", deliverToBoss: () => {} }));
 		rtA.pool.say = async () => {};
 		rtA.pool.insert = async () => "";
 		rtA.pool.runTask = async () => {
@@ -154,7 +154,7 @@ it("task-model/finish-race-claim: when another front desk already removed the le
 		expect(readTaskLedger(paths).has(taskId), "after A dispatches the ledger should hold one row").toBeTruthy();
 
 		// B: another front desk really closes the task (deletes the ledger row + writes the report + writes history).
-		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-race-b", deliverToBoss: () => {} }));
+		const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-race-b", deliverToBoss: () => {} }));
 		rtB.pool.say = async () => {};
 		rtB.pool.insert = async () => "";
 		const win = await rtB.finishTask("boss", taskId, { outcome: "done", summary: "B winner" });
@@ -191,10 +191,10 @@ it("task-model/finish-race-claim: when another front desk already removed the le
 });
 
 it("task-model/p1-3-multi-worktree-rework-target: with multiple isolated tasks on one member, the taskId in talk precisely activates and switches into the matching worktree", async () => {
-	const dir = initGitRepo("steward-p1-3-");
+	const dir = initGitRepo("ordon-p1-3-");
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-p1-3", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-p1-3", deliverToBoss: () => {} }));
 		const observed: Array<{ round: number; memberDir: string | undefined; prompt: string }> = [];
 		let round = 0;
 		rt.pool.runTask = async (name, prompt) => {
@@ -236,11 +236,11 @@ it("task-model/p1-3-multi-worktree-rework-target: with multiple isolated tasks o
 });
 
 it("task-model/p2-4-cancel-first-concurrent-reviewer: after cancelling the first parallel review, the second automatically requeues into its own round and runs to completion", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-p2-4-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-p2-4-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-p2-4", deliverToBoss: (text) => { bossMsgs.push(text); } }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-p2-4", deliverToBoss: (text) => { bossMsgs.push(text); } }));
 		const enteredT1 = deferred<void>();
 		const enteredT2 = deferred<void>();
 		rt.pool.abort = async () => {};
@@ -288,10 +288,10 @@ it("task-model/p2-4-cancel-first-concurrent-reviewer: after cancelling the first
 });
 
 it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, Current/Next cursors, finish_task step advancement, and get_task pulling the full contract", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-compact-state-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-compact-state-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-compact", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-compact", deliverToBoss: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "finished, submitted for acceptance" });
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -302,7 +302,7 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 			boundaries: ["never push", "do not touch node_modules/"],
 			verify: "pnpm check",
 		});
-		const s1 = rt.stewardState();
+		const s1 = rt.ordonState();
 		expect(s1, "a boss state block should be generated").toBeTruthy();
 		expect(!s1!.state.includes("<objective>") && !s1!.state.includes("</PLAN>") && !s1!.state.includes("<board>"), `the state block should not contain XML tags: \n${s1!.state}`).toBeTruthy();
 		expect(s1!.state.includes(`[TASKS active=1]\nCurrent: ${rootTask.taskId}`) && s1!.state.includes("finish the state-block compaction and cursor rework"), `it should contain the root task [TASKS]: \n${s1!.state}`).toBeTruthy();
@@ -320,7 +320,7 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 			],
 		});
 		expect(pRes.ok && pRes.message === "Plan updated", `updatePlan should succeed with a zero-token receipt: ${JSON.stringify(pRes)}`).toBeTruthy();
-		const s2 = rt.stewardState();
+		const s2 = rt.ordonState();
 		expect(s2!.scope === s1!.scope && s2!.lazyScope === s1!.lazyScope, "a plan update must never change scope or lazyScope and trigger a re-anchor").toBeTruthy();
 		expect(s2!.state.includes("1/4 steps · step-by-step progress") && s2!.state.includes("● complete get_task"), `the state snapshot should carry the tree: \n${s2!.state}`).toBeTruthy();
 
@@ -338,7 +338,7 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 		expect(assignedWhileActive.includes("1/2 · check assertions"), `get_task() should show the member's live k/N progress and current step: \n${assignedWhileActive}`).toBeTruthy();
 
 		await rt.settlePending(2000);
-		const s3 = rt.stewardState();
+		const s3 = rt.ordonState();
 		expect(s3!.scope, `a member task entering pending_review must not blow the boss state-block cache: \n${s3!.state}`).toBe(s2!.scope);
 
 		// 4) get_task() defaults to assigned (everyone's live state + goal-only task summaries); section="plan"/"all" pulls the full plan, and a taskId fetches full details

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { AcceptanceRunner, runIntegrationCandidateChecks } from "../../src/workflow/acceptance-runner.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
@@ -31,8 +31,8 @@ function freshGitRepo(prefix: string): string {
 
 function addWorkerWorktree(dir: string, name: string): string {
 	const baseSha = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", name);
-	gitIn(dir, "worktree", "add", "-b", `steward/${name}`, wtDir, baseSha);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", name);
+	gitIn(dir, "worktree", "add", "-b", `ordon/${name}`, wtDir, baseSha);
 	return wtDir;
 }
 
@@ -45,8 +45,8 @@ function commitOnMaster(dir: string, relPath: string, content: string): void {
 }
 
 it("reports a conflict when an untracked file's ancestor path is a base-tracked file", async () => {
-	const dir = freshGitRepo("steward-overlay-forward");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-forward");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-forward");
 	commitOnMaster(dir, "docs", "base file\n");
@@ -70,8 +70,8 @@ it("reports a conflict when an untracked file's ancestor path is a base-tracked 
 });
 
 it("reports an untracked ancestor file/directory conflict even with no configured checks", async () => {
-	const dir = freshGitRepo("steward-overlay-forward-nochecks");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-forward-nochecks");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-forward-nochecks");
 	commitOnMaster(dir, "docs", "base file\n");
@@ -95,8 +95,8 @@ it("reports an untracked ancestor file/directory conflict even with no configure
 });
 
 it("reports a conflict when an untracked file collides with a base-tracked directory", async () => {
-	const dir = freshGitRepo("steward-overlay-reverse");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-reverse");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-reverse");
 	commitOnMaster(dir, "docs/probe.txt", "base probe\n");

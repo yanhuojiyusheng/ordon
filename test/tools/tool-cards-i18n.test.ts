@@ -10,7 +10,7 @@ import { createPoolTool } from "../../src/tools/boss/pool.js";
 import { createTalkTool } from "../../src/tools/boss/talk.js";
 import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
 import { createMemberPlanTool } from "../../src/tools/member/plan.js";
-import type { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 /**
  * Phase 5E: bilingual (en/zh) assertions for the nine tool cards.
@@ -32,7 +32,7 @@ type Renderable = {
 
 const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
 const stubbed = (tool: unknown) => tool as unknown as Renderable;
-const fakeRuntime = { config: { language: "zh" } } as unknown as StewardRuntime;
+const fakeRuntime = { config: { language: "zh" } } as unknown as OrdonRuntime;
 const getRuntime = () => fakeRuntime;
 
 function render(tool: Renderable, result: unknown, expanded = false): string {
@@ -64,7 +64,7 @@ it("card language: execute writes config.language and render reads the cache (fa
 	const wfRuntime = {
 		config: { language: "zh" },
 		createWf: async () => ({ ok: true, wfId: "wf-1", message: "created" }),
-	} as unknown as StewardRuntime;
+	} as unknown as OrdonRuntime;
 	const tool = stubbed(createCreateWfTool(() => wfRuntime));
 	await tool.execute("call-1", { target: "boss", goal: "x" } as never, undefined, undefined, {
 		cwd: "/tmp",

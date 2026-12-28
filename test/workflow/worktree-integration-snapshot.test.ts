@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { bossActiveWorktreeEditGuard } from "../../src/extension/steward.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { bossActiveWorktreeEditGuard } from "../../src/extension/ordon.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.js";
@@ -15,7 +15,7 @@ import { captureBgGitSnapshot } from "../../src/workflow/bg-tasks.js";
 import { linearMergeDepartmentUnits } from "../../src/workflow/dept-delivery-units.js";
 import { executeMemberWorktree } from "../../src/workflow/delivery/member-rpc.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { readTaskVerification } from "../../src/workflow/verification-store.js";
 import {
 	createWorktree,
@@ -26,7 +26,7 @@ import {
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -58,8 +58,8 @@ function initRepo(): string {
 	});
 }
 
-function createRuntime(dir: string, bossMessages: string[] = []): StewardRuntime {
-	const rt = new StewardRuntime({
+function createRuntime(dir: string, bossMessages: string[] = []): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossMessages.push(text);
@@ -94,7 +94,7 @@ function listBranches(dir: string): string[] {
 describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)", () => {
 	it("materializes clean multi-workflow combination as detached branch-free snapshot, shows provenance, does not block root edits, and refuses merge/sync", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -213,7 +213,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 
 	it("fails closed on conflicts without materializing any directory or worktree record", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -251,7 +251,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 
 	it("runs bg_task({ snapshotId }) isolated from root merges and reports objective freshness/drift on completion", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -354,7 +354,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 
 	it("enforces per-owner cap of 3 with oldest-idle eviction and protects snapshots running a bg_task from drop/prune/eviction", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -433,7 +433,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 
 	it("supports manager-scoped integration snapshots against department branch and isolates Boss worktrees/snapshots", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -568,7 +568,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 		git(dir, ["commit", "-m", "base-2"]);
 		const base2Commit = git(dir, ["rev-parse", "HEAD"]);
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -626,7 +626,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 		git(dir, ["reset", "--hard", base2Commit]);
 
 		// 4) Failed input probes (non-git directory -> headCommitOf undefined & dirtyProjectFiles fails) MUST fail closed!
-		const notGitDir = mkdtempSync(join(tmpdir(), "steward-not-git-"));
+		const notGitDir = mkdtempSync(join(tmpdir(), "ordon-not-git-"));
 		tempDirs.push(notGitDir);
 		const probeFailDrift = inspectSnapshotDrift(snapRec, (id) =>
 			id === "wf-a" ? { ...wtA, path: notGitDir } : undefined,
@@ -671,7 +671,7 @@ describe("worktree integration snapshots (action: snapshot + bg_task snapshotId)
 });
 
 describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", () => {
-	function stubPoolForWorkflows(rt: StewardRuntime) {
+	function stubPoolForWorkflows(rt: OrdonRuntime) {
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -736,7 +736,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 	}
 
 	async function createDeliveredWorkflow(
-		rt: StewardRuntime,
+		rt: OrdonRuntime,
 		deliver: (member: string, taskId: string, summary: string, beforeDeliver?: () => void) => { ok: boolean },
 		actor: string,
 		target: string,
@@ -765,7 +765,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("persists snapshot bg_task verification and emits [CONTENT IDENTITY] match=yes on batch finish_wf even after snapshot drop", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -865,7 +865,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("reports match=no on partial sequential landing, match=yes once the final workflow lands, and match=no when base drifted", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -931,7 +931,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("never mislabels failed or unverified snapshots as Verified snapshot, and emits zero noise when no snapshot was used", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -994,7 +994,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("correlates department-branch snapshots when a manager lands department workflows via finish_wf", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1042,7 +1042,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("never attributes a passing bg_task run on a dirty snapshot working directory to the clean Git tree", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1130,7 +1130,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("keeps passing and failing checks independent on one snapshot instead of collapsing mixed results to passed", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -1179,7 +1179,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("treats a freshly created snapshot of a dirty input as exact via its captured HEAD + tree OID, then drifts on any input content change", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -1303,7 +1303,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 	it("keeps commit-OID drift identity for clean snapshot inputs without recording dirty head/treeOid identity", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -1343,7 +1343,7 @@ describe("snapshot verification provenance and finish_wf [CONTENT IDENTITY]", ()
 
 describe("snapshot-verified atomic department merge (worktree merge snapshotId)", () => {
 	function setupDeptWithThreeLinearUnits(dir: string) {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "m1", codename: "Lead", role: "manager", department: "eng" }]);
@@ -1359,7 +1359,7 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 		const addUnit = (wfId: string, file: string, content: string, subject: string) => {
 			writeFileSync(join(deptWt!.path, file), content, "utf8");
 			git(deptWt!.path, ["add", file]);
-			git(deptWt!.path, ["commit", "-m", `${subject}\n\nSteward-Unit: ${wfId}`]);
+			git(deptWt!.path, ["commit", "-m", `${subject}\n\nOrdon-Unit: ${wfId}`]);
 		};
 		addUnit("wf-u1", "u1.txt", "unit-1\n", "feat: add u1");
 		addUnit("wf-u2", "u2.txt", "unit-2\n", "feat: add u2");
@@ -1452,13 +1452,13 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 		expect(mergeDetails.keepWorktree).toBe(true);
 		expect(mergeDetails.snapshotCleaned).toBe(true);
 
-		// Target tree matches verified snapshot tree bit-for-bit, linear commits keep Steward-Unit trailers, and snap-* is gone.
+		// Target tree matches verified snapshot tree bit-for-bit, linear commits keep Ordon-Unit trailers, and snap-* is gone.
 		expect(headTreeOf(dir)).toBe(snapDetails.resultTree);
 		expect(existsSync(join(dir, "u1.txt"))).toBe(true);
 		expect(existsSync(join(dir, "u2.txt"))).toBe(true);
 		expect(existsSync(join(dir, "u3.txt"))).toBe(false);
-		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Steward-Unit: wf-u1");
-		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Steward-Unit: wf-u2");
+		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Ordon-Unit: wf-u1");
+		expect(git(dir, ["log", "-n", "2", "--format=%B"])).toContain("Ordon-Unit: wf-u2");
 		expect(rt.worktreeOf(snapDetails.snapshotId)).toBeUndefined();
 		expect(rt.worktreeOf(deptWt.taskId)?.landings?.map((l) => l.unitId)).toEqual(["wf-u1", "wf-u2"]);
 
@@ -1554,7 +1554,7 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 		const snapFreshId = (snapFresh.details as { snapshotId: string }).snapshotId;
 		writeFileSync(join(deptWt.path, "u4.txt"), "unit-4\n", "utf8");
 		git(deptWt.path, ["add", "u4.txt"]);
-		git(deptWt.path, ["commit", "-m", "feat: u4\n\nSteward-Unit: wf-u4"]);
+		git(deptWt.path, ["commit", "-m", "feat: u4\n\nOrdon-Unit: wf-u4"]);
 
 		const driftedSrcMerge = await wtTool.execute(
 			"merge-src-drifted",
@@ -1597,7 +1597,7 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 
 	it("refuses workflow-combination snapshots, conflicting parameter overrides, and dirty squash snapshots; supports clean squash dept snapshots and nested manager RPC snapshots", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1664,7 +1664,7 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 		const subWt = subRes.ok ? subRes.record : undefined;
 		writeFileSync(join(subWt!.path, "sub1.txt"), "sub-1\n", "utf8");
 		git(subWt!.path, ["add", "sub1.txt"]);
-		git(subWt!.path, ["commit", "-m", "feat: sub1\n\nSteward-Unit: wf-sub1"]);
+		git(subWt!.path, ["commit", "-m", "feat: sub1\n\nOrdon-Unit: wf-sub1"]);
 
 		const host = (rt as unknown as { host: Parameters<typeof executeMemberWorktree>[0] }).host;
 		const mEngMember = rt.reload().members.m_eng!;
@@ -1744,7 +1744,7 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 describe("workflow explicit integration snapshot binding (create_wf snapshotId)", () => {
 	it("binds Explorer cwd read-only to snap-*, holds snapshot during inspection, releases without deleting, and records Tree Provenance attestation", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1915,7 +1915,7 @@ describe("workflow explicit integration snapshot binding (create_wf snapshotId)"
 
 	it("supports presets and { run, snapshotId } -> Explorer pipeline, holding snapshot for waiting nodes and recording both host & reviewer attestations", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -2024,7 +2024,7 @@ describe("workflow explicit integration snapshot binding (create_wf snapshotId)"
 
 	it("skips Tree Provenance attestation and warns if snapshot mutates during review", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -2040,7 +2040,7 @@ describe("workflow explicit integration snapshot binding (create_wf snapshotId)"
 
 		const bossMessages: string[] = [];
 		const warnings: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMessages.push(text);
@@ -2124,7 +2124,7 @@ describe("workflow explicit integration snapshot binding (create_wf snapshotId)"
 
 	it("fails closed on writable targets, pure joins, missing/non-snapshot IDs, dirty snapshots, and out-of-scope managers", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [

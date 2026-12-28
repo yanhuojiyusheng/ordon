@@ -12,7 +12,7 @@ import {
 const tempDirs: string[] = [];
 
 function tempRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-raw-wt-alias-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-raw-wt-alias-"));
 	tempDirs.push(dir);
 	execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 	return dir;
@@ -51,7 +51,7 @@ describe("raw git worktree mutate guard: git aliases", () => {
 
 	it("fails closed for --config-env aliases when the environment value is unknown", () => {
 		const repo = tempRepo();
-		const envName = "STEWARD_RAW_WT_ALIAS_TARGET";
+		const envName = "ORDON_RAW_WT_ALIAS_TARGET";
 		const previous = process.env[envName];
 		try {
 			delete process.env[envName];

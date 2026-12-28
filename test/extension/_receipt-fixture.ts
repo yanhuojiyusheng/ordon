@@ -1,8 +1,8 @@
 /**
  * Shared fixtures for the receipt domain: temp project, git repo, team, runtime, thread-pool stubs and cross-process probes.
  *
- * Cases in this domain almost always need a real `.pi/steward/teams/<name>` directory tree plus repeated
- * `StewardRuntime` construction and teardown, so the whole "create project → build roster → build runtime →
+ * Cases in this domain almost always need a real `.pi/ordon/teams/<name>` directory tree plus repeated
+ * `OrdonRuntime` construction and teardown, so the whole "create project → build roster → build runtime →
  * reclaim" pipeline is consolidated here; the probe launcher is re-exported straight from
  * `test/helpers/child-probe.ts` so every case does not have to carry its own spawn boilerplate.
  *
@@ -14,10 +14,10 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { copyTemplateRepoInto, freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import type { BossDelivery, Member, Team } from "../../src/team/types.ts";
 import type { MemberContextBlock } from "../../src/rack/rack-protocol.ts";
 import type { SteerBatcher } from "../../src/workflow/followup-batch.ts";
@@ -31,10 +31,10 @@ export type HireInput = Parameters<typeof hireMembers>[2][number];
 export { spawnProbe } from "../helpers/child-probe.ts";
 export type { Probe, ProbeResult } from "../helpers/child-probe.ts";
 
-/** Temp project for a single-step case: dir created, `.pi/steward/teams/<name>` tree ensured. */
+/** Temp project for a single-step case: dir created, `.pi/ordon/teams/<name>` tree ensured. */
 export interface TempProject {
 	dir: string;
-	paths: StewardPaths;
+	paths: OrdonPaths;
 }
 
 /** Create a temp project (its dir and state tree are reclaimed by `freshProject` in afterEach). */
@@ -51,13 +51,13 @@ export type HireStaffInput = Omit<HireInput, "department"> & { department?: stri
  * The production signature marks `department` as required, but the runtime has always allowed empty; this
  * aligns with the real semantics once, instead of every case asserting the type again.
  */
-export function hireStaff(team: Team, paths: StewardPaths, inputs: HireStaffInput[]): Member[] {
+export function hireStaff(team: Team, paths: OrdonPaths, inputs: HireStaffInput[]): Member[] {
 	return hireMembers(team, paths, inputs as HireInput[]);
 }
 
 /** Team fixture: initial roster plus hire/fire entry points, so cases do not recopy `loadTeam/saveTeam`. */
 export interface TeamHarness {
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	/** Current in-memory roster (`reload()` replaces it). */
 	team: Team;
 	/** Re-read from disk, simulating "another process changed the roster". */
@@ -69,7 +69,7 @@ export interface TeamHarness {
 }
 
 /** Build the team fixture on a temp project (no implicit disk writes; writes only happen inside hire/fire). */
-export function useTeam(paths: StewardPaths): TeamHarness {
+export function useTeam(paths: OrdonPaths): TeamHarness {
 	const harness: TeamHarness = {
 		paths,
 		team: loadTeam(paths),
@@ -131,11 +131,11 @@ export interface RunCall {
 }
 
 /** Thread-pool stub: override only the member methods this case cares about, everything else stays real. */
-export type PoolStubs = Partial<StewardRuntime["pool"]>;
+export type PoolStubs = Partial<OrdonRuntime["pool"]>;
 
-/** Runtime fixture: a constructed `StewardRuntime` plus its receipt records, stopped automatically in afterEach. */
+/** Runtime fixture: a constructed `OrdonRuntime` plus its receipt records, stopped automatically in afterEach. */
 export interface RuntimeHarness {
-	readonly runtime: StewardRuntime;
+	readonly runtime: OrdonRuntime;
 	/** Receipts that arrived at `deliverToBoss`. */
 	readonly deliveries: InsertedMessage[];
 }
@@ -147,10 +147,10 @@ export interface RuntimeHarness {
  */
 export function useRuntime(
 	project: TempProject,
-	overrides: Partial<ConstructorParameters<typeof StewardRuntime>[0]> = {},
+	overrides: Partial<ConstructorParameters<typeof OrdonRuntime>[0]> = {},
 ): RuntimeHarness {
 	const deliveries: InsertedMessage[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: project.dir,
 		deliverToBoss: (text, delivery) => {
 			deliveries.push({ text, delivery });
@@ -162,7 +162,7 @@ export function useRuntime(
 }
 
 /** Override thread-pool members (`Object.assign` keeps the real implementations of members not listed). */
-export function stubPool(runtime: StewardRuntime, stubs: PoolStubs): void {
+export function stubPool(runtime: OrdonRuntime, stubs: PoolStubs): void {
 	Object.assign(runtime.pool, stubs);
 }
 
@@ -191,7 +191,7 @@ export interface RuntimeInternals {
 }
 
 /** Get the private-member view of the runtime (for read-only assertions; use `taskInternals` when assigning). */
-export function internals(runtime: StewardRuntime): RuntimeInternals {
+export function internals(runtime: OrdonRuntime): RuntimeInternals {
 	return runtime as unknown as RuntimeInternals;
 }
 
@@ -282,17 +282,17 @@ export function mustGet<K, V>(map: Map<K, V>, key: K, label = "map"): V {
 }
 
 /** Raw task ledger text: when the ledger is corrupted, assertions need the original bytes and must not parse it first. */
-export function rawTasks(paths: StewardPaths): string {
+export function rawTasks(paths: OrdonPaths): string {
 	return existsSync(paths.assignedTasks) ? readFileSync(paths.assignedTasks, "utf8") : "";
 }
 
 /** Write raw task ledger text (for corrupted / truncated JSON scenarios). */
-export function writeRawTasks(paths: StewardPaths, text: string): void {
+export function writeRawTasks(paths: OrdonPaths, text: string): void {
 	writeFileSync(paths.assignedTasks, text, "utf8");
 }
 
 /** Delete the task ledger file (keeping the "never persisted" semantics instead of writing an empty string). */
-export function clearTasks(paths: StewardPaths): void {
+export function clearTasks(paths: OrdonPaths): void {
 	rmSync(paths.assignedTasks, { force: true });
 }
 

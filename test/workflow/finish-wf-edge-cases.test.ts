@@ -3,11 +3,11 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { appointManager } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, saveTeamNow } from "../../src/team/team.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals, stubPool } from "./_ledger-fixture.ts";
 
@@ -62,7 +62,7 @@ describe("finish-wf-batch-permission-refresh", () => {
 		seedAwaitingWorkflow(paths, "wf-batch-1");
 		seedAwaitingWorkflow(paths, "wf-batch-2");
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-finish-batch-refresh", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-finish-batch-refresh", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		stubPool(rt);
 		runtimeInternals(rt).tasks.reloadAssignedTasks();
@@ -106,7 +106,7 @@ describe("finish-wf-drop-failure", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -120,14 +120,14 @@ describe("finish-wf-drop-failure", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -186,7 +186,7 @@ describe("finish-wf-drop-failure", () => {
 
 	describe("finish_wf(done) worktree drop failure", () => {
 		it("refuses settlement when the worktree drop fails, keeps awaiting_settlement, and succeeds on retry", async () => {
-			const h = makeHarness("steward-wf-drop-failure-");
+			const h = makeHarness("ordon-wf-drop-failure-");
 			const created = await h.rt.createWf("boss", { target: "w1", goal: "No-op clean step" });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;
@@ -239,7 +239,7 @@ describe("finish-wf-missing-worktree", () => {
 	}
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -253,14 +253,14 @@ describe("finish-wf-missing-worktree", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -319,7 +319,7 @@ describe("finish-wf-missing-worktree", () => {
 
 	describe("workflow settlement fails closed when the pipeline worktree is missing", () => {
 		it("finish_wf(merge:true) refuses to complete and preserves the branch when the worktree directory vanished", async () => {
-			const h = makeHarness("steward-wf-missing-wt-merge-");
+			const h = makeHarness("ordon-wf-missing-wt-merge-");
 			const created = await h.rt.createWf("boss", {
 				nodes: { write: { target: "w1", goal: "Edit a.ts to 2", writeScope: ["a.ts"] } },
 			});
@@ -358,7 +358,7 @@ describe("finish-wf-missing-worktree", () => {
 		});
 
 		it("settleQuiescence does not auto-complete a pipeline whose worktree directory vanished before settlement", async () => {
-			const h = makeHarness("steward-wf-missing-wt-quiesce-");
+			const h = makeHarness("ordon-wf-missing-wt-quiesce-");
 			const created = await h.rt.createWf("boss", {
 				nodes: { write: { target: "w1", goal: "Edit a.ts to 2", writeScope: ["a.ts"] } },
 			});
@@ -386,7 +386,7 @@ describe("finish-wf-missing-worktree", () => {
 		});
 
 		it("finish_wf(merge:true) still completes after a successful merge cleaned up the worktree before the ledger updated", async () => {
-			const h = makeHarness("steward-wf-missing-wt-recover-");
+			const h = makeHarness("ordon-wf-missing-wt-recover-");
 			const created = await h.rt.createWf("boss", {
 				nodes: { write: { target: "w1", goal: "Edit a.ts to 2", writeScope: ["a.ts"] } },
 			});
@@ -424,7 +424,7 @@ describe("finish-wf-missing-worktree", () => {
 
 describe("workflow-finish-ignored-deliverable", () => {
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { ".gitignore": "dist/\n", "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { ".gitignore": "dist/\n", "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(
@@ -442,7 +442,7 @@ describe("workflow-finish-ignored-deliverable", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -458,7 +458,7 @@ describe("workflow-finish-ignored-deliverable", () => {
 				error?: string;
 			}) => void
 		>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -537,7 +537,7 @@ describe("workflow-finish-ignored-deliverable", () => {
 
 	describe("finish_wf(done) ignored-deliverable protection", () => {
 		it("refuses the non-merge drop when the worktree holds only ignored deliverables, keeps the scene, and still allows cancel", async () => {
-			const h = makeHarness("steward-wf-ignored-deliverable-");
+			const h = makeHarness("ordon-wf-ignored-deliverable-");
 			const created = await h.rt.createWf("boss", {
 				target: "w1",
 				goal: "Write ignored deliverable",
@@ -602,7 +602,7 @@ describe("workflow-finish-ignored-deliverable", () => {
 		});
 
 		it("still completes a genuinely clean workflow without merge:true", async () => {
-			const h = makeHarness("steward-wf-clean-finish-");
+			const h = makeHarness("ordon-wf-clean-finish-");
 			const created = await h.rt.createWf("boss", {
 				target: "w1",
 				goal: "No-op clean step",
@@ -633,7 +633,7 @@ describe("workflow-finish-ignored-deliverable", () => {
 
 describe("workflow-finish-merge-kept-scene", () => {
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -647,7 +647,7 @@ describe("workflow-finish-merge-kept-scene", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -657,7 +657,7 @@ describe("workflow-finish-merge-kept-scene", () => {
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -716,7 +716,7 @@ describe("workflow-finish-merge-kept-scene", () => {
 
 	describe("finish_wf(merge:true) kept worktree scene", () => {
 		it("refuses completion when squash keeps the worktree for unmerged history, then succeeds with no-ff", async () => {
-			const h = makeHarness("steward-wf-merge-kept-scene-");
+			const h = makeHarness("ordon-wf-merge-kept-scene-");
 			const created = await h.rt.createWf("boss", {
 				nodes: {
 					writeA: { target: "w1", goal: "Edit a.ts to 2", writeScope: ["a.ts"] },
@@ -763,7 +763,7 @@ describe("workflow-finish-merge-kept-scene", () => {
 		});
 
 		it("still completes a normal squash merge and records mergedAt", async () => {
-			const h = makeHarness("steward-wf-merge-normal-squash-");
+			const h = makeHarness("ordon-wf-merge-normal-squash-");
 			const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts to 3", writeScope: ["a.ts"] });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;

@@ -1250,7 +1250,7 @@ export function prependBoundedNote(filePath: string, entry: string, maxChars = M
 	else write();
 }
 
-function escapeStewardClosingTag(text: string, tag: "steward-board" | "steward-notes"): string {
+function escapeOrdonClosingTag(text: string, tag: "ordon-board" | "ordon-notes"): string {
 	return text.replace(new RegExp(`</${tag}>`, "gi"), `<\\/${tag}>`);
 }
 
@@ -1263,21 +1263,21 @@ function escapeStewardClosingTag(text: string, tag: "steward-board" | "steward-n
 export function withNotes(notes: string | undefined, task: string): string {
 	const trimmed = notes?.trim();
 	if (!trimmed) return task;
-	return `<steward-notes>\n${escapeStewardClosingTag(trimmed, "steward-notes")}\n</steward-notes>\n\n${task}`;
+	return `<ordon-notes>\n${escapeOrdonClosingTag(trimmed, "ordon-notes")}\n</ordon-notes>\n\n${task}`;
 }
 
 /** The board is visible to the whole team; its latest content is read on every dispatch. */
 export function withBoard(board: string, task: string): string {
 	const trimmed = board.trim();
 	if (!trimmed) return task;
-	return `<steward-board>\n${escapeStewardClosingTag(trimmed, "steward-board")}\n</steward-board>\n\n${task}`;
+	return `<ordon-board>\n${escapeOrdonClosingTag(trimmed, "ordon-board")}\n</ordon-board>\n\n${task}`;
 }
 
 /** Shared facts of recent completed tasks, attached automatically on dispatch to cut duplicate discovery and manual retelling. */
 export function withFacts(facts: string, task: string): string {
 	const trimmed = facts.trim();
 	if (!trimmed) return task;
-	return `<steward-facts>\n${trimmed}\n</steward-facts>\n\n${task}`;
+	return `<ordon-facts>\n${trimmed}\n</ordon-facts>\n\n${task}`;
 }
 
 /**

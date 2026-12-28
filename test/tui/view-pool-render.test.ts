@@ -9,7 +9,7 @@ import { renderViewLines, type RenderState } from "../../src/tui/view/render.js"
 import { routeMessage } from "../../src/tui/view/route.js";
 import { buildViewSnapshot, type SnapshotSource } from "../../src/tui/view/snapshot.js";
 import { poolTasksOf } from "../../src/tui/view/task-tree.js";
-import { StewardViewComponent, type ViewHostBridge } from "../../src/tui/view/view.js";
+import { OrdonViewComponent, type ViewHostBridge } from "../../src/tui/view/view.js";
 import { dev, fakeTheme, peek, type TUI } from "./_view-helpers.js";
 
 function makeMember(
@@ -595,7 +595,7 @@ it("view/pool: clicking or Enter-ing a Pool Hub opens its task & FIFO queue list
 		["t-hist-1", undefined],
 	]);
 
-	// 2) Full interactive click / double-click / keyboard flow in StewardViewComponent
+	// 2) Full interactive click / double-click / keyboard flow in OrdonViewComponent
 	const tui = dev<TUI>({ terminal: { rows: 36, columns: 180 }, requestRender: () => {} });
 	const bridge: ViewHostBridge = {
 		getCtx: () => undefined,
@@ -604,7 +604,7 @@ it("view/pool: clicking or Enter-ing a Pool Hub opens its task & FIFO queue list
 		getBossUsage: () => ({ cost: 0, tokens: 0 }),
 		getViewConfig: () => ({ motion: "off", ascii: false, language: "zh" }),
 	};
-	const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
+	const comp = new OrdonViewComponent(tui, fakeTheme(), feed, bridge, [], () => {});
 	const internals = peek<{
 		detailId?: string;
 		detailMode: string;

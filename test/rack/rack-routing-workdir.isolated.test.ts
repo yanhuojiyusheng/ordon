@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import {
 	ALL_RACK_EVENT_KINDS,
@@ -20,7 +20,7 @@ import {
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { type FakeTimer, poolState, rackState, } from "./_rack-internals.ts";
 import { RACK_HANDSHAKE_MS, portOf, sleep, timerHost, until } from "./_rack-routing-fixture.ts";
@@ -32,7 +32,7 @@ it("rack-routing: a lost member-registered directory must warn explicitly and re
 	// and the member silently started a session in the **root main directory** — the next write/bash changed the root main branch, while the front desk only saw "fell back".
 	// After the fix: keep the registration, warn naming the missing directory and the root main directory, and throw a rejection; `setMemberDir` to a new worktree restores it.
 	const { RackPool } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-stale-dir-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-stale-dir-"));
 	trackTempDir(dir);
 	// A real git repo: a member writing in the root main directory leaves a detectable dirty file, and the "not a git directory" branch can be compared against a real repository too.
 	const git = (...args: string[]) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
@@ -100,7 +100,7 @@ it("rack-routing: a lost member-registered directory must warn explicitly and re
 		expect(notGit instanceof Error && notGit.message.includes("git worktree metadata is stale"), `a non-git directory must be refused: ${notGit}`).toBeTruthy();
 		// 4. After rebuilding the worktree and registering it again, dispatch recovers, with traces only in the isolated directory.
 		const wt = join(dir, "wt-rebuilt");
-		expect(git("worktree", "add", "-q", "-b", "steward/stale-rebuilt", wt).status, "rebuilding the worktree must succeed").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "ordon/stale-rebuilt", wt).status, "rebuilding the worktree must succeed").toBe(0);
 		const rebuiltLock = makeLock("wt-rebuilt.lock");
 		await pool.setMemberDir("w1", wt, rebuiltLock);
 		const reply = await pool.prompt("w1", "write into the directory").catch((error) => error);
@@ -123,13 +123,13 @@ it("rack-routing: a directory that still exists but whose git worktree metadata 
 	// pointer file still exist and `existsSync(.git)` is true -> the pool lets it through, members write into a directory git no longer recognizes,
 	// and only the merge reports "not a git repository". After the fix liveness is judged in three steps (pointer -> gitdir -> commondir), failing closed once broken.
 	const { RackPool } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-git-meta-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-git-meta-"));
 	trackTempDir(dir);
 	const git = (...args: string[]) => spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" });
 	expect(git("init", "-q", "-b", "main").status, "the temporary repo must init").toBe(0);
 	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "the temporary repo needs one commit").toBe(0);
 	const wt = join(dir, "wt-meta");
-	expect(git("worktree", "add", "-q", "-b", "steward/meta", wt).status, "the worktree must build").toBe(0);
+	expect(git("worktree", "add", "-q", "-b", "ordon/meta", wt).status, "the worktree must build").toBe(0);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	const server = createServer(async (request, response) => {
@@ -215,7 +215,7 @@ it("rack-routing: a directory that still exists but whose git worktree metadata 
 		// 5. Rebuilding and re-registering restores it.
 		git("worktree", "prune");
 		const wt2 = join(dir, "wt-meta-2");
-		expect(git("worktree", "add", "-q", "-b", "steward/meta-2", wt2).status, "rebuilding the worktree must succeed").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "ordon/meta-2", wt2).status, "rebuilding the worktree must succeed").toBe(0);
 		const lock2 = join(dir, "wt-meta-2.lock");
 		new DatabaseSync(lock2).close();
 		await pool.setMemberDir("w1", wt2, lock2);
@@ -224,7 +224,7 @@ it("rack-routing: a directory that still exists but whose git worktree metadata 
 		expect(existsSync(join(wt2, "who.txt")), "after recovery the write must land in the new worktree").toBeTruthy();
 		// 6. A legitimate symlink: with `.git` symlinked to a gitfile or a repository directory git works as usual (rc=0), so the gate must follow and not falsely refuse.
 		const soft = join(dir, "wt-soft");
-		expect(git("worktree", "add", "-q", "-b", "steward/soft", soft).status, "the symlink case worktree must build").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "ordon/soft", soft).status, "the symlink case worktree must build").toBe(0);
 		const softLock = join(dir, "wt-soft.lock");
 		new DatabaseSync(softLock).close();
 		const softPointer = readFileSync(join(soft, ".git"), "utf8");
@@ -247,7 +247,7 @@ it("rack-routing: a directory that still exists but whose git worktree metadata 
 		expect(dangling instanceof Error && dangling.message.includes("git worktree metadata is stale"), `a dangling symlink must be refused: ${dangling}`).toBeTruthy();
 		// 7. An unborn branch (HEAD pointing at a ref that does not exist yet) is a legitimate live repository: it must not be refused just because "the ref is missing".
 		const unborn = join(dir, "wt-unborn");
-		expect(git("worktree", "add", "-q", "-b", "steward/unborn-base", unborn).status, "the unborn-branch worktree must build").toBe(0);
+		expect(git("worktree", "add", "-q", "-b", "ordon/unborn-base", unborn).status, "the unborn-branch worktree must build").toBe(0);
 		expect(spawnSync("git", ["symbolic-ref", "HEAD", "refs/heads/brand-new"], { cwd: unborn, encoding: "utf8" }).status, "HEAD must point at the unborn branch").toBe(0);
 		expect(spawnSync("git", ["status", "--porcelain"], { cwd: unborn, encoding: "utf8" }).status, "git status must be rc=0 under an unborn branch (evidence)").toBe(0);
 		const unbornLock = join(dir, "wt-unborn.lock");
@@ -317,74 +317,74 @@ it("rack-routing: a directory that still exists but whose git worktree metadata 
 });
 
 it("member model-degradation warnings echo the on-disk config language: a zh team config replies in Chinese, en contains no CJK", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-lang-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-lang-"));
 	trackTempDir(dir);
-	const stewardRoot = join(dir, ".pi", "steward", "teams", "default");
-	mkdirSync(stewardRoot, { recursive: true });
+	const ordonRoot = join(dir, ".pi", "ordon", "teams", "default");
+	mkdirSync(ordonRoot, { recursive: true });
 	const cjk = /[\u4e00-\u9fff]/;
-	// This hits the very wrapper the real call site in rack.ts uses: the language is read from the member's own steward root, defaulting to en when unreadable.
+	// This hits the very wrapper the real call site in rack.ts uses: the language is read from the member's own ordon root, defaulting to en when unreadable.
 	const resolve = () =>
-		resolveConfiguredModelForMember("nope/missing", undefined, [], () => false, stewardRoot);
+		resolveConfiguredModelForMember("nope/missing", undefined, [], () => false, ordonRoot);
 
 	// 1) No config: English by default, and no Chinese may leak.
-	expect(memberLanguageOf(stewardRoot), "with no config the language defaults to en").toBe("en");
+	expect(memberLanguageOf(ordonRoot), "with no config the language defaults to en").toBe("en");
 	expect(cjk.test(resolve().warning ?? ""), `an en warning must not contain Chinese: ${resolve().warning}`).toBe(false);
 
 	// 2) With zh in the team config: both the language and the warnings the real call site gets must be Chinese (the historical Chinese shape kept verbatim).
-	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-	expect(memberLanguageOf(stewardRoot), "the team config language must be read first").toBe("zh");
+	writeFileSync(join(ordonRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+	expect(memberLanguageOf(ordonRoot), "the team config language must be read first").toBe("zh");
 	const zh = resolve().warning ?? "";
 	expect(zh.includes("模型配置回退"), `a degradation warning under a zh config must reply in Chinese: ${zh}`).toBe(true);
 
 	// 3) A project-level config (with no language under the team) works too; an explicit en on the team overrides the project's zh.
-	rmSync(join(stewardRoot, "config.json"), { force: true });
-	writeFileSync(join(dir, ".pi", "steward", "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-	expect(memberLanguageOf(stewardRoot), "the project-level config language must be read too").toBe("zh");
-	writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
+	rmSync(join(ordonRoot, "config.json"), { force: true });
+	writeFileSync(join(dir, ".pi", "ordon", "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+	expect(memberLanguageOf(ordonRoot), "the project-level config language must be read too").toBe("zh");
+	writeFileSync(join(ordonRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
 	const en = resolve().warning ?? "";
-	expect(memberLanguageOf(stewardRoot), "the team en must override the project zh").toBe("en");
+	expect(memberLanguageOf(ordonRoot), "the team en must override the project zh").toBe("en");
 	expect(cjk.test(en), `an en warning must not contain Chinese: ${en}`).toBe(false);
 	expect(en).not.toBe(zh);
 
-	// 4) Global fallback: when neither team nor project sets language, read the global config PI_STEWARD_GLOBAL_CONFIG points at; the team still wins.
-	const savedGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	// 4) Global fallback: when neither team nor project sets language, read the global config PI_ORDON_GLOBAL_CONFIG points at; the team still wins.
+	const savedGlobal = process.env.PI_ORDON_GLOBAL_CONFIG;
 	try {
 		const globalConfig = join(dir, "global-config.json");
-		for (const stale of [join(stewardRoot, "config.json"), join(dir, ".pi", "steward", "config.json")]) {
+		for (const stale of [join(ordonRoot, "config.json"), join(dir, ".pi", "ordon", "config.json")]) {
 			rmSync(stale, { force: true });
 		}
 		writeFileSync(globalConfig, JSON.stringify({ language: "zh" }), "utf8");
-		process.env.PI_STEWARD_GLOBAL_CONFIG = globalConfig;
-		expect(memberLanguageOf(stewardRoot), "the global config language must be read too").toBe("zh");
+		process.env.PI_ORDON_GLOBAL_CONFIG = globalConfig;
+		expect(memberLanguageOf(ordonRoot), "the global config language must be read too").toBe("zh");
 		expect((resolve().warning ?? "").includes("模型配置回退"), "the degradation warning under a global zh config should reply in Chinese").toBe(true);
-		writeFileSync(join(stewardRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
-		expect(memberLanguageOf(stewardRoot), "the team en must override the global zh").toBe("en");
+		writeFileSync(join(ordonRoot, "config.json"), JSON.stringify({ language: "en" }), "utf8");
+		expect(memberLanguageOf(ordonRoot), "the team en must override the global zh").toBe("en");
 	} finally {
-		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;
+		if (savedGlobal === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = savedGlobal;
 	}
 });
 
-it("memberLanguageOf reads the project-level config only for a teams/<name> steward root", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-lang-root-layout-"));
+it("memberLanguageOf reads the project-level config only for a teams/<name> ordon root", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-lang-root-layout-"));
 	trackTempDir(dir);
-	const projectRoot = join(dir, ".pi", "steward");
+	const projectRoot = join(dir, ".pi", "ordon");
 	const teamRoot = join(projectRoot, "teams", "default");
 	mkdirSync(teamRoot, { recursive: true });
-	// A stray <repo>/config.json (a plain repo config) must never be read as the project steward config.
+	// A stray <repo>/config.json (a plain repo config) must never be read as the project ordon config.
 	writeFileSync(join(dir, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-	const savedGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	const savedGlobal = process.env.PI_ORDON_GLOBAL_CONFIG;
 	try {
-		process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
-		expect(memberLanguageOf(projectRoot), "a project-level steward root ignores <repo>/config.json").toBe("en");
+		process.env.PI_ORDON_GLOBAL_CONFIG = "none";
+		expect(memberLanguageOf(projectRoot), "a project-level ordon root ignores <repo>/config.json").toBe("en");
 		expect(memberLanguageOf(teamRoot), "a teams/<name> root ignores <repo>/config.json too").toBe("en");
-		// The project's own .pi/steward/config.json still applies to both layouts.
+		// The project's own .pi/ordon/config.json still applies to both layouts.
 		writeFileSync(join(projectRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
-		expect(memberLanguageOf(projectRoot), "the project steward config itself is read").toBe("zh");
+		expect(memberLanguageOf(projectRoot), "the project ordon config itself is read").toBe("zh");
 		expect(memberLanguageOf(teamRoot), "a teams/<name> root reads the project-level config two levels up").toBe("zh");
 	} finally {
-		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;
+		if (savedGlobal === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = savedGlobal;
 	}
 });
 
@@ -393,8 +393,8 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	expect(isRackEvent({ kind: "tool_update", tool: "bash", generation: 1 })).toBe(true);
 
 	// 2) StatusTracker updates lastEventAt without bumping revisionCount (zero prompt-cache churn)
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-tool-update-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-tool-update-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	tracker.markAlive("w1");
@@ -412,7 +412,7 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 		rackSize: 2,
 		cwd: dir,
 		sessionsDir: paths.members,
-		stewardRoot: paths.root,
+		ordonRoot: paths.root,
 	});
 	const allocated = (pool as unknown as { rackFor(member: string): InstanceType<typeof hostModule.RackProcess> }).rackFor("w1");
 	let activePromptId = "";
@@ -483,9 +483,9 @@ it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without
 	}
 });
 
-it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HOST_SDK and model_info updates StatusTracker", () => {
+it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_ORDON_HOST_SDK and model_info updates StatusTracker", () => {
 	const { resolveHostCodingAgentEntry, rackSpawnEnv } = hostModule;
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-sdk-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-host-sdk-")));
 	try {
 		const pkgRoot = join(dir, "pi-host", "packages", "coding-agent");
 		const cliPath = join(pkgRoot, "dist", "bundle", "cli.js");
@@ -509,8 +509,8 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 
 		const expectedHref = pathToFileURL(indexPath).href;
 		expect(resolveHostCodingAgentEntry(symlinkBin, {})).toBe(expectedHref);
-		expect(rackSpawnEnv(4, {}, symlinkBin).PI_STEWARD_HOST_SDK).toBe(expectedHref);
-		expect(resolveHostCodingAgentEntry(symlinkBin, { PI_STEWARD_HOST_SDK: "file:///override/index.js" })).toBe(
+		expect(rackSpawnEnv(4, {}, symlinkBin).PI_ORDON_HOST_SDK).toBe(expectedHref);
+		expect(resolveHostCodingAgentEntry(symlinkBin, { PI_ORDON_HOST_SDK: "file:///override/index.js" })).toBe(
 			"file:///override/index.js",
 		);
 		expect(rackSpawnEnv(4, {}, symlinkBin).NODE_USE_ENV_PROXY).toBeUndefined();
@@ -525,7 +525,7 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 		expect(gitEnv.GIT_EDITOR).toBe("true");
 		expect(gitEnv.GIT_SEQUENCE_EDITOR).toBe("true");
 		expect(gitEnv.GIT_TERMINAL_PROMPT).toBe("0");
-		const rebaseRepo = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-git-editor-")));
+		const rebaseRepo = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-git-editor-")));
 		execFileSync("git", ["init", "-q"], { cwd: rebaseRepo });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: rebaseRepo });
 		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: rebaseRepo });
@@ -555,8 +555,8 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_STEWARD_HO
 
 		// model_info is a valid RackEvent and updates StatusTracker without altering idle state or being wiped by begin().
 		expect(isRackEvent({ kind: "model_info", model: "magpie/group/general", thinkingLevel: "high", fallback: true })).toBe(true);
-		const projDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-actual-model-")));
-		const paths = stewardPaths(projDir);
+		const projDir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-actual-model-")));
+		const paths = ordonPaths(projDir);
 		ensureDirs(paths);
 		const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 		tracker.ensureIdle("ning");
@@ -605,15 +605,15 @@ it("rack-routing: real RackProcess IPC forwards `deliver` frames end-to-end into
 		expect(isRackEvent({ kind }), `RackEvent kind "${kind}" must be accepted by isRackEvent`).toBe(true);
 	}
 
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-deliver-ipc-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-deliver-ipc-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const bossReceipts: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deliver-ipc",
 		idleCoalesceMs: 0,
@@ -664,7 +664,7 @@ it("rack-routing: real RackProcess IPC forwards `deliver` frames end-to-end into
 
 	const rack = new RackProcess("rack-deliver-probe", dir, true, undefined, false, { entry: probeEntry });
 	try {
-		// Wire real RackProcess stdout events straight into StewardRuntime's pool event listeners (exercising `RackProcess.handleLine` -> `isRackEvent` -> `StewardRuntime`).
+		// Wire real RackProcess stdout events straight into OrdonRuntime's pool event listeners (exercising `RackProcess.handleLine` -> `isRackEvent` -> `OrdonRuntime`).
 		const listeners = poolState(rt.pool).eventHandlers;
 		rack.onEvent((member, event) => {
 			for (const fn of listeners) fn(member, event);

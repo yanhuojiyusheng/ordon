@@ -1,5 +1,5 @@
 /**
- * Regression for t-20261211064047: `/steward team clear` deletes `team.json` while another session of the same team still
+ * Regression for t-20261211064047: `/ordon team clear` deletes `team.json` while another session of the same team still
  * holds the roster in memory; that session's `saveTeam()` saw ENOENT → revision 0 → "not stale" and silently wrote the whole
  * wiped roster back. The fix is a project-level version stamp (`roster-version/<team>.json`): the stamp survives the wipe and
  * `loadTeam()` continues the empty roster from it, so a pre-wipe snapshot always merges as the older side.
@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { createTeamDir, deleteTeamState, rosterStampFile, rosterStampRevision, type StewardPaths, wipeStewardState } from "../../src/project/paths.ts";
+import { createTeamDir, deleteTeamState, rosterStampFile, rosterStampRevision, type OrdonPaths, wipeOrdonState } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam, saveTeam, saveTeamNow } from "../../src/team/team.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -24,7 +24,7 @@ const member = (name: string): Member => ({
 	generation: 1,
 });
 
-const seedRoster = (paths: StewardPaths, names: string[]): void => {
+const seedRoster = (paths: OrdonPaths, names: string[]): void => {
 	ensureDirs(paths);
 	const members: Record<string, Member> = {};
 	for (const name of names) members[name] = member(name);
@@ -42,12 +42,12 @@ it("team clear: a snapshot taken before the wipe cannot write its roster back (t
 		departments: [{ name: "alpha", manager: "", members: ["alice"] }],
 	});
 	const beforeWipe = loadTeam(paths).revision ?? 0;
-	// What a concurrent session of the same team holds in memory while another session runs `/steward team clear`.
+	// What a concurrent session of the same team holds in memory while another session runs `/ordon team clear`.
 	const staleSnapshot = loadTeam(paths);
 	expect(Object.keys(staleSnapshot.members).length, "the stale snapshot starts with the live roster").toBe(2);
 	expect(staleSnapshot.departments.map((dept) => dept.name), "the stale snapshot carries the seeded department").toStrictEqual(["alpha"]);
 
-	const { removed } = wipeStewardState(dir);
+	const { removed } = wipeOrdonState(dir);
 	expect(removed.length, "the default team wipe still removes its state directory").toBeGreaterThan(0);
 	expect(existsSync(paths.team), "clone of the old contract: `team.json` itself stays gone after a clear").toBe(false);
 
@@ -67,7 +67,7 @@ it("team clear: a snapshot taken before the wipe cannot write its roster back (t
 it("team clear: the ordinary load-then-save idiom still builds a fresh roster after the wipe (no false rejection)", () => {
 	const { dir, paths } = freshProject("roster-clear-rebuild");
 	seedRoster(paths, ["alice"]);
-	wipeStewardState(dir);
+	wipeOrdonState(dir);
 
 	// Every roster mutation path in the codebase reads the latest roster first; that must keep working after the clear.
 	saveTeam(paths, { ...loadTeam(paths), members: { carol: member("carol") } });
@@ -82,12 +82,12 @@ it("team clear: the ordinary load-then-save idiom still builds a fresh roster af
 it("team clear: repeated clears stay idempotent and the stamp only grows", () => {
 	const { dir, paths } = freshProject("roster-clear-monotonic");
 	seedRoster(paths, ["alice"]);
-	const first = wipeStewardState(dir);
+	const first = wipeOrdonState(dir);
 	expect(first.removed.length, "the first clear removes the default team directory").toBeGreaterThan(0);
 	const stampAfterFirst = rosterStampRevision(dir);
 	expect(stampAfterFirst).toBeGreaterThan(0);
 
-	const second = wipeStewardState(dir);
+	const second = wipeOrdonState(dir);
 	expect(second.removed.length, "a second clear has nothing left to delete").toBe(0);
 	expect(rosterStampRevision(dir), "a repeated clear still advances the watermark monotonically").toBeGreaterThan(stampAfterFirst);
 	expect(existsSync(paths.root), "the cleared default team directory stays removed").toBe(false);
@@ -123,7 +123,7 @@ it("team clear: a second process holding the pre-wipe roster is stopped by the s
 	};
 	waitFor(readyFile);
 	// The wipe lands between the probe's snapshot and its save.
-	wipeStewardState(dir);
+	wipeOrdonState(dir);
 	writeFileSync(goFile, "go\n");
 	const result = await probe.done;
 	expect(result.code, `probe must exit cleanly\nstderr:${result.stderr}`).toBe(0);
@@ -136,10 +136,10 @@ it("team clear: a second process holding the pre-wipe roster is stopped by the s
 it("team clear: a corrupt or unreadable stamp degrades to 0 instead of blocking the clear", () => {
 	const { dir, paths } = freshProject("roster-clear-corrupt");
 	seedRoster(paths, ["alice"]);
-	wipeStewardState(dir);
+	wipeOrdonState(dir);
 	writeFileSync(rosterStampFile(dir), "not json", "utf8");
 	expect(rosterStampRevision(dir), "a corrupt stamp reads as 0, never throws").toBe(0);
-	expect(wipeStewardState(dir).removed.length, "the clear itself still works with a broken stamp").toBe(0);
+	expect(wipeOrdonState(dir).removed.length, "the clear itself still works with a broken stamp").toBe(0);
 	expect(rosterStampRevision(dir), "and it repairs the stamp on the next clear").toBeGreaterThan(0);
 });
 
@@ -150,7 +150,7 @@ it("team clear: the watermark is published before the roster is removed (a faile
 	// Block the recursive delete: without write permission on the team directory rmSync cannot unlink its entries.
 	chmodSync(paths.root, 0o500);
 	try {
-		expect(() => wipeStewardState(dir), "the wipe fails while the roster cannot be removed").toThrow();
+		expect(() => wipeOrdonState(dir), "the wipe fails while the roster cannot be removed").toThrow();
 	} finally {
 		chmodSync(paths.root, 0o700);
 	}
@@ -185,7 +185,7 @@ it("team clear: a loadTeam() racing inside the stamp-before-delete window cannot
 	expect(windowSnapshot.revision, "a non-empty roster must not inherit the watermark while a wipe is in flight").toBe(revisionBefore);
 
 	// The wipe completes: the roster is removed and the watermark advances past the in-flight R+1.
-	wipeStewardState(dir);
+	wipeOrdonState(dir);
 	expect(existsSync(paths.team), "the roster is gone after the wipe").toBe(false);
 	expect(rosterStampRevision(dir), "the final watermark dominates the in-flight one").toBeGreaterThan(revisionBefore + 1);
 

@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { applyCancelWorkflowInLock, revertCancelWorkflowInLock } from "../../src/workflow/graph/transitions.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-types.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -19,7 +19,7 @@ describe("cancel-drop-failure", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -33,14 +33,14 @@ describe("cancel-drop-failure", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const running = new Set<string>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -75,10 +75,10 @@ describe("cancel-drop-failure", () => {
 		return { dir, paths, rt, waitRunning, wfOf };
 	}
 
-	type SettleWorktree = StewardRuntime["settleWorktree"];
+	type SettleWorktree = OrdonRuntime["settleWorktree"];
 
 	/** Replace `settleWorktree` so a drop of `wfId`'s worktree fails, returning a restore function. */
-	function injectDropFailure(rt: StewardRuntime, wfId: string, message: string): { restore: () => void; dropCalls: () => number } {
+	function injectDropFailure(rt: OrdonRuntime, wfId: string, message: string): { restore: () => void; dropCalls: () => number } {
 		const original = rt.settleWorktree.bind(rt);
 		let calls = 0;
 		(rt as unknown as { settleWorktree: SettleWorktree }).settleWorktree = async (taskId, action, options) => {
@@ -98,7 +98,7 @@ describe("cancel-drop-failure", () => {
 
 	describe("cancel worktree drop failure", () => {
 		it("finish_wf(cancelled) keeps awaiting_settlement on a refused drop and cancels cleanly on retry", async () => {
-			const h = makeHarness("steward-cancel-drop-failure-");
+			const h = makeHarness("ordon-cancel-drop-failure-");
 			const created = await h.rt.createWf("boss", { target: "w1", goal: "No-op clean step" });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;
@@ -131,7 +131,7 @@ describe("cancel-drop-failure", () => {
 		});
 
 		it("auto-cancel (cancelled step task) keeps awaiting_settlement on a refused drop instead of archiving", async () => {
-			const h = makeHarness("steward-auto-cancel-drop-failure-");
+			const h = makeHarness("ordon-auto-cancel-drop-failure-");
 			const created = await h.rt.createWf("boss", { target: "w1", goal: "No-op clean step" });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;
@@ -177,7 +177,7 @@ describe("cancel-wf-refused-step-task", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -191,9 +191,9 @@ describe("cancel-wf-refused-step-task", () => {
 
 	type GateOutcome = { status: "done" | "failed"; text: string };
 
-	function prepareProject(prefix: string): { dir: string; paths: StewardPaths } {
+	function prepareProject(prefix: string): { dir: string; paths: OrdonPaths } {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -206,8 +206,8 @@ describe("cancel-wf-refused-step-task", () => {
 		sessionId: string,
 		gates: Map<string, (outcome: GateOutcome) => void>,
 		options: { start: boolean },
-	): StewardRuntime {
-		const rt = new StewardRuntime({
+	): OrdonRuntime {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: () => true,
@@ -238,7 +238,7 @@ describe("cancel-wf-refused-step-task", () => {
 	}
 
 	it("refuses finish_wf(cancelled) and keeps the workflow, task and worktree when another session blocks step cancellation", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-wf-refused-");
+		const { dir, paths } = prepareProject("ordon-cancel-wf-refused-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
 		const rt1 = makeRuntime(dir, "sess-1", gates, { start: true });
 
@@ -280,7 +280,7 @@ describe("cancel-wf-refused-step-task", () => {
 	});
 
 	it("restores pending handoff, attempts, pending loop reentries, and draining tasks when finish_wf(cancelled) is refused", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-wf-refused-pending-");
+		const { dir, paths } = prepareProject("ordon-cancel-wf-refused-pending-");
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w2", codename: "Kai", role: "worker", department: "" }]);
 		saveTeam(paths, team);
@@ -329,7 +329,7 @@ describe("cancel-wf-refused-step-task", () => {
 	});
 
 	it("still cancels a running write workflow normally when every bound step task cancels", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-wf-normal-");
+		const { dir, paths } = prepareProject("ordon-cancel-wf-normal-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
 		const rt = makeRuntime(dir, "sess-normal", gates, { start: true });
 
@@ -352,7 +352,7 @@ describe("cancel-wf-refused-step-task", () => {
 	});
 
 	it("restores pending state on a partial cancel failure while keeping successfully cancelled nodes terminal", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-wf-partial-rollback-");
+		const { dir, paths } = prepareProject("ordon-cancel-wf-partial-rollback-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
 		const rt = makeRuntime(dir, "sess-partial", gates, { start: true });
 		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
@@ -418,7 +418,7 @@ describe("cancel-wf-refused-step-task", () => {
 	});
 
 	it("restores a detached draining sibling node on partial cancel rollback", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-rollback-draining-sibling-");
+		const { dir, paths } = prepareProject("ordon-cancel-rollback-draining-sibling-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
 		const rt = makeRuntime(dir, "sess-drain-sibling", gates, { start: true });
 		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
@@ -462,7 +462,7 @@ describe("cancel-wf-refused-step-task", () => {
 	});
 
 	it("handles a re-entered node with a new bound task when a prior draining task was cancelled", async () => {
-		const { dir, paths } = prepareProject("steward-cancel-rollback-reentered-");
+		const { dir, paths } = prepareProject("ordon-cancel-rollback-reentered-");
 		const gates = new Map<string, (outcome: GateOutcome) => void>();
 		const rt = makeRuntime(dir, "sess-reentered", gates, { start: true });
 		const created = await rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });

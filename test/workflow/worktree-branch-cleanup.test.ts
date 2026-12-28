@@ -2,17 +2,17 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { parseWorktreeDropArgs, parseWorktreePruneArgs } from "../../src/extension/commands.js";
-import type { StewardCommandDeps } from "../../src/extension/steward.js";
-import { runStewardCommand } from "../../src/index.js";
-import { createTeamDir, stewardPaths, writeActiveTeam } from "../../src/project/paths.js";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { createTeamDir, ordonPaths, writeActiveTeam } from "../../src/project/paths.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
 	git,
 	isWorktreeBranch,
-	pruneOrphanStewardBranches,
+	pruneOrphanOrdonBranches,
 	pruneTeamOrphanBranches,
 	removeWorktree,
 	worktreeBranch,
@@ -23,7 +23,7 @@ import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo } from "./_worktree-fixture.js";
 
 const runCmd = (args: string, deps: unknown): Promise<void> =>
-	runStewardCommand(args, deps as StewardCommandDeps);
+	runOrdonCommand(args, deps as OrdonCommandDeps);
 
 it("orphan branch cleanup: by default reclaims branches that are true ancestors of the current and retired teams and marks squash branches; --include-squashed only clears verified non-empty squashes", () => {
 	const dir = freshRepo("wt-orphan-branch-cleanup");
@@ -31,21 +31,21 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 		createTeamDir(dir, "live");
 
 		// 1) A real ancestor branch of the current team
-		git(dir, ["branch", "steward/t-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon/t-merged", "HEAD"], false);
 
 		// 2) A real ancestor branch plus a squash branch of a decommissioned team (no team dir)
-		git(dir, ["branch", "steward-team/gone/t-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon-team/gone/t-merged", "HEAD"], false);
 
 		// 3) A real ancestor branch of another live team (its dir exists): untouched by default, scanned only with allTeams
-		git(dir, ["branch", "steward-team/live/t-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon-team/live/t-merged", "HEAD"], false);
 
-		// 4) Build an orphan branch with non-empty changes squash-merged into the trunk (steward/t-squashed and steward-team/gone/t-squashed)
+		// 4) Build an orphan branch with non-empty changes squash-merged into the trunk (ordon/t-squashed and ordon-team/gone/t-squashed)
 		const wtSq = createWorktree({ root: dir, taskId: "t-sq-src", owner: "w1" });
 		writeFileSync(join(wtSq.path, "squashed.txt"), "real feature change\n");
 		git(wtSq.path, ["add", "squashed.txt"], false);
 		git(wtSq.path, ["commit", "-m", "feat: squashed feature"], false);
-		git(dir, ["branch", "steward/t-squashed", wtSq.branch], false);
-		git(dir, ["branch", "steward-team/gone/t-squashed", wtSq.branch], false);
+		git(dir, ["branch", "ordon/t-squashed", wtSq.branch], false);
+		git(dir, ["branch", "ordon-team/gone/t-squashed", wtSq.branch], false);
 		git(dir, ["merge", "--squash", wtSq.branch], false);
 		git(dir, ["commit", "-m", "squash feat"], false);
 		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
@@ -54,7 +54,7 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 		// 5) Build an empty-commit branch whose tree is identical to the baseline: it must not be misjudged as squashed even with includeSquashed
 		const wtEmpty = createWorktree({ root: dir, taskId: "t-empty-src", owner: "w1" });
 		git(wtEmpty.path, ["commit", "--allow-empty", "-m", "empty commit"], false);
-		git(dir, ["branch", "steward/t-empty-commit", wtEmpty.branch], false);
+		git(dir, ["branch", "ordon/t-empty-commit", wtEmpty.branch], false);
 		git(dir, ["worktree", "remove", "--force", wtEmpty.path], false);
 		git(dir, ["branch", "-D", wtEmpty.branch], false);
 
@@ -63,7 +63,7 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 		writeFileSync(join(wtUnmerged.path, "unmerged.txt"), "still pending\n");
 		git(wtUnmerged.path, ["add", "unmerged.txt"], false);
 		git(wtUnmerged.path, ["commit", "-m", "wip"], false);
-		git(dir, ["branch", "steward/t-unmerged", wtUnmerged.branch], false);
+		git(dir, ["branch", "ordon/t-unmerged", wtUnmerged.branch], false);
 		git(dir, ["worktree", "remove", "--force", wtUnmerged.path], false);
 		git(dir, ["branch", "-D", wtUnmerged.branch], false);
 
@@ -71,33 +71,33 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 		const wtCheckedOut = createWorktree({ root: dir, taskId: "t-live-wt", owner: "w1" });
 
 		// The default conservative mode (dryRun previews first)
-		const preview = pruneOrphanStewardBranches(dir, new Set(), "default", { dryRun: true });
-		expect(preview.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
+		const preview = pruneOrphanOrdonBranches(dir, new Set(), "default", { dryRun: true });
+		expect(preview.prunedMerged.sort()).toEqual(["ordon-team/gone/t-merged", "ordon/t-merged"]);
 		expect(preview.prunedSquashed).toEqual([]);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-merged"]).ok).toBe(true);
 
 		// Default conservative execution: delete real ancestor branches of the current and decommissioned teams; keep live teams, squashed, empty, unmerged and checked-out ones
-		const conservative = pruneOrphanStewardBranches(dir, new Set(), "default");
-		expect(conservative.prunedMerged.sort()).toEqual(["steward-team/gone/t-merged", "steward/t-merged"]);
+		const conservative = pruneOrphanOrdonBranches(dir, new Set(), "default");
+		expect(conservative.prunedMerged.sort()).toEqual(["ordon-team/gone/t-merged", "ordon/t-merged"]);
 		expect(conservative.prunedSquashed).toEqual([]);
-		expect(conservative.kept.find((item) => item.branch === "steward/t-squashed")?.squashed).toBe(true);
-		expect(conservative.kept.find((item) => item.branch === "steward-team/gone/t-squashed")?.squashed).toBe(true);
-		expect(conservative.kept.find((item) => item.branch === "steward/t-empty-commit")?.squashed).toBe(false);
-		expect(conservative.kept.find((item) => item.branch === "steward/t-unmerged")?.squashed).toBe(false);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/live/t-merged"]).ok).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-squashed"]).ok).toBe(true);
+		expect(conservative.kept.find((item) => item.branch === "ordon/t-squashed")?.squashed).toBe(true);
+		expect(conservative.kept.find((item) => item.branch === "ordon-team/gone/t-squashed")?.squashed).toBe(true);
+		expect(conservative.kept.find((item) => item.branch === "ordon/t-empty-commit")?.squashed).toBe(false);
+		expect(conservative.kept.find((item) => item.branch === "ordon/t-unmerged")?.squashed).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon-team/live/t-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-squashed"]).ok).toBe(true);
 
 		// With includeSquashed + allTeams: clear both squashed branches and the live team's real ancestor branch; empty / unmerged / checked-out ones stay
-		const aggressive = pruneOrphanStewardBranches(dir, new Set(), "default", {
+		const aggressive = pruneOrphanOrdonBranches(dir, new Set(), "default", {
 			allTeams: true,
 			includeSquashed: true,
 		});
-		expect(aggressive.prunedMerged).toEqual(["steward-team/live/t-merged"]);
-		expect(aggressive.prunedSquashed.sort()).toEqual(["steward-team/gone/t-squashed", "steward/t-squashed"]);
-		expect(aggressive.kept.map((item) => item.branch).sort()).toEqual(["steward/t-empty-commit", "steward/t-unmerged"]);
+		expect(aggressive.prunedMerged).toEqual(["ordon-team/live/t-merged"]);
+		expect(aggressive.prunedSquashed.sort()).toEqual(["ordon-team/gone/t-squashed", "ordon/t-squashed"]);
+		expect(aggressive.kept.map((item) => item.branch).sort()).toEqual(["ordon/t-empty-commit", "ordon/t-unmerged"]);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtCheckedOut.branch}`]).ok).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-empty-commit"]).ok).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-unmerged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-empty-commit"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-unmerged"]).ok).toBe(true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -107,9 +107,9 @@ it("team branch encoding: legal team components stay readable while Git-illegal 
 	const dir = freshRepo("wt-team-branch-encode");
 	try {
 		// Existing legal components stay unchanged so existing teams and their recorded branches keep working.
-		expect(worktreeBranchPrefix("alpha"), "a plain named team keeps its readable prefix").toBe("steward-team/alpha/");
-		expect(worktreeBranchPrefix("Alpha-2.prod"), "uppercase and punctuation legal in a branch component stay readable").toBe("steward-team/Alpha-2.prod/");
-		expect(worktreeBranchPrefix("u-1234567890ab"), "a legal team name in the encoded shape must not be rewritten").toBe("steward-team/u-1234567890ab/");
+		expect(worktreeBranchPrefix("alpha"), "a plain named team keeps its readable prefix").toBe("ordon-team/alpha/");
+		expect(worktreeBranchPrefix("Alpha-2.prod"), "uppercase and punctuation legal in a branch component stay readable").toBe("ordon-team/Alpha-2.prod/");
+		expect(worktreeBranchPrefix("u-1234567890ab"), "a legal team name in the encoded shape must not be rewritten").toBe("ordon-team/u-1234567890ab/");
 
 		const badTeams = ["a..b", "abc.lock", "abc."];
 		const prefixes = badTeams.map((name) => worktreeBranchPrefix(name));
@@ -119,7 +119,7 @@ it("team branch encoding: legal team components stay readable while Git-illegal 
 		for (let i = 0; i < badTeams.length; i += 1) {
 			const teamName = badTeams[i]!;
 			const prefix = prefixes[i]!;
-			expect(prefix.endsWith("/") && prefix.length > "steward-team//".length, `an illegal team name must still produce a team prefix: ${prefix}`).toBe(true);
+			expect(prefix.endsWith("/") && prefix.length > "ordon-team//".length, `an illegal team name must still produce a team prefix: ${prefix}`).toBe(true);
 			const branch = worktreeBranch("t-1", teamName);
 			expect(branch.startsWith(prefix), `the task branch should sit under the encoded team prefix: ${branch}`).toBe(true);
 			expect(git(dir, ["check-ref-format", "--branch", branch]).ok, `the generated branch must be legal: ${branch}`).toBe(true);
@@ -154,10 +154,10 @@ it("orphan branch cleanup resolves encoded team prefixes: live encoded teams are
 		git(dir, ["branch", liveLock, "HEAD"], false);
 		git(dir, ["branch", goneEncoded, "HEAD"], false);
 
-		const preview = pruneOrphanStewardBranches(dir, new Set(), "default", { dryRun: true });
+		const preview = pruneOrphanOrdonBranches(dir, new Set(), "default", { dryRun: true });
 		expect(preview.prunedMerged, `deleted encoded team branches should be reclaimable without treating live encoded teams as deleted: ${JSON.stringify(preview)}`).toEqual([goneEncoded]);
 
-		const conservative = pruneOrphanStewardBranches(dir, new Set(), "default");
+		const conservative = pruneOrphanOrdonBranches(dir, new Set(), "default");
 		expect(conservative.prunedMerged).toEqual([goneEncoded]);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${goneEncoded}`]).ok).toBe(false);
 		expect(git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${liveDots}`]).ok, "a live encoded team's branch must be kept").toBe(true);
@@ -174,7 +174,7 @@ it("orphan branch cleanup resolves encoded team prefixes: live encoded teams are
 
 it("when the Boss closes the last root task (finish_task) it safely cleans up invalid worktrees and merged branches and reminds about unmerged leftovers", async () => {
 	const dir = freshRepo("wt-finish-root-autoprune");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		// 1) An empty invalid worktree (safe to clean up automatically)
 		const wtEmpty = createWorktree({ root: dir, taskId: "t-stale-empty", owner: "w1" });
@@ -184,8 +184,8 @@ it("when the Boss closes the last root task (finish_task) it safely cleans up in
 		git(wtPending.path, ["add", "keep.txt"], false);
 		git(wtPending.path, ["commit", "-m", "keep work"], false);
 		// 3) One merged orphan branch (safe to clean up) and one unmerged orphan branch (must be kept, with a reminder)
-		git(dir, ["branch", "steward/t-orphan-done", "HEAD"], false);
-		git(dir, ["branch", "steward/t-orphan-wip", wtPending.branch], false);
+		git(dir, ["branch", "ordon/t-orphan-done", "HEAD"], false);
+		git(dir, ["branch", "ordon/t-orphan-wip", wtPending.branch], false);
 
 		const created = await runtime.createTask("boss", "verify automatic cleanup on close", "boss");
 		expect(created.taskId, JSON.stringify(created)).toBeTruthy();
@@ -197,9 +197,9 @@ it("when the Boss closes the last root task (finish_task) it safely cleans up in
 		expect(finished.message).toContain("1 orphan temporary branch(es)");
 
 		expect(existsSync(wtEmpty.path)).toBe(false);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-orphan-done"]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-orphan-done"]).ok).toBe(false);
 		expect(existsSync(wtPending.path)).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-orphan-wip"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-orphan-wip"]).ok).toBe(true);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -208,11 +208,11 @@ it("when the Boss closes the last root task (finish_task) it safely cleans up in
 
 it("pruneWorktrees dryRun only previews and deletes no worktree, branch or fact record; Boss worktree tools and CLI args are forwarded correctly", async () => {
 	const dir = freshRepo("wt-prune-dryrun-and-cli");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [{ name: "w1", role: "worker" }]);
 		const wtEmpty = createWorktree({ root: dir, taskId: "t-dry-empty", owner: "w1" });
-		git(dir, ["branch", "steward/t-dry-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon/t-dry-merged", "HEAD"], false);
 
 		const tool = createWorktreeTool(() => runtime);
 		const dryRes = await tool.execute(
@@ -225,9 +225,9 @@ it("pruneWorktrees dryRun only previews and deletes no worktree, branch or fact 
 		const text = dryRes.content[0]?.type === "text" ? dryRes.content[0].text : "";
 		expect(text).toContain("[dry run: nothing was deleted]");
 		expect(text).toContain("t-dry-empty");
-		expect(text).toContain("steward/t-dry-merged");
+		expect(text).toContain("ordon/t-dry-merged");
 		expect(existsSync(wtEmpty.path)).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-dry-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-dry-merged"]).ok).toBe(true);
 
 		expect(parseWorktreePruneArgs(["--all-teams", "--include-squashed", "--dry-run"])).toEqual({
 			allTeams: true,
@@ -246,7 +246,7 @@ it("pruneWorktrees dryRun only previews and deletes no worktree, branch or fact 
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
 				config: { bossDelivery: "auto", language: "zh" },
-				paths: stewardPaths(dir),
+				paths: ordonPaths(dir),
 				blockedByDraft: () => undefined,
 				getTaskText: () => "there is no active execution plan right now.",
 				setTask: () => {},
@@ -275,7 +275,7 @@ it("pruneWorktrees dryRun only previews and deletes no worktree, branch or fact 
 	}
 });
 
-it("/steward team clear and team delete cascade-clean a team's orphan branches (non-force keeps unmerged ones, --force clears all)", async () => {
+it("/ordon team clear and team delete cascade-clean a team's orphan branches (non-force keeps unmerged ones, --force clears all)", async () => {
 	const dir = freshRepo("wt-team-clear-branches");
 	try {
 		const pathsAlpha = createTeamDir(dir, "alpha");
@@ -283,12 +283,12 @@ it("/steward team clear and team delete cascade-clean a team's orphan branches (
 		writeFileSync(join(pathsAlpha.root, "board.md"), "alpha board\n");
 
 		// Built for alpha: 1 real ancestor branch, 1 squash branch, 1 unmerged branch
-		git(dir, ["branch", "steward-team/alpha/t-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon-team/alpha/t-merged", "HEAD"], false);
 		const wtSq = createWorktree({ root: dir, taskId: "t-alpha-sq", teamName: "alpha" });
 		writeFileSync(join(wtSq.path, "alpha-sq.txt"), "alpha squash\n");
 		git(wtSq.path, ["add", "alpha-sq.txt"], false);
 		git(wtSq.path, ["commit", "-m", "alpha sq"], false);
-		git(dir, ["branch", "steward-team/alpha/t-squashed", wtSq.branch], false);
+		git(dir, ["branch", "ordon-team/alpha/t-squashed", wtSq.branch], false);
 		git(dir, ["merge", "--squash", wtSq.branch], false);
 		git(dir, ["commit", "-m", "squash alpha"], false);
 		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
@@ -298,7 +298,7 @@ it("/steward team clear and team delete cascade-clean a team's orphan branches (
 		writeFileSync(join(wtWip.path, "alpha-wip.txt"), "alpha wip\n");
 		git(wtWip.path, ["add", "alpha-wip.txt"], false);
 		git(wtWip.path, ["commit", "-m", "alpha wip"], false);
-		git(dir, ["branch", "steward-team/alpha/t-wip", wtWip.branch], false);
+		git(dir, ["branch", "ordon-team/alpha/t-wip", wtWip.branch], false);
 		git(dir, ["worktree", "remove", "--force", wtWip.path], false);
 		git(dir, ["branch", "-D", wtWip.branch], false);
 		// Clear worktree-index to simulate orphan branches (the team itself has no leftover worktree)
@@ -306,10 +306,10 @@ it("/steward team clear and team delete cascade-clean a team's orphan branches (
 
 		// 1) Without --force: clear merged + squashed and keep the unmerged one
 		const safeRes = pruneTeamOrphanBranches(dir, "alpha", { force: false });
-		expect(safeRes.prunedMerged).toEqual(["steward-team/alpha/t-merged"]);
-		expect(safeRes.prunedSquashed).toEqual(["steward-team/alpha/t-squashed"]);
-		expect(safeRes.kept.map((item) => item.branch)).toEqual(["steward-team/alpha/t-wip"]);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(true);
+		expect(safeRes.prunedMerged).toEqual(["ordon-team/alpha/t-merged"]);
+		expect(safeRes.prunedSquashed).toEqual(["ordon-team/alpha/t-squashed"]);
+		expect(safeRes.kept.map((item) => item.branch)).toEqual(["ordon-team/alpha/t-wip"]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon-team/alpha/t-wip"]).ok).toBe(true);
 
 		// 2) team delete alpha --force: cascade-force-delete the remaining unmerged branches through the command entry
 		const notes: Array<{ text: string; level?: string }> = [];
@@ -321,7 +321,7 @@ it("/steward team clear and team delete cascade-clean a team's orphan branches (
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
 				config: { bossDelivery: "auto", language: "zh" },
-				paths: stewardPaths(dir, "default"),
+				paths: ordonPaths(dir, "default"),
 				blockedByDraft: () => undefined,
 				getTaskText: () => "",
 				setTask: () => {},
@@ -339,17 +339,17 @@ it("/steward team clear and team delete cascade-clean a team's orphan branches (
 			resetAll: () => {},
 			reviewPendingHire: async () => {},
 		});
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/alpha/t-wip"]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon-team/alpha/t-wip"]).ok).toBe(false);
 		expect(notes.some((n) => n.text.includes("已删除团队「alpha」") && n.text.includes("已清 1 条临时分支"))).toBe(true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("/steward team delete <current> --force stops running runtime and releases held worktree locks before dropping worktrees", async () => {
+it("/ordon team delete <current> --force stops running runtime and releases held worktree locks before dropping worktrees", async () => {
 	const dir = freshRepo("wt-team-delete-current-busy");
 	let releaseBusyLock: (() => void) | undefined;
-	let rt: StewardRuntime | undefined;
+	let rt: OrdonRuntime | undefined;
 	try {
 		const pathsLive = createTeamDir(dir, "live");
 		writeActiveTeam(dir, "live");
@@ -358,7 +358,7 @@ it("/steward team delete <current> --force stops running runtime and releases he
 		// Simulate an in-flight member holding the shared worktree lock until stopAndWait() releases it.
 		releaseBusyLock = acquireWorktreeLock(worktreeLockFile(dir, "t-busy-1", "live"), "shared");
 
-		rt = new StewardRuntime({
+		rt = new OrdonRuntime({
 			cwd: dir,
 			teamName: "live",
 			deliverToBoss: () => {},
@@ -408,24 +408,24 @@ it("/steward team delete <current> --force stops running runtime and releases he
 	}
 });
 
-it("pruneOrphanStewardBranches fails closed and keeps other teams' branches when a teams directory is unreadable", () => {
+it("pruneOrphanOrdonBranches fails closed and keeps other teams' branches when a teams directory is unreadable", () => {
 	const dir = freshRepo("wt-prune-unreadable-teams");
 	try {
 		createTeamDir(dir, "beta");
-		// Place a regular file at legacy `.steward/teams` so `listTeamNames()` throws ENOTDIR reliably across environments.
-		mkdirSync(join(dir, ".steward"), { recursive: true });
-		writeFileSync(join(dir, ".steward", "teams"), "not-a-directory\n");
+		// Place a regular file at legacy `.ordon/teams` so `listTeamNames()` throws ENOTDIR reliably across environments.
+		mkdirSync(join(dir, ".ordon"), { recursive: true });
+		writeFileSync(join(dir, ".ordon", "teams"), "not-a-directory\n");
 
-		git(dir, ["branch", "steward/t-default-merged", "HEAD"], false);
-		git(dir, ["branch", "steward-team/beta/t-beta-merged", "HEAD"], false);
-		git(dir, ["branch", "steward-team/ghost/t-ghost-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon/t-default-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon-team/beta/t-beta-merged", "HEAD"], false);
+		git(dir, ["branch", "ordon-team/ghost/t-ghost-merged", "HEAD"], false);
 
-		const res = pruneOrphanStewardBranches(dir, new Set(), "default", { includeDeletedTeams: true });
+		const res = pruneOrphanOrdonBranches(dir, new Set(), "default", { includeDeletedTeams: true });
 		// Current team's own merged orphan branch is still pruned, while other teams' branches are conservatively kept!
-		expect(res.prunedMerged).toEqual(["steward/t-default-merged"]);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-default-merged"]).ok).toBe(false);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/beta/t-beta-merged"]).ok).toBe(true);
-		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward-team/ghost/t-ghost-merged"]).ok).toBe(true);
+		expect(res.prunedMerged).toEqual(["ordon/t-default-merged"]);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-default-merged"]).ok).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon-team/beta/t-beta-merged"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon-team/ghost/t-ghost-merged"]).ok).toBe(true);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

@@ -3,7 +3,7 @@
  *
  * Unit tests can only assert "the code uses appendCustomMessageEntry"; this lets a real rack receive one `say`,
  * then checks two things that are visible on disk:
- *   1) the session file gained a custom_message with `customType: "steward-receipt"`;
+ *   1) the session file gained a custom_message with `customType: "ordon-receipt"`;
  *   2) within 3 seconds there is **no** new assistant message (= no extra model round, no extra money spent).
  *
  *   pnpm probe:reply
@@ -16,8 +16,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = mkdtempSync(join(tmpdir(), "steward-reply-probe-build-"));
-const workdir = mkdtempSync(join(tmpdir(), "steward-reply-probe-"));
+const buildDir = mkdtempSync(join(tmpdir(), "ordon-reply-probe-build-"));
+const workdir = mkdtempSync(join(tmpdir(), "ordon-reply-probe-"));
 const cleanup = () => {
 	rmSync(workdir, { recursive: true, force: true });
 	rmSync(buildDir, { recursive: true, force: true });
@@ -45,9 +45,9 @@ try {
 	});
 
 	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const { ordonPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
 
-	const paths = stewardPaths(workdir);
+	const paths = ordonPaths(workdir);
 	const file = sessionFile(paths, "w1", 1);
 	const entries = () =>
 		existsSync(file)
@@ -63,7 +63,7 @@ try {
 					})
 			: [];
 	const assistants = () => entries().filter((e) => e.type === "message" && e.message?.role === "assistant").length;
-	const receipts = () => entries().filter((e) => e.type === "custom_message" && e.customType === "steward-receipt").length;
+	const receipts = () => entries().filter((e) => e.type === "custom_message" && e.customType === "ordon-receipt").length;
 
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	pool.bindSession("w1", file);
@@ -82,7 +82,7 @@ try {
 	// Give it enough time to "misbehave": if say still started a round, a new assistant message would appear within 3 seconds.
 	await new Promise((resolve) => setTimeout(resolve, 3000));
 
-	check("the receipt lands as a custom_message (steward-receipt)", receipts() > receiptsBefore, `${receiptsBefore} → ${receipts()}`);
+	check("the receipt lands as a custom_message (ordon-receipt)", receipts() > receiptsBefore, `${receiptsBefore} → ${receipts()}`);
 	check("the receipt triggers no new model round (assistant count unchanged)", assistants() === before, `${before} → ${assistants()}`);
 
 	// After the append, the next round really can see that receipt (it is part of the session history).

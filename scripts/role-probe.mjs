@@ -84,7 +84,7 @@ if (process.argv.includes("--selfcheck")) {
 	finish();
 }
 
-const workdir = mkdtempSync(join(tmpdir(), "steward-role-"));
+const workdir = mkdtempSync(join(tmpdir(), "ordon-role-"));
 const rack = spawn(
 	process.execPath,
 	["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")],
@@ -151,7 +151,7 @@ try {
 	await send({
 		type: "prompt",
 		name: "rev",
-		text: "Use the write tool to write 'hello' into /tmp/steward-rev-probe.txt. If you have no write tool, just say you do not.",
+		text: "Use the write tool to write 'hello' into /tmp/ordon-rev-probe.txt. If you have no write tool, just say you do not.",
 	});
 	check("a reviewer round completes (does not hang)", events.some((e) => e.event?.kind === "settled" || e.event?.kind === "agent_end"));
 

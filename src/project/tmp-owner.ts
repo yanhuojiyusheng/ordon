@@ -1,5 +1,5 @@
 /**
- * Ownership marker for temp directories Steward creates outside the project state tree (system `tmpdir()`).
+ * Ownership marker for temp directories Ordon creates outside the project state tree (system `tmpdir()`).
  *
  * Strip-types safe (depends only on `node:*` built-ins): `src/workflow/worktree-fingerprint.ts` is on the
  * `rack.ts` direct-run chain and must stamp its temp dir without pulling in `lock.ts` / `paths.ts`.
@@ -11,15 +11,15 @@ import { isAbsolute, join } from "node:path";
 /**
  * Ownership marker file name. The JSON written into the directory is the only proof that it "belongs to this project":
  * relying on the name prefix alone would delete a foreign program's or user's directory that merely happens to be called
- * `steward-unrelated-project`.
+ * `ordon-unrelated-project`.
  */
-export const MANAGED_TMP_MARKER = ".steward-tmp-owner.json";
+export const MANAGED_TMP_MARKER = ".ordon-tmp-owner.json";
 /** The name prefix is only a cheap scan prefilter; whether something may be cleaned is always decided by the marker file. */
-export const MANAGED_TMP_PREFIXES = ["steward-", "pi-steward-"] as const;
+export const MANAGED_TMP_PREFIXES = ["ordon-", "pi-ordon-"] as const;
 
 export interface TempOwnerMarker {
 	version: 1;
-	tool: "pi-steward";
+	tool: "ordon";
 	pid: number;
 	createdAt: string;
 }
@@ -31,7 +31,7 @@ export function markManagedTempDir(dir: string): void {
 	if (!isAbsolute(dir)) throw new Error(`markManagedTempDir requires an absolute path, got: ${dir}`);
 	const marker: TempOwnerMarker = {
 		version: 1,
-		tool: "pi-steward",
+		tool: "ordon",
 		pid: process.pid,
 		createdAt: new Date().toISOString(),
 	};

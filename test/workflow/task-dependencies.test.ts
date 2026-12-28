@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
 import { addRecall, fireMembers, hireMembers, saveTeam } from "../../src/team/team.js";
@@ -21,7 +21,7 @@ import {
 	type WaitBarrierHooks,
 } from "../../src/workflow/delivery/wait-barriers.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import {
 	detectDependencyCycle,
 	evaluateTaskDependencies,
@@ -37,7 +37,7 @@ import { WaitBarrierManager } from "../../src/workflow/wait-barrier.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -141,8 +141,8 @@ it("task-deps pure helpers: normalizes, detects cycles, topologically orders bat
 		]),
 		historyById: new Map([
 			["t-done-nowt", { taskId: "t-done-nowt", outcome: "done" }],
-			["t-done-wt-live", { taskId: "t-done-wt-live", outcome: "done", worktreeBranch: "steward/t-done-wt-live" }],
-			["t-done-wt-merged", { taskId: "t-done-wt-merged", outcome: "done", worktreeBranch: "steward/x", mergedAt: 3000 }],
+			["t-done-wt-live", { taskId: "t-done-wt-live", outcome: "done", worktreeBranch: "ordon/t-done-wt-live" }],
+			["t-done-wt-merged", { taskId: "t-done-wt-merged", outcome: "done", worktreeBranch: "ordon/x", mergedAt: 3000 }],
 			["t-cancel", { taskId: "t-cancel", outcome: "cancelled" }],
 		]),
 		hasLiveWorktree: (id) => id === "t-done-wt-live",
@@ -164,7 +164,7 @@ it("task-deps pure helpers: normalizes, detects cycles, topologically orders bat
 it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off post-merge HEAD and auto-activates C on B deliver", async () => {
 	const dir = freshGitRepo("task-deps-e2e");
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-e2e",
 		idleCoalesceMs: 0,
@@ -342,7 +342,7 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 it("dependency failure, cancel cascade, rework re-evaluation, and unmerged worktree drop handling", async () => {
 	const dir = freshGitRepo("task-deps-blocks");
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-blocks",
 		idleCoalesceMs: 0,
@@ -443,7 +443,7 @@ it("dependency failure, cancel cascade, rework re-evaluation, and unmerged workt
 
 it("post-merge settlement conflict keeps mergedAt so a retry close still satisfies downstream `merged` dependencies", async () => {
 	const dir = freshGitRepo("task-deps-merge-retry");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-merge-retry",
 		idleCoalesceMs: 0,
@@ -543,7 +543,7 @@ it("post-merge settlement conflict keeps mergedAt so a retry close still satisfi
 
 it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITING DEPENDENCY] stripping", async () => {
 	const dir = freshGitRepo("task-deps-mgr");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-mgr",
 		idleCoalesceMs: 0,
@@ -636,7 +636,7 @@ it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITI
 it("worktree drop stamp falls back to the history patch when the ledger mutate is not applied", () => {
 	const dir = mkdtempSync(join(tmpdir(), "task-deps-drop-stamp-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const taskId = "t-drop-busy";
 	const at = 1_700_000_000_000;
 	// The task already has an archived history row (e.g. an earlier closed round) while its ledger row is still open.
@@ -711,7 +711,7 @@ it("worktree drop stamp falls back to the history patch when the ledger mutate i
 
 it("fired target member missing -> dependent blocked -> re-hire -> dependent auto-unblocks and dispatches", async () => {
 	const dir = freshGitRepo("task-deps-rehire");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-rehire",
 		idleCoalesceMs: 0,
@@ -782,7 +782,7 @@ it("fired target member missing -> dependent blocked -> re-hire -> dependent aut
 
 it("recall of a fired target member unblocks and dispatches their waiting dependent", async () => {
 	const dir = freshGitRepo("task-deps-recall");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-recall",
 		idleCoalesceMs: 0,
@@ -908,7 +908,7 @@ it("auto-runnable dependent detection allows a diamond delivered DAG and still b
 
 it("update_wf on a waitingDependency task keeps disjoint-symbol parallelNotes instead of dropping them", async () => {
 	const dir = freshGitRepo("task-deps-waiting-parallel-notes");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deps-waiting-parallel-notes",
 		idleCoalesceMs: 0,

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam } from "../../src/team/team.ts";
 import {
 	nextTailAlertDueAt,
@@ -19,7 +19,7 @@ afterEach(() => {
 function makeTeam(prefix: string) {
 	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [

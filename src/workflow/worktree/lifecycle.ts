@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { withStateLock } from "../../project/lock.js";
-import { DEFAULT_TEAM, stewardPaths, stewardRoot } from "../../project/paths.js";
+import { DEFAULT_TEAM, ordonPaths, ordonRoot } from "../../project/paths.js";
 import { writeJsonAtomic } from "../../team/team.js";
 import { redactCommandSecrets } from "../report.js";
 import { readRegularFileSync } from "../safe-read-file.js";
@@ -102,7 +102,7 @@ export function createWorktree(input: {
 	});
 	const branch = worktreeBranch(input.taskId, teamName);
 	// The checkout, its directory and its registration all write through the path: refuse before anything lands outside `members/`.
-	assertMemberWorktreeInside(stewardRoot(anchor, teamName), path, "create");
+	assertMemberWorktreeInside(ordonRoot(anchor, teamName), path, "create");
 	// `git worktree add` checks out the whole repository and can take arbitrarily long: these git sub-processes (including directory creation) all run outside the lock.
 	// Running git while holding the state lock makes another front-end session's settlement throw ProjectBusyError immediately on acquireProjectLock(timeout:0),
 	// which the user sees as "cannot write the task ledger… please retry later" with an unbounded window.
@@ -131,8 +131,8 @@ export function createWorktree(input: {
 		const where = isNestedBase ? "the parent department worktree" : "the main directory";
 		const whereZh = isNestedBase ? "上级部门工作树" : "主目录";
 		throw new WorktreeError(
-			`${where} has uncommitted changes: commit or stash them before assigning parallel work (steward will not stash or overwrite for you)`,
-			`${whereZh}有未提交的改动：先提交或收好再并行派活（steward 不会替你 stash 或覆盖）`,
+			`${where} has uncommitted changes: commit or stash them before assigning parallel work (ordon will not stash or overwrite for you)`,
+			`${whereZh}有未提交的改动：先提交或收好再并行派活（ordon 不会替你 stash 或覆盖）`,
 		);
 	}
 	// Obvious duplicates fail fast, saving a checkout; concurrent takeover is still covered by the in-lock re-check.
@@ -191,8 +191,8 @@ export function createWorktree(input: {
 		// resort), in both languages, instead of pointing at commands that silently leave the branch in place.
 		const leftover = /already exists/i.test(failure) && git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
 		throw new WorktreeError(
-			`failed to create worktree: ${failure || path}${leftover ? `; the leftover branch ${branch} has no worktree record, so /steward worktree merge and prune cannot clear it: inspect it with \`git -C ${repo} show-ref refs/heads/${branch}\`, merge or cherry-pick its commits into ${base} first if they are worth keeping, then delete it with \`git -C ${repo} branch -d ${branch}\`; use \`git -C ${repo} branch -D ${branch}\` only after confirming nothing in it is worth keeping, then retry the same task` : ""}`,
-			`建 worktree 失败：${failure || path}${leftover ? `；残留分支 ${branch} 没有 worktree 记录，/steward worktree merge 与 prune 都清不掉它：先用 \`git -C ${repo} show-ref refs/heads/${branch}\` 检查，其中若有需要保留的提交，先合并或 cherry-pick 到 ${base}，再执行 \`git -C ${repo} branch -d ${branch}\` 删除；仅在确认该分支没有需要保留的提交后，才用 \`git -C ${repo} branch -D ${branch}\` 强删，然后重试同一任务` : ""}`,
+			`failed to create worktree: ${failure || path}${leftover ? `; the leftover branch ${branch} has no worktree record, so /ordon worktree merge and prune cannot clear it: inspect it with \`git -C ${repo} show-ref refs/heads/${branch}\`, merge or cherry-pick its commits into ${base} first if they are worth keeping, then delete it with \`git -C ${repo} branch -d ${branch}\`; use \`git -C ${repo} branch -D ${branch}\` only after confirming nothing in it is worth keeping, then retry the same task` : ""}`,
+			`建 worktree 失败：${failure || path}${leftover ? `；残留分支 ${branch} 没有 worktree 记录，/ordon worktree merge 与 prune 都清不掉它：先用 \`git -C ${repo} show-ref refs/heads/${branch}\` 检查，其中若有需要保留的提交，先合并或 cherry-pick 到 ${base}，再执行 \`git -C ${repo} branch -d ${branch}\` 删除；仅在确认该分支没有需要保留的提交后，才用 \`git -C ${repo} branch -D ${branch}\` 强删，然后重试同一任务` : ""}`,
 		);
 	}
 	const record: WorktreeRecord = {
@@ -215,7 +215,7 @@ export function createWorktree(input: {
 	};
 	let saved: WorktreeRecord;
 	try {
-		saved = withStateLock(stewardPaths(anchor, teamName), () => {
+		saved = withStateLock(ordonPaths(anchor, teamName), () => {
 			// In-lock re-check: during the out-of-lock checkout another assignment of the same taskId may have persisted a registration.
 			// The directory cannot serve as the criterion (it is exactly the one just created); only re-check the registration file.
 			if (existsSync(recordFile(path))) {
@@ -280,7 +280,7 @@ export function removeWorktree(
 	const force = options.force === true;
 	// A removable member scene must still resolve inside `members/`: otherwise the `rmSync` fallback below follows the symlink and deletes an outside directory.
 	try {
-		assertMemberWorktreeInside(stewardRoot(record.stateRoot ?? record.root, options.teamName), record.path, "remove");
+		assertMemberWorktreeInside(ordonRoot(record.stateRoot ?? record.root, options.teamName), record.path, "remove");
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		const messageZh = error instanceof WorktreeError ? error.messageZh : message;
@@ -326,7 +326,7 @@ export function removeWorktree(
 		// otherwise a later same-name rebuild fails in `git worktree add` with a registration conflict. Only the current path is touched, never unrelated registrations.
 		git(record.root, ["worktree", "remove", "--force", record.path]);
 	}
-	// Delete only isolation-time temporary branches (default team `steward/`, named teams `steward-team/<team>/`); never delete the user's trunk or feature branches.
+	// Delete only isolation-time temporary branches (default team `ordon/`, named teams `ordon-team/<team>/`); never delete the user's trunk or feature branches.
 	if (record.branch && isWorktreeBranch(record.branch, options.teamName)) {
 		const deleted = deleteWorktreeBranch(record.root, record.branch, record.path);
 		if (!deleted.ok) {
@@ -374,7 +374,7 @@ export function createSnapshotWorktree(options: {
 	const checkoutPath = worktreePath(anchor, options.snapshotId, teamName);
 	const inputSummary = options.inputs.map((i) => i.id).join(", ");
 	const commitMsg = redactCommandSecrets(
-		`steward: integration snapshot ${options.snapshotId} (${inputSummary || options.baseBranch})`,
+		`ordon: integration snapshot ${options.snapshotId} (${inputSummary || options.baseBranch})`,
 	);
 	const createdCommit = git(options.targetDir, ["commit-tree", options.treeSha, "-p", options.baseCommit, "-m", commitMsg]);
 	if (!createdCommit.ok || !createdCommit.stdout.trim()) {
@@ -423,7 +423,7 @@ export function createSnapshotWorktree(options: {
 		},
 	};
 	try {
-		withStateLock(stewardPaths(anchor, teamName), () => {
+		withStateLock(ordonPaths(anchor, teamName), () => {
 			writeJsonAtomic(recordFile(record.path, record.taskId), record);
 		});
 		projectWorktreeNodeModules(repo, record.path);
@@ -493,7 +493,7 @@ export function createCommitSnapshotWorktree(options: {
 		...(canonicalParent && canonicalParent !== canonicalRepo ? { parentPath: canonicalParent } : {}),
 	};
 	try {
-		withStateLock(stewardPaths(anchor, teamName), () => {
+		withStateLock(ordonPaths(anchor, teamName), () => {
 			writeJsonAtomic(recordFile(record.path, record.taskId), record);
 		});
 		projectWorktreeNodeModules(repo, record.path);
@@ -578,7 +578,7 @@ export function realignDepartmentWorktreeToBase(
 	const teamName = options.teamName ?? DEFAULT_TEAM;
 	const indexPath = recordFile(record.path, record.taskId);
 	if (existsSync(indexPath)) {
-		withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+		withStateLock(ordonPaths(record.stateRoot ?? record.root, teamName), () => {
 			const raw = readRegularFileSync(indexPath);
 			if (raw === undefined) return;
 			try {

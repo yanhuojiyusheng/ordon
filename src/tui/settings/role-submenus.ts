@@ -1,7 +1,7 @@
 import { Container, type SelectItem, type SettingItem, Spacer, Text } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../../rack/model-spec.js";
-import type { MemberRole, StewardConfig, ThinkingLevel } from "../../team/types.js";
+import type { MemberRole, OrdonConfig, ThinkingLevel } from "../../team/types.js";
 import {
 	allDisabledSkillsLabel,
 	allLoadedSkillsLabel,
@@ -30,9 +30,9 @@ export class RoleModelsSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
 	constructor(
-		getConfig: () => StewardConfig,
+		getConfig: () => OrdonConfig,
 		availableModels: readonly AvailableModelOption[],
-		lang: StewardLanguage,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onSelectRoleModel: (role: Exclude<MemberRole, "manager">, modelSpec: string | null) => void,
 		onSelectManagerLevelModel: (level: number, modelSpec: string | null) => void,
@@ -188,8 +188,8 @@ export class RoleThinkingSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
 	constructor(
-		getConfig: () => StewardConfig,
-		lang: StewardLanguage,
+		getConfig: () => OrdonConfig,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onSelectRoleThinking: (role: Exclude<MemberRole, "manager">, level: ThinkingLevel | null) => void,
 		onSelectManagerLevelThinking: (level: number, thinking: ThinkingLevel | null) => void,
@@ -299,7 +299,7 @@ class SkillMultiSelectSubmenu extends Container {
 	private readonly getExplicit: () => string[] | undefined;
 	private readonly getEffective: () => string[];
 	private readonly inheritLabel: string | undefined;
-	private readonly lang: StewardLanguage;
+	private readonly lang: OrdonLanguage;
 	private readonly theme: SettingsThemeLike | undefined;
 	private readonly onUpdate: (next: string[] | null) => void;
 
@@ -309,7 +309,7 @@ class SkillMultiSelectSubmenu extends Container {
 		getExplicit: () => string[] | undefined,
 		getEffective: () => string[],
 		inheritLabel: string | undefined,
-		lang: StewardLanguage,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onUpdate: (next: string[] | null) => void,
 		onDone: () => void,
@@ -533,9 +533,9 @@ export class RoleSkillsSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 
 	constructor(
-		getConfig: () => StewardConfig,
+		getConfig: () => OrdonConfig,
 		availableSkills: readonly AvailableSkillOption[],
-		lang: StewardLanguage,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onSelectRoleSkills: (role: Exclude<MemberRole, "manager">, skills: string[] | null) => void,
 		onSelectManagerLevelSkills: (level: number, skills: string[] | null) => void,

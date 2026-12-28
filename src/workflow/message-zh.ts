@@ -2,7 +2,7 @@
  * Landing point for bilingual receipts: "keep on the human side / strip on the model side".
  *
  * The runtime layer has a group of functions (org adjustments, worktree closure, etc.) returning `{ ok, message, … }`
- * that are both echoed directly to humans by `/steward` commands and serialized to models by tool `execute()`.
+ * that are both echoed directly to humans by `/ordon` commands and serialized to models by tool `execute()`.
  * Before Phase 7B these texts were Chinese-only; after translating them to English the command path still needs the
  * Chinese original, so these return values carry an optional `messageZh` (value = the pre-migration Chinese text, verbatim).
  *

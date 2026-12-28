@@ -5,10 +5,10 @@ import { afterEach, vi } from "vitest";
 const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
 function applyHostIsolationEnv(): void {
-	process.env.PI_STEWARD_GLOBAL_CONFIG = "";
-	process.env.PI_STEWARD_CRASH_LOG = "none";
-	process.env.PI_STEWARD_DISABLE_TMP_CLEANUP = "1";
-	delete process.env.PI_STEWARD_IN_RACK;
+	process.env.PI_ORDON_GLOBAL_CONFIG = "";
+	process.env.PI_ORDON_CRASH_LOG = "none";
+	process.env.PI_ORDON_DISABLE_TMP_CLEANUP = "1";
+	delete process.env.PI_ORDON_IN_RACK;
 
 	const existingCeiling = (process.env.GIT_CEILING_DIRECTORIES ?? "")
 		.split(delimiter)
@@ -21,9 +21,9 @@ function applyHostIsolationEnv(): void {
 
 /**
  * Global setupFile: host isolation runs before any case and is restored after each test so `isolate: false`
- * workers never leak fake timers or `PI_STEWARD_*` env overrides across files.
+ * workers never leak fake timers or `PI_ORDON_*` env overrides across files.
  *
- * By default unit tests must not read the user's real `~/.pi/steward/config.json`, must not write the global crash log, must not
+ * By default unit tests must not read the user's real `~/.pi/ordon/config.json`, must not write the global crash log, must not
  * inherit the Rack recursion-guard variables (running tests inside a member session makes the extension entry exit silently and
  * produces false reds), and must not run the background temp-dir sweep. It also adds this repo root to `GIT_CEILING_DIRECTORIES`
  * so a non-git temp fixture cannot inherit the host's `.git` when `TMPDIR` is set inside the repo, leaking test branches/worktrees

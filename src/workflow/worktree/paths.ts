@@ -6,9 +6,9 @@ import {
 	memberDir,
 	memberPathInside,
 	normalizeTeamName,
-	STEWARD_LOCK_DIR,
-	stewardPaths,
-	stewardRoot,
+	ORDON_LOCK_DIR,
+	ordonPaths,
+	ordonRoot,
 	teamStateDirs,
 } from "../../project/paths.js";
 import { readRegularFileSync } from "../safe-read-file.js";
@@ -65,7 +65,7 @@ function branchComponent(component: string): string {
 	return isSafeBranchComponent(component) ? component : encodeBranchComponent(component);
 }
 
-/** Branch path component of a named team (`steward-team/<segment>/`); legal names stay unchanged, illegal branch forms are hashed. */
+/** Branch path component of a named team (`ordon-team/<segment>/`); legal names stay unchanged, illegal branch forms are hashed. */
 export function teamBranchSegment(teamName: string): string {
 	return branchComponent(normalizeTeamName(teamName));
 }
@@ -177,7 +177,7 @@ export function worktreePath(
 	teamName: string = DEFAULT_TEAM,
 	options: { kind?: "task" | "department" | "scratch"; owner?: string; ownerGeneration?: number; ownerSessionFile?: string } = {},
 ): string {
-	const state = stewardRoot(root, teamName);
+	const state = ordonRoot(root, teamName);
 	const taskSlug = slug(taskId);
 	if (options.kind === "department" || looksLikeDepartmentId(taskId)) {
 		return join(state, "departments", taskSlug, "worktree");
@@ -200,38 +200,38 @@ export function worktreePath(
 	return join(state, "worktrees", taskSlug);
 }
 
-/** Team prefix of isolated temporary branches (default team `steward/`, named teams `steward-team/<team>/`, Git-illegal team components encoded without collisions). */
+/** Team prefix of isolated temporary branches (default team `ordon/`, named teams `ordon-team/<team>/`, Git-illegal team components encoded without collisions). */
 export function worktreeBranchPrefix(teamName: string = DEFAULT_TEAM): string {
 	const resolved = normalizeTeamName(teamName);
-	return resolved === DEFAULT_TEAM ? "steward/" : `steward-team/${teamBranchSegment(resolved)}/`;
+	return resolved === DEFAULT_TEAM ? "ordon/" : `ordon-team/${teamBranchSegment(resolved)}/`;
 }
 
 /**
  * Whether a branch belongs to this team's isolated temporary branches. The fallback scan, cleanup and orphan-branch reclaim share this single judgement so the rule cannot drift:
- * the old implementation recognized only `steward/`, so named teams' branches were recorded as empty strings and could not be deleted during cleanup, and a rebuild of the same taskId hit
+ * the old implementation recognized only `ordon/`, so named teams' branches were recorded as empty strings and could not be deleted during cleanup, and a rebuild of the same taskId hit
  * `branch already exists`.
  *
- * Without a teamName it judges by the default team (`steward/`) and never guesses "any team": callers without team context
- * being unable to delete another team's branches is acceptable (the scene is kept); the reverse, treating every `steward-team/<any-team>/` as
+ * Without a teamName it judges by the default team (`ordon/`) and never guesses "any team": callers without team context
+ * being unable to delete another team's branches is acceptable (the scene is kept); the reverse, treating every `ordon-team/<any-team>/` as
  * its own temporary branch, would delete other teams' pending merges without ownership evidence.
  */
 export function isWorktreeBranch(branch: string, teamName: string = DEFAULT_TEAM): boolean {
 	return branch.startsWith(worktreeBranchPrefix(teamName));
 }
 
-/** Temporary branch name during isolation (the default team keeps `steward/<taskId>`, named teams use `steward-team/<team>/<taskId>` to avoid collisions; Git-illegal components are encoded). */
+/** Temporary branch name during isolation (the default team keeps `ordon/<taskId>`, named teams use `ordon-team/<team>/<taskId>` to avoid collisions; Git-illegal components are encoded). */
 export function worktreeBranch(taskId: string, teamName: string = DEFAULT_TEAM): string {
 	return `${worktreeBranchPrefix(teamName)}${branchComponent(slug(taskId))}`;
 }
 
 /** The corresponding team's worktree lock file; reclaimable by the caller once checkout and index are cleaned. */
 export function worktreeLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
-	return join(stewardPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
+	return join(ordonPaths(root, teamName).locks, `worktree-${slug(taskId)}.sqlite`);
 }
 
 /** Short-lived git write mutex for the corresponding worktree (serializes cross-process concurrent merge / sync, without conflicting with long-lived members' shared lock); the root main directory uses `ROOT_WORKTREE_GIT_LOCK_ID`. */
 export function worktreeGitLockFile(root: string, taskId: string, teamName: string = DEFAULT_TEAM): string {
-	return join(stewardPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
+	return join(ordonPaths(root, teamName).locks, `worktree-git-${slug(taskId)}.sqlite`);
 }
 
 /**
@@ -241,7 +241,7 @@ export function worktreeGitLockFile(root: string, taskId: string, teamName: stri
  * so a team-scoped path would let two teams merge the same repository at once (index.lock collisions, staging from the wrong scene).
  */
 export function rootWorktreeGitLockFile(root: string): string {
-	return join(root, STEWARD_LOCK_DIR, `worktree-git-${ROOT_WORKTREE_GIT_LOCK_ID}.sqlite`);
+	return join(root, ORDON_LOCK_DIR, `worktree-git-${ROOT_WORKTREE_GIT_LOCK_ID}.sqlite`);
 }
 
 export function hasCheckoutInState(state: string, slugName: string): boolean {
@@ -305,8 +305,8 @@ export function assertMemberWorktreeInside(state: string, path: string, what: "c
 	);
 }
 
-export function isAnyStewardManagedBranch(branch: string): boolean {
-	return branch.startsWith("steward/") || branch.startsWith("steward-team/");
+export function isAnyOrdonManagedBranch(branch: string): boolean {
+	return branch.startsWith("ordon/") || branch.startsWith("ordon-team/");
 }
 
 export function isProtectedTrunkBranch(branch: string): boolean {

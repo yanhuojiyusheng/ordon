@@ -2,8 +2,8 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 import { freshRepo } from "../workflow/_worktree-fixture.js";
 
@@ -43,9 +43,9 @@ function installShowRefFailure(dir: string): () => void {
 	};
 }
 
-it("/steward team delete --force reports a Git probe failure as an unverified cleanup, not success", async () => {
+it("/ordon team delete --force reports a Git probe failure as an unverified cleanup, not success", async () => {
 	const dir = freshRepo("cmd-clear-probe-failure");
-	const paths = stewardPaths(dir, "alpha");
+	const paths = ordonPaths(dir, "alpha");
 	mkdirSync(join(paths.root, "worktree-index"), { recursive: true });
 	// A corrupt index still makes the team's worktree artifacts non-empty but yields no loadable record, so the command
 	// reaches the stale-artifact probe rather than the per-record force removal.
@@ -59,7 +59,7 @@ it("/steward team delete --force reports a Git probe failure as an unverified cl
 			focus: undefined,
 			focusOn: () => ({ ok: true, who: "boss" }),
 			config: { bossDelivery: "auto", language: "zh" },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "",
 			setTask: () => {},
@@ -74,7 +74,7 @@ it("/steward team delete --force reports a Git probe failure as an unverified cl
 	};
 	const restorePath = installShowRefFailure(dir);
 	try {
-		await runStewardCommand("team delete alpha --force", deps as unknown as CommandDeps);
+		await runOrdonCommand("team delete alpha --force", deps as unknown as CommandDeps);
 		const last = notes.at(-1);
 		expect(last?.level, `a probe failure must be surfaced as an error: ${JSON.stringify(notes)}`).toBe("error");
 		expect(last?.text, "the failure must name the unverifiable worktree artifact").toContain("工作树产物无法确认");
@@ -87,9 +87,9 @@ it("/steward team delete --force reports a Git probe failure as an unverified cl
 	}
 });
 
-it("/steward team delete --force refuses to remove worktrees when the worktree-list probe fails", async () => {
+it("/ordon team delete --force refuses to remove worktrees when the worktree-list probe fails", async () => {
 	const dir = freshRepo("cmd-clear-worktree-list-failure");
-	const paths = stewardPaths(dir, "alpha");
+	const paths = ordonPaths(dir, "alpha");
 	mkdirSync(join(paths.root, "worktree-index"), { recursive: true });
 	writeFileSync(join(paths.root, "worktree-index", "t-list-unverified.json"), "not valid json\n");
 	const notes: Notice[] = [];
@@ -101,7 +101,7 @@ it("/steward team delete --force refuses to remove worktrees when the worktree-l
 			focus: undefined,
 			focusOn: () => ({ ok: true, who: "boss" }),
 			config: { bossDelivery: "auto", language: "zh" },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "",
 			setTask: () => {},
@@ -116,7 +116,7 @@ it("/steward team delete --force refuses to remove worktrees when the worktree-l
 	};
 	const restorePath = installWorktreeListFailure(dir);
 	try {
-		await runStewardCommand("team delete alpha --force", deps as unknown as CommandDeps);
+		await runOrdonCommand("team delete alpha --force", deps as unknown as CommandDeps);
 		const last = notes.at(-1);
 		const all = notes.map((note) => note.text).join("\n");
 		expect(all, `the worktree-list failure must be surfaced: ${JSON.stringify(notes)}`).toContain("工作树列表无法确认");

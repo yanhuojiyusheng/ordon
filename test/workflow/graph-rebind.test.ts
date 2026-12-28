@@ -12,11 +12,11 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 function initGitRepo(tag: string): string {
@@ -43,8 +43,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface RebindHarness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	runPrompts: Array<{ member: string; prompt: string }>;
 	steers: Array<{ member: string; text: string; streaming?: string }>;
 	bossReceipts: string[];
@@ -68,7 +68,7 @@ function makeHarness(
 	}>,
 ): RebindHarness {
 	const dir = initGitRepo(tag);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -88,7 +88,7 @@ function makeHarness(
 	const bossReceipts: string[] = [];
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossReceipts.push(text);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { acquireProjectLock, WORKTREE_LOCK_REGISTRY_FILE } from "../../src/project/lock.ts";
-import { projectTmpDir, stewardPaths } from "../../src/project/paths.ts";
+import { projectTmpDir, ordonPaths } from "../../src/project/paths.ts";
 import { sweepProjectTmpDir } from "../../src/project/tmp-cleanup.ts";
 import { acquireWorktreeLock, removeHeldLockFile } from "../../src/workflow/worktree.ts";
 import { type Probe, spawnProbe } from "../helpers/child-probe.ts";
@@ -44,11 +44,11 @@ describe("tmp-cleanup-nested-locks", () => {
 		for (const probe of probes) probe.child.kill("SIGTERM");
 	}
 
-	it("project tmp sweep keeps an expired directory whose current per-team lock (.pi/steward-locks/teams/<team>/*.sqlite) is held", async () => {
+	it("project tmp sweep keeps an expired directory whose current per-team lock (.pi/ordon-locks/teams/<team>/*.sqlite) is held", async () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-nested-own-lock-"));
 		const tmpDir = projectTmpDir(root);
-		const entry = join(tmpDir, "steward-nested-locked");
-		const teamDir = join(entry, ".pi", "steward-locks", "teams", "alpha");
+		const entry = join(tmpDir, "ordon-nested-locked");
+		const teamDir = join(entry, ".pi", "ordon-locks", "teams", "alpha");
 		mkdirSync(teamDir, { recursive: true });
 		writeFileSync(join(entry, "artifact.log"), "payload", "utf8");
 		const probes: Probe[] = [];
@@ -71,11 +71,11 @@ describe("tmp-cleanup-nested-locks", () => {
 		}
 	});
 
-	it("project tmp sweep still honors the legacy flat own lock directory (.pi/steward-locks/*.sqlite)", async () => {
+	it("project tmp sweep still honors the legacy flat own lock directory (.pi/ordon-locks/*.sqlite)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-flat-own-lock-"));
 		const tmpDir = projectTmpDir(root);
-		const entry = join(tmpDir, "steward-flat-locked");
-		const flatLocks = join(entry, ".pi", "steward-locks");
+		const entry = join(tmpDir, "ordon-flat-locked");
+		const flatLocks = join(entry, ".pi", "ordon-locks");
 		mkdirSync(flatLocks, { recursive: true });
 		writeFileSync(join(entry, "artifact.log"), "payload", "utf8");
 		const probes: Probe[] = [];
@@ -102,8 +102,8 @@ describe("tmp-cleanup-nested-locks", () => {
 		const tmpDir = projectTmpDir(root);
 
 		try {
-			const entry = join(tmpDir, "steward-nested-unheld");
-			const teamDir = join(entry, ".pi", "steward-locks", "teams", "default");
+			const entry = join(tmpDir, "ordon-nested-unheld");
+			const teamDir = join(entry, ".pi", "ordon-locks", "teams", "default");
 			mkdirSync(teamDir, { recursive: true });
 			writeFileSync(join(entry, "artifact.log"), "payload", "utf8");
 			writeFileSync(join(teamDir, "worktree-dead-task.sqlite"), "", "utf8");
@@ -125,14 +125,14 @@ describe("tmp-cleanup-nested-locks", () => {
 		const releases: Array<() => void> = [];
 
 		try {
-			const nestedEntry = join(tmpDir, "steward-nested-registry");
-			const nestedTeam = join(nestedEntry, ".pi", "steward-locks", "teams", "default");
+			const nestedEntry = join(tmpDir, "ordon-nested-registry");
+			const nestedTeam = join(nestedEntry, ".pi", "ordon-locks", "teams", "default");
 			mkdirSync(nestedTeam, { recursive: true });
 			writeFileSync(join(nestedEntry, "artifact.log"), "payload", "utf8");
 			releases.push(acquireProjectLock(join(nestedTeam, WORKTREE_LOCK_REGISTRY_FILE), "exclusive"));
 
-			const flatEntry = join(tmpDir, "steward-flat-registry");
-			const flatLocks = join(flatEntry, ".pi", "steward-locks");
+			const flatEntry = join(tmpDir, "ordon-flat-registry");
+			const flatLocks = join(flatEntry, ".pi", "ordon-locks");
 			mkdirSync(flatLocks, { recursive: true });
 			writeFileSync(join(flatEntry, "artifact.log"), "payload", "utf8");
 			releases.push(acquireProjectLock(join(flatLocks, WORKTREE_LOCK_REGISTRY_FILE), "exclusive"));
@@ -154,7 +154,7 @@ describe("tmp-cleanup-nested-locks", () => {
 });
 
 describe("tmp-cleanup-project-locks", () => {
-	/** Regression cover for the project-level `.pi/steward/tmp` sweep: TTL and size eviction must both honour live Steward locks. */
+	/** Regression cover for the project-level `.pi/ordon/tmp` sweep: TTL and size eviction must both honour live Ordon locks. */
 
 	const HOUR = 60 * 60 * 1000;
 	const NOW = 2_000_000_000_000;
@@ -188,14 +188,14 @@ describe("tmp-cleanup-project-locks", () => {
 	it("project tmp TTL sweep keeps an expired entry named by a live per-resource lock, still deletes unrelated expired entries while resident global locks stay held, and keeps the counters separate", async () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-lock-ttl-"));
 		const tmpDir = projectTmpDir(root);
-		const locks = stewardPaths(root, "default").locks;
+		const locks = ordonPaths(root, "default").locks;
 		mkdirSync(tmpDir, { recursive: true });
 		mkdirSync(locks, { recursive: true });
 		const probes: Probe[] = [];
 		const releases: Array<() => void> = [];
 
 		try {
-			const lockedEntry = ageFile(tmpDir, "steward-t-old-locked.log", "x".repeat(300), 30 * HOUR);
+			const lockedEntry = ageFile(tmpDir, "ordon-t-old-locked.log", "x".repeat(300), 30 * HOUR);
 			const plainOld = ageFile(tmpDir, "unrelated-old-2.log", "y".repeat(300), 40 * HOUR);
 			const fresh = ageFile(tmpDir, "fresh-entry.log", "z", 10 * 60 * 1000);
 
@@ -222,7 +222,7 @@ describe("tmp-cleanup-project-locks", () => {
 	it("resident metrics/session/notes locks never shield an unrelated expired tmp entry", () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-resident-"));
 		const tmpDir = projectTmpDir(root);
-		const locks = stewardPaths(root, "default").locks;
+		const locks = ordonPaths(root, "default").locks;
 		mkdirSync(tmpDir, { recursive: true });
 		mkdirSync(locks, { recursive: true });
 		const releases: Array<() => void> = [];
@@ -230,9 +230,9 @@ describe("tmp-cleanup-project-locks", () => {
 		try {
 			// Every entry name below embeds the identity a prefix-parsed lock would report, so a per-resource reading would shield it.
 			const sessionKey = createHash("sha256").update("session-under-test").digest("hex");
-			const metricsEntry = ageFile(tmpDir, "steward-metrics-rollup.log", "m".repeat(200), 30 * HOUR);
-			const sessionEntry = ageFile(tmpDir, `steward-${sessionKey}.log`, "s".repeat(200), 30 * HOUR);
-			const notesEntry = ageFile(tmpDir, "steward-notes-alice.md-draft.log", "n".repeat(200), 30 * HOUR);
+			const metricsEntry = ageFile(tmpDir, "ordon-metrics-rollup.log", "m".repeat(200), 30 * HOUR);
+			const sessionEntry = ageFile(tmpDir, `ordon-${sessionKey}.log`, "s".repeat(200), 30 * HOUR);
+			const notesEntry = ageFile(tmpDir, "ordon-notes-alice.md-draft.log", "n".repeat(200), 30 * HOUR);
 
 			releases.push(acquireProjectLock(join(locks, "metrics.sqlite"), "exclusive"));
 			releases.push(acquireProjectLock(join(locks, `session-${sessionKey}.sqlite`), "exclusive"));
@@ -253,14 +253,14 @@ describe("tmp-cleanup-project-locks", () => {
 	it("project tmp size eviction keeps an entry protected by a live lock, evicts the unlocked older entry and reports skippedLocked once", async () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-lock-capacity-"));
 		const tmpDir = projectTmpDir(root);
-		const locks = stewardPaths(root, "default").locks;
+		const locks = ordonPaths(root, "default").locks;
 		mkdirSync(tmpDir, { recursive: true });
 		mkdirSync(locks, { recursive: true });
 		const probes: Probe[] = [];
 
 		try {
 			// Both entries are far inside the TTL (48h), so only size eviction can act; the older unlocked one goes first.
-			const lockedEntry = ageFile(tmpDir, "steward-alpha-2h.log", "a".repeat(900), 2 * HOUR);
+			const lockedEntry = ageFile(tmpDir, "ordon-alpha-2h.log", "a".repeat(900), 2 * HOUR);
 			const unlockedOlder = ageFile(tmpDir, "plain-5h.log", "b".repeat(900), 5 * HOUR);
 			probes.push(await holdLockInChild(join(locks, "worktree-alpha.sqlite")));
 
@@ -283,15 +283,15 @@ describe("tmp-cleanup-project-locks", () => {
 		}
 	});
 
-	it("project tmp TTL sweep keeps an expired directory that holds its own live `.pi/steward-locks/*.sqlite`", async () => {
+	it("project tmp TTL sweep keeps an expired directory that holds its own live `.pi/ordon-locks/*.sqlite`", async () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-lock-own-"));
 		const tmpDir = projectTmpDir(root);
 		mkdirSync(tmpDir, { recursive: true });
 		const probes: Probe[] = [];
 
 		try {
-			const entry = join(tmpDir, "steward-own-locks");
-			const ownLocks = join(entry, ".pi", "steward-locks");
+			const entry = join(tmpDir, "ordon-own-locks");
+			const ownLocks = join(entry, ".pi", "ordon-locks");
 			mkdirSync(ownLocks, { recursive: true });
 			writeFileSync(join(entry, "artifact.log"), "payload", "utf8");
 			const lockPath = join(ownLocks, "hold.sqlite");
@@ -316,43 +316,43 @@ describe("tmp-cleanup-project-locks", () => {
 		}
 	});
 
-	it("project tmp sweep resolves legacy .steward/tmp locks in the project itself, ignores parent-directory locks, and supports explicit lockRoot", async () => {
+	it("project tmp sweep resolves legacy .ordon/tmp locks in the project itself, ignores parent-directory locks, and supports explicit lockRoot", async () => {
 		const outer = mkdtempSync(join(tmpdir(), "project-tmp-legacy-outer-"));
 		const root = join(outer, "project");
-		const legacyTmp = join(root, ".steward", "tmp");
-		const projectLocks = join(root, ".pi", "steward-locks", "teams", "default");
-		const parentLocks = join(outer, ".pi", "steward-locks", "teams", "default");
+		const legacyTmp = join(root, ".ordon", "tmp");
+		const projectLocks = join(root, ".pi", "ordon-locks", "teams", "default");
+		const parentLocks = join(outer, ".pi", "ordon-locks", "teams", "default");
 		mkdirSync(legacyTmp, { recursive: true });
 		mkdirSync(projectLocks, { recursive: true });
 		mkdirSync(parentLocks, { recursive: true });
 		const probes: Probe[] = [];
 
 		try {
-			const ownLocked = ageFile(legacyTmp, "steward-own-legacy.log", "x".repeat(200), 30 * HOUR);
-			const parentDecoy = ageFile(legacyTmp, "steward-parent-decoy.log", "y".repeat(200), 30 * HOUR);
+			const ownLocked = ageFile(legacyTmp, "ordon-own-legacy.log", "x".repeat(200), 30 * HOUR);
+			const parentDecoy = ageFile(legacyTmp, "ordon-parent-decoy.log", "y".repeat(200), 30 * HOUR);
 			const shortWork = ageFile(legacyTmp, "work", "z".repeat(200), 30 * HOUR);
-			const freshLocked = ageFile(legacyTmp, "steward-fresh-own.log", "f", 10 * 60 * 1000);
+			const freshLocked = ageFile(legacyTmp, "ordon-fresh-own.log", "f", 10 * 60 * 1000);
 
-			// Live lock inside the legacy project's own `.pi/steward-locks`: must protect `ownLocked`, while `freshLocked` counts as active.
+			// Live lock inside the legacy project's own `.pi/ordon-locks`: must protect `ownLocked`, while `freshLocked` counts as active.
 			probes.push(await holdLockInChild(join(projectLocks, "worktree-own-legacy.sqlite")));
 			probes.push(await holdLockInChild(join(projectLocks, "worktree-fresh-own.sqlite")));
 			// A short 4-char entry (`work`) must not be shielded by an unrelated `workflow-9999` lock.
 			probes.push(await holdLockInChild(join(projectLocks, "worktree-workflow-9999.sqlite")));
-			// A live lock in the parent directory `outer/.pi/steward-locks` must never leak down into `root/.steward/tmp`.
+			// A live lock in the parent directory `outer/.pi/ordon-locks` must never leak down into `root/.ordon/tmp`.
 			probes.push(await holdLockInChild(join(parentLocks, "worktree-parent-decoy.sqlite")));
 
 			const swept = sweepProjectTmpDir(legacyTmp, { now: NOW, maxAgeMs: 24 * HOUR, maxBytes: 0, maxDurationMs: 5_000 });
-			expect(existsSync(ownLocked), `legacy layout must still find <project>/.pi/steward-locks: ${JSON.stringify(swept)}`).toBeTruthy();
-			expect(!existsSync(parentDecoy), "a parent project's lock must never shield legacy .steward/tmp entries").toBeTruthy();
+			expect(existsSync(ownLocked), `legacy layout must still find <project>/.pi/ordon-locks: ${JSON.stringify(swept)}`).toBeTruthy();
+			expect(!existsSync(parentDecoy), "a parent project's lock must never shield legacy .ordon/tmp entries").toBeTruthy();
 			expect(!existsSync(shortWork), "a short entry name must not match a longer unrelated lock identity").toBeTruthy();
 			expect(existsSync(freshLocked), "fresh entry must remain on disk").toBeTruthy();
 			expect(swept.skippedLocked).toBe(1);
 			expect(swept.skippedActive, "fresh-but-locked entry must count under skippedActive when not blocked by lock").toBe(1);
 
-			// Explicit `lockRoot` overrides path detection even on a non-Steward custom temp directory.
+			// Explicit `lockRoot` overrides path detection even on a non-Ordon custom temp directory.
 			const customTmp = join(outer, "custom-scratch");
 			mkdirSync(customTmp, { recursive: true });
-			const customLocked = ageFile(customTmp, "steward-own-legacy.log", "c".repeat(100), 30 * HOUR);
+			const customLocked = ageFile(customTmp, "ordon-own-legacy.log", "c".repeat(100), 30 * HOUR);
 			const customSwept = sweepProjectTmpDir(customTmp, {
 				now: NOW,
 				maxAgeMs: 24 * HOUR,
@@ -371,7 +371,7 @@ describe("tmp-cleanup-project-locks", () => {
 	it("project tmp lock probe never resurrects a removed worktree lock file and stays safe alongside acquireWorktreeLock(shared)", () => {
 		const root = mkdtempSync(join(tmpdir(), "project-tmp-no-resurrect-"));
 		const tmpDir = projectTmpDir(root);
-		const locks = stewardPaths(root, "default").locks;
+		const locks = ordonPaths(root, "default").locks;
 		mkdirSync(tmpDir, { recursive: true });
 		mkdirSync(locks, { recursive: true });
 
@@ -381,7 +381,7 @@ describe("tmp-cleanup-project-locks", () => {
 			expect(removeHeldLockFile(vanishedLock, releaseVanished), "fixture: vanished lock must be unlinked first").toBe(true);
 			expect(!existsSync(vanishedLock), "fixture: unlinked lock must not exist before sweep").toBe(true);
 
-			const oldEntry = ageFile(tmpDir, "steward-vanished-task.log", "old", 30 * HOUR);
+			const oldEntry = ageFile(tmpDir, "ordon-vanished-task.log", "old", 30 * HOUR);
 			const liveWorktreeLock = join(locks, "worktree-live-shared.sqlite");
 			const releaseShared = acquireWorktreeLock(liveWorktreeLock, "shared");
 			try {
@@ -404,7 +404,7 @@ describe("tmp-cleanup-project-locks", () => {
 
 describe("tmp-cleanup-scan-truncation", () => {
 	/**
-	 * Regression cover for the project-level `.pi/steward/tmp` sweep: a scan cut short by the depth limit or the node budget
+	 * Regression cover for the project-level `.pi/ordon/tmp` sweep: a scan cut short by the depth limit or the node budget
 	 * reports only a lower bound on the entry's age and size, so the entry must be kept instead of recursively deleted.
 	 */
 
@@ -425,7 +425,7 @@ describe("tmp-cleanup-scan-truncation", () => {
 		try {
 			const tmpDir = projectTmpDir(root);
 			mkdirSync(tmpDir, { recursive: true });
-			const entry = join(tmpDir, "steward-deep-fresh");
+			const entry = join(tmpDir, "ordon-deep-fresh");
 			mkdirSync(entry, { recursive: true });
 			// The deepest directory the budgeted scan inspects is `entry/d0/.../d6`; the fresh file lives one level below it.
 			let deepest = entry;
@@ -455,7 +455,7 @@ describe("tmp-cleanup-scan-truncation", () => {
 		try {
 			const tmpDir = projectTmpDir(root);
 			mkdirSync(tmpDir, { recursive: true });
-			const entry = join(tmpDir, "steward-wide-stale");
+			const entry = join(tmpDir, "ordon-wide-stale");
 			mkdirSync(entry, { recursive: true });
 			// 600 entries exceed the 500-node scan budget: the sweep stops before it has seen the whole directory.
 			for (let i = 0; i < 600; i++) {
@@ -488,22 +488,22 @@ describe("tmp-cleanup-scan-truncation", () => {
 		try {
 			const tmpDir = projectTmpDir(root);
 			mkdirSync(tmpDir, { recursive: true });
-			const stale = join(tmpDir, "steward-stale-complete");
-			writeFileSync(join(tmpDir, "steward-stale-file.log"), "old\n", "utf8");
-			age(join(tmpDir, "steward-stale-file.log"), OLD);
+			const stale = join(tmpDir, "ordon-stale-complete");
+			writeFileSync(join(tmpDir, "ordon-stale-file.log"), "old\n", "utf8");
+			age(join(tmpDir, "ordon-stale-file.log"), OLD);
 			mkdirSync(join(stale, "nested"), { recursive: true });
 			writeFileSync(join(stale, "nested", "old.log"), "old\n", "utf8");
 			age(join(stale, "nested", "old.log"), OLD);
 			age(join(stale, "nested"), OLD);
 			age(stale, OLD);
-			const fresh = join(tmpDir, "steward-fresh-complete");
+			const fresh = join(tmpDir, "ordon-fresh-complete");
 			mkdirSync(fresh, { recursive: true });
 			writeFileSync(join(fresh, "fresh.log"), "new\n", "utf8");
 			age(join(fresh, "fresh.log"), 0);
 			age(fresh, 0);
 			const swept = sweepProjectTmpDir(tmpDir, { now: NOW, maxAgeMs: 24 * HOUR, maxBytes: 0 });
 			expect([...swept.removed].sort(), `fully inspected stale entries must still be swept: ${JSON.stringify(swept)}`).toEqual(
-				[join(tmpDir, "steward-stale-complete"), join(tmpDir, "steward-stale-file.log")].sort(),
+				[join(tmpDir, "ordon-stale-complete"), join(tmpDir, "ordon-stale-file.log")].sort(),
 			);
 			expect(existsSync(fresh), "a fully inspected fresh entry must survive").toBe(true);
 		} finally {
@@ -516,7 +516,7 @@ describe("tmp-cleanup-scan-truncation", () => {
 		try {
 			const tmpDir = projectTmpDir(root);
 			mkdirSync(tmpDir, { recursive: true });
-			const entry = join(tmpDir, "steward-deep-count");
+			const entry = join(tmpDir, "ordon-deep-count");
 			mkdirSync(entry, { recursive: true });
 			// One directory below the deepest inspectable level is enough to mark the scan incomplete.
 			let deepest = entry;

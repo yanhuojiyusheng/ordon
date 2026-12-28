@@ -1,5 +1,5 @@
 /**
- * Layout helpers for the steward panel: pack several styled text segments into one row by display columns.
+ * Layout helpers for the ordon panel: pack several styled text segments into one row by display columns.
  *
  * Earlier versions drew a full-screen box (top `┏ … ┓`, two vertical sides, bottom `┗ … ┛`) around the chat area,
  * the editor and the member panel. It covered pi's own footer (the mode / model / token row) — users lost exactly the

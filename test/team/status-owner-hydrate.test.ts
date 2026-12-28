@@ -6,7 +6,7 @@ import { statusFile } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG, type MemberStatus } from "../../src/team/types.js";
 import { StatusTracker } from "../../src/workflow/status.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject, trackChild, trackRuntime } from "../helpers/fixture.js";
 
 function projectWithWorker(tag: string) {
@@ -124,8 +124,8 @@ it("status: a vanished owner file drops the mirrored segment instead of billing 
 
 it("runtime: a second runtime start preserves the first runtime's live member", () => {
 	const { dir, paths } = projectWithWorker("status-owner-runtime");
-	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime1);
 	trackRuntime(runtime2);
 	try {
@@ -145,8 +145,8 @@ it("runtime: a second runtime start preserves the first runtime's live member", 
 
 it("runtime: another runtime mirrors the owner finishing as idle", () => {
 	const { dir, paths } = projectWithWorker("status-owner-finish");
-	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime1);
 	trackRuntime(runtime2);
 	try {
@@ -202,8 +202,8 @@ fs.writeFileSync(${JSON.stringify(statusPath)}, JSON.stringify({
 
 it("status: local observe(tool_start) stays running instead of being clobbered to idle when taking over a foreign mirror", () => {
 	const { dir } = projectWithWorker("status-foreign-observe");
-	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime1);
 	trackRuntime(runtime2);
 	try {
@@ -228,8 +228,8 @@ it("status: local observe(tool_start) stays running instead of being clobbered t
 
 it("status: idle foreign member leaves foreignRuns so local persist writes succeed", () => {
 	const { dir, paths } = projectWithWorker("status-foreign-idle-release");
-	const runtime1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const runtime2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime1);
 	trackRuntime(runtime2);
 	try {

@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { loadTeam } from "../../src/team/team.ts";
 import { handoverFile, readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals } from "../workflow/_ledger-fixture.ts";
 
@@ -17,7 +17,7 @@ function legacyRuntime(tag: string, raw: unknown) {
 	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
 	const bossInbox: string[] = [];
 	const inserts: Array<{ name: string; text: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossInbox.push(text);

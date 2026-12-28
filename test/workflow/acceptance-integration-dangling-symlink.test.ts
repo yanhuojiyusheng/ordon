@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { AcceptanceRunner, runIntegrationCandidateChecks } from "../../src/workflow/acceptance-runner.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
@@ -32,8 +32,8 @@ function freshGitRepo(prefix: string): string {
 
 function addWorkerWorktree(dir: string, name: string): string {
 	const baseSha = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", name);
-	gitIn(dir, "worktree", "add", "-b", `steward/${name}`, wtDir, baseSha);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", name);
+	gitIn(dir, "worktree", "add", "-b", `ordon/${name}`, wtDir, baseSha);
 	return wtDir;
 }
 
@@ -54,11 +54,11 @@ function commitSymlinkOnMaster(dir: string, relPath: string, target: string): vo
 }
 
 it("reports a conflict when an untracked regular file collides with a base-tracked dangling symlink", async () => {
-	const dir = freshGitRepo("steward-overlay-dangling");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-dangling");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-dangling");
-	const targetDir = mkdtempSync(join(tmpdir(), "steward-dangling-target-"));
+	const targetDir = mkdtempSync(join(tmpdir(), "ordon-dangling-target-"));
 	tmpDirs.push(targetDir);
 	const danglingTarget = join(targetDir, "missing-target.txt");
 	commitSymlinkOnMaster(dir, "ghost", danglingTarget);
@@ -82,8 +82,8 @@ it("reports a conflict when an untracked regular file collides with a base-track
 });
 
 it("reports a conflict when an untracked regular file collides with a base-tracked valid symlink", async () => {
-	const dir = freshGitRepo("steward-overlay-valid-link");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-valid-link");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-valid-link");
 	commitSymlinkOnMaster(dir, "link.md", "README.md");
@@ -106,8 +106,8 @@ it("reports a conflict when an untracked regular file collides with a base-track
 });
 
 it("accepts an untracked regular file with identical content to a base-tracked regular file", async () => {
-	const dir = freshGitRepo("steward-overlay-identical");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-overlay-identical");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const wtDir = addWorkerWorktree(dir, "wt-identical");
 	commitOnMaster(dir, "notes.txt", "same content\n");

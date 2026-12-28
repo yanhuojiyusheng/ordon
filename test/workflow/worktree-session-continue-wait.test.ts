@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as handoverModule from "../../src/workflow/handover.ts";
@@ -10,7 +10,7 @@ import { freshProject, freshRepo, lastMessage, sseFrame, startStubModel, withRes
 
 
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 /** Wait for the abort signal: `runTask` always carries a signal when really dispatched, so this is taken as the case's premise. */
 const untilAbort = (signal: AbortSignal | undefined): Promise<void> => {
@@ -20,11 +20,11 @@ const untilAbort = (signal: AbortSignal | undefined): Promise<void> => {
 
 it("worktree: write tasks in the same round are each isolated, and a later arrival waits for the main-directory writer that already started", async () => {
 	const dir = freshRepo("wt-dispatch-batch");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, ["w1", "w2"].map((name) => ({ name, role: "worker" as const, department: "" })));
 	saveTeam(paths, team);
-	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const seen = new Map<string, string | undefined>();
 	const entered = withResolvers();
 	const release = withResolvers();
@@ -69,13 +69,13 @@ it("worktree: write tasks in the same round are each isolated, and a later arriv
 });
 
 it("worktree: a member taking tasks back to back changes directories serially, and a running task cannot be merged or discarded", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-queue");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const entered = withResolvers();
 	const release = withResolvers();
 	const observed: Array<{ text: string; dir: string | undefined }> = [];
@@ -111,16 +111,16 @@ it("worktree: a member taking tasks back to back changes directories serially, a
 
 it("resume: a session exit keeps the task, and manually resuming in the original session preserves the number, order and worktree", async () => {
 	const dir = freshRepo("resume-worktree");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const open = (sessionId: string): StewardRuntime => new StewardRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
+	const open = (sessionId: string): OrdonRuntime => new OrdonRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
 	const first = open("original");
 	const entered = withResolvers();
 	const observed: Array<{ text: string; dir: string | undefined }> = [];
-	let restored: StewardRuntime | undefined;
-	let other: StewardRuntime | undefined;
+	let restored: OrdonRuntime | undefined;
+	let other: OrdonRuntime | undefined;
 	try {
 		first.writers.set("other-writer", "w2");
 			first.writeNotes("w1", "keep the acceptance artifact");
@@ -167,11 +167,11 @@ it("resume: a session exit keeps the task, and manually resuming in the original
 
 it("reload: only tasks interrupted this round are resumed, keeping the temporary session's numbers and working directory", async () => {
 	const dir = freshRepo("reload-worktree");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const open = () => new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const open = () => new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const previous = open();
 	const entered = withResolvers();
 	const replacement = open();
@@ -218,7 +218,7 @@ it("resume: when a manager is paused the handover is kept and delivered after ma
 		generation: 1, acceptedAt: Date.now(),
 	}]);
 		handoverModule.push(paths, "docs", { kind: "receipt", from: "Reviewer", to: "m1", text: "the review is complete" });
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "original", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "original", deliverToBoss: () => {} });
 	const delivered: Array<{ name: string; text: string }> = [];
 		runtime.pool.runTask = async () => ({ status: "done", text: "summary ready" });
 	runtime.pool.insert = async (name, text) => {
@@ -278,8 +278,8 @@ it("wait: a real rack refuses an empty wait, and after a blocking report it resu
 		response.end(frame({ role: "assistant", ...delta }, null) + frame({}, finish) + "data: [DONE]\n\n");
 	});
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const savedWaitSeconds = process.env.PI_STEWARD_WAIT_SECONDS;
-	process.env.PI_STEWARD_WAIT_SECONDS = "1.5";
+	const savedWaitSeconds = process.env.PI_ORDON_WAIT_SECONDS;
+	process.env.PI_ORDON_WAIT_SECONDS = "1.5";
 	const pool = new hostModule.RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
 	let waiting = withResolvers();
 	const settlements: string[] = [];
@@ -320,8 +320,8 @@ it("wait: a real rack refuses an empty wait, and after a blocking report it resu
 		await pool.shutdownAndWait();
 			expect((await closedTask).status === "failed" && requests.length === 8, "rack exit should cancel the wait and all wakeups").toBeTruthy();
 	} finally {
-		if (savedWaitSeconds === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
-		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSeconds;
+		if (savedWaitSeconds === undefined) delete process.env.PI_ORDON_WAIT_SECONDS;
+		else process.env.PI_ORDON_WAIT_SECONDS = savedWaitSeconds;
 		await pool.shutdownAndWait();
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;

@@ -2,8 +2,8 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import { appendCompactCapacityLine } from "../../workflow/capacity.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
-import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
+import type { OrdonErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossCreateWfParametersSchema, createWfToolDocs, type BossCreateWfParams } from "../wf-schema.js";
 
@@ -19,7 +19,7 @@ type CreateWfDetails = {
 	warnings?: string[];
 	parallelNotes?: string[];
 	status?: "blocked" | "error";
-	code?: StewardErrorCode;
+	code?: OrdonErrorCode;
 };
 
 function isBossRootCall(params: BossCreateWfParams): boolean {
@@ -33,7 +33,7 @@ function isBossRootCall(params: BossCreateWfParams): boolean {
 }
 
 export function createCreateWfTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossCreateWfParametersSchema, CreateWfDetails> {
 	const docs = createWfToolDocs("boss");
 	return {
@@ -58,7 +58,7 @@ export function createCreateWfTool(
 				}
 			}
 			const res = await runtime.createWf("boss", params);
-			const errorCode: StewardErrorCode | undefined = !res.ok ? res.code : undefined;
+			const errorCode: OrdonErrorCode | undefined = !res.ok ? res.code : undefined;
 			const text =
 				res.ok && !res.preview
 					? appendCompactCapacityLine(res.message, runtime.formatCapacityLine?.("boss") ?? "")

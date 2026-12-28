@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
@@ -12,7 +12,7 @@ import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
 import { createMemberFinishWfTool } from "../../src/tools/member/finish-wf.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
@@ -34,7 +34,7 @@ function freshGitRepo(prefix: string): string {
 	return freshTemplateRepo(prefix, {
 		branch: "master",
 		files: {
-			".gitignore": ".pi/\n.steward-tmp-owner.json\n",
+			".gitignore": ".pi/\n.ordon-tmp-owner.json\n",
 			"a.ts": "export const a = 1;\n",
 			"b.ts": "export const b = 1;\n",
 			"c.ts": "export const c = 1;\n",
@@ -50,7 +50,7 @@ function textOf(res: { content: Array<{ type: string; text?: string }> }): strin
 	return res.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
 }
 
-function stubIdlePool(rt: StewardRuntime): void {
+function stubIdlePool(rt: OrdonRuntime): void {
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -60,7 +60,7 @@ function stubIdlePool(rt: StewardRuntime): void {
 	rt.pool.abort = async () => {};
 }
 
-function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPayload) => Promise<MemberRpcReply> {
+function rpcCallerOf(rt: OrdonRuntime): (member: string, payload: MemberRpcPayload) => Promise<MemberRpcReply> {
 	return (rt as unknown as {
 		handleMemberRpc(member: string, payload: MemberRpcPayload): Promise<MemberRpcReply>;
 	}).handleMemberRpc.bind(rt);
@@ -69,7 +69,7 @@ function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPay
 it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates invalid combinations, and enforces direct-command gate", async () => {
 	const dir = freshGitRepo("batch-create-boss");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -81,7 +81,7 @@ it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates 
 		team.departments = [{ name: "eng", manager: "eng-lead", members: ["eng-lead", "eng-dev"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-batch-create-boss", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-batch-create-boss", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		stubIdlePool(rt);
 		await rt.createTask("boss", "Root batch goal", "boss", "user");
@@ -142,7 +142,7 @@ it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates 
 it("batch worktree show (boss): batch defaults to summary without full diff hunks, supports explicit detail=full, and isolates missing ids", async () => {
 	const dir = freshGitRepo("batch-wt-show");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -151,7 +151,7 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-batch-show", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-batch-show", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		stubIdlePool(rt);
 		await rt.createTask("boss", "Show test root", "boss", "user");
@@ -218,7 +218,7 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items/batch-merge, blocks workflow-owned wf-* on worktree merge/drop, and keeps batch drop for non-workflow worktrees", async () => {
 	const dir = freshGitRepo("worktree-wf-boundary");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -230,7 +230,7 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "ew1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wt-wf-boundary", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-wt-wf-boundary", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		let releaseWorker!: () => void;
 		const workerGate = new Promise<void>((resolve) => {
@@ -403,7 +403,7 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 it("batch tools (manager & worker RPC): manager batch create_task, batch worktree show/merge+finish, and worker batch scratch show/drop", async () => {
 	const dir = freshGitRepo("batch-member-rpc");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -418,7 +418,7 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-batch-mgr", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-batch-mgr", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		let releaseWorkers: (() => void) | undefined;
 		const workerGate = new Promise<void>((resolve) => {
@@ -550,7 +550,7 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 it("batch finish_task items (boss & manager): supports per-item commit message/strategy, mixed non-worktree tasks, topological root closure, conflict skip, and manager RPC items", async () => {
 	const dir = freshGitRepo("batch-finish-items");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -564,7 +564,7 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "ew1", "ew2"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-batch-finish-items", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-batch-finish-items", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		stubIdlePool(rt);
 		const root = await rt.createTask("boss", "Release batch", "boss", "user");

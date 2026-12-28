@@ -486,11 +486,11 @@ describe("check:docs guards are fail-closed", () => {
 
 	it("the team-state path guard accepts team-scoped paths and flags project-root state, including module docs", () => {
 		for (const line of [
-			"persists them to `.pi/steward/teams/<name>/logs/timeline.jsonl`",
-			"the default team keeps `.pi/steward/teams/default/approval.json`",
-			"the global crash log `~/.pi/steward/logs/crash.log` and the `.pi/steward/agents/boss.md` fallback stay legal",
-			"persists them to `.pi/steward/teams/<name>/workflows.json`",
-			"writes `.pi/steward/teams/<name>/verification/t-1.json`",
+			"persists them to `.pi/ordon/teams/<name>/logs/timeline.jsonl`",
+			"the default team keeps `.pi/ordon/teams/default/approval.json`",
+			"the global crash log `~/.pi/ordon/logs/crash.log` and the `.pi/ordon/agents/boss.md` fallback stay legal",
+			"persists them to `.pi/ordon/teams/<name>/workflows.json`",
+			"writes `.pi/ordon/teams/<name>/verification/t-1.json`",
 		]) {
 			expect(
 				teamStatePathHits(line),
@@ -499,59 +499,59 @@ describe("check:docs guards are fail-closed", () => {
 		}
 		for (const [line, expected] of [
 			[
-				"writes `.pi/steward/members/<dir>/status.json`",
-				"1: .pi/steward/members",
+				"writes `.pi/ordon/members/<dir>/status.json`",
+				"1: .pi/ordon/members",
 			],
-			["persists `.pi/steward/logs/timeline.jsonl`", "1: .pi/steward/logs"],
-			["manages `.pi/steward/approval.json`", "1: .pi/steward/approval.json"],
-			["stores `.pi/steward/tasks.json`", "1: .pi/steward/tasks.json"],
-			["reads `.pi/steward/team.json`", "1: .pi/steward/team.json"],
-			["persists `.pi/steward/workflows.json`", "1: .pi/steward/workflows.json"],
+			["persists `.pi/ordon/logs/timeline.jsonl`", "1: .pi/ordon/logs"],
+			["manages `.pi/ordon/approval.json`", "1: .pi/ordon/approval.json"],
+			["stores `.pi/ordon/tasks.json`", "1: .pi/ordon/tasks.json"],
+			["reads `.pi/ordon/team.json`", "1: .pi/ordon/team.json"],
+			["persists `.pi/ordon/workflows.json`", "1: .pi/ordon/workflows.json"],
 			[
-				"writes `.pi/steward/verification/t-1.json`",
-				"1: .pi/steward/verification",
-			],
-			[
-				"archives under `.pi/steward/tasks/t-20261213-abc/`",
-				"1: .pi/steward/tasks/t-20261213-abc/",
-			],
-			["archive root `.pi/steward/tasks/`", "1: .pi/steward/tasks/"],
-			[
-				"invalid id `.pi/steward/tasks/../escape`",
-				"1: .pi/steward/tasks/../escape",
-			],
-			["draft `.pi/steward/plan.draft.md`", "1: .pi/steward/plan.draft.md"],
-			[
-				"writes `.pi/steward/member-profiles.json`",
-				"1: .pi/steward/member-profiles.json",
-			],
-			["writes `.pi/steward/pause-state.json`", "1: .pi/steward/pause-state.json"],
-			["writes `.pi/steward/boss-buffer.json`", "1: .pi/steward/boss-buffer.json"],
-			["writes `.pi/steward/map.md`", "1: .pi/steward/map.md"],
-			[
-				"handoff `.pi/steward/assigned-tasks.json`",
-				"1: .pi/steward/assigned-tasks.json",
+				"writes `.pi/ordon/verification/t-1.json`",
+				"1: .pi/ordon/verification",
 			],
 			[
-				"crash ~/.pi/steward/logs/crash.log and board `.pi/steward/boards/dept.md`",
-				"1: .pi/steward/boards",
+				"archives under `.pi/ordon/tasks/t-20261213-abc/`",
+				"1: .pi/ordon/tasks/t-20261213-abc/",
+			],
+			["archive root `.pi/ordon/tasks/`", "1: .pi/ordon/tasks/"],
+			[
+				"invalid id `.pi/ordon/tasks/../escape`",
+				"1: .pi/ordon/tasks/../escape",
+			],
+			["draft `.pi/ordon/plan.draft.md`", "1: .pi/ordon/plan.draft.md"],
+			[
+				"writes `.pi/ordon/member-profiles.json`",
+				"1: .pi/ordon/member-profiles.json",
+			],
+			["writes `.pi/ordon/pause-state.json`", "1: .pi/ordon/pause-state.json"],
+			["writes `.pi/ordon/boss-buffer.json`", "1: .pi/ordon/boss-buffer.json"],
+			["writes `.pi/ordon/map.md`", "1: .pi/ordon/map.md"],
+			[
+				"handoff `.pi/ordon/assigned-tasks.json`",
+				"1: .pi/ordon/assigned-tasks.json",
 			],
 			[
-				"a sampled path `.pi/steward/members/<dir>/status.json`",
-				"1: .pi/steward/members",
+				"crash ~/.pi/ordon/logs/crash.log and board `.pi/ordon/boards/dept.md`",
+				"1: .pi/ordon/boards",
 			],
 			[
-				"see such as `.pi/steward/members/<dir>/` and invalid `.pi/steward/boards/dept.md`",
-				"1: .pi/steward/boards",
-			],
-			["inline code `.pi/steward/members/<dir>/`", "1: .pi/steward/members"],
-			[
-				"double backticks without a marker ``.pi/steward/agents/<name>.md``",
-				"1: .pi/steward/agents",
+				"a sampled path `.pi/ordon/members/<dir>/status.json`",
+				"1: .pi/ordon/members",
 			],
 			[
-				"/steward init writes `.pi/steward/agents/boss.md` (editable)",
-				"1: .pi/steward/agents",
+				"see such as `.pi/ordon/members/<dir>/` and invalid `.pi/ordon/boards/dept.md`",
+				"1: .pi/ordon/boards",
+			],
+			["inline code `.pi/ordon/members/<dir>/`", "1: .pi/ordon/members"],
+			[
+				"double backticks without a marker ``.pi/ordon/agents/<name>.md``",
+				"1: .pi/ordon/agents",
+			],
+			[
+				"/ordon init writes `.pi/ordon/agents/boss.md` (editable)",
+				"1: .pi/ordon/agents",
 			],
 		] as Array<[string, string]>) {
 			expect(
@@ -561,10 +561,10 @@ describe("check:docs guards are fail-closed", () => {
 		}
 		// Only inline code immediately introduced by an example marker is illustrative; unmarked and bare paths above still fail.
 		for (const line of [
-			"For example, ``.pi/steward/members/<dir>/...``",
-			"paths such as `.pi/steward/agents/<name>.md` stay illustrative",
-			"for instance: `.pi/steward/boards/dept.md`",
-			"put temp files under `.pi/steward/tmp/` (never repo or `.pi/steward/` root)",
+			"For example, ``.pi/ordon/members/<dir>/...``",
+			"paths such as `.pi/ordon/agents/<name>.md` stay illustrative",
+			"for instance: `.pi/ordon/boards/dept.md`",
+			"put temp files under `.pi/ordon/tmp/` (never repo or `.pi/ordon/` root)",
 		]) {
 			expect(
 				teamStatePathHits(line),
@@ -573,9 +573,9 @@ describe("check:docs guards are fail-closed", () => {
 		}
 		// Line numbers are reported so a failing module-doc gate points at the stale sentence.
 		expect(
-			teamStatePathHits("ok\n`.pi/steward/members/<dir>`\nok"),
+			teamStatePathHits("ok\n`.pi/ordon/members/<dir>`\nok"),
 			"line numbering must survive blank lines",
-		).toEqual(["2: .pi/steward/members"]);
+		).toEqual(["2: .pi/ordon/members"]);
 	});
 
 	it("the real check:docs team-state gate scans the root AGENTS.md and reports an injected stale copy", () => {
@@ -610,7 +610,7 @@ describe("check:docs guards are fail-closed", () => {
 			const probe = join(sandbox, "AGENTS.md");
 			writeFileSync(
 				probe,
-				`${read("AGENTS.md")}\n- stale addendum lives at \`.pi/steward/agents/<name>.md\`\n`,
+				`${read("AGENTS.md")}\n- stale addendum lives at \`.pi/ordon/agents/<name>.md\`\n`,
 			);
 			const failed = run({
 				...cleanEnv,

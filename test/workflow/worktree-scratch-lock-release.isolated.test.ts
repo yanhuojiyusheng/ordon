@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { freshRepo, internals, trackRuntime } from "./_worktree-fixture.ts";
 
@@ -28,14 +28,14 @@ afterEach(() => {
 	lockFault.calls = 0;
 });
 
-function scratchRuntime(tag: string): { repo: string; rt: StewardRuntime; ownerSessionFile: string } {
+function scratchRuntime(tag: string): { repo: string; rt: OrdonRuntime; ownerSessionFile: string } {
 	const repo = freshRepo(`scratch-lock-${tag}`);
-	const paths = stewardPaths(repo);
+	const paths = ordonPaths(repo);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: repo, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: repo, deliverToBoss: () => {} });
 	trackRuntime(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";

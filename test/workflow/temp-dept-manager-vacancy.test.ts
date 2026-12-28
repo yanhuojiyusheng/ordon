@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
 import { loadTeam, saveTeamNow } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(`temp-${tag}`, {
 		branch: "master",
 		files: {
-			".gitignore": ".steward-tmp-owner.json\n.pi/\n",
+			".gitignore": ".ordon-tmp-owner.json\n.pi/\n",
 			"app.ts": "export const v = 1;\n",
 		},
 		userEmail: "test@example.com",
@@ -17,8 +17,8 @@ function freshGitRepo(tag: string): string {
 	});
 }
 
-function makeRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function makeRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-temp-${Date.now().toString(36)}`,
 		idleCoalesceMs: 0,
@@ -45,7 +45,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
 	}
 }
 
-async function sweepDeferred(rt: StewardRuntime): Promise<string[]> {
+async function sweepDeferred(rt: OrdonRuntime): Promise<string[]> {
 	const roster = (
 		rt as unknown as {
 			roster: { sweepDeferredTemporaryReleases(options?: { actor?: string }): Promise<string[]> };
@@ -412,7 +412,7 @@ describe("Temporary department manager vacancy", () => {
 });
 
 describe("Paused temporary release freeze", () => {
-	async function pauseWithHoldTask(rt: StewardRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
+	async function pauseWithHoldTask(rt: OrdonRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
 		let releaseHold: (() => void) | undefined;
 		rt.pool.runTask = async (member, _prompt, _timeoutMs, signal) => {
 			if (member !== "w_hold") return { status: "done", text: "done" };

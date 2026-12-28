@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { buildMemberState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -78,8 +78,8 @@ describe("explorer clean-room context: omits both [BOARD] and [FACTS]", () => {
 
 describe("create_task({ independent: true }) clean-room acceptance mode", () => {
 	it("restricts independent mode to explorer, auto-inherits unbiased root requirements, and rejects biased linkages", async () => {
-		const dir = initGitRepo("steward-independent-mode-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-independent-mode-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "qing", codename: "Qing", role: "explorer", department: "" },
@@ -89,7 +89,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 		saveTeam(paths, team);
 
 		const rt = rtOf(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: dir,
 				deliverToBoss: () => {},
 			}),
@@ -167,8 +167,8 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 	});
 
 	it("traces historical parents and archived roots through task history without impersonating children", async () => {
-		const dir = initGitRepo("steward-independent-lineage-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-independent-lineage-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "qing", codename: "Qing", role: "explorer", department: "" },
@@ -196,7 +196,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			closedByLabel: "boss",
 		});
 
-		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const baiGate = deferred<{
 			status: "done";
 			text: string;
@@ -274,13 +274,13 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 	});
 
 	it("rejects independent: true combined with contextMode: continue on create_wf and createTask", async () => {
-		const dir = initGitRepo("steward-independent-continue-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-independent-continue-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "qing", codename: "Qing", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		try {
 			await expect(
 				rt.createTask("qing", "", undefined, undefined, { independent: true, contextMode: "continue" }),

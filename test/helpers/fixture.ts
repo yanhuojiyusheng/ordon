@@ -14,7 +14,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync,
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { afterEach } from "vitest";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
 import { markManagedTempDir } from "../../src/project/tmp-cleanup.ts";
@@ -113,7 +113,7 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const cached = templateRepos.get(key);
 	if (cached && existsSync(cached)) return cached;
 
-	const sharedRoot = process.env.STEWARD_GIT_TEMPLATE_CACHE_DIR?.trim();
+	const sharedRoot = process.env.ORDON_GIT_TEMPLATE_CACHE_DIR?.trim();
 	const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
 	const sharedDir = sharedRoot && existsSync(sharedRoot) ? join(sharedRoot, hash) : undefined;
 	if (sharedDir && existsSync(sharedDir)) {
@@ -123,7 +123,7 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 
 	const stagingDir = sharedDir
 		? mkdtempSync(join(sharedRoot!, `.tmp-${hash}-${process.pid}-`))
-		: mkdtempSync(join(tmpdir(), `steward-git-tpl-${process.pid}-`));
+		: mkdtempSync(join(tmpdir(), `ordon-git-tpl-${process.pid}-`));
 	for (const [relPath, content] of Object.entries(files)) {
 		const abs = join(stagingDir, relPath);
 		mkdirSync(dirname(abs), { recursive: true });
@@ -148,10 +148,10 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 		`\n[user]\n\temail = "${esc(userEmail)}"\n\tname = "${esc(userName)}"\n[commit]\n\tgpgsign = false\n`,
 		"utf8",
 	);
-	// Keep `trackTempDir`'s `.steward-tmp-owner.json` marker invisible to git status without polluting `.gitignore` or commit history.
+	// Keep `trackTempDir`'s `.ordon-tmp-owner.json` marker invisible to git status without polluting `.gitignore` or commit history.
 	const excludeFile = join(stagingDir, ".git", "info", "exclude");
 	mkdirSync(dirname(excludeFile), { recursive: true });
-	writeFileSync(excludeFile, ".steward-tmp-owner.json\n", { encoding: "utf8", flag: "a" });
+	writeFileSync(excludeFile, ".ordon-tmp-owner.json\n", { encoding: "utf8", flag: "a" });
 	if (Object.keys(files).length > 0) runGit(["add", "-A"]);
 	runGit(["commit", "-q", ...(allowEmpty ? ["--allow-empty"] : []), "-m", commitMessage]);
 
@@ -202,18 +202,18 @@ export function copyTemplateRepoInto(destDir: string, options: TemplateRepoOptio
  * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
  */
 export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-${tag}-`));
 	copyTemplateRepoInto(dir, options);
 	return trackTempDir(dir);
 }
 
 /**
- * A clean project dir (with the `.pi/steward/teams/<team>/` skeleton and an empty roster), cleaned
+ * A clean project dir (with the `.pi/ordon/teams/<team>/` skeleton and an empty roster), cleaned
  * up automatically when the test ends.
  */
-export function freshProject(tag: string): { dir: string; paths: StewardPaths; team: Team } {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	const paths = stewardPaths(dir);
+export function freshProject(tag: string): { dir: string; paths: OrdonPaths; team: Team } {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
 }

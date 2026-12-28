@@ -1,7 +1,7 @@
-import { runStewardCommand } from "../../../src/index.js";
-import { stewardPaths } from "../../../src/project/paths.js";
+import { runOrdonCommand } from "../../../src/index.js";
+import { ordonPaths } from "../../../src/project/paths.js";
 
-/** Records collected by the /steward command smoke double, telling whether it really did something. */
+/** Records collected by the /ordon command smoke double, telling whether it really did something. */
 export interface CommandCalls {
 	notify: string[];
 	title: string[];
@@ -9,11 +9,11 @@ export interface CommandCalls {
 	hired: number;
 }
 
-/** Shape of the `runStewardCommand` deps (production goes through the same code). */
-export type CommandDeps = Parameters<typeof runStewardCommand>[1];
+/** Shape of the `runOrdonCommand` deps (production goes through the same code). */
+export type CommandDeps = Parameters<typeof runOrdonCommand>[1];
 
 /**
- * Build a set of /steward command dependency doubles: the runtime only implements the fields the command
+ * Build a set of /ordon command dependency doubles: the runtime only implements the fields the command
  * layer touches, and side effects all land in `calls` so assertions can check "what should move did move,
  * what should not move stayed put".
  */
@@ -34,7 +34,7 @@ export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCal
 				if (name === "duplicate") {
 					return {
 						ok: false,
-						message: 'codename "duplicate" is used by 2 members (w1, w2): use the internal name, e.g. /steward switch w1',
+						message: 'codename "duplicate" is used by 2 members (w1, w2): use the internal name, e.g. /ordon switch w1',
 					};
 				}
 				return { ok: true, who: name ?? "boss" };
@@ -42,7 +42,7 @@ export function makeCmdDeps(dir: string): { deps: CommandDeps; calls: CommandCal
 			_focusSet: undefined,
 			// Fixture pins zh explicitly: the Chinese command copy and mock errors asserted in this file go through the Chinese regression (the en default is covered elsewhere).
 			config: { bossDelivery: "steer", language: "zh" },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "当前没有活跃的执行计划。",
 			setTask(task: { title?: string }) {

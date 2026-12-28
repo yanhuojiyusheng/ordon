@@ -15,7 +15,7 @@ import { scanLockCallbacks } from "./lock-callback-guard.ts";
 
 /** Write one fixture source file into a fresh temp dir, scan it, and always reclaim the dir. */
 function scanFixture(source: string) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-lock-guard-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-lock-guard-"));
 	try {
 		writeFileSync(join(dir, "fixture.ts"), source);
 		return scanLockCallbacks(dir);

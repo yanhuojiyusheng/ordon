@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
 import { DISK_LEDGER_STATES } from "../../src/rack/member-tasks.ts";
 import { SETTLE_STATES, START_STATES } from "../../src/workflow/runtime-tasks.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as journal from "../../src/workflow/task-journal.ts";
 import { readLegacyAssigned, readTaskLedger, readTaskLedgerState, TASK_LEDGER_STATES, TaskLedgerCorruptError, type TaskLedgerStatesCoverLifecycle, TaskStore } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -425,7 +425,7 @@ describe("task-store-recovery-queue", () => {
 		const fixture = freshProject("ledger-report-reconcile");
 		buildTeam(fixture);
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId: "sess-report-reconcile",
 				deliverToBoss: () => {},
@@ -530,7 +530,7 @@ describe("task-store-recovery-queue", () => {
 		});
 		let gated = true;
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId: "sess-report-tmp",
 				deliverToBoss: () => {},

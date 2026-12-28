@@ -27,7 +27,7 @@ export const ISOLATED_TEST_PATTERNS: readonly string[] = [
  * - standalone runs scale with machine CPU & RAM (~0.75 GB per fork worker) while leaving headroom;
  * - disposable integration verification snapshots (`worktrees/snap-*`) are single-owner verification checkouts
  *   rather than N concurrent member workers, so they receive 75% of the standalone budget (clamped to `[1, standalone]`);
- * - other isolated checkouts under `.pi/steward/` (member task worktrees, pipeline `wf-*` worktrees, department
+ * - other isolated checkouts under `.pi/ordon/` (member task worktrees, pipeline `wf-*` worktrees, department
  *   main-branch worktrees) quarter the budget so multiple parallel worktrees running `pnpm check` simultaneously do
  *   not saturate host CPU/IO.
  */
@@ -61,19 +61,19 @@ export function resolveAdaptiveMaxWorkers(
  */
 export function isSnapshotWorktreeCheckout(checkoutRoot: string): boolean {
 	const normalizedRoot = checkoutRoot.replace(/\\/g, "/");
-	return /\/\.(?:pi\/)?steward\/(?:teams\/[^/]+\/)?(?:members\/[^/]+\/)?worktrees\/snap-[^/]+(?:\/|$)/.test(
+	return /\/\.(?:pi\/)?ordon\/(?:teams\/[^/]+\/)?(?:members\/[^/]+\/)?worktrees\/snap-[^/]+(?:\/|$)/.test(
 		normalizedRoot,
 	);
 }
 
 /**
- * Whether `checkoutRoot` is an isolated checkout under the project's `.pi/steward/` state: a member task worktree
+ * Whether `checkoutRoot` is an isolated checkout under the project's `.pi/ordon/` state: a member task worktree
  * (`members/<dir>/worktrees/<taskId>`), a department main-branch worktree (`departments/<deptId>/worktree`, which has
  * no trailing separator), or the legacy state-root `worktrees/<taskId>`; each may sit under `teams/<team>/`.
  */
 export function isIsolatedWorktreeCheckout(checkoutRoot: string): boolean {
 	const normalizedRoot = checkoutRoot.replace(/\\/g, "/");
-	return /\/\.(?:pi\/)?steward\/(?:teams\/[^/]+\/)?(?:(?:members\/[^/]+\/)?worktrees\/[^/]+|departments\/[^/]+\/worktree(?:\/|$))/.test(
+	return /\/\.(?:pi\/)?ordon\/(?:teams\/[^/]+\/)?(?:(?:members\/[^/]+\/)?worktrees\/[^/]+|departments\/[^/]+\/worktree(?:\/|$))/.test(
 		normalizedRoot,
 	);
 }
@@ -85,7 +85,7 @@ const maxWorkers = resolveAdaptiveMaxWorkers();
  * Vite does not automatically fall back from `./foo.js` to `./foo.ts`, so resolve that fallback only within `src/`.
  */
 const srcTsSuffixFallback = (): Plugin => ({
-	name: "pi-steward/src-ts-suffix-fallback",
+	name: "ordon/src-ts-suffix-fallback",
 	enforce: "pre",
 	resolveId(source, importer) {
 		const relative = source.startsWith("./") || source.startsWith("../");
@@ -114,9 +114,9 @@ export default defineConfig({
 		teardownTimeout: 10_000,
 		env: {
 			PI_OFFLINE: "1",
-			PI_STEWARD_GLOBAL_CONFIG: "",
-			PI_STEWARD_CRASH_LOG: "none",
-			PI_STEWARD_DISABLE_TMP_CLEANUP: "1",
+			PI_ORDON_GLOBAL_CONFIG: "",
+			PI_ORDON_CRASH_LOG: "none",
+			PI_ORDON_DISABLE_TMP_CLEANUP: "1",
 			GIT_AUTHOR_NAME: "Test",
 			GIT_AUTHOR_EMAIL: "test@example.com",
 			GIT_COMMITTER_NAME: "Test",

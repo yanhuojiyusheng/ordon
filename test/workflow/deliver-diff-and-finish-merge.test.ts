@@ -6,7 +6,7 @@ import { acquireProjectLock } from "../../src/project/lock.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readPendingWorktreeMergeMarker, readTaskHistory, writePendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
@@ -19,7 +19,7 @@ function gitIn(dir: string, ...args: string[]): string {
 function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(tag, {
 		branch: "master",
-		files: { ".gitignore": ".steward-tmp-owner.json\n" },
+		files: { ".gitignore": ".ordon-tmp-owner.json\n" },
 		userEmail: "test@example.com",
 		userName: "Test",
 		commitMessage: "ignore temp marker",
@@ -32,7 +32,7 @@ function setupRuntime(tag: string, bossPayloads: string[]) {
 	gitIn(dir, "add", "app.ts");
 	gitIn(dir, "commit", "-m", "init app");
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		idleCoalesceMs: 0,
@@ -514,7 +514,7 @@ it("worktree merge cleanup failure: retrying finish_task({ merge: true }) closes
 
 it("worktree merge keeping ignored deliverables: separate finish_task(done) is still refused (no protection bypass)", async () => {
 	const { dir, rt } = setupRuntime("direct-merge-unmerged-protection", []);
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	writeFileSync(join(dir, ".gitignore"), ".ordon-tmp-owner.json\ndist/\n", "utf8");
 	gitIn(dir, "add", ".gitignore");
 	gitIn(dir, "commit", "-m", "ignore dist deliverables");
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -565,7 +565,7 @@ it("worktree merge keeping ignored deliverables: separate finish_task(done) is s
 
 it("finish_task({ merge: true }): retained unmerged deliverables are still refused after a merge (no protection bypass)", async () => {
 	const { dir, rt } = setupRuntime("finish-merge-unmerged-protection", []);
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	writeFileSync(join(dir, ".gitignore"), ".ordon-tmp-owner.json\ndist/\n", "utf8");
 	gitIn(dir, "add", ".gitignore");
 	gitIn(dir, "commit", "-m", "ignore dist deliverables");
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -612,7 +612,7 @@ it("finish_task({ merge: true }): retained unmerged deliverables are still refus
 
 it("finish_task({ merge: true }): generated Python caches do not block worktree cleanup", async () => {
 	const { dir, rt } = setupRuntime("finish-merge-generated-cache", []);
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n__pycache__/\n*.pyc\n*.pyo\n.pytest_cache/\n", "utf8");
+	writeFileSync(join(dir, ".gitignore"), ".ordon-tmp-owner.json\n__pycache__/\n*.pyc\n*.pyo\n.pytest_cache/\n", "utf8");
 	gitIn(dir, "add", ".gitignore");
 	gitIn(dir, "commit", "-m", "ignore generated caches");
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -661,7 +661,7 @@ it("finish_task({ merge: true }): generated Python caches do not block worktree 
 
 it("finish_task({ merge: true }): post-merge failure preserves the merge receipt and kept-worktree recovery guidance", async () => {
 	const { dir, rt } = setupRuntime("finish-merge-kept-receipt", []);
-	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	writeFileSync(join(dir, ".gitignore"), ".ordon-tmp-owner.json\ndist/\n", "utf8");
 	gitIn(dir, "add", ".gitignore");
 	gitIn(dir, "commit", "-m", "ignore dist deliverables");
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -999,7 +999,7 @@ it("finish_task({ merge: true }): a post-merge shutdown persists a pending marke
 
 	const failed = await rt.finishTask("boss", upstream.taskId, { outcome: "done", merge: true });
 	expect(failed.ok).toBe(false);
-	expect(failed.message).toContain("Settlement skipped: steward is shutting down");
+	expect(failed.message).toContain("Settlement skipped: ordon is shutting down");
 	expect(failed.message).toContain("[merge already applied]");
 	expect(failed.message).not.toContain("[merge state not recorded]");
 	expect(readFileSync(join(dir, "shutdown-merge.ts"), "utf8")).toBe("export const shutdownMerge = true;\n");
@@ -1009,7 +1009,7 @@ it("finish_task({ merge: true }): a post-merge shutdown persists a pending marke
 	(rt as unknown as { closing: boolean }).closing = false;
 	await rt.stopAndWait();
 
-	const restarted = new StewardRuntime({
+	const restarted = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-shutdown-restarted",
 		idleCoalesceMs: 0,
@@ -1103,7 +1103,7 @@ it("finish_task({ merge: true }): a post-merge ledger outage persists a pending 
 	ledgerDownAfterMerge = false;
 	await rt.stopAndWait();
 
-	const restarted = new StewardRuntime({
+	const restarted = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-outage-restarted",
 		idleCoalesceMs: 0,

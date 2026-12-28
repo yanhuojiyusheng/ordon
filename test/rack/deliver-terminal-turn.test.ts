@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { RackPool } from "../../src/rack/host.ts";
 import { ensureDirs, hireMembers, saveTeam, loadTeam } from "../../src/team/team.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
@@ -47,10 +47,10 @@ async function runDeliverScenario(
 	tag: string,
 	firstTurnToolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>,
 ) {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-deliver-term-${tag}-`)));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-deliver-term-${tag}-`)));
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ari", role: "worker", department: "" }]);
@@ -90,7 +90,7 @@ async function runDeliverScenario(
 	});
 
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members, stewardRoot: paths.root });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members, ordonRoot: paths.root });
 	const rpcKinds: string[] = [];
 	pool.onMemberRpc(async (_member, payload) => {
 		rpcKinds.push(payload.kind);

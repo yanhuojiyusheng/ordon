@@ -47,7 +47,7 @@ const CACHE_VERSION = "v1";
  */
 function attachBuildCache(projectRoot: string): string | undefined {
 	const fingerprint = sourceFingerprint(projectRoot);
-	const cacheRoot = join(tmpdir(), `pi-steward-rack-build-${CACHE_VERSION}`);
+	const cacheRoot = join(tmpdir(), `ordon-rack-build-${CACHE_VERSION}`);
 	const cachePath = join(cacheRoot, fingerprint);
 	if (existsSync(join(cachePath, "rack", "rack.js"))) return cachePath;
 
@@ -71,7 +71,7 @@ function attachBuildCache(projectRoot: string): string | undefined {
 	}
 	try {
 		if (!existsSync(join(cachePath, "rack", "rack.js"))) {
-			const staging = mkdtempSync(join(tmpdir(), "pi-steward-rack-emit-"));
+			const staging = mkdtempSync(join(tmpdir(), "ordon-rack-emit-"));
 			try {
 				emitRackBuild(staging, projectRoot);
 				try {

@@ -22,11 +22,11 @@ function assistantTurn(tracker: SessionTraceTracker, now: number): TurnTracePayl
 	return payload!;
 }
 
-it("rack/trace live status: counts the live-applied steward-context block on cold, frozen and re-anchored turns", () => {
+it("rack/trace live status: counts the live-applied ordon-context block on cold, frozen and re-anchored turns", () => {
 	const live = new LiveContext();
 	const tracker = new SessionTraceTracker();
-	const firstState = "[STEWARD ACTIVE role=worker tasks=1]\n[TASK] verify live status trace\n[BOARD] keep cache frozen";
-	const changedState = "[STEWARD ACTIVE role=worker tasks=2]\n[TASK] new dispatch\n[BOARD] keep cache frozen";
+	const firstState = "[ORDON ACTIVE role=worker tasks=1]\n[TASK] verify live status trace\n[BOARD] keep cache frozen";
+	const changedState = "[ORDON ACTIVE role=worker tasks=2]\n[TASK] new dispatch\n[BOARD] keep cache frozen";
 
 	// Turn 0: cold anchor at the tail; the live block enters the applied messages without being persisted.
 	const base0 = [{ role: "user", content: "first inbound" }];
@@ -43,7 +43,7 @@ it("rack/trace live status: counts the live-applied steward-context block on col
 	const base1 = [...base0, { role: "assistant", content: "ok" }, { role: "user", content: "second inbound" }];
 	const applied1 = live.apply("boss", base1, { state: firstState, scope: "s1" });
 	expect(live.didReanchor("boss")).toBe(false);
-	expect(applied1[1]).toMatchObject({ role: "custom", customType: "steward-context", content: firstState });
+	expect(applied1[1]).toMatchObject({ role: "custom", customType: "ordon-context", content: firstState });
 	tracker.onContext(applied1, live.didReanchor("boss"));
 	const t1 = assistantTurn(tracker, 2_000);
 	expect(t1.trigger.statusInjectChars).toBe(firstState.length);
@@ -60,16 +60,16 @@ it("rack/trace live status: counts the live-applied steward-context block on col
 	expect(t2.trigger.repeatedStatusChars).toBeUndefined();
 });
 
-it("rack/trace live status: extractStatusInjectionStats sees frozen steward-context blocks and keeps only lengths", () => {
+it("rack/trace live status: extractStatusInjectionStats sees frozen ordon-context blocks and keeps only lengths", () => {
 	const seen = new Set<string>();
 	const messages = [
 		{ role: "user", content: "inbound" },
-		{ role: "custom", customType: "steward-context", content: "[STEWARD ACTIVE]\n[TASK] secret body" },
+		{ role: "custom", customType: "ordon-context", content: "[ORDON ACTIVE]\n[TASK] secret body" },
 		{ role: "assistant", content: "ok" },
 		{ role: "user", content: "later" },
 	];
 	const first = extractStatusInjectionStats(messages, false, seen);
-	expect(first.statusInjectChars).toBe("[STEWARD ACTIVE]\n[TASK] secret body".length);
+	expect(first.statusInjectChars).toBe("[ORDON ACTIVE]\n[TASK] secret body".length);
 	expect(first.repeatedStatusChars).toBe(0);
 	const second = extractStatusInjectionStats(messages, false, seen);
 	expect(second.statusInjectChars).toBe(first.statusInjectChars);
@@ -81,7 +81,7 @@ it("rack/trace live status: token-trace persists only M13-safe numeric status st
 	const proj = freshProject("trace-live-status-redaction");
 	const live = new LiveContext();
 	const tracker = new SessionTraceTracker();
-	const state = "[STEWARD ACTIVE]\n[TASK] TOP_SECRET_BOARD_BODY should never reach disk";
+	const state = "[ORDON ACTIVE]\n[TASK] TOP_SECRET_BOARD_BODY should never reach disk";
 
 	const base = [{ role: "user", content: "PLAIN_USER_BODY" }];
 	const applied = live.apply("boss", base, { state, scope: "s1" });
@@ -95,7 +95,7 @@ it("rack/trace live status: token-trace persists only M13-safe numeric status st
 	expect(appendTokenTrace(proj.paths, rec)).toBe(true);
 	const raw = readFileSync(tokenTraceFile(proj.paths)!, "utf8");
 	expect(raw).not.toContain("TOP_SECRET_BOARD_BODY");
-	expect(raw).not.toContain("[STEWARD ACTIVE]");
+	expect(raw).not.toContain("[ORDON ACTIVE]");
 	const loaded = readTokenTrace(proj.paths);
 	expect(loaded).toHaveLength(1);
 	expect(loaded[0]!.trigger.statusInjectChars).toBe(state.length);

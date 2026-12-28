@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * pi-steward per-turn token consumption analysis script (plain Node ESM, zero build dependencies).
+ * ordon per-turn token consumption analysis script (plain Node ESM, zero build dependencies).
  *
  * Usage:
- *   pnpm analyze:tokens                                  # analyze the current team's .pi/steward/teams/<name>/logs/token-trace.jsonl(.1) (default teams/default)
- *   pnpm analyze:tokens -- --team <name>                 # select a named team (defaults to PI_STEWARD_TEAM / active-team / default)
+ *   pnpm analyze:tokens                                  # analyze the current team's .pi/ordon/teams/<name>/logs/token-trace.jsonl(.1) (default teams/default)
+ *   pnpm analyze:tokens -- --team <name>                 # select a named team (defaults to PI_ORDON_TEAM / active-team / default)
  *   pnpm analyze:tokens -- --cwd /path/to/repo           # select the project directory
  *   pnpm analyze:tokens -- --file /path/to/trace.jsonl   # select the trace file (same-name .1 rotation files are merged automatically)
  *   pnpm analyze:tokens -- --sessions [dir-or-file]      # read Pi session JSONL offline (no instrumentation needed)
@@ -54,7 +54,7 @@ function usageHelp() {
 
 Options:
   --cwd <dir>          project root directory (defaults to the current directory)
-  --team <name>        team name (defaults to PI_STEWARD_TEAM / active-team / default)
+  --team <name>        team name (defaults to PI_ORDON_TEAM / active-team / default)
   --file <path>        analyze a specific token-trace.jsonl (picks up the sibling .1 backup automatically)
   --sessions [path]    offline scan of a Pi session JSONL directory or single file (defaults to the current team sessions dir)
   --top <N>            rows per ranking table (default 10)
@@ -276,8 +276,8 @@ function extractAction(message) {
 
 /** Runtime-generated system wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`, `bg-tasks.ts`, `graph-engine.ts`, roster/task notices). */
 const SYSTEM_WAKE_PREFIXES = [
-	"[steward ",
-	"[steward] ",
+	"[ordon ",
+	"[ordon] ",
 	"[BG TASK COMPLETE]",
 	"[BG TASK FAILED]",
 	"[BG TASK TIMED OUT]",
@@ -304,7 +304,7 @@ function classifyInboundText(text) {
 	const reportMatch = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(trimmed);
 	if (reportMatch?.[1]) return { kind: "report", from: reportMatch[1].trim() };
 	// Explicit sender envelopes win over raw system-head heuristics, so a real user message (`[from user]`)
-	// keeps its user source even when the body quotes a `[steward …]` / `[WF …]` wake head.
+	// keeps its user source even when the body quotes a `[ordon …]` / `[WF …]` wake head.
 	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
@@ -325,14 +325,14 @@ function classifyInboundText(text) {
 			const nested = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
 			return { kind: "report", from: nested?.[1]?.trim() || sender };
 		}
-		if (sender === "steward" || sender === "system") return { kind: "receipt", from: sender };
+		if (sender === "ordon" || sender === "system") return { kind: "receipt", from: sender };
 		return { kind: "user", from: sender };
 	}
 	if (
-		trimmed.startsWith("[steward wait timeout") ||
-		trimmed.startsWith("[steward] Wait timeout") ||
-		trimmed.startsWith("[steward 等待到期") ||
-		trimmed.startsWith("[steward] 等待到期")
+		trimmed.startsWith("[ordon wait timeout") ||
+		trimmed.startsWith("[ordon] Wait timeout") ||
+		trimmed.startsWith("[ordon 等待到期") ||
+		trimmed.startsWith("[ordon] 等待到期")
 	) {
 		return { kind: "wait_timeout", from: "system" };
 	}
@@ -343,7 +343,7 @@ function classifyInboundText(text) {
 	) {
 		return { kind: "receipt", from: "tail_alert" };
 	}
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[Handover") || trimmed.startsWith("[补任交接")) {
+	if (trimmed.startsWith("[ordon-handover ") || trimmed.startsWith("[Handover") || trimmed.startsWith("[补任交接")) {
 		return { kind: "handover", from: "system" };
 	}
 	if (SYSTEM_WAKE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
@@ -366,7 +366,7 @@ function classifyTrigger(messages) {
 	let idx = messages.length - 1;
 	while (idx >= 0) {
 		const rec = asObj(messages[idx]);
-		if (!rec || rec.customType === "steward-context" || (rec.role === "system" && idx > 0)) {
+		if (!rec || rec.customType === "ordon-context" || (rec.role === "system" && idx > 0)) {
 			idx -= 1;
 			continue;
 		}
@@ -382,7 +382,7 @@ function classifyTrigger(messages) {
 		let lastTool = "";
 		for (let i = idx; i >= 0; i -= 1) {
 			const item = asObj(messages[i]);
-			if (!item || item.customType === "steward-context" || item.role === "system") continue;
+			if (!item || item.customType === "ordon-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
 			const chars = textLenOfContent(item.content);
 			prevToolResultChars += chars;
@@ -401,9 +401,9 @@ function classifyTrigger(messages) {
 			prevToolResultChars,
 		};
 	}
-	if (tail.customType === "steward-wait") return { kind: "wait_timeout", from: "system" };
-	if (tail.customType === "steward-handover") return { kind: "handover", from: "system" };
-	if (tail.customType === "steward-receipt") {
+	if (tail.customType === "ordon-wait") return { kind: "wait_timeout", from: "system" };
+	if (tail.customType === "ordon-handover") return { kind: "handover", from: "system" };
+	if (tail.customType === "ordon-receipt") {
 		const parsed = classifyInboundText(textStrOfContent(tail.content));
 		return parsed.kind === "talk" || parsed.kind === "report" || parsed.kind === "task_assign"
 			? { kind: "receipt", ...(parsed.from ? { from: parsed.from } : {}) }
@@ -464,20 +464,20 @@ function normalizeTeamNameForScript(name) {
 	return trimmed;
 }
 
-/** Resolve `.pi/steward/teams/<team>` (or legacy `.steward/teams/<team>`) and refuse any path escaping its teams dir. */
+/** Resolve `.pi/ordon/teams/<team>` (or legacy `.ordon/teams/<team>`) and refuse any path escaping its teams dir. */
 function confinedTeamDirForScript(baseDir, team) {
 	const teamsRoot = resolve(baseDir, "teams");
 	const dir = resolve(teamsRoot, team);
 	const rel = relative(teamsRoot, dir);
 	if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-		throw new Error(`Invalid team name: ${JSON.stringify(team)} (must stay inside the project's steward teams directory)`);
+		throw new Error(`Invalid team name: ${JSON.stringify(team)} (must stay inside the project's ordon teams directory)`);
 	}
 	return dir;
 }
 
 function resolveTeamRoot(cwd, teamOpt, env = process.env) {
-	const next = join(cwd, ".pi", "steward");
-	const legacy = join(cwd, ".steward");
+	const next = join(cwd, ".pi", "ordon");
+	const legacy = join(cwd, ".ordon");
 	const hasNext =
 		existsSync(join(next, "teams")) || existsSync(join(next, "active-team")) || existsSync(join(next, "config.json"));
 	const projectBase = !existsSync(next)
@@ -487,7 +487,7 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 		: !hasNext && existsSync(join(legacy, "teams"))
 			? legacy
 			: next;
-	let team = (teamOpt ?? env.PI_STEWARD_TEAM ?? "").trim();
+	let team = (teamOpt ?? env.PI_ORDON_TEAM ?? "").trim();
 	if (team) team = normalizeTeamNameForScript(team);
 	if (!team) {
 		const activeFile = join(projectBase, "active-team");
@@ -514,9 +514,9 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 }
 
 function resolveDefaultTraceFile(cwd, teamOpt, env = process.env) {
-	const stewardRoot = resolveTeamRoot(cwd, teamOpt, env);
-	const def = join(stewardRoot, "logs", "token-trace.jsonl");
-	const raw = env.PI_STEWARD_TOKEN_TRACE;
+	const ordonRoot = resolveTeamRoot(cwd, teamOpt, env);
+	const def = join(ordonRoot, "logs", "token-trace.jsonl");
+	const raw = env.PI_ORDON_TOKEN_TRACE;
 	if (raw === undefined) return def;
 	const trimmed = raw.trim();
 	const lower = trimmed.toLowerCase();
@@ -639,7 +639,7 @@ function loadTeamLookup(cwd, teamOpt) {
 	const bySessionPath = new Map();
 	const byDirName = new Map();
 	const teamRoot = resolveTeamRoot(cwd, teamOpt);
-	for (const candidate of [join(teamRoot, "team.json"), join(cwd, ".pi", "steward", "team.json"), join(cwd, ".steward", "team.json")]) {
+	for (const candidate of [join(teamRoot, "team.json"), join(cwd, ".pi", "ordon", "team.json"), join(cwd, ".ordon", "team.json")]) {
 		if (!existsSync(candidate)) continue;
 		try {
 			const parsed = JSON.parse(readFileSync(candidate, "utf8"));
@@ -996,7 +996,7 @@ function summarize(records, topN = 10, meta = {}) {
 	const emptyCause = () => ({ count: 0, missedTokens: 0, cacheWriteTokens: 0, cost: 0 });
 	const causes = {
 		ttlExpired: emptyCause(),
-		stewardReanchor: emptyCause(),
+		ordonReanchor: emptyCause(),
 		postCompression: emptyCause(),
 		coldStart: emptyCause(),
 		other: emptyCause(),
@@ -1190,7 +1190,7 @@ function summarize(records, topN = 10, meta = {}) {
 		if (missed > 256 || nonNeg(r.usage.cacheWrite) > 512) {
 			let cause = "other";
 			if (r.compression?.postFoldTurn || compKind === "bili_auto_fold" || compKind === "bili_acp_marker") cause = "postCompression";
-			else if (r.cache?.stewardReanchored) cause = "stewardReanchor";
+			else if (r.cache?.ordonReanchored) cause = "ordonReanchor";
 			else if (r.cache?.idleMs !== undefined && r.cache.idleMs >= TRACE_CACHE_TTL_MS) cause = "ttlExpired";
 			causes[cause].count += 1;
 			causes[cause].missedTokens += missed;
@@ -1249,7 +1249,7 @@ function summarize(records, topN = 10, meta = {}) {
 		byEdge,
 		byTrigger,
 		cacheHealth: { causes, topMisses: misses.slice(0, topN) },
-		// Offline session logs carry neither the retry flag nor the trace-only stewardReanchor marker, so those two
+		// Offline session logs carry neither the retry flag nor the trace-only ordonReanchor marker, so those two
 		// columns are not derivable from them (print them as n/a instead of a misleading 0).
 		caliber: { retriesDerived: meta.offline !== true, reanchorDerived: meta.offline !== true },
 		topTurns,
@@ -1282,7 +1282,7 @@ function printHumanReport(sourceLabel, summary, topN) {
 		return;
 	}
 
-	console.log(`=== pi-steward token usage analysis (${sourceLabel}) ===`);
+	console.log(`=== ordon token usage analysis (${sourceLabel}) ===`);
 	console.log(
 		`records: ${totals.records} (turn=${totals.turns}, tool_usage=${totals.toolUsages}, compact=${totals.compactions}, side=${totals.sideUsages}) | retries ${caliber.retriesDerived ? totals.retries : "n/a (offline session logs carry no retry flag)"} | errors ${totals.errors}`,
 	);
@@ -1344,7 +1344,7 @@ function printHumanReport(sourceLabel, summary, topN) {
 	console.log("\n[7] Cache miss root causes");
 	for (const [k, label] of [
 		["ttlExpired", "TTL expired (>5m)"],
-		["stewardReanchor", "Steward context re-anchor"],
+		["ordonReanchor", "Ordon context re-anchor"],
 		["postCompression", "rewrite after Bili/Pi compaction"],
 		["coldStart", "cold start first request"],
 		["other", "other misses"],
@@ -1353,7 +1353,7 @@ function printHumanReport(sourceLabel, summary, topN) {
 		console.log(`  ${label.padEnd(20)} ${String(b.count).padStart(4)} calls  miss ${fmtTok(b.missedTokens).padStart(7)}  cw ${fmtTok(b.cacheWriteTokens).padStart(7)}  ${fmtUsd(b.cost)}`);
 	}
 	if (!caliber.reanchorDerived) {
-		console.log("  stewardReanchor shows 0 here: it is recorded only by instrumented analysis traces, never by offline session logs.");
+		console.log("  ordonReanchor shows 0 here: it is recorded only by instrumented analysis traces, never by offline session logs.");
 	}
 
 	if (topTurns.length > 0) {

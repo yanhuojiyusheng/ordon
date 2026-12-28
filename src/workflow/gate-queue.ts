@@ -49,7 +49,7 @@ export interface GateQueueSnapshot {
 	lastSample?: SystemLoadSnapshot;
 }
 
-/** Live per-gate queue/execution timing entry exposed to read-only display surfaces (`/steward view`). */
+/** Live per-gate queue/execution timing entry exposed to read-only display surfaces (`/ordon view`). */
 export interface GateQueueEntryInfo {
 	status: "queued" | "running";
 	/** 1-based FIFO position when `status === "queued"`. */

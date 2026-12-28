@@ -24,7 +24,7 @@ const RETIRED_V1_TASK_TOOLS = /\b(create_task|update_task|rework_task|finish_tas
  * Returns the combined stdout, or the error's stdout when the probe exits non-zero.
  */
 function runProbeWithObservation(lines: string): { ok: boolean; stdout: string } {
-	const binDir = mkdtempSync(join(tmpdir(), "steward-inject-fake-pi-"));
+	const binDir = mkdtempSync(join(tmpdir(), "ordon-inject-fake-pi-"));
 	try {
 		const fake = join(binDir, "fake-pi.mjs");
 		writeFileSync(
@@ -70,7 +70,7 @@ describe("inject-probe v3 contract", () => {
 
 	it("observes the live state-block markers on context_with_system and drops the dead sniff.ts writer", () => {
 		expect(probe).toContain('pi.on("context_with_system"');
-		expect(probe).toContain("STEWARD (ACTIVE|WRAPPING UP)");
+		expect(probe).toContain("ORDON (ACTIVE|WRAPPING UP)");
 		expect(probe).toContain("at most one block per request");
 		expect(probe).toContain("at least one status block was observed");
 		// The old total <= requests * 2 + 2 bound was implied by "at most one per request" and let a zero-block run slip through.

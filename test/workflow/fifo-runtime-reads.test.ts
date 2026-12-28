@@ -4,7 +4,7 @@
  *
  * Covered reads: metrics (`readMetricsRollup`, `readTaskMetrics`), verification ledgers
  * (`readTaskVerification`, `readAllTaskVerifications`), member profiles (`readMemberProfiles`,
- * `recordMemberTaskCompletion` fail-closed write path), the `/steward view` timeline (`ViewFeed.attachTimeline`),
+ * `recordMemberTaskCompletion` fail-closed write path), the `/ordon view` timeline (`ViewFeed.attachTimeline`),
  * the worktree index (`loadWorktreesDetailed`) and the per-turn persona read (`readAgentPersona`).
  */
 

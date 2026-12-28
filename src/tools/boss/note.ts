@@ -1,9 +1,9 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { bossNoteParametersSchema, noteToolDocs } from "../org-tool-schemas.js";
 
 export function createNoteTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossNoteParametersSchema> {
 	const docs = noteToolDocs("boss");
 	return {

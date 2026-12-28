@@ -16,8 +16,8 @@ import {
 	reportFile,
 	sessionFile,
 	statusFile,
-	stewardPaths,
-	wipeStewardState,
+	ordonPaths,
+	wipeOrdonState,
 	worktreeArtifacts,
 } from "../../src/project/paths.ts";
 import {
@@ -26,7 +26,7 @@ import {
 } from "../../src/rack/member-cwd.ts";
 import { ensureDirs, fireMembers, getStatus, hireMembers, loadTeam, saveTeam, setStatus } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import {
@@ -51,9 +51,9 @@ function freshGitDir(tag: string): string {
 }
 
 it("member-dir layout: uses <codename>-<name> (deduplicated when matching name) and appends -g<N> for generation 2+", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-paths-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-paths-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const cjkDept = "\u7814\u53d1\u4fee\u590d";
 	const cjkCodename = "\u5c0f\u9ea6";
 
@@ -95,9 +95,9 @@ it("member-dir layout: uses <codename>-<name> (deduplicated when matching name) 
 });
 
 it("member-dir layout: fire keeps historical session/deliverables untouched, and rehire isolates generation 2 into members/<codename>-<name>-g2/", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-rehire-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-rehire-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const gen1 = hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "" }])[0]!;
@@ -124,9 +124,9 @@ it("member-dir layout: fire keeps historical session/deliverables untouched, and
 });
 
 it("member-dir layout: a retired codename dir never hands its session/deliverables to a new member whose name spells the same string", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-collision-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-collision-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const old = hireMembers(team, paths, [{ name: "a", codename: "B-C", role: "worker", department: "" }])[0]!;
@@ -158,9 +158,9 @@ it("member-dir layout: a retired codename dir never hands its session/deliverabl
 });
 
 it("member-dir layout: a pre-fix roster that recorded a retired collision directory does not inherit its session or deliverables", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-prefix-roster-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-prefix-roster-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const oldDir = join(paths.members, "B-C-a");
 	mkdirSync(join(oldDir, "deliverables"), { recursive: true });
@@ -194,9 +194,9 @@ it("member-dir layout: a pre-fix roster that recorded a retired collision direct
 });
 
 it("member-dir layout: a legitimate directory that merely ends in a retired name is kept, and so is one without a collision record", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-stem-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-stem-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const keepDir = join(paths.members, "check-lin");
 	mkdirSync(join(keepDir, "deliverables"), { recursive: true });
@@ -228,9 +228,9 @@ it("member-dir layout: a legitimate directory that merely ends in a retired name
 });
 
 it("member-dir layout: a legacy `<codename>-<name>` directory ending in an earlier-retired name stays pinned with its history", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-legacy-dir-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-legacy-dir-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const ownDir = join(paths.members, "Ada-check-lin");
 	mkdirSync(join(ownDir, "deliverables"), { recursive: true });
@@ -275,9 +275,9 @@ it("member-dir layout: a legacy `<codename>-<name>` directory ending in an earli
 });
 
 it("member-dir layout: a current 4-segment directory ending in an earlier-retired name stays pinned with its history", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-own-dir-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-own-dir-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const ownDir = join(paths.members, "worker-Ada-check-lin");
 	mkdirSync(join(ownDir, "deliverables"), { recursive: true });
@@ -312,9 +312,9 @@ it("member-dir layout: a current 4-segment directory ending in an earlier-retire
 });
 
 it("member-dir layout: an over-long `<codename>-<name>` directory is capped, and a recorded pre-cap directory still anchors status/notes/deliverables", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-long-name-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-long-name-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const longName = "L".repeat(100);
 	const longCodename = "C".repeat(48);
@@ -334,9 +334,9 @@ it("member-dir layout: an over-long `<codename>-<name>` directory is capped, and
 });
 
 it("member-dir layout: a pre-cap over-long directory already recorded in the roster keeps its status/notes/deliverables next to the old session", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-long-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-long-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const longName = "L".repeat(128);
 	const legacyDir = join(paths.members, `B-${longName}`);
@@ -351,9 +351,9 @@ it("member-dir layout: a pre-cap over-long directory already recorded in the ros
 });
 
 it("member-dir layout: a member name ending in digits keeps its over-long gen-1 directory for status/notes/deliverables", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-digit-name-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-digit-name-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const longName = `${"L".repeat(127)}7`;
 	const legacyDir = join(paths.members, `B-${longName}`);
@@ -371,7 +371,7 @@ it("member-dir layout: a member name ending in digits keeps its over-long gen-1 
 
 it("member-dir layout: CJK dept-role-codename-id folder works end-to-end across session, notes, deliverable, and git worktree", () => {
 	const dir = freshGitDir("cjk-dir");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const cjkDept = "\u8d28\u91cf\u5ba1\u67e5";
@@ -404,7 +404,7 @@ it("member-dir layout: CJK dept-role-codename-id folder works end-to-end across 
 
 it("worktree layout: task worktrees land under members/<dir>/worktrees/<taskId>, department worktrees land under departments/<deptId>/worktree, and artifacts/drop/wipe track both", () => {
 	const dir = freshGitDir("wt");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	const deptId = departmentWorktreeId("eng");
@@ -437,19 +437,19 @@ it("worktree layout: task worktrees land under members/<dir>/worktrees/<taskId>,
 	const artifacts = worktreeArtifacts(dir);
 	expect(artifacts.some((p) => p.includes(join("members", "lin-g2", "worktrees", "t-member-wt")))).toBe(true);
 	expect(artifacts.some((p) => p.includes(join("departments", deptId, "worktree")))).toBe(true);
-	expect(() => wipeStewardState(dir)).toThrow(/Accept or drop the pending worktrees first/);
+	expect(() => wipeOrdonState(dir)).toThrow(/Accept or drop the pending worktrees first/);
 
 	expect(removeWorktree(taskWt).ok).toBe(true);
 	expect(removeWorktree(deptWt).ok).toBe(true);
 	expect(pruneStaleWorktreeArtifactsDetailed(dir).probeFailures).toEqual([]);
 	expect(worktreeArtifacts(dir)).toEqual([]);
-	expect(() => wipeStewardState(dir)).not.toThrow();
+	expect(() => wipeOrdonState(dir)).not.toThrow();
 });
 
 it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-member/department worktrees, and disambiguated members--gN isolates all assets + analyze-tokens", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-collision-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-collision-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	// 1) inferWorktreeProjectRoot + stabilizeMemberSystemPromptOptions across all worktree shapes
@@ -498,7 +498,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		}),
 	).toBe(join(paths.members, "worker-w1--g2", "worktrees", "t-9"));
 
-	// StatusTracker & StewardRuntime notes do not clobber `w1-g2`'s files
+	// StatusTracker & OrdonRuntime notes do not clobber `w1-g2`'s files
 	setStatus(paths, { name: "w1-g2", state: "idle", lastEventAt: 100 }, 1, first[0]!.sessionFile);
 	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 	tracker.hydrate();
@@ -506,7 +506,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 	expect(getStatus(paths, "w1", 2, rehired.sessionFile)?.planTotal).toBe(2);
 	expect(getStatus(paths, "w1-g2", 1, first[0]!.sessionFile)?.planTotal).toBeUndefined();
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-collision",
 		idleCoalesceMs: 0,
@@ -589,7 +589,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		})}\n`,
 		"utf8",
 	);
-	const copiedSessionsDir = mkdtempSync(join(tmpdir(), "steward-copied-members-"));
+	const copiedSessionsDir = mkdtempSync(join(tmpdir(), "ordon-copied-members-"));
 	tmpDirs.push(copiedSessionsDir);
 	cpSync(paths.members, copiedSessionsDir, { recursive: true });
 	const analyzedRaw = execFileSync(
@@ -620,9 +620,9 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 });
 
 it("member-dir layout: newly hired 4-segment members never evict legacy pinned folders on reload (Bob-a and a-g2)", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-pinned-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-pinned-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const legacyBobDir = join(paths.members, "Bob-a");
 	const legacyAg2Dir = join(paths.members, "a-g2");
@@ -711,9 +711,9 @@ it("member-dir layout: long CJK department + CJK codename + long name stays with
 });
 
 it("member-dir layout: a legacy flat sessionFile roster still derives the canonical 4-segment member paths when no recorded session path is passed", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-flat-roster-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-flat-roster-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const canonicalDir = join(paths.members, "eng-worker-Ada-w1");
 	mkdirSync(join(canonicalDir, "deliverables"), { recursive: true });
@@ -753,9 +753,9 @@ it("member-dir layout: a legacy flat sessionFile roster still derives the canoni
 
 it("member-dir layout: legacy default-department aliases normalize like migrateDirect before deriving paths", () => {
 	for (const alias of ["general", "\u5168\u5c40", "\u9ed8\u8ba4"]) {
-		const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-default-dept-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-default-dept-"));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(
 			paths.team,
@@ -777,9 +777,9 @@ it("member-dir layout: legacy default-department aliases normalize like migrateD
 });
 
 it("member-dir layout: a legacy recall snapshot with a default-department manager mirrors the migrateDirect role downgrade in derived paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-recall-manager-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-recall-manager-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const now = Date.now();
 	writeFileSync(
@@ -811,9 +811,9 @@ it("member-dir layout: a legacy recall snapshot with a default-department manage
 });
 
 it("member-dir layout: legacy missing role and role=boss rosters match loadTeam in derived paths and TaskStore v1 reportPath lift", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-role-lift-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-role-lift-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(
 		paths.team,
@@ -880,9 +880,9 @@ it("member-dir layout: legacy missing role and role=boss rosters match loadTeam 
 });
 
 it("member-dir layout: recall snapshots with missing role or role=boss normalize with warnings and matching derived paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-recall-role-warning-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-recall-role-warning-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const now = Date.now();
 	writeFileSync(
@@ -926,9 +926,9 @@ it("member-dir layout: recall snapshots with missing role or role=boss normalize
 });
 
 it("member-dir layout: a recorded retired-identity directory is rejected by derived paths and TaskStore v1 lift like loadTeam", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-retired-recorded-derived-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-recorded-derived-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(
 		paths.team,
@@ -973,9 +973,9 @@ it("member-dir layout: a recorded retired-identity directory is rejected by deri
 });
 
 it("member-dir layout: contested recorded session folders are reallocated per member by derived paths and TaskStore v1 lift", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-contested-derived-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-contested-derived-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(
 		paths.team,
@@ -1023,9 +1023,9 @@ it("member-dir layout: contested recorded session folders are reallocated per me
 it("member-dir layout: collision and bare-name claim rosters follow loadTeam's sequential session normalization", () => {
 	// Fixture 1: w1 has no recorded session (mints worker-Ada-w1--g1), w2 already records worker-Ada-w1/session.jsonl;
 	// loadTeam keeps w2 pinned on worker-Ada-w1 instead of rejecting it against the freshly minted w1 dir.
-	const dirCollision = mkdtempSync(join(tmpdir(), "steward-layout-sequential-collision-"));
+	const dirCollision = mkdtempSync(join(tmpdir(), "ordon-layout-sequential-collision-"));
 	tmpDirs.push(dirCollision);
-	const pathsCollision = stewardPaths(dirCollision);
+	const pathsCollision = ordonPaths(dirCollision);
 	ensureDirs(pathsCollision);
 	writeFileSync(
 		pathsCollision.team,
@@ -1055,9 +1055,9 @@ it("member-dir layout: collision and bare-name claim rosters follow loadTeam's s
 
 	// Fixture 2: a bare-name member `worker-Ada-w2` with a legacy flat session must not claim `worker-Ada-w2`
 	// after its own session normalizes, so w2's canonical folder stays `worker-Ada-w2` (no --g1 suffix).
-	const dirBare = mkdtempSync(join(tmpdir(), "steward-layout-sequential-bare-claim-"));
+	const dirBare = mkdtempSync(join(tmpdir(), "ordon-layout-sequential-bare-claim-"));
 	tmpDirs.push(dirBare);
-	const pathsBare = stewardPaths(dirBare);
+	const pathsBare = ordonPaths(dirBare);
 	ensureDirs(pathsBare);
 	writeFileSync(
 		pathsBare.team,
@@ -1102,9 +1102,9 @@ it("member-dir layout: collision and bare-name claim rosters follow loadTeam's s
 });
 
 it("member-dir layout: Object.prototype keys are not mistaken for roster members while recall-only prototype names derive canonical paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-layout-prototype-keys-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-prototype-keys-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const now = Date.now();
 	writeFileSync(

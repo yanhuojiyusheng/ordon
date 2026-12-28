@@ -19,10 +19,10 @@ afterEach(() => {
 });
 
 function makeFrozenFixture(options: { useLiveSandboxProbe?: boolean } = {}) {
-	const base = mkdtempSync(join(tmpdir(), "steward-frozen-sandbox-"));
+	const base = mkdtempSync(join(tmpdir(), "ordon-frozen-sandbox-"));
 	tmpDirs.push(base);
 	const repo = join(base, "repo");
-	const wt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-frozen");
+	const wt = join(repo, ".pi", "ordon", "teams", "default", "worktrees", "wf-frozen");
 	mkdirSync(wt, { recursive: true });
 	const policy = deriveExecutionPolicy({
 		actor: { kind: "member", name: "w1", role: "worker", generation: 1 },

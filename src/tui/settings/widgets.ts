@@ -20,9 +20,9 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigPatch } from "../../project/config.js";
-import type { StewardConfig } from "../../team/types.js";
+import type { OrdonConfig } from "../../team/types.js";
 import { formatDurationMs } from "./format.js";
 import {
 	initialNumericEditorText,
@@ -109,7 +109,7 @@ export class NumericInputSubmenu extends Container {
 	private readonly input: Input;
 	private readonly errorText: Text;
 	private readonly spec: NumericSettingSpec;
-	private readonly lang: StewardLanguage;
+	private readonly lang: OrdonLanguage;
 	private readonly theme: SettingsThemeLike | undefined;
 	private readonly initialRaw: string;
 	private readonly onCommit: (patch: ConfigPatch) => void;
@@ -118,8 +118,8 @@ export class NumericInputSubmenu extends Container {
 
 	constructor(
 		spec: NumericSettingSpec,
-		cfg: StewardConfig,
-		lang: StewardLanguage,
+		cfg: OrdonConfig,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onCommit: (patch: ConfigPatch) => void,
 		onCancel: () => void,
@@ -595,7 +595,7 @@ export class SearchableSelectSubmenu extends Container {
 		description: string,
 		options: SelectItem[],
 		currentValue: string,
-		lang: StewardLanguage,
+		lang: OrdonLanguage,
 		theme: SettingsThemeLike | undefined,
 		onSelect: (value: string) => void,
 		onCancel: () => void,

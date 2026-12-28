@@ -42,15 +42,15 @@ import { createBoundedClose } from "./bounded-close.ts";
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr) as typeof process.stdout.write;
 // Convert the anti-recursion environment variable passed in by the parent into an in-process global flag, then delete it from process.env at once:
-// this keeps the in-process DefaultResourceLoader from loading pi-steward itself while scanning global extensions,
-// and prevents members' bash-spawned test/build subprocesses from inheriting PI_STEWARD_IN_RACK=1 and silently skipping the extension entry.
-const rackProcessState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
-rackProcessState.__piStewardInRack = true;
-delete process.env.PI_STEWARD_IN_RACK;
+// this keeps the in-process DefaultResourceLoader from loading ordon itself while scanning global extensions,
+// and prevents members' bash-spawned test/build subprocesses from inheriting PI_ORDON_IN_RACK=1 and silently skipping the extension entry.
+const rackProcessState = globalThis as typeof globalThis & { __piOrdonInRack?: boolean };
+rackProcessState.__piOrdonInRack = true;
+delete process.env.PI_ORDON_IN_RACK;
 // Load the host `pi` process's `@earendil-works/pi-coding-agent` SDK when forwarded by `rackSpawnEnv`, falling back to
 // package-local resolution. Delete the env var immediately so member bash subprocesses do not inherit it.
-const hostSdkSpec = process.env.PI_STEWARD_HOST_SDK?.trim();
-delete process.env.PI_STEWARD_HOST_SDK;
+const hostSdkSpec = process.env.PI_ORDON_HOST_SDK?.trim();
+delete process.env.PI_ORDON_HOST_SDK;
 async function loadPiCodingAgent(): Promise<{
 	sdk: typeof import("@earendil-works/pi-coding-agent");
 	sdkEntryPath?: string;
@@ -170,11 +170,11 @@ import { summarizeSessionUsage } from "./model-cost.ts";
 import {
 	attachMemberCwdBlock,
 	overrideSystemPreambleSections,
-	projectRootFromStewardRoot,
+	projectRootFromOrdonRoot,
 	ROLE_PREAMBLES,
 	stabilizeMemberSystemPromptOptions,
 	stripSystemCwdSections,
-	teamNameFromStewardRoot,
+	teamNameFromOrdonRoot,
 } from "./member-cwd.ts";
 import {
 	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
@@ -221,7 +221,7 @@ import {
 	type RackEvent,
 	normalizeMemberCompaction,
 	redactSessionMessageForPersistence,
-	resolveStewardRoot,
+	resolveOrdonRoot,
 	serializeBoundedProtocolFrame,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
@@ -404,9 +404,9 @@ function clearTracesOf(name: string): void {
 		if (key.startsWith(prefix)) memberTraces.delete(key);
 	}
 }
-/** A stored `[STEWARD ACTIVE]` block also carries the host's monotonic one-shot `reanchorSeq`. */
+/** A stored `[ORDON ACTIVE]` block also carries the host's monotonic one-shot `reanchorSeq`. */
 type StoredContext = FreshBlock & { reanchorSeq?: number };
-/** Member's latest `[STEWARD ACTIVE]` block (pushed by the foreground, not persisted, frozen within one run). */
+/** Member's latest `[ORDON ACTIVE]` block (pushed by the foreground, not persisted, frozen within one run). */
 const memberContexts = new Map<string, StoredContext | null>();
 /** Member → highest `reanchorSeq` already consumed by a model request, so a replayed cached block cannot re-arm it. */
 const consumedReanchorSeq = new Map<string, number>();
@@ -899,7 +899,7 @@ function armWait(entry: SessionEntry): void {
 		}
 		void submitCustomMessage(
 			entry,
-			{ customType: "steward-wait", content: "[steward] Wait expired; check current progress and continue.", display: true },
+			{ customType: "ordon-wait", content: "[ordon] Wait expired; check current progress and continue.", display: true },
 			{ triggerTurn: true, deliverAs: "followUp" },
 		).catch((error: Error) => {
 			settleTasks(entry, error.message);
@@ -1639,7 +1639,7 @@ function releaseDistillParked(entry: SessionEntry, started: boolean): void {
 	const live = !closingSessions && sessions.get(entry.name) === entry;
 	if (live) {
 		for (const text of says) {
-			entry.session.sessionManager.appendCustomMessageEntry("steward-receipt", [{ type: "text", text }], true, { from: "steward" });
+			entry.session.sessionManager.appendCustomMessageEntry("ordon-receipt", [{ type: "text", text }], true, { from: "ordon" });
 		}
 		if (says.length > 0) {
 			entry.session.agent.state.messages = entry.session.sessionManager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
@@ -1691,13 +1691,13 @@ function realPathOfExisting(file: string): string | undefined {
  * through an outside symlink, and `mkdirSync` + `SessionManager.open` would then create and write files outside the team's storage. This check runs
  * before anything touches the filesystem and compares the *real* locations (a `sessions/<name>` symlink pointing outside is rejected exactly like a
  * `..` escape). The spawn frame carries the **actual** sessions root (`sessionsRoot`, a custom `sessionsDir` is legal); only a frame without it falls
- * back to ``join(stewardRoot, "members")`` for older callers, and a frame with neither skips the check (the root is unknown).
+ * back to ``join(ordonRoot, "members")`` for older callers, and a frame with neither skips the check (the root is unknown).
  */
 function sessionFileEscapesSessions(sessionsRoot: string, file: string): boolean {
 	const root = resolve(sessionsRoot);
 	const candidate = resolve(file);
 	if (!strictlyWithin(root, candidate)) return true;
-	//  The sessions root must itself live inside the steward team root: a `sessions` symlink pointing elsewhere is rejected even though every path
+	//  The sessions root must itself live inside the ordon team root: a `sessions` symlink pointing elsewhere is rejected even though every path
 	//  below it then consistently resolves "inside its own root". `realPathOfExisting()` climbs missing components to the deepest existing ancestor
 	//  (and refuses to climb past a dangling symlink), so a not-yet-created sessions root is checked against that ancestor instead of being trusted blindly.
 	const teamRoot = dirname(root);
@@ -1721,8 +1721,8 @@ async function openMemberSession(
 	const sessionsRoot =
 		typeof cmd.sessionsRoot === "string" && cmd.sessionsRoot.trim()
 			? resolve(cmd.sessionsRoot.trim())
-			: typeof cmd.stewardRoot === "string" && cmd.stewardRoot.trim()
-				? join(cmd.stewardRoot.trim(), "members")
+			: typeof cmd.ordonRoot === "string" && cmd.ordonRoot.trim()
+				? join(cmd.ordonRoot.trim(), "members")
 				: undefined;
 	const unavailable = typeof cmd.sessionFileUnavailable === "string" ? cmd.sessionFileUnavailable.trim() : "";
 	if (unavailable) {
@@ -1737,9 +1737,9 @@ async function openMemberSession(
 			`refusing session file ${JSON.stringify(sessionFile)} for member "${name}": it resolves outside ${JSON.stringify(sessionsRoot)}; fix the roster record or the sessions directory instead of writing outside`,
 		);
 	}
-	// Debug hook: with `PI_STEWARD_DEBUG_BROKEN=1` this turn's prompt throws immediately,
+	// Debug hook: with `PI_ORDON_DEBUG_BROKEN=1` this turn's prompt throws immediately,
 	// to exercise the "failure → report failed" path (used by scripts/terminal-probe.mjs).
-	const broken = process.env.PI_STEWARD_DEBUG_BROKEN === "1";
+	const broken = process.env.PI_ORDON_DEBUG_BROKEN === "1";
 
 	// Reuse an existing session file (role continuity), otherwise create a new one.
 	// The path is supplied by the foreground: open it directly with `SessionManager.open`, and if the file is missing it lands
@@ -1824,9 +1824,9 @@ async function openMemberSession(
 		if (rawScope.length > 0) memberWriteScopes.set(name, rawScope);
 		else memberWriteScopes.delete(name);
 	}
-	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
-	const projectRoot = projectRootFromStewardRoot(stewardRoot);
-	const teamName = teamNameFromStewardRoot(stewardRoot);
+	const ordonRoot = resolveOrdonRoot({ ordonRoot: cmd.ordonRoot, sessionFile, cwd });
+	const projectRoot = projectRootFromOrdonRoot(ordonRoot);
+	const teamName = teamNameFromOrdonRoot(ordonRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
 	const spawnedTaskWorktreeId = worktreeTaskIdFromCwd(cwd);
 	if (!spawnedTaskWorktreeId || memberDeliveredFrozenTasks.get(name) !== spawnedTaskWorktreeId) {
@@ -1836,7 +1836,7 @@ async function openMemberSession(
 		// Both `plan` task binding, `deliver` auto-binding, and the post-delivery worktree freeze guard rely on this list:
 		// an unreadable ledger must not silently return an empty table, but throw a recognizable error instead, preventing
 		// "bound to the wrong task" or "thought there was nothing to do".
-		const disk = readDiskTaskLedger(stewardRoot);
+		const disk = readDiskTaskLedger(ordonRoot);
 		if (!disk.ok) {
 			throw new Error(
 				`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
@@ -1889,7 +1889,7 @@ async function openMemberSession(
 		settingsManager,
 		// Disable the models API when codemode is enabled on the member side (prevents bypassing the role model layering and saves tool-description tokens).
 		extensionFactories,
-		// Order the Steward inline extension before all user global extensions so that `before_agent_start` path stabilization and
+		// Order the Ordon inline extension before all user global extensions so that `before_agent_start` path stabilization and
 		// `tool_call` role/worktree gates take effect before any third-party global extension; if member-side bili is disabled by config, the extension is filtered out entirely.
 		extensionsOverride: (result) => {
 			const allowed = allowBili
@@ -1931,7 +1931,7 @@ async function openMemberSession(
 			explicitThinking,
 			modelRuntime.getModels(),
 			(provider) => modelRuntime.hasConfiguredAuth(provider),
-			stewardRoot,
+			ordonRoot,
 		);
 		resolvedModel = resolved.model;
 		resolvedThinking = resolved.thinkingLevel;
@@ -2017,7 +2017,7 @@ async function openMemberSession(
 			const entry = requireSession(name);
 			if (entry.stopping) throw new Error(`${name} is stopping`);
 			// An unreadable ledger does not grant wait: whether the awaited child task exists cannot be verified, and silently assuming an empty table makes members miss waits and superiors think nobody is there.
-			const disk = readDiskTaskLedger(stewardRoot);
+			const disk = readDiskTaskLedger(ordonRoot);
 			if (!disk.ok) {
 				return {
 					skipped: true,
@@ -2025,7 +2025,7 @@ async function openMemberSession(
 				};
 			}
 			const diskTasks = disk.tasks;
-			const { delegatedTasks, ownedWorkflows } = readDiskManagerWaitOwnership(stewardRoot, name, role, diskTasks);
+			const { delegatedTasks, ownedWorkflows } = readDiskManagerWaitOwnership(ordonRoot, name, role, diskTasks);
 			const activeWorkflowIds =
 				role === "manager"
 					? new Set(ownedWorkflows.filter((wf) => wf.status === "running").map((wf) => wf.id))
@@ -2038,7 +2038,7 @@ async function openMemberSession(
 				role === "manager"
 					? ownedWorkflows.filter((wf) => wf.status === "blocked").map((wf) => wf.id)
 					: undefined;
-			const runningBgTaskIds = readDiskRunningBgTaskIds(stewardRoot, name, generation);
+			const runningBgTaskIds = readDiskRunningBgTaskIds(ordonRoot, name, generation);
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),
@@ -2112,7 +2112,7 @@ async function openMemberSession(
 				}
 			}
 			return readMemberTasksAsync({
-				stewardRoot,
+				ordonRoot,
 				memberName: name,
 				role,
 				...(taskId !== undefined ? { taskId } : {}),
@@ -2132,7 +2132,7 @@ async function openMemberSession(
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),
-		() => memberLanguageOf(stewardRoot),
+		() => memberLanguageOf(ordonRoot),
 		(taskId) => {
 			// A real deliver goes over `member_rpc`, so the `event.kind === "deliver"` seal below never sees it. Seal the closing turn here exactly like
 			// that event does — with the same sole-task condition: sealing unconditionally would hard-block every tool call of a second queued task.
@@ -2154,7 +2154,7 @@ async function openMemberSession(
 			}
 			return sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
 		},
-		() => memberWaitTimeoutMsOf(stewardRoot),
+		() => memberWaitTimeoutMsOf(ordonRoot),
 	);
 
 	const { session } = await createAgentSession({
@@ -2201,7 +2201,7 @@ async function openMemberSession(
 				explicitThinking,
 				modelRuntime.getModels(),
 				(provider) => modelRuntime.hasConfiguredAuth(provider),
-				stewardRoot,
+				ordonRoot,
 			);
 			if (retryResolved.model) {
 				await session.setModel(retryResolved.model);
@@ -2281,7 +2281,7 @@ async function openMemberSession(
 	if (broken) {
 		// Only the prompt changes: other commands (status / say / abort / dispose) keep working.
 		session.prompt = (async () => {
-			throw new Error("PI_STEWARD_DEBUG_BROKEN=1: this turn was intentionally broken (probe use)");
+			throw new Error("PI_ORDON_DEBUG_BROKEN=1: this turn was intentionally broken (probe use)");
 		}) as typeof session.prompt;
 	}
 
@@ -2383,7 +2383,7 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 	if (merged === undefined) return false;
 	entry.doneSealedTaskId = undefined;
 	flushDeferredDoneReports(entry);
-	const message = { customType: "steward-receipt", content: merged, display: true };
+	const message = { customType: "ordon-receipt", content: merged, display: true };
 	const options = { triggerTurn: true, deliverAs: "steer" as const };
 	if (phase === "turn_end") {
 		cancelWait(entry);
@@ -2446,9 +2446,9 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	entry.inflight.clear();
 	const { session } = entry;
 	try {
-		// Debug hook: with `PI_STEWARD_DEBUG_ABORT_BROKEN=1` abort throws immediately, to exercise the
+		// Debug hook: with `PI_ORDON_DEBUG_ABORT_BROKEN=1` abort throws immediately, to exercise the
 		// "abort failure must still reset busy" path (used by test/rack/rack-routing.test.ts).
-		if (process.env.PI_STEWARD_DEBUG_ABORT_BROKEN === "1") throw new Error(`simulated abort failure: ${entry.name}`);
+		if (process.env.PI_ORDON_DEBUG_ABORT_BROKEN === "1") throw new Error(`simulated abort failure: ${entry.name}`);
 		session.clearQueue();
 		const aborting = session.abort();
 		if (entry.promptGate.pending.size === 0) {
@@ -2486,9 +2486,9 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 	const { session, name } = entry;
 	const file = session.sessionFile;
 	if (!file) throw new Error("handoff requires a persistable member session");
-	const marker = `[steward-handover ${deliveryId}]\n`;
+	const marker = `[ordon-handover ${deliveryId}]\n`;
 	const received = () => existsSync(file) && session.sessionManager.getEntries().some((item) => {
-		const content = item.type === "custom_message" && item.customType === "steward-handover" ? item.content
+		const content = item.type === "custom_message" && item.customType === "ordon-handover" ? item.content
 			: item.type === "message" && item.message.role === "user" ? item.message.content : undefined;
 		return typeof content === "string" ? content.startsWith(marker)
 			: content?.some((part) => part.type === "text" && part.text.startsWith(marker));
@@ -2514,7 +2514,7 @@ async function receiveHandover(entry: SessionEntry, stopVersion: number | undefi
 			});
 			const content = marker + text;
 			const delivery = entry.inflight.size || entry.wait
-				? submitCustomMessage(entry, { customType: "steward-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
+				? submitCustomMessage(entry, { customType: "ordon-handover", content, display: true }, { triggerTurn: true, deliverAs: "followUp" })
 				: submitPrompt(entry, content, { source: "extension", expandPromptTemplates: false });
 			void delivery.then(
 				() => received() ? resolve() : reject(new Error("handoff message was not written into the member session")),
@@ -2580,7 +2580,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true, {
 					pid: process.pid,
 					sessions: [...sessions.keys()],
-					envClean: process.env.PI_STEWARD_IN_RACK === undefined,
+					envClean: process.env.PI_ORDON_IN_RACK === undefined,
 				});
 				return;
 			case "spawn":
@@ -2674,7 +2674,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					let replied = false;
 					const delivery = submitCustomMessage(
 						entry,
-						{ customType: "steward-receipt", content: text, display: true },
+						{ customType: "ordon-receipt", content: text, display: true },
 						{ triggerTurn: true, deliverAs: streaming ?? "followUp" },
 						(disposition) => {
 							if (replied) return;
@@ -2833,10 +2833,10 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const deferred = entry.session.isStreaming;
 				await entry.session.sendCustomMessage(
 					{
-						customType: "steward-receipt",
+						customType: "ordon-receipt",
 						content: [{ type: "text", text }],
 						display: true,
-						details: { from: "steward" },
+						details: { from: "ordon" },
 					},
 					{ triggerTurn: false },
 				);

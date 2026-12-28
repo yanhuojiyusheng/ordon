@@ -1,21 +1,21 @@
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import * as __load1 from "../../src/extension/steward.ts";
+import * as __load1 from "../../src/extension/ordon.ts";
 import * as __load0 from "../../src/rack/rack-protocol.ts";
 import * as __load2 from "../../src/workflow/handover.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { BossDeliveryRecord, InsertRecord, RunRecord, TOOL_CTX, hireStaff, internals, mustGet, mustIndex } from "./_receipt-fixture.ts";
 
 
 it("delivery rules: a superior's message to a report always steers while peer or upward messages followUp", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-superior-steer-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-superior-steer-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -25,7 +25,7 @@ it("delivery rules: a superior's message to a report always steers while peer or
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 		const inserts: InsertRecord[] = [];
 		const runs: RunRecord[] = [];
@@ -71,9 +71,9 @@ it("delivery rules: a superior's message to a report always steers while peer or
 });
 
 it("delivery rules: while the boss runs, multiple follow-ups keep their original format and merge on delivery; at 5 they merge into a steer injection immediately", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-followup-batch-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-followup-batch-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -82,7 +82,7 @@ it("delivery rules: while the boss runs, multiple follow-ups keep their original
 		saveTeam(paths, team);
 
 		const delivered: BossDeliveryRecord[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
@@ -137,9 +137,9 @@ it("delivery rules: while the boss runs, multiple follow-ups keep their original
 });
 
 it("delivery rules: while the boss runs, multiple steers merge into one injected at turn_end, including same-batch merges with threshold upgrades, reload retention and the agent_settled fallback", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-steer-batch-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-steer-batch-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -150,7 +150,7 @@ it("delivery rules: while the boss runs, multiple steers merge into one injected
 
 		let deliverOk = true;
 		const delivered: BossDeliveryRecord[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
@@ -219,7 +219,7 @@ it("delivery rules: while the boss runs, multiple steers merge into one injected
 	}
 });
 
-it("steer merging: the steward turn_end hook flushes on normal turns and skips aborted ones; rack createSteerQueue merges and clears on abort", async () => {
+it("steer merging: the ordon turn_end hook flushes on normal turns and skips aborted ones; rack createSteerQueue merges and clears on abort", async () => {
 	const { createSteerQueue } = __load0;
 	const q = createSteerQueue();
 	expect(q.size === 0 && q.drain() === undefined, "draining an empty queue should return undefined").toBeTruthy();
@@ -234,15 +234,15 @@ it("steer merging: the steward turn_end hook flushes on normal turns and skips a
 	q.clear();
 	expect(q.size === 0 && q.drain() === undefined, "should be empty after clear").toBeTruthy();
 
-	// Verify the steward extension's turn_end hook behaviour (flushed on a normal turn, skipped when aborted).
-	const dir = mkdtempSync(join(tmpdir(), "steward-turn-end-steer-"));
+	// Verify the ordon extension's turn_end hook behaviour (flushed on a normal turn, skipped when aborted).
+	const dir = mkdtempSync(join(tmpdir(), "ordon-turn-end-steer-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
 
-		const registerSteward = (__load1).default;
+		const registerOrdon = (__load1).default;
 		const handlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
 		const tools = new Map<string, RegisteredTool>();
 		const userMsgs: Array<{ text: string; opts?: unknown }> = [];
@@ -266,7 +266,7 @@ it("steer merging: the steward turn_end hook flushes on normal turns and skips a
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		};
-		registerSteward(pi as unknown as ExtensionAPI);
+		registerOrdon(pi as unknown as ExtensionAPI);
 		const ctx = {
 			cwd: dir,
 			isIdle: () => true,
@@ -283,7 +283,7 @@ it("steer merging: the steward turn_end hook flushes on normal turns and skips a
 			await mustGet(tools, "get_wf", "the get_wf tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
 			await emitHook("turn_start", { type: "turn_start", turnIndex: 0, timestamp: Date.now() });
 			// Simulate two urgent steers arriving mid-turn: injecting through the runtime is inconvenient here, so verify instead that the turn_end hook is registered and does not throw when aborted.
-			expect((handlers.get("turn_end")?.length ?? 0), "steward must register a turn_end hook to flush the steer buffer").toBeGreaterThanOrEqual(1);
+			expect((handlers.get("turn_end")?.length ?? 0), "ordon must register a turn_end hook to flush the steer buffer").toBeGreaterThanOrEqual(1);
 			await emitHook("turn_end", { type: "turn_end", outcome: "aborted", message: { stopReason: "aborted" } });
 			expect(userMsgs.length, "an aborted turn_end must not deliver").toBe(0);
 			await emitHook("turn_end", { type: "turn_end", outcome: "completed", message: { stopReason: "stop" } });
@@ -298,9 +298,9 @@ it("steer merging: the steward turn_end hook flushes on normal turns and skips a
 
 it("delivery rules: while a manager runs, multiple follow-ups merge and deliver at turn end; at 5 they merge into a steer immediately; on departure they move to the handover book", async () => {
 	const { readHandover } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-manager-followup-batch-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-manager-followup-batch-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -308,7 +308,7 @@ it("delivery rules: while a manager runs, multiple follow-ups merge and deliver 
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const inserts: InsertRecord[] = [];
 		runtime.pool.insert = async (name, text, deliveryId, streaming) => {
 			inserts.push({ name, text, deliveryId, streaming });
@@ -360,9 +360,9 @@ it("delivery rules: while a manager runs, multiple follow-ups merge and deliver 
 
 it("idle steer coalescing: boss merges back-to-back report bursts within the debounce window, caps at maxWaitMs, cancels on running, and preserves buffer on reload", async () => {
 	vi.useFakeTimers();
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-idle-coalesce-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-idle-coalesce-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -371,13 +371,13 @@ it("idle steer coalescing: boss merges back-to-back report bursts within the deb
 		saveTeam(paths, team);
 
 		const delivered: BossDeliveryRecord[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			idleCoalesceMs: 120,
 			idleCoalesceMaxMs: 300,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
-				// Simulate steward.ts synchronously marking boss running once sendUserMessage fires.
+				// Simulate ordon.ts synchronously marking boss running once sendUserMessage fires.
 				runtime.setBossState("running");
 				return true;
 			},
@@ -457,9 +457,9 @@ it("idle steer coalescing: boss merges back-to-back report bursts within the deb
 it("idle steer coalescing: manager merges back-to-back subordinate done reports into one steer and hands them over on departure", async () => {
 	vi.useFakeTimers();
 	const { readHandover } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-idle-coalesce-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-mgr-idle-coalesce-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -468,7 +468,7 @@ it("idle steer coalescing: manager merges back-to-back subordinate done reports 
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			idleCoalesceMs: 120,
 			idleCoalesceMaxMs: 300,
@@ -524,11 +524,11 @@ it("idle steer coalescing: manager merges back-to-back subordinate done reports 
 	}
 });
 
-it("steward boss hooks: agent_settled keeps boss running while Pi has pending messages and turn_end waits for async steer enqueue", async () => {
-	const { default: registerSteward } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-waking-hooks-"));
+it("ordon boss hooks: agent_settled keeps boss running while Pi has pending messages and turn_end waits for async steer enqueue", async () => {
+	const { default: registerOrdon } = __load1;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-waking-hooks-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
@@ -561,7 +561,7 @@ it("steward boss hooks: agent_settled keeps boss running while Pi has pending me
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		};
-		registerSteward(pi as unknown as ExtensionAPI);
+		registerOrdon(pi as unknown as ExtensionAPI);
 		const ctx = {
 			cwd: dir,
 			isIdle: () => !pending,
@@ -587,17 +587,17 @@ it("steward boss hooks: agent_settled keeps boss running while Pi has pending me
 	}
 });
 
-it("steward deliverToBoss strips leading blank lines before pi.sendUserMessage so Pi Follow-up previews never render blank", async () => {
-	const { default: registerSteward } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-first-line-"));
-	const origStart = StewardRuntime.prototype.start;
-	const captured: StewardRuntime[] = [];
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+it("ordon deliverToBoss strips leading blank lines before pi.sendUserMessage so Pi Follow-up previews never render blank", async () => {
+	const { default: registerOrdon } = __load1;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-first-line-"));
+	const origStart = OrdonRuntime.prototype.start;
+	const captured: OrdonRuntime[] = [];
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 		saveTeam(paths, team);
@@ -623,7 +623,7 @@ it("steward deliverToBoss strips leading blank lines before pi.sendUserMessage s
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		};
-		registerSteward(pi as unknown as ExtensionAPI);
+		registerOrdon(pi as unknown as ExtensionAPI);
 		const ctx = {
 			cwd: dir,
 			isIdle: () => true,
@@ -656,7 +656,7 @@ it("steward deliverToBoss strips leading blank lines before pi.sendUserMessage s
 			await emitHook("session_shutdown", { reason: "exit" });
 		}
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

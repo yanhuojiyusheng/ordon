@@ -1,16 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/extension/plan-entry.js";
-import * as __load1 from "../../src/extension/steward.js";
-import { runStewardCommand } from "../../src/index.js";
+import * as __load1 from "../../src/extension/ordon.js";
+import { runOrdonCommand } from "../../src/index.js";
 import { loadConfig } from "../../src/project/config.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as __load3 from "../../src/tools/member/index.js";
 import * as __load2 from "../../src/tools/member/plan.js";
 import { extractTaskGoal } from "../../src/workflow/brief.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 
 import {
@@ -46,12 +46,12 @@ const deferred = <T>() => {
 
 
 it("M4: validate before writing — an invalid plan input never pollutes the ledger, while a valid plan updates and archives into the report on close", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m4-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m4-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		// Calling plan before any root task exists errors out immediately and leaves no dirty record
 		const noRoot = runtime.updatePlan("boss", {
@@ -107,12 +107,12 @@ it("M4: validate before writing — an invalid plan input never pollutes the led
 it("M4: tree-switch rollback and reload restore the Boss PlanEntry (legacy version:1 session records stay compatible)", async () => {
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const { writePlanEntry, readPlanEntry } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-m4b-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m4b-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const sm = SessionManager.inMemory(dir);
 		const fakePi = { appendEntry: (customType: string, data: unknown) => sm.appendCustomEntry(customType, data) };
@@ -158,7 +158,7 @@ it("M4: tree-switch rollback and reload restore the Boss PlanEntry (legacy versi
 
 		// Compatible with a legacy version:1 entry: task is extracted read-only and nothing throws
 		const smLegacy = SessionManager.inMemory(dir);
-		smLegacy.appendCustomEntry("steward-plan", { version: 1, phase: "confirmed", draft: { task: "legacy task from an old session" } });
+		smLegacy.appendCustomEntry("ordon-plan", { version: 1, phase: "confirmed", draft: { task: "legacy task from an old session" } });
 		const legacyRestored = readPlanEntry(asCtx({ sessionManager: smLegacy }));
 		expect(legacyRestored?.task === "legacy task from an old session" && legacyRestored.bossPlan === undefined, `version:1 records must extract the task smoothly: ${JSON.stringify(legacyRestored)}`).toBeTruthy();
 	} finally {
@@ -167,13 +167,13 @@ it("M4: tree-switch rollback and reload restore the Boss PlanEntry (legacy versi
 	}
 });
 
-it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back to the full plain-text step tree when non-interactive or with --plain", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m10-"));
-	const paths = stewardPaths(dir);
+it("M10: /ordon plan opens the view \"Execution plan\" tab first, falling back to the full plain-text step tree when non-interactive or with --plain", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m10-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await runtime.createTask("boss", "multi-step architecture upgrade");
 		runtime.updatePlan("boss", {
@@ -186,7 +186,7 @@ it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back
 
 		const openedTabs: string[] = [];
 		const notes: string[] = [];
-		await runStewardCommand("plan", {
+		await runOrdonCommand("plan", {
 			runtime,
 			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 			ctx: { cwd: dir, ui: { notify: (t: string) => notes.push(t), confirm: async () => true } },
@@ -197,10 +197,10 @@ it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back
 				return true;
 			},
 		});
-		expect(openedTabs.length === 1 && openedTabs[0] === "plans" && notes.length === 0, `/steward plan in an interactive environment must go straight to the plans tab: ${JSON.stringify({ openedTabs, notes })}`).toBeTruthy();
+		expect(openedTabs.length === 1 && openedTabs[0] === "plans" && notes.length === 0, `/ordon plan in an interactive environment must go straight to the plans tab: ${JSON.stringify({ openedTabs, notes })}`).toBeTruthy();
 
 		// Explicit --plain or a non-interactive environment (openView returns false) prints the full step-tree text
-		await runStewardCommand("plan --plain", {
+		await runOrdonCommand("plan --plain", {
 			runtime,
 			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 			ctx: { cwd: dir, ui: { notify: (t: string) => notes.push(t), confirm: async () => true } },
@@ -215,15 +215,15 @@ it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back
 	}
 });
 
-it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays English and user text is preserved", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m10b-"));
-	const paths = stewardPaths(dir);
-	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
+it("M10b: /ordon plan --plain localizes zh CLI copy while model get_wf stays English and user text is preserved", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m10b-"));
+	const paths = ordonPaths(dir);
+	mkdirSync(join(dir, ".pi/ordon/teams/default"), { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({ language: "zh" }), "utf8");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const notes: string[] = [];
 		const deps = {
@@ -235,7 +235,7 @@ it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays E
 			openView: () => true,
 		};
 		// Empty state under zh: the CLI copy is Chinese while the model-facing get_wf query stays English.
-		await runStewardCommand("plan --plain", deps);
+		await runOrdonCommand("plan --plain", deps);
 		const zhActivePlans = "[\u6d3b\u8dc3\u8ba1\u5212]";
 		const zhEmptyPlan = "\u5f53\u524d\u6ca1\u6709\u6d3b\u8dc3\u7684\u6267\u884c\u8ba1\u5212\u3002";
 		expect(
@@ -243,7 +243,7 @@ it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays E
 				notes[0]?.includes(zhEmptyPlan) &&
 				!notes[0]?.includes("[ACTIVE PLANS]") &&
 				!notes[0]?.includes("No active plans registered."),
-			`zh /steward plan --plain must localize the empty plan copy: \n${notes[0]}`,
+			`zh /ordon plan --plain must localize the empty plan copy: \n${notes[0]}`,
 		).toBeTruthy();
 		const emptyModel = runtime.getWfText("boss", { section: "plan" });
 		expect(
@@ -265,7 +265,7 @@ it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays E
 		});
 		expect(planRes.ok, `the plan must be accepted: ${JSON.stringify(planRes)}`).toBeTruthy();
 		notes.length = 0;
-		await runStewardCommand("plan --plain", deps);
+		await runOrdonCommand("plan --plain", deps);
 		const zhText = notes[0] ?? "";
 		expect(
 			zhText.includes("[\u6d3b\u8dc3\u8ba1\u5212 1]") &&
@@ -274,7 +274,7 @@ it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays E
 				!zhText.includes("[ACTIVE PLANS 1]") &&
 				!zhText.includes("1/2 steps") &&
 				!zhText.includes("(updated "),
-			`zh /steward plan --plain must localize generated plan labels: \n${zhText}`,
+			`zh /ordon plan --plain must localize generated plan labels: \n${zhText}`,
 		).toBeTruthy();
 		expect(
 			zhText.includes(userGoal) &&
@@ -321,8 +321,8 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 	expect(!handlers.has("tool:propose_plan") && !handlers.has("tool:finish"), "the propose_plan and finish tools are completely removed").toBeTruthy();
 	expect(handlers.has("tool:plan") && handlers.has("tool:update_wf"), "the plan and update_wf tools must be registered").toBeTruthy();
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-ext-plan-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ext-plan-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
@@ -343,7 +343,7 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 	};
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start login refactor", ctx);
+		await hook(handlers, "cmd:ordon")("start login refactor", ctx);
 
 		const createWfTool = asTool(hook(handlers, "tool:create_wf"));
 		const planTool = asTool(hook(handlers, "tool:plan"));
@@ -371,7 +371,7 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		notes.length = 0;
-		await hook(handlers, "cmd:steward")("plan --plain", ctx);
+		await hook(handlers, "cmd:ordon")("plan --plain", ctx);
 		expect(notes[0]?.includes("complete login refactor v2 (with SSO)") && notes[0]?.includes("1/3 steps · fix backend auth first"), `after reload the updated root task title and plan tree must be kept: \n${notes[0]}`).toBeTruthy();
 
 		const finished = await finishWfTool.execute("f1", { wfId: rootId, outcome: "done" }, undefined, undefined, ctx);
@@ -383,12 +383,12 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 });
 
 it("M6: with several root tasks the main plan reads only the Current steps, a plan without taskId writes Current, and closing A switches to B", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m5-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m5-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const a = await runtime.createTask("boss", "root task A: login refactor");
 		const b = await runtime.createTask("boss", "root task B: export refactor");
@@ -446,8 +446,8 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 		sendUserMessage: () => {},
 	};
 	install(asApi(fakePi));
-	const dir = mkdtempSync(join(tmpdir(), "steward-ext-multiroot-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ext-multiroot-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
@@ -475,7 +475,7 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 			| { messages?: Array<{ content?: unknown }> }
 			| undefined;
 		const list = applied?.messages ?? [];
-		const hit = list.find((m) => typeof m.content === "string" && m.content.includes("[STEWARD ACTIVE"));
+		const hit = list.find((m) => typeof m.content === "string" && m.content.includes("[ORDON ACTIVE"));
 		return typeof hit?.content === "string" ? hit.content : "";
 	};
 	const steps = (prefix: string) => [
@@ -484,7 +484,7 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 	];
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start multi-root ordering", ctx);
+		await hook(handlers, "cmd:ordon")("start multi-root ordering", ctx);
 		const create = asTool(hook(handlers, "tool:create_wf"));
 		const plan = asTool(hook(handlers, "tool:plan"));
 		const finish = asTool(hook(handlers, "tool:finish_wf"));
@@ -528,8 +528,8 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		sendUserMessage: () => {},
 	};
 	install(asApi(fakePi));
-	const dir = mkdtempSync(join(tmpdir(), "steward-ext-brief-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ext-brief-"));
+	const paths = ordonPaths(dir);
 	const ctx = {
 		cwd: dir,
 		hasUI: false,
@@ -554,7 +554,7 @@ it("real extension hooks: create_task → reload → update_task changing only g
 	const files = ["src/part, draft.ts", "src/a.ts"];
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-		await hook(handlers, "cmd:steward")("start contract integrity check", ctx);
+		await hook(handlers, "cmd:ordon")("start contract integrity check", ctx);
 		const created = await asTool(hook(handlers, "tool:create_wf")).execute(
 			"c1",
 			{ target: "boss", goal: "migrate the export pipeline", files, context },
@@ -626,12 +626,12 @@ it("real extension hooks: create_task → reload → update_task changing only g
 });
 
 it("worker with several active plans: reactivation outside git is reachable, an explicit taskId hint is actionable and ownership validation holds", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-worker-plan-probe-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-worker-plan-probe-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "reviewer", department: "docs" }]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.pool.insert = async () => "";
 	rt.pool.say = async () => {};
 	const entered = deferred<void>();
@@ -751,7 +751,7 @@ it("wrap-up cache safety: after report(done) a late all-done plan returns a gent
 	expect(planForeign.isError, `an unknown taskId that is not a just-submitted task of yours must still be rejected: ${JSON.stringify(planForeign)}`).toBe(true);
 
 	// 2) Runtime layer: syncing context for report(done) and finish_task(done) uses reanchor=false, and finish_task(done) goes through the silent pool.say instead of waking the member with pool.insert
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.start();
 	const contextCalls: Array<{ name: string; reanchor: boolean; scope?: unknown }> = [];
 	const insertCalls: Array<{ name: string; text: string }> = [];

@@ -1,15 +1,15 @@
 import { afterEach, expect, it } from "vitest";
-import * as __load1 from "../../src/extension/steward.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import * as __load1 from "../../src/extension/ordon.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import * as __load2 from "../../src/rack/rack-protocol.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import type { Member } from "../../src/team/types.js";
-import type { StewardCommandDeps } from "../../src/extension/steward.js";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.js";
 import * as __load3 from "../../src/tools/boss/create-wf.js";
 import { setCardLang } from "../../src/tools/card-lang.js";
 import * as __load0 from "../../src/workflow/readonly.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 
 import {
@@ -75,8 +75,8 @@ const toolOf = (handlers: Map<string, Handler>, name: string): ToolLike => handl
 // ---------------------------------------------------------------- empty-team read-only gate + self-start after approval
 it("gate: during empty-team bootstrap write/edit are blocked, the first hired batch is released after approval, and later tasks hit no gate", async () => {
 	const { dir } = freshProject("gate-edit");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	// After entering the mode with an empty team and no root task yet, file writes must still be blocked (so `/steward start` without arguments cannot enter the mode without create_task and bypass the gate);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	// After entering the mode with an empty team and no root task yet, file writes must still be blocked (so `/ordon start` without arguments cannot enter the mode without create_task and bypass the gate);
 	// scattered Q&A / read-only research via read/grep/read-only bash is still unaffected.
 	const emptyBlocked = runtime.blockedFromEditing() ?? "";
 	expect(/still empty|first batch/.test(emptyBlocked), `file edits must be blocked even with no root task in an empty team: ${emptyBlocked}`).toBeTruthy();
@@ -256,7 +256,7 @@ it("gate: during the draft phase read-only commands pass while write commands st
 	// Real run of what the new blocks prevent: the very same switches really do execute an external program (`--compress-program` gets invoked on the
 	// temporaries produced once the input exceeds `-S`) and really do write into the directory given to `-T`. The gate must refuse both before any spawn.
 	if (process.platform !== "win32") {
-		const sortProbeDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-sort-probe-")));
+		const sortProbeDir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sort-probe-")));
 		const probeScript = join(sortProbeDir, "compress-probe.sh");
 		writeFileSync(probeScript, "#!/bin/sh\ntouch \"$(dirname \"$0\")/EXECUTED\"\nexec cat\n", { mode: 0o755 });
 		const bigInput = join(sortProbeDir, "input.txt");
@@ -302,11 +302,11 @@ it("gate: during the draft phase read-only commands pass while write commands st
 	expect(isCoveredByTmpfs("/tmp") && isCoveredByTmpfs("/tmp/sub/dir"), "/tmp and its subdirectories must be judged as hidden by tmpfs").toBeTruthy();
 	expect(!isCoveredByTmpfs("/srv/example-project"), "directories outside /tmp must not be wrongly judged as hidden").toBeTruthy();
 	// A symlinked cwd pointing at /tmp must be recognized as covered by tmpfs through realpathSync, so bwrap --tmpfs /tmp does not shadow the cwd itself.
-	const tmpTarget = trackTemp(mkdtempSync(join(tmpdir(), "steward-sym-target-")));
+	const tmpTarget = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sym-target-")));
 	let linkRoot;
 	try {
 		try {
-			linkRoot = trackTemp(mkdtempSync(join("/var/tmp", "steward-sym-host-")));
+			linkRoot = trackTemp(mkdtempSync(join("/var/tmp", "ordon-sym-host-")));
 		} catch {
 			linkRoot = undefined;
 		}
@@ -333,8 +333,8 @@ it("gate: during the draft phase read-only commands pass while write commands st
 		if (linkRoot) rmSync(linkRoot, { recursive: true, force: true });
 	}
 	// The gate on runtime (used by the tool_call hook): read-only passes during the draft phase, write commands are still blocked.
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-ro-")));
-	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-ro-")));
+	const runtime = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.setTask("look at the repo");
 	expect(runtime.blockedFromEditing(), "during the empty-team work phase file edits must be blocked").not.toBe(undefined);
 	expect(runtime.allowsReadOnlyCommand("git log --oneline"), "during the empty-team work phase git log must pass").toBeTruthy();
@@ -345,7 +345,7 @@ it("gate: during the draft phase read-only commands pass while write commands st
 
 /** Create a one-off git repository (sandbox cases need a real repo and cannot depend on freshRepo, which is defined later). */
 function makeRepo(tag: string): string {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	const run = (args: string[]): void => {
 		execFileSync("git", args, { cwd: dir, stdio: "ignore" });
@@ -360,14 +360,14 @@ function makeRepo(tag: string): string {
 
 it("gate: every shell call during the draft phase goes into the read-only sandbox — the kernel blocks writes while research still runs", async (ctx) => {
 	const { sandboxAvailable, sandboxCommand, isReadOnlyCommand } = __load0;
-	const probe = trackTemp(mkdtempSync(join(tmpdir(), "steward-sandbox-probe-")));
+	const probe = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sandbox-probe-")));
 	if (!sandboxAvailable(probe)) {
 		// Without a sandbox (non-Linux / no bwrap / container without userns) it should fall back to the strict whitelist; this case cannot run on this machine.
 		// R-17: it must be skipped explicitly and counted as skipped — an early return used to let the runner print PASS anyway.
 		rmSync(probe, { recursive: true, force: true });
 		ctx.skip("no read-only sandbox (bwrap) available on this machine, so the read-only gate cannot be verified");
 	}
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-sandbox-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sandbox-")));
 	writeFileSync(join(dir, "a.txt"), "hi\n");
 	const run = (command: string): { ok: boolean; out: string } => {
 		const argv = must(sandboxCommand(command, dir), `the sandbox command must be buildable: ${command}`);
@@ -392,7 +392,7 @@ it("gate: every shell call during the draft phase goes into the read-only sandbo
 		Boolean(argv && argv.some((a, i) => a === "--tmpfs" && argv[i + 1] === "/tmp"));
 	const atRoot = sandboxCommand("ls", "/tmp");
 	expect(atRoot && !hasTmpfsTmp(atRoot), `/tmp itself must not be covered by --tmpfs /tmp: ${atRoot?.join(" ")}`).toBeTruthy();
-	const nestedDir = join(tmpdir(), "steward-nested");
+	const nestedDir = join(tmpdir(), "ordon-nested");
 	const nested = sandboxCommand("ls", nestedDir);
 	expect(nested && hasTmpfsTmp(nested), `a cwd under /tmp should keep /tmp writable via --tmpfs /tmp: ${nested?.join(" ")}`).toBeTruthy();
 	expect(
@@ -439,7 +439,7 @@ it("gate: every shell call during the draft phase goes into the read-only sandbo
 	}
 	// 3. Gate semantics: when the sandbox is available, **every** shell command is wrapped in argv (no fast path in the whitelist).
 	const { dir: projectDir } = freshProject("gate-sandbox");
-	const runtime = new StewardRuntime({ cwd: projectDir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: projectDir, deliverToBoss: () => {} });
 	const plain = runtime.shellGate("git status");
 	expect(plain?.allow && plain.argv, "`git status` must go into the sandbox too (the allowlist is not a bypass)").toBeTruthy();
 	// Round 5 audit break: `git grep -O'cmd'` hides in an argument and the whitelist cannot judge it → it must go into the sandbox.
@@ -463,36 +463,36 @@ it("gate: tool_call hook decisions (draftToolGate) — writes blocked, shell goe
 	const { draftToolGate } = mod;
 	expect(typeof draftToolGate, "draftToolGate must be exported for unit tests").toBe("function");
 	const blocked = "The draft is not confirmed yet: investigate first, then submit a plan.";
-	// 1. write / edit: blocked for repository & internal state files during bootstrap, while strictly allowing `<cwd>/.pi/steward/tmp/**` scratch files (matching member read-only tasks).
-	const scratchRoot = mkdtempSync(join(tmpdir(), "steward-draft-gate-tmp-"));
+	// 1. write / edit: blocked for repository & internal state files during bootstrap, while strictly allowing `<cwd>/.pi/ordon/tmp/**` scratch files (matching member read-only tasks).
+	const scratchRoot = mkdtempSync(join(tmpdir(), "ordon-draft-gate-tmp-"));
 	try {
-		mkdirSync(join(scratchRoot, ".pi", "steward", "tmp"), { recursive: true });
+		mkdirSync(join(scratchRoot, ".pi", "ordon", "tmp"), { recursive: true });
 		writeFileSync(join(scratchRoot, "a.ts"), "export const x = 1;\n", "utf8");
-		symlinkSync(join(scratchRoot, "a.ts"), join(scratchRoot, ".pi", "steward", "tmp", "escape.ts"));
+		symlinkSync(join(scratchRoot, "a.ts"), join(scratchRoot, ".pi", "ordon", "tmp", "escape.ts"));
 		for (const name of ["write", "edit"]) {
 			const gate = must(draftToolGate({ toolName: name, input: { path: "a.ts", content: "x" } }, { blocked, cwd: scratchRoot }), `${name} must return a decision`);
 			expect(gate.block, `${name} must be blocked on repo files`).toBe(true);
 			expect(gate.reason, "the block reason must be handed to the model verbatim").toBe(blocked);
 			expect(
-				draftToolGate({ toolName: name, input: { path: ".pi/steward/tmp/probe.md", content: "notes" } }, { blocked, cwd: scratchRoot }),
-				`${name} inside .pi/steward/tmp/ must be allowed during read-only bootstrap`,
+				draftToolGate({ toolName: name, input: { path: ".pi/ordon/tmp/probe.md", content: "notes" } }, { blocked, cwd: scratchRoot }),
+				`${name} inside .pi/ordon/tmp/ must be allowed during read-only bootstrap`,
 			).toBeUndefined();
 			expect(
-				draftToolGate({ toolName: name, input: { path: join(scratchRoot, ".pi", "steward", "tmp", "sub", "out.txt"), content: "notes" } }, { blocked, cwd: scratchRoot }),
-				`absolute ${name} inside <cwd>/.pi/steward/tmp/ must be allowed during read-only bootstrap`,
+				draftToolGate({ toolName: name, input: { path: join(scratchRoot, ".pi", "ordon", "tmp", "sub", "out.txt"), content: "notes" } }, { blocked, cwd: scratchRoot }),
+				`absolute ${name} inside <cwd>/.pi/ordon/tmp/ must be allowed during read-only bootstrap`,
 			).toBeUndefined();
-			// Without cwd, stay fail-closed even for .pi/steward/tmp/.
+			// Without cwd, stay fail-closed even for .pi/ordon/tmp/.
 			expect(
-				draftToolGate({ toolName: name, input: { path: ".pi/steward/tmp/probe.md", content: "notes" } }, { blocked })?.block,
-				`${name} into .pi/steward/tmp/ must stay blocked when cwd is absent`,
+				draftToolGate({ toolName: name, input: { path: ".pi/ordon/tmp/probe.md", content: "notes" } }, { blocked })?.block,
+				`${name} into .pi/ordon/tmp/ must stay blocked when cwd is absent`,
 			).toBe(true);
 			for (const forbidden of [
-				".pi/steward/config.json",
-				".pi/steward/teams/default/team.json",
-				".pi/steward/tmp/../../../etc/passwd",
-				".pi/steward/tmp/../../a.ts",
-				"src/.pi/steward/tmp/nested.md",
-				".pi/steward/tmp/escape.ts",
+				".pi/ordon/config.json",
+				".pi/ordon/teams/default/team.json",
+				".pi/ordon/tmp/../../../etc/passwd",
+				".pi/ordon/tmp/../../a.ts",
+				"src/.pi/ordon/tmp/nested.md",
+				".pi/ordon/tmp/escape.ts",
 			]) {
 				expect(
 					draftToolGate({ toolName: name, input: { path: forbidden, content: "x" } }, { blocked, cwd: scratchRoot })?.block,
@@ -574,8 +574,8 @@ it("wait: the boss ends the current turn, and real input or exit cancels the tim
 	const wait = toolOf(handlers, "tool:wait");
 	expect(wait, "the boss must be able to call wait").toBeTruthy();
 	expect(!("seconds" in (wait.parameters?.properties ?? {})), "the wait tool parameters must no longer expose seconds").toBeTruthy();
-	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
-	process.env.PI_STEWARD_WAIT_SECONDS = "0.02";
+	const savedWaitSec = process.env.PI_ORDON_WAIT_SECONDS;
+	process.env.PI_ORDON_WAIT_SECONDS = "0.02";
 	const start = async () => {
 		// Simulate a talk just sent this turn (a pending item exists), then call wait to arm the suspend timer.
 		hookOf(handlers, "tool_execution_end")({ type: "tool_execution_end", toolName: "talk", isError: false }, ctx);
@@ -598,15 +598,15 @@ it("wait: the boss ends the current turn, and real input or exit cancels the tim
 		expect(messages.length, "a new round has started, so the old timer must be cancelled").toBe(0);
 		await start();
 		await new Promise((resolve) => setTimeout(resolve, 70));
-		expect(messages.length === 1 && messages[0]?.message.customType === "steward-wait" && messages[0]?.options.triggerTurn, "when the timer fires only one round starts, and the wake-up reason is identifiable").toBeTruthy();
+		expect(messages.length === 1 && messages[0]?.message.customType === "ordon-wait" && messages[0]?.options.triggerTurn, "when the timer fires only one round starts, and the wake-up reason is identifiable").toBeTruthy();
 		messages.length = 0;
 		await start();
 		await hookOf(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 		await new Promise((resolve) => setTimeout(resolve, 70));
 		expect(messages.length, "the boss must not be woken after exit").toBe(0);
 	} finally {
-		if (savedWaitSec === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
-		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSec;
+		if (savedWaitSec === undefined) delete process.env.PI_ORDON_WAIT_SECONDS;
+		else process.env.PI_ORDON_WAIT_SECONDS = savedWaitSec;
 		await hookOf(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 	}
 });
@@ -638,7 +638,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		event: { type: string; toolName: string; toolCallId: string; input: Record<string, string> },
 	) => Promise<{ block?: boolean; reason?: string } | undefined>;
 	expect(typeof toolCall, "the extension must register the tool_call hook").toBe("function");
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-hook-e2e-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-hook-e2e-")));
 	writeFileSync(join(dir, "hi.txt"), "x\n");
 	execFileSync("git", ["init", "-q", "-b", "main", dir]);
 	execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"]);
@@ -661,7 +661,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		sessionManager: { getBranch: () => branch },
 	};
 	await hookOf(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-	await hookOf(handlers, "cmd:steward")("start look at the repo", ctx);
+	await hookOf(handlers, "cmd:ordon")("start look at the repo", ctx);
 	expect(messages.at(-1), "the first task must be tagged as coming from the user").toBe("[from user]\nlook at the repo");
 	const input = { source: "interactive", text: "add one constraint" };
 	const transformed = (await hookOf(handlers, "input")(input, ctx)) as { action?: string; text?: string } | undefined;
@@ -691,7 +691,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	expect((await toolCall(edit))?.block, "edit must be blocked during the draft phase (file_path must be recognised too)").toBe(true);
 	// 3. With an empty team, Boss creating a task via create_task(target="boss") and plan is zero-dialog self-driven, but write stays blocked until the first hires complete.
 	ctx.hasUI = true;
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const createWfHook = toolOf(handlers, "tool:create_wf");
 	const planHook = toolOf(handlers, "tool:plan");
 	expect(createWfHook && planHook && !handlers.has("tool:propose_plan"), "the extension must register create_wf and plan and no longer propose_plan").toBeTruthy();
@@ -737,7 +737,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		blockedByDraft: () => undefined,
 		codenameOf: () => "Alex",
 		createWf: async () => ({ ok: true, wfId: "wf-preview", wfIds: ["wf-preview"], message: "Workflow wf-preview launched (Alex)" }),
-	} as unknown as StewardRuntime;
+	} as unknown as OrdonRuntime;
 	const createWf = createCreateWfTool(() => fakeHost);
 	const dispatched = await runTool(createWf, "t1", { target: "w1", goal: "look at the repo" }, ctx);
 	const collapsed = renderer(createWf).renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
@@ -745,23 +745,23 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
 	expect(!(await toolCall(after))?.block, "write must no longer be blocked after the first batch is registered").toBeTruthy();
 	void beforePlanBranch;
-	await hookOf(handlers, "cmd:steward")("start next task", ctx);
+	await hookOf(handlers, "cmd:ordon")("start next task", ctx);
 	expect(branch.at(-1)?.data.task, "a new task must record its own title").toBe("next task");
 	await hookOf(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 	await hookOf(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
-	await hookOf(handlers, "cmd:steward")("attach", ctx);
+	await hookOf(handlers, "cmd:ordon")("attach", ctx);
 	expect(!(await toolCall(after))?.block, "an existing team is reused after restart with no bootstrap popup or gate").toBeTruthy();
 	ctx.ui.select = async (_title: string, choices: string[]) => {
 		opened++;
 		return choices[1];
 	};
-	await hookOf(handlers, "cmd:steward")("hire w2:Mia", ctx);
+	await hookOf(handlers, "cmd:ordon")("hire w2:Mia", ctx);
 	expect(opened === 0 && loadTeam(paths).members.w2, "growing an existing team to 2 members registers directly with no popup").toBeTruthy();
 	const largerBatch = Array.from({ length: 8 }, (_, i) => `w${i + 3}`).join(" ");
-	await hookOf(handlers, "cmd:steward")(`hire ${largerBatch}`, ctx);
+	await hookOf(handlers, "cmd:ordon")(`hire ${largerBatch}`, ctx);
 	expect(opened === 0 && loadTeam(paths).members.w3, "growing the team to 10 within maxTeamSize registers directly with no popup").toBeTruthy();
 	const overCapBatch = Array.from({ length: 21 }, (_, i) => `w${i + 11}`).join(" ");
-	await hookOf(handlers, "cmd:steward")(`hire ${overCapBatch}`, ctx);
+	await hookOf(handlers, "cmd:ordon")(`hire ${overCapBatch}`, ctx);
 	expect(opened === 0 && !loadTeam(paths).members.w11, "a batch exceeding maxTeamSize is hard-rejected with no popup").toBeTruthy();
 	const finishWfTool = toolOf(handlers, "tool:finish_wf");
 	expect(finishWfTool && !handlers.has("tool:finish") && !handlers.has("tool:finish_task"), "the extension closes work through finish_wf only and no longer registers finish / finish_task").toBeTruthy();
@@ -770,7 +770,7 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 });
 
 /**
- * Start a fake pi carrying the real extension, purely to drive the hire subcommand via `cmd:steward` (following plan-gate's existing driving style).
+ * Start a fake pi carrying the real extension, purely to drive the hire subcommand via `cmd:ordon` (following plan-gate's existing driving style).
  */
 async function hireHarness(tag: string, seedDepts: readonly string[] = ["docs", "AI Infra", "AI"]) {
 	const { default: install } = __load1;
@@ -819,9 +819,9 @@ async function hireHarness(tag: string, seedDepts: readonly string[] = ["docs", 
 	// The real runtime's hire call must be observable: the argument layer should stop it and runtime.hire must never land (it writes the roster and creates departments).
 	// Patch the prototype directly: the runtime constructed inside install(fakePi) is the same class object as this file's.
 	const hires: string[] = [];
-	const originalHire = StewardRuntime.prototype.hire;
+	const originalHire = OrdonRuntime.prototype.hire;
 	// All arguments must be forwarded as-is: dropping the second argument of `hire(inputs, applicant)` bypasses the supervisor authorization check.
-	StewardRuntime.prototype.hire = function (...args: Parameters<typeof originalHire>) {
+	OrdonRuntime.prototype.hire = function (...args: Parameters<typeof originalHire>) {
 		const inputs = args[0] ?? [];
 		hires.push(inputs.map((i) => `${i.name}@${i.department ?? ""}`).join(","));
 		return originalHire.apply(this, args);
@@ -842,11 +842,11 @@ async function hireHarness(tag: string, seedDepts: readonly string[] = ["docs", 
 	};
 	const hire = (args: string) => {
 		hires.length = 0;
-		return hookOf(handlers, "cmd:steward")(`hire ${args}`, ctx);
+		return hookOf(handlers, "cmd:ordon")(`hire ${args}`, ctx);
 	};
 	const members = () => Object.keys(loadTeam(paths).members);
 	const cleanup = () => {
-		StewardRuntime.prototype.hire = originalHire;
+		OrdonRuntime.prototype.hire = originalHire;
 		rmSync(dir, { recursive: true, force: true });
 	};
 	return { hire, members, heard, paths, counts, baseline, hires, assertNoWrite, cleanup };
@@ -1058,9 +1058,9 @@ it("hire params: the quoted full department name still works (both equals and ba
 
 it("injection: an empty team with a self-created root task still needs hire to form the team", async () => {
 	const { dir } = freshProject("plan-empty-team");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	await runtime.createTask("boss", "fix the typo in the README");
-	const state = runtime.stewardState()?.state ?? "";
+	const state = runtime.ordonState()?.state ?? "";
 	expect(state.includes("hire") && state.includes("initial team"), `an empty team must be guided to hire: ${state}`).toBeTruthy();
 	expect(!state.includes("直调 finish"), `an empty team must not be told to wrap up directly: ${state}`).toBeTruthy();
 	runtime.stop();
@@ -1070,7 +1070,7 @@ it("existing team: after the boss creates its own root task everything runs with
 	const { dir, paths, team } = freshProject("gate-selfedit");
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	expect(runtime.shouldWarnSelfEdit(), "edits without a root task must still be recorded as self-edits without a ticket").toBeTruthy();
 	const rootTask = await runtime.createTask("boss", "fix a typo in the README");
 	runtime.updatePlan("boss", {
@@ -1079,7 +1079,7 @@ it("existing team: after the boss creates its own root task everything runs with
 			{ title: "edit the README", status: "in_progress" },
 		],
 	});
-	const state = runtime.stewardState()?.state ?? "";
+	const state = runtime.ordonState()?.state ?? "";
 	expect(state.includes("team=1 tasks=1") && state.includes("[TASKS active=1]") && !state.includes("[NOW]"), `with a team and a root task the status block must stay clean and no longer re-inject [NOW]: ${state}`).toBeTruthy();
 	expect(!state.includes("首次雇佣审批"), `an existing team needs no repeated hiring: ${state}`).toBeTruthy();
 	expect(!runtime.shouldWarnSelfEdit(), "self work after a root task exists must not raise the selfEdit warning").toBeTruthy();
@@ -1091,13 +1091,13 @@ it("existing team: after the boss creates its own root task everything runs with
 });
 
 /**
- * Fixture for department commands: the real `runStewardCommand` + real runtime + real roster.
+ * Fixture for department commands: the real `runOrdonCommand` + real runtime + real roster.
  *
  * The only difference from `hireHarness`: "member commands really write to disk" is exactly what this group asserts,
  * so nothing is patched and no runtime is faked — only whether the roster/recall pool really changed.
  */
 async function deptHarness(tag: string, seed: { department?: string } = {}) {
-	const { runStewardCommand } = __load1;
+	const { runOrdonCommand } = __load1;
 	const { dir, paths } = freshProject(tag);
 	// Byte-exact zh regression: write a zh config explicitly (without it the default is en, and the English phrasing is covered by other cases).
 	writeFileSync(paths.config, JSON.stringify({ language: "zh" }, null, 2), "utf8");
@@ -1114,7 +1114,7 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 		departments.push({ name: department, manager: "w0", members: ["w0", "d1", "d2"] });
 	}
 	saveTeam(paths, { ...base, members, departments });
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-dept", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-dept", deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.runTask = async () => ({ status: "done", text: "ok" });
 	runtime.start();
@@ -1133,7 +1133,7 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 	};
 	const run = async (args: string) => {
 		heard.length = 0;
-		await runStewardCommand(args, { runtime, ui, ctx } as unknown as StewardCommandDeps);
+		await runOrdonCommand(args, { runtime, ui, ctx } as unknown as OrdonCommandDeps);
 		return heard.at(-1) ?? "";
 	};
 		/** State left by one command: department names, members per department, active members, recall pool (joined item by item into comparable strings). */
@@ -1172,7 +1172,7 @@ it("dept params: a quoted department name with a space can be suspended (real en
 	const dissolveMsg = await dissolved.run('dept dissolve "AI Infra"');
 	expect(beforeDissolve, `dept dissolve must change nobody: ${dissolveMsg} / ${dissolved.snap()}`).toBe(dissolved.snap());
 	expect(dissolved.resumeRecallable(), `dept dissolve must not populate the recall pool: ${dissolved.snap()}`).toBe(0);
-	expect(dissolveMsg.includes("没有 `dept dissolve`") && dissolveMsg.includes("/steward dept suspend"), `dept dissolve must warn and point at suspend: ${dissolveMsg}`).toBeTruthy();
+	expect(dissolveMsg.includes("没有 `dept dissolve`") && dissolveMsg.includes("/ordon dept suspend"), `dept dissolve must warn and point at suspend: ${dissolveMsg}`).toBeTruthy();
 	dissolved.cleanup();
 	const h = await deptHarness("dept-bare-suspend", { department: "AI Infra" });
 	// Unquoted: in department commands everything from the second word on is the description, so this looks for a department named AI (which does not exist) —
@@ -1204,7 +1204,7 @@ it("dept params: a quoted department name really works for dept new/lead, while 
 		const msg = await h.run(must(args, "command-line arguments are missing"));
 		expect(before, `${label} must not change the roster: ${msg} / ${h.snap()}`).toBe(h.snap());
 		expect(msg.includes("引号"), `${label} must say that a department name with a space needs quotes: ${msg}`).toBeTruthy();
-		expect(msg.includes("用法：/steward dept"), `${label} must show the usage: ${msg}`).toBeTruthy();
+		expect(msg.includes("用法：/ordon dept"), `${label} must show the usage: ${msg}`).toBeTruthy();
 		h.cleanup();
 	}
 });
@@ -1229,7 +1229,7 @@ it("dept params: all six recall --dept forms (separated/equals × single/double 
 		expect(h.snap().includes("members=[d1,d2,w0]"), `${label} all three members must be back on duty: ${h.snap()}`).toBeTruthy();
 		h.cleanup();
 	}
-	// Consecutive spaces: `parseStewardCommand` already collapses whitespace, so a department name persisted as `AI  Infra` **cannot** be addressed by any bare form.
+	// Consecutive spaces: `parseOrdonCommand` already collapses whitespace, so a department name persisted as `AI  Infra` **cannot** be addressed by any bare form.
 	// This is a limitation left by the existing layering (collapse, then parse); recorded truthfully: only the single-space persisted form is recallable.
 	const spaced = await deptHarness("dept-recall-dblspace", { department: "AI  Infra" });
 	await spaced.runtime.suspendDepartment("AI  Infra");
@@ -1292,7 +1292,7 @@ it("dept params: an unclosed quote / empty quotes / missing value always fail wi
 		const msg = await h.run(must(args, "command-line arguments are missing"));
 		expect(before, `${label} must not change the roster or the recall pool: ${msg} / ${h.snap()}`).toBe(h.snap());
 		expect(msg.includes(expectText), `the error for ${label} must contain "${expectText}": ${msg}`).toBeTruthy();
-		expect(msg.includes("用法：/steward"), `${label} must show the valid usage: ${msg}`).toBeTruthy();
+		expect(msg.includes("用法：/ordon"), `${label} must show the valid usage: ${msg}`).toBeTruthy();
 		// An unclosed quote must never treat the trailing half of the name as a department to look up, let alone issue a write with the quote attached.
 		expect(!msg.includes("已解散") && !msg.includes("已召回"), `${label} must not report success: ${msg}`).toBeTruthy();
 		h.cleanup();
@@ -1322,7 +1322,7 @@ it("dept params: tokens written before --dept are rejected in the bare and equal
 		expect(before, `${label}: leading tokens must leave the roster and the recall pool untouched: ${msg} / ${h.snap()}`).toBe(h.snap());
 		expect(msg.includes("w1"), `${label}: the ignored tokens must be named: ${msg}`).toBeTruthy();
 		expect(msg.includes("会被忽略"), `${label}: the error must say those tokens are ignored: ${msg}`).toBeTruthy();
-		expect(msg.includes("用法：/steward"), `${label}: must show the usage: ${msg}`).toBeTruthy();
+		expect(msg.includes("用法：/ordon"), `${label}: must show the usage: ${msg}`).toBeTruthy();
 		expect(!msg.includes("已召回"), `${label}: must not report a recall: ${msg}`).toBeTruthy();
 		h.cleanup();
 	}
@@ -1382,7 +1382,7 @@ it("P1 regression: readonly.ts blocks ANSI-C quotes, braces, parameter expansion
 	}
 
 	// 3) Empty-team first build for Boss: the strict whitelist blocks every non-whitelisted third-party tool (not just mcp__*),
-	//    plus context tools that can write to disk (`decompress` with `toFile`, `acp_read_original_image`), while whitelisted read-only and Steward tools pass.
+	//    plus context tools that can write to disk (`decompress` with `toFile`, `acp_read_original_image`), while whitelisted read-only and Ordon tools pass.
 	const blocked = "Empty-team bootstrap: form a team first.";
 	for (const thirdParty of ["apply_patch", "github_push", "db_execute", "custom_write_file", "mcp__linear__create_issue", "decompress", "acp_read_original_image"]) {
 		const res = draftToolGate({ toolName: thirdParty, input: thirdParty === "decompress" ? { toFile: "escape.txt" } : {} }, { blocked });

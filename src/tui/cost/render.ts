@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import { cacheHitRate, formatDuration } from "../../workflow/metrics.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
@@ -44,7 +44,7 @@ function renderChrome(
 	snapshot: CostSnapshot,
 	state: CostViewState,
 	palette: ViewPalette,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const h = canvas.height;
@@ -54,8 +54,8 @@ function renderChrome(
 	// Row 0: title bar plus live global metrics
 	const title =
 		w >= 54
-			? pickLang(lang, bi(" Steward Cost & Efficiency ", " Steward 成本与效能 "))
-			: " Steward Cost ";
+			? pickLang(lang, bi(" Ordon Cost & Efficiency ", " Ordon 成本与效能 "))
+			: " Ordon Cost ";
 	const thirdMetric = act.hasTimeline
 		? pickLang(
 				lang,
@@ -206,7 +206,7 @@ function renderAgentsTab(
 	bodyH: number,
 	palette: ViewPalette,
 	sortedAgents: readonly CostAgentRow[],
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const bottomRoleH =
@@ -502,7 +502,7 @@ function renderTurnsTab(
 	bodyH: number,
 	palette: ViewPalette,
 	lookup: ReadonlyMap<string, string>,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const turns = snapshot.recentTurns;
@@ -531,8 +531,8 @@ function renderTurnsTab(
 			pickLang(
 				lang,
 				bi(
-					"No turn-level traces yet (run a task first; traces default to .pi/steward/logs/token-trace.jsonl)",
-					"尚无回合级追踪流水（请先运行一次任务，默认落盘到 .pi/steward/logs/token-trace.jsonl）",
+					"No turn-level traces yet (run a task first; traces default to .pi/ordon/logs/token-trace.jsonl)",
+					"尚无回合级追踪流水（请先运行一次任务，默认落盘到 .pi/ordon/logs/token-trace.jsonl）",
 				),
 			),
 			palette.style("dim"),
@@ -635,7 +635,7 @@ function renderTurnsTab(
 	}
 }
 
-function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang: StewardLanguage): string[] {
+function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang: OrdonLanguage): string[] {
 	const lines: string[] = [
 		pickLang(
 			lang,
@@ -753,7 +753,7 @@ function buildAgentDetailLines(snapshot: CostSnapshot, agent: CostAgentRow, lang
 	return lines;
 }
 
-function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): string[] {
+function buildTurnDetailLines(r: TokenTraceRecord, lang: OrdonLanguage): string[] {
 	const yesNo = (v: boolean | undefined): string => pickLang(lang, bi(v ? "yes" : "no", v ? "是" : "否"));
 	const lines: string[] = [
 		pickLang(
@@ -828,8 +828,8 @@ function buildTurnDetailLines(r: TokenTraceRecord, lang: StewardLanguage): strin
 		pickLang(
 			lang,
 			bi(
-				`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
-				`  前次提示=${r.cache?.prevPromptTokens ?? "-"}  增量=${r.cache?.promptDelta ?? "-"}  间隔ms=${r.cache?.idleMs ?? "-"}  状态块重锚=${yesNo(Boolean(r.cache?.stewardReanchored))}`,
+				`  prevPrompt=${r.cache?.prevPromptTokens ?? "-"}  delta=${r.cache?.promptDelta ?? "-"}  idleMs=${r.cache?.idleMs ?? "-"}  reanchored=${yesNo(Boolean(r.cache?.ordonReanchored))}`,
+				`  前次提示=${r.cache?.prevPromptTokens ?? "-"}  增量=${r.cache?.promptDelta ?? "-"}  间隔ms=${r.cache?.idleMs ?? "-"}  状态块重锚=${yesNo(Boolean(r.cache?.ordonReanchored))}`,
 			),
 		),
 		pickLang(
@@ -872,7 +872,7 @@ function renderGoalsTab(
 	top: number,
 	height: number,
 	palette: ViewPalette,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const rows = snapshot.goalRows;
@@ -1005,7 +1005,7 @@ function renderGoalsTab(
 
 function buildGoalDetailLines(
 	row: CostGoalRow,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	deliverable?: TaskDeliverableView,
 ): string[] {
 	const wallMs = row.treeWallMs ?? 0;
@@ -1153,7 +1153,7 @@ export function renderCostView(
 	height: number,
 	palette: ViewPalette,
 	sortedAgents: readonly CostAgentRow[] = snapshot.agents,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 	goalDeliverable?: TaskDeliverableView,
 ): string[] {
 	const w = Math.max(20, Math.floor(width));
@@ -1294,8 +1294,8 @@ export function renderCostView(
 				pickLang(
 					lang,
 					bi(
-						"CLI extras: `/steward cost goals --plain` prints the goal tree; `/steward cost --plain` prints text summary",
-						"命令行补充: `/steward cost goals --plain` 输出目标树纯文本；`/steward cost --plain` 输出文本汇总",
+						"CLI extras: `/ordon cost goals --plain` prints the goal tree; `/ordon cost --plain` prints text summary",
+						"命令行补充: `/ordon cost goals --plain` 输出目标树纯文本；`/ordon cost --plain` 输出文本汇总",
 					),
 				),
 			],

@@ -16,8 +16,8 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const buildDir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-build-"));
-const workdir = mkdtempSync(join(tmpdir(), "steward-terminal-probe-"));
+const buildDir = mkdtempSync(join(tmpdir(), "ordon-terminal-probe-build-"));
+const workdir = mkdtempSync(join(tmpdir(), "ordon-terminal-probe-"));
 const cleanup = () => {
 	rmSync(workdir, { recursive: true, force: true });
 	rmSync(buildDir, { recursive: true, force: true });
@@ -50,8 +50,8 @@ try {
 	}
 
 	const { RackPool } = await import(pathToFileURL(join(buildDir, "rack/host.js")).href);
-	const { stewardPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
-	const paths = stewardPaths(workdir);
+	const { ordonPaths, sessionFile } = await import(pathToFileURL(join(buildDir, "project/paths.js")).href);
+	const paths = ordonPaths(workdir);
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	const wire = (p) => {
 		p.bindSession("w1", sessionFile(paths, "w1", 1));
@@ -66,17 +66,17 @@ try {
 	check("a normal round is judged done", ok.status === "done" && ok.text.trim().length > 0, `${ok.status} / ${ok.text.trim().slice(0, 20)}`);
 	check("a normal round raises no error", ok.error === undefined, ok.error ?? "(none)");
 
-	// 2) Make this round inside the rack really throw (PI_STEWARD_DEBUG_BROKEN=1 is the rack's debug hook),
+	// 2) Make this round inside the rack really throw (PI_ORDON_DEBUG_BROKEN=1 is the rack's debug hook),
 	//    and the frontend must judge failed and carry the reason -- this path used to collapse into done (report H4).
 	pool.shutdown();
-	process.env.PI_STEWARD_DEBUG_BROKEN = "1";
+	process.env.PI_ORDON_DEBUG_BROKEN = "1";
 	pool = new RackPool({ cwd: workdir, rackSize: 1, sessionsDir: paths.members });
 	wire(pool);
 	await pool.ensureMember("w1");
 	const bad = await pool.runTask("w1", "This round must fail.", 60_000);
 	check("a failing round is judged failed (not done/unknown)", bad.status === "failed", `${bad.status} / ${bad.text.slice(0, 20)}`);
 	check("the failure carries an error reason", typeof bad.error === "string" && bad.error.length > 0, bad.error ?? "(none)");
-	delete process.env.PI_STEWARD_DEBUG_BROKEN;
+	delete process.env.PI_ORDON_DEBUG_BROKEN;
 
 	// 3) At the report layer: neither failed nor unknown may be written as done.
 	const { renderReport } = await import(pathToFileURL(join(buildDir, "workflow/runtime.js")).href);

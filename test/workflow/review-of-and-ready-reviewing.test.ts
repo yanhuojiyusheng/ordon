@@ -19,7 +19,7 @@ import { applyReviewVerdictToSubject } from "../../src/workflow/delivery/submiss
 import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
 import { profileKey, readMemberProfiles } from "../../src/workflow/member-profile.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { TaskUsageTracker, UsageSnapshot } from "../../src/workflow/task-usage.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { activeLinkedReviewsForSubject } from "../../src/workflow/tasks/shared.ts";
@@ -27,9 +27,9 @@ import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
-const activeRuntimes: StewardRuntime[] = [];
+const activeRuntimes: OrdonRuntime[] = [];
 
-function trackRuntime(rt: StewardRuntime): StewardRuntime {
+function trackRuntime(rt: OrdonRuntime): OrdonRuntime {
 	activeRuntimes.push(rt);
 	return rt;
 }
@@ -231,7 +231,7 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	const dir = freshGitRepo("review-of-boss-e2e");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-boss",
 			idleCoalesceMs: 0,
@@ -449,7 +449,7 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 
 	const dir = freshGitRepo("review-version-protect");
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-protect",
 			idleCoalesceMs: 0,
@@ -562,7 +562,7 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 it("finish_task(merge: true) rechecks active linked reviews before merging after the wrap-up wait", async () => {
 	const dir = freshGitRepo("merge-preflight-review-race");
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-merge-preflight-race",
 			idleCoalesceMs: 0,
@@ -630,7 +630,7 @@ it("finish_task(merge: true) rechecks active linked reviews before merging after
 it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates disk READY queue, and auto-releases temporary reviewer", async () => {
 	const dir = freshGitRepo("review-of-mgr-e2e");
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-mgr",
 			idleCoalesceMs: 0,
@@ -709,7 +709,7 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	const dir = freshGitRepo("review-concurrent-autoclose");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-concurrent",
 			idleCoalesceMs: 0,
@@ -901,7 +901,7 @@ it("applyReviewVerdictToSubject pins an explicit reviewOfVersion (including 0) a
 it("explicit reviewOfVersion=0 review delivered after the subject reaches v1 does not stamp a v1 verdict", async () => {
 	const dir = freshGitRepo("review-v0-stale-deliver");
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-v0-deliver",
 			idleCoalesceMs: 0,
@@ -977,7 +977,7 @@ it("explicit reviewOfVersion=0 review delivered after the subject reaches v1 doe
 it("explicit reviewOfVersion=0 review ending with a plain reply does not stamp a v1 verdict (turn-end path)", async () => {
 	const dir = freshGitRepo("review-v0-stale-reply");
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-review-v0-reply",
 			idleCoalesceMs: 0,

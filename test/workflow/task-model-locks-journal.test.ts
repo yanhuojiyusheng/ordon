@@ -11,13 +11,13 @@ function setLoose(tasks: Map<string, AssignedTaskRecord>, id: string, record: ob
 import { fileURLToPath } from "node:url";
 import { spawnProbe } from "../helpers/child-probe.ts";
 import { freshProject } from "../helpers/fixture.ts";
-import { stewardPaths, notesFile, } from "../../src/project/paths.ts";
+import { ordonPaths, notesFile, } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, } from "../../src/team/team.ts";
 import * as __load4 from "../../src/tools/boss/finish-wf.ts";
 import * as __load5 from "../../src/tools/member/finish-wf.ts";
 import * as __load3 from "../../src/workflow/metrics.ts";
 import * as __load2 from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load6 from "../../src/workflow/status.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
 import * as __load0 from "../../src/workflow/task-store.ts";
@@ -28,8 +28,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 it("journal: two foreground processes concurrently updateTasks with different tickets and none may be lost (read-modify-write stays inside one lock)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-journal-concurrent-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-journal-concurrent-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const children = ["a", "b"].map((prefix) =>
 		spawnProbe(fileURLToPath(new URL("_task-model-probes/journal-concurrent.probe.ts", import.meta.url)), {
@@ -53,8 +53,8 @@ it("journal: two foreground processes concurrently updateTasks with different ti
 });
 
 it("journal: SIGKILL before the persist rename keeps the ledger readable at the previous version, the lock not stuck and replay idempotent", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-journal-crash-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-journal-crash-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const { updateTasks } = __load1;
 	const { readTaskLedger } = __load0;
@@ -105,8 +105,8 @@ it("journal: updateTasks passes legacyUnverified through (credential-less orphan
 	// Mixed old-package fixture: a v2 ledger already exists (even with a single row) plus an orphan row from the old package (absent from v2 and unrecognisable from settle history).
 	// The migration evidence for such a row can only be "not unverified", so no write may ever mark it as migrated.
 	const makeFixture = (label: string) => {
-		const dir = mkdtempSync(join(tmpdir(), `steward-journal-unverified-${label}-`));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), `ordon-journal-unverified-${label}-`));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(paths.tasks, `${JSON.stringify({
 			version: 2,
@@ -167,9 +167,9 @@ it("lock: no withStateLock call site in the repo passes an async callback (holdi
 
 it("report: a failing atomic note rename cleans only this run's tmp while keeping the old note and the original error", async () => {
 	const { writeNoteFile } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-note-atomic-tmp-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-note-atomic-tmp-"));
 	try {
-		const file = notesFile(stewardPaths(dir), "w1");
+		const file = notesFile(ordonPaths(dir), "w1");
 		writeNoteFile(file, "old note");
 		// Aim the target at a dir: renaming a file onto a dir always fails, so the failure is reproducible.
 		rmSync(file);
@@ -182,7 +182,7 @@ it("report: a failing atomic note rename cleans only this run's tmp while keepin
 		}
 		expect(failed, "writing a note must fail when the target is held by a directory (the old code threw on rename but left tmp behind)").toBeTruthy();
 		expect(statSync(file).isDirectory(), "a failed write must not touch the old target").toBeTruthy();
-		expect(!readdirSync(join(stewardPaths(dir).members, "w1")).some((name) => name.endsWith(".tmp")), `a failing rename must not leave tmp behind: ${JSON.stringify(readdirSync(join(stewardPaths(dir).members, "w1")))}`).toBeTruthy();
+		expect(!readdirSync(join(ordonPaths(dir).members, "w1")).some((name) => name.endsWith(".tmp")), `a failing rename must not leave tmp behind: ${JSON.stringify(readdirSync(join(ordonPaths(dir).members, "w1")))}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -191,7 +191,7 @@ it("report: a failing atomic note rename cleans only this run's tmp while keepin
 it("task-model/claim: cross-process worktreeClaim judges liveness by owner pid â€” live processes are kept, dead ones and legacy records are cleared", async () => {
 	const { readTaskLedger } = __load0;
 	const { dir, paths } = freshProject("claim-liveness");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	// Dead process: prints its pid and exits normally, so the pid is released (ESRCH).
 	const dead = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
 	const deadPid = Number(String(dead.stdout).trim());
@@ -222,7 +222,7 @@ it("task-model/claim: cross-process worktreeClaim judges liveness by owner pid â
 		// Compatibility: `ownerPid` must round-trip with the ledger on disk (reading passes unknown fields through untouched, no separate read/write path).
 		const raw = readFileSync(paths.tasks, "utf8");
 		expect(JSON.parse(raw).tasks.some((t: LedgerTask) => t.taskId === "t-claim-alive" && t.worktreeClaim?.ownerPid === alive.pid), `ownerPid should land on disk as-is: ${raw.slice(0, 200)}`).toBeTruthy();
-		const rtAgain: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rtAgain: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		rtAgain.resumeTasks();
 		expect(readTaskLedger(paths).get("t-claim-alive")?.worktreeClaim?.ownerPid, "after restarting a process and scanning again the live process\'s claim must still remain").toBe(alive.pid);
 		// Once a dead process's dir is released it must be claimable again (the new registration carries a new owner pid and is no longer swept by the next recovery).
@@ -244,8 +244,8 @@ it("task-model/claim: cross-process worktreeClaim judges liveness by owner pid â
 it("task-model/claim-instance: multiple instances in one process are judged live by ownerInstanceId â€” stopping releases proactively, dead instances are cleared, live ones kept", async () => {
 	const { readTaskLedger } = __load0;
 	const { dir, paths } = freshProject("claim-instance-liveness");
-	const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
-	const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt1: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt2: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	try {
 		rt1.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			setLoose(tasks, "t-claim-rt1", {
@@ -299,10 +299,10 @@ it("task-model/claim-instance: multiple instances in one process are judged live
 
 it("task-model/idle-isolated-branch: an idle member\'s first isolated task must persist worktreeBranch and refresh the state block before it starts", async () => {
 	const { readTaskLedger } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-idle-isolated-branch-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-idle-isolated-branch-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-idle-wt", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-idle-wt", deliverToBoss: () => {} }));
 		const seenContexts: string[] = [];
 		let branchAtRunTime;
 		let contextsBeforeRun: string[] = [];
@@ -319,7 +319,7 @@ it("task-model/idle-isolated-branch: an idle member\'s first isolated task must 
 				taskId,
 				root: dir,
 				path: join(dir, ".fake-wt"),
-				branch: `steward/${taskId}`,
+				branch: `ordon/${taskId}`,
 				base: "main",
 				createdAt: Date.now(),
 			},
@@ -334,11 +334,11 @@ it("task-model/idle-isolated-branch: an idle member\'s first isolated task must 
 		try {
 			const created = await rt.createTask("w1", "isolated write task for an idle member", undefined, undefined, { isolate: true });
 			await rt.settlePending(5_000);
-			expect(branchAtRunTime, `an idle member\'s first isolated task must have worktreeBranch on disk before it starts: actual ${JSON.stringify(branchAtRunTime)}`).toBe(`steward/${created.taskId}`);
+			expect(branchAtRunTime, `an idle member\'s first isolated task must have worktreeBranch on disk before it starts: actual ${JSON.stringify(branchAtRunTime)}`).toBe(`ordon/${created.taskId}`);
 			const savedBranch = readTaskLedger(rt.paths).get(created.taskId)?.worktreeBranch;
-			expect(savedBranch, `the persisted ledger should keep worktreeBranch: ${JSON.stringify(savedBranch)}`).toBe(`steward/${created.taskId}`);
+			expect(savedBranch, `the persisted ledger should keep worktreeBranch: ${JSON.stringify(savedBranch)}`).toBe(`ordon/${created.taskId}`);
 			const lastBeforeRun = contextsBeforeRun.at(-1) ?? "";
-			expect(lastBeforeRun.includes(`steward/${created.taskId}`) && lastBeforeRun.includes("tasks=1"), `the last state block pushed before the run must already include the new worktree branch and the active state: ${JSON.stringify(contextsBeforeRun)}`).toBeTruthy();
+			expect(lastBeforeRun.includes(`ordon/${created.taskId}`) && lastBeforeRun.includes("tasks=1"), `the last state block pushed before the run must already include the new worktree branch and the active state: ${JSON.stringify(contextsBeforeRun)}`).toBeTruthy();
 		} finally {
 			await rt.stopAndWait();
 			rt.stop();
@@ -368,7 +368,7 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 	// Scene 1: in one process 4 parallel review tasks burn 100k of usage before pause; after resume they burn another 300k and all report(done) + finish_task inside the recovery turn.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-same-proc");
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-same", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-pr-4-same", deliverToBoss: () => {} }));
 		let runCalls = 0;
 		const t1Entered = deferred<void>();
 		const holdFirst = deferred<void>();
@@ -449,10 +449,10 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 		}
 	}
 
-	// Scene 2: /reload or a restart during pause (a new StewardRuntime instance) -- pause.json must restore the shared buckets losslessly and keep sharing post-resume consumption.
+	// Scene 2: /reload or a restart during pause (a new OrdonRuntime instance) -- pause.json must restore the shared buckets losslessly and keep sharing post-resume consumption.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-reload");
-		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
+		const rt1: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
 		const t1Entered = deferred<void>();
 		const holdFirst = deferred<void>();
 		rt1.pool.setContext = async () => {};
@@ -490,7 +490,7 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 		}
 
 		// Build a brand-new runtime to simulate /reload or a restart.
-		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
+		const rt2: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-pr-4-reload", deliverToBoss: () => {} }));
 		const resumedEntered = deferred<void>();
 		const allowResumedExit = deferred<void>();
 		rt2.pool.setContext = async () => {};
@@ -537,7 +537,7 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 	//         the 4 sibling review tasks must join the sharing set too instead of the single reactivated task swallowing it all and recording 0.
 	{
 		const { dir, paths } = setupReviewerProject("pause-resume-4-sibling-reactivate");
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-pr-4-sibling", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-pr-4-sibling", deliverToBoss: () => {} }));
 		const ids = ["t-rev-fe9ec8", "t-rev-76a2fe", "t-rev-d8c059", "t-rev-f329a1"];
 		const runEntered = deferred<void>();
 		const allowExit = deferred<void>();
@@ -612,7 +612,7 @@ it("task-model/batch-finish-task: boss and manager finish_wf batch-close items i
 	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2"] }];
 	saveTeam(paths, team);
 
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	rt.start();
 	rt.pool.setContext = async () => {};
 	rt.pool.say = async () => {};
@@ -663,7 +663,7 @@ it("task-model/batch-finish-task: boss and manager finish_wf batch-close items i
 		}, { strict: true });
 
 		const clearedPlans: PlanEntry[] = [];
-		const bossTool = createFinishWfTool(() => rt as unknown as StewardRuntime, (entry: PlanEntry) => clearedPlans.push(entry));
+		const bossTool = createFinishWfTool(() => rt as unknown as OrdonRuntime, (entry: PlanEntry) => clearedPlans.push(entry));
 		// 1) One boss batch finish via items: put root task t-root first so it must topologically sort, finishing sub-tasks before the root task; legacy wfIds is rejected fail-closed.
 		const legacyBossRefusal = await callTool(bossTool, "call-legacy-wfids", { wfIds: ["t-root", "t-sub1"] });
 		expect(legacyBossRefusal.isError, `legacy wfIds must be refused fail-closed: ${textOf(legacyBossRefusal)}`).toBe(true);

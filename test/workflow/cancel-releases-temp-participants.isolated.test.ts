@@ -14,7 +14,7 @@ import { poolBy } from "../../src/team/pool.ts";
 import { loadTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 const fsHook = vi.hoisted(() => ({
@@ -37,7 +37,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(`cancel-temp-${tag}`, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(`cancel-temp-${tag}`, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -50,7 +50,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 }
 
 function makeRuntime(dir: string) {
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-cancel-temp-${Date.now().toString(36)}`,
 		idleCoalesceMs: 0,
@@ -355,7 +355,7 @@ describe("archive-failure recovery still releases temporary participants", () =>
 
 describe("paused workflow closeout persists temporary holds for the resume sweep", () => {
 	/** Keep one unrelated worker running so `pauseWork` genuinely pauses, then return the hold-task cleanup handle. */
-	async function pauseWithHoldTask(rt: StewardRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
+	async function pauseWithHoldTask(rt: OrdonRuntime): Promise<{ holdTaskId: string; releaseHold: () => void }> {
 		let releaseHold: (() => void) | undefined;
 		const previousRunTask = rt.pool.runTask.bind(rt.pool);
 		rt.pool.runTask = async (member, prompt, timeoutMs, signal) => {

@@ -16,14 +16,14 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/extension/retention.js";
-import * as __load1 from "../../src/extension/steward.js";
+import * as __load1 from "../../src/extension/ordon.js";
 import { acquireProjectLock, ProjectBusyError, withFileLock } from "../../src/project/lock.js";
-import { createTeamDir, deleteTeamState, logLockPath, type StewardPaths, wipeStewardState } from "../../src/project/paths.js";
+import { createTeamDir, deleteTeamState, logLockPath, type OrdonPaths, wipeOrdonState } from "../../src/project/paths.js";
 import * as __load3 from "../../src/rack/model-cost.js";
 import * as __load4 from "../../src/rack/trace-extract.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import * as __load2 from "../../src/workflow/metrics.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.js";
 import * as traceMod from "../../src/workflow/token-trace.js";
 import { freshProject } from "../helpers/fixture.js";
@@ -93,26 +93,26 @@ it("token-trace: env vars default to on, support disabling/custom paths and merg
 	).toBe(paths.tokenTrace);
 	for (const offVal of ["", "0", "false", "OFF", "none", "no"]) {
 		expect(
-			tokenTraceFile(paths, { PI_STEWARD_TOKEN_TRACE: offVal }),
+			tokenTraceFile(paths, { PI_ORDON_TOKEN_TRACE: offVal }),
 			`value ${JSON.stringify(offVal)} should disable tracing`,
 		).toBe(undefined);
 	}
 	for (const onVal of ["1", "true", "ON", "yes"]) {
 		expect(
-			tokenTraceFile(paths, { PI_STEWARD_TOKEN_TRACE: onVal }),
+			tokenTraceFile(paths, { PI_ORDON_TOKEN_TRACE: onVal }),
 			`value ${onVal} should use the default path`,
 		).toBe(paths.tokenTrace);
 	}
 	const customPath = join(dir, "custom", "my-trace.jsonl");
 	expect(
-		tokenTraceFile(paths, { PI_STEWARD_TOKEN_TRACE: customPath }),
+		tokenTraceFile(paths, { PI_ORDON_TOKEN_TRACE: customPath }),
 		"custom path should take effect",
 	).toBe(customPath);
 	expect(tokenTraceMaxBytes({}), "default rotation cap should be 10MiB").toBe(
 		DEFAULT_TOKEN_TRACE_MAX_BYTES,
 	);
 	expect(
-		tokenTraceMaxBytes({ PI_STEWARD_TOKEN_TRACE_MAX_BYTES: "2048" }),
+		tokenTraceMaxBytes({ PI_ORDON_TOKEN_TRACE_MAX_BYTES: "2048" }),
 		"custom rotation cap should take effect",
 	).toBe(2048);
 
@@ -148,7 +148,7 @@ it("token-trace: env vars default to on, support disabling/custom paths and merg
 
 	expect(
 		appendTokenTrace(paths, makeRec(1), {
-			env: { PI_STEWARD_TOKEN_TRACE: "0" },
+			env: { PI_ORDON_TOKEN_TRACE: "0" },
 		}),
 		"must not write when disabled",
 	).toBe(false);
@@ -175,7 +175,7 @@ it("token-trace: env vars default to on, support disabling/custom paths and merg
 	).toBeTruthy();
 	// Even when this environment disables new writes (0), readTokenTrace must still read back the existing history.
 	const readWhileOff = readTokenTrace(paths, {
-		env: { PI_STEWARD_TOKEN_TRACE: "0" },
+		env: { PI_ORDON_TOKEN_TRACE: "0" },
 	});
 	expect(readWhileOff.length, "the disable-write env var should not hide existing trace history").toBe(
 		all.length,
@@ -183,7 +183,7 @@ it("token-trace: env vars default to on, support disabling/custom paths and merg
 
 	// A custom write path reads back too; corrupt lines are skipped tolerantly.
 	appendTokenTrace(paths, makeRec(99), {
-		env: { PI_STEWARD_TOKEN_TRACE: customPath },
+		env: { PI_ORDON_TOKEN_TRACE: customPath },
 	});
 	mkdirSync(join(dir, "custom"), { recursive: true });
 	writeFileSync(
@@ -192,7 +192,7 @@ it("token-trace: env vars default to on, support disabling/custom paths and merg
 		"utf8",
 	);
 	const customRead = readTokenTrace(paths, {
-		env: { PI_STEWARD_TOKEN_TRACE: customPath },
+		env: { PI_ORDON_TOKEN_TRACE: customPath },
 	});
 	expect(
 		customRead.length === 1 && customRead[0]!.ts === 1099,
@@ -224,8 +224,8 @@ it("token-trace: strictly follows M13 redaction and extracts tool metadata and t
 			},
 			{
 				role: "custom",
-				customType: "steward-context",
-				content: "[STEWARD ACTIVE]",
+				customType: "ordon-context",
+				content: "[ORDON ACTIVE]",
 			},
 		],
 		true,
@@ -291,7 +291,7 @@ it("token-trace: strictly follows M13 redaction and extracts tool metadata and t
 	expect(payload.trigger.prevToolResultChars, "should record previous-turn tool result char count").toBe(
 		SECRET_OUT.length,
 	);
-	expect(payload.cache?.stewardReanchored, "should record stewardReanchored").toBe(
+	expect(payload.cache?.ordonReanchored, "should record ordonReanchored").toBe(
 		true,
 	);
 	expect(
@@ -333,11 +333,11 @@ it("token-trace: strictly follows M13 redaction and extracts tool metadata and t
 });
 
 it("token-trace: trigger source and Bili compression detection (tool_only / mixed / acp_marker / auto_fold / postFold)", () => {
-	// 1) Recognising each inbound trigger kind (ignoring the trailing steward-context).
+	// 1) Recognising each inbound trigger kind (ignoring the trailing ordon-context).
 	const ctxTail = {
 		role: "custom",
-		customType: "steward-context",
-		content: "[STEWARD ACTIVE]",
+		customType: "ordon-context",
+		content: "[ORDON ACTIVE]",
 	};
 	expect(
 		classifyTriggerFromMessages([
@@ -362,31 +362,31 @@ it("token-trace: trigger source and Bili compression detection (tool_only / mixe
 		classifyTriggerFromMessages([
 			{
 				role: "custom",
-				customType: "steward-wait",
-				content: "[steward] waiting until due",
+				customType: "ordon-wait",
+				content: "[ordon] waiting until due",
 			},
 		]).kind,
-		"should recognize steward-wait",
+		"should recognize ordon-wait",
 	).toBe("wait_timeout");
 	expect(
 		classifyTriggerFromMessages([
 			{
 				role: "custom",
-				customType: "steward-receipt",
+				customType: "ordon-receipt",
 				content: "[progress from Alex]\n50%",
 			},
 		]).kind,
-		"should recognize steward-receipt",
+		"should recognize ordon-receipt",
 	).toBe("receipt");
 	expect(
 		classifyTriggerFromMessages([
 			{
 				role: "custom",
-				customType: "steward-handover",
-				content: "[steward-handover 1]\nhandover",
+				customType: "ordon-handover",
+				content: "[ordon-handover 1]\nhandover",
 			},
 		]).kind,
-		"should recognize steward-handover",
+		"should recognize ordon-handover",
 	).toBe("handover");
 
 	// 2) Every Bili compression branch.
@@ -573,7 +573,7 @@ it("token-trace: multi-dimensional aggregation accurately splits business/Bili/c
 			compression: { kind: "none" },
 			durationMs: 500,
 		},
-		// 2) stewardReanchor: w1's second turn pays cacheWrite because the state block got re-anchored
+		// 2) ordonReanchor: w1's second turn pays cacheWrite because the state block got re-anchored
 		{
 			version: 1,
 			kind: "turn",
@@ -608,7 +608,7 @@ it("token-trace: multi-dimensional aggregation accurately splits business/Bili/c
 				prevPromptTokens: 3000,
 				promptDelta: 500,
 				idleMs: 1000,
-				stewardReanchored: true,
+				ordonReanchored: true,
 			},
 			compression: {
 				kind: "bili_tool_only",
@@ -757,8 +757,8 @@ it("token-trace: multi-dimensional aggregation accurately splits business/Bili/c
 	).toBeTruthy();
 	expect(s.cacheHealth.causes.coldStart.count, "coldStart should be 1").toBe(1);
 	expect(
-		s.cacheHealth.causes.stewardReanchor.count,
-		"stewardReanchor should be 1",
+		s.cacheHealth.causes.ordonReanchor.count,
+		"ordonReanchor should be 1",
 	).toBe(1);
 	expect(
 		s.cacheHealth.causes.postCompression.count,
@@ -841,7 +841,7 @@ it("token-trace: LiveContext.didReanchor correctly distinguishes cold start, reu
 	).toBe(true);
 });
 
-it("token-trace: StewardRuntime absorbs rack turn_trace events and completes role/department/taskId on disk", async () => {
+it("token-trace: OrdonRuntime absorbs rack turn_trace events and completes role/department/taskId on disk", async () => {
 	const { dir, paths } = freshProject("trace-runtime-absorb");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -849,7 +849,7 @@ it("token-trace: StewardRuntime absorbs rack turn_trace events and completes rol
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss() {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss() {} });
 	rt.start();
 	rt.tracker.begin("w1", "t-trace-9");
 
@@ -913,8 +913,8 @@ it("token-trace: StewardRuntime absorbs rack turn_trace events and completes rol
 	expect(rt.tokenTraces().length, "a stale-generation turn_trace should be ignored").toBe(1);
 
 	// With the env var off, nothing new is written.
-	const prev = process.env.PI_STEWARD_TOKEN_TRACE;
-	process.env.PI_STEWARD_TOKEN_TRACE = "0";
+	const prev = process.env.PI_ORDON_TOKEN_TRACE;
+	process.env.PI_ORDON_TOKEN_TRACE = "0";
 	try {
 		emitMemberEvent("w1", {
 			kind: "turn_trace",
@@ -923,11 +923,11 @@ it("token-trace: StewardRuntime absorbs rack turn_trace events and completes rol
 		} as unknown as Parameters<(typeof rt.pool.eventHandlers)[number]>[1]);
 		expect(
 			rt.tokenTraces().length,
-			"must not write new traces when PI_STEWARD_TOKEN_TRACE=0",
+			"must not write new traces when PI_ORDON_TOKEN_TRACE=0",
 		).toBe(1);
 	} finally {
-		if (prev === undefined) delete process.env.PI_STEWARD_TOKEN_TRACE;
-		else process.env.PI_STEWARD_TOKEN_TRACE = prev;
+		if (prev === undefined) delete process.env.PI_ORDON_TOKEN_TRACE;
+		else process.env.PI_ORDON_TOKEN_TRACE = prev;
 	}
 	await rt.stopAndWait();
 });
@@ -990,7 +990,7 @@ it("token-trace: boss extension hooks fully collect turn / tool_usage / compacti
 		{ type: "session_start", reason: "startup" },
 		ctx,
 	);
-	await handler("cmd:steward")("start investigate battery drain", ctx);
+	await handler("cmd:ordon")("start investigate battery drain", ctx);
 
 	// 1) Main turn: context -> turn_start -> delta -> message_end + the new side_usage
 	const baseMsgs = [{ role: "user", content: "[from user]\ninvestigate battery drain" }];
@@ -1353,7 +1353,7 @@ const traceRecord = (
 });
 const TRACE_MAX_BYTES = 1024;
 
-const readTraceTs = (paths: StewardPaths, includeRotated = true): number[] => {
+const readTraceTs = (paths: OrdonPaths, includeRotated = true): number[] => {
 	const collect = (file: string): number[] => {
 		if (!existsSync(file)) return [];
 		return readFileSync(file, "utf8")
@@ -1463,9 +1463,9 @@ const { join } = await import("node:path");
 // Relative .js imports inside src are mapped back to .ts by the ts-loader hook, so build the source URL directly here.
 const load = (rel) => import(process.env.TRACE_SRC_PREFIX + rel.replace(/\.js$/, ".ts"));
 const { ${entry} } = await load("workflow/token-trace.js");
-const { stewardPaths } = await load("project/paths.js");
+const { ordonPaths } = await load("project/paths.js");
 const dir = process.env.TRACE_DIR;
-const paths = stewardPaths(dir);
+const paths = ordonPaths(dir);
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 const gateTimeoutMs = Number(process.env.TRACE_GATE_TIMEOUT_MS);
 const waitGate = (name) => {
@@ -1737,7 +1737,7 @@ it("token-trace: a busy lock yields a single-generation snapshot; reads only go 
 	expect(readTraceTs(paths, false).length, "a serialization failure must not leave any record behind").toBe(
 		0,
 	);
-	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(dir, ".pi/ordon/logs"), { recursive: true });
 	// Legal snapshots: [1,2,3] before rotation and [2,3] after; a mixed splice produces something more broken than merely missing records.
 	writeFileSync(
 		`${paths.tokenTrace}.1`,
@@ -1787,30 +1787,30 @@ it("token-trace: a busy lock yields a single-generation snapshot; reads only go 
 	rmSync(lockPath, { recursive: true, force: true });
 });
 
-it("token-trace: logLockPath maps team trace logs to .pi/steward-locks, including legacy paths, while custom paths keep siblings", () => {
+it("token-trace: logLockPath maps team trace logs to .pi/ordon-locks, including legacy paths, while custom paths keep siblings", () => {
 	const { dir, paths } = freshProject("trace-log-lock-path");
 	expect(logLockPath(paths.tokenTrace)).toBe(
-		join(dir, ".pi", "steward-locks", "teams", "default", "logs", "token-trace.jsonl.lock"),
+		join(dir, ".pi", "ordon-locks", "teams", "default", "logs", "token-trace.jsonl.lock"),
 	);
-	const legacy = join(dir, ".steward", "teams", "alpha", "logs", "token-trace.jsonl");
+	const legacy = join(dir, ".ordon", "teams", "alpha", "logs", "token-trace.jsonl");
 	expect(logLockPath(legacy)).toBe(
-		join(dir, ".pi", "steward-locks", "teams", "alpha", "logs", "token-trace.jsonl.lock"),
+		join(dir, ".pi", "ordon-locks", "teams", "alpha", "logs", "token-trace.jsonl.lock"),
 	);
 	const custom = join(dir, "custom", "trace.jsonl");
 	expect(logLockPath(custom)).toBe(`${custom}.lock`);
 });
 
-it("token-trace: holding the trace lock across wipeStewardState keeps the lock file in place and exclusively held", () => {
+it("token-trace: holding the trace lock across wipeOrdonState keeps the lock file in place and exclusively held", () => {
 	const { dir, paths } = freshProject("trace-lock-wipe");
 	const lockPath = logLockPath(paths.tokenTrace);
 	writeFileSync(paths.tokenTrace, "", "utf8");
 	withFileLock(lockPath, () => {
-		wipeStewardState(dir);
+		wipeOrdonState(dir);
 		expect(existsSync(paths.tokenTrace), "wipe should remove the team trace log").toBe(false);
-		expect(existsSync(lockPath), "wipeStewardState must not unlink the permanent trace lock").toBe(true);
+		expect(existsSync(lockPath), "wipeOrdonState must not unlink the permanent trace lock").toBe(true);
 		expect(
 			() => acquireProjectLock(lockPath, "exclusive"),
-			"the trace lock must stay exclusively held after wipeStewardState",
+			"the trace lock must stay exclusively held after wipeOrdonState",
 		).toThrow(ProjectBusyError);
 	});
 	expect(() => acquireProjectLock(lockPath, "exclusive")()).not.toThrow();
@@ -1835,7 +1835,7 @@ it("token-trace: holding the trace lock across deleteTeamState keeps the lock fi
 });
 
 /** Cold-read baseline: parse the ts sequence straight from the on-disk text, bypassing the module's parse cache entirely. */
-const diskTs = (paths: StewardPaths, includeRotated = true): number[] => {
+const diskTs = (paths: OrdonPaths, includeRotated = true): number[] => {
 	const collect = (file: string): number[] => {
 		if (!existsSync(file)) return [];
 		return readFileSync(file, "utf8")
@@ -1855,7 +1855,7 @@ const diskTs = (paths: StewardPaths, includeRotated = true): number[] => {
 	];
 };
 const hotTs = (
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	opts: Parameters<typeof readTokenTrace>[1] = {},
 ) =>
 	readTokenTrace(paths, { env: {}, ...opts })
@@ -1871,7 +1871,7 @@ const writeRows = (file: string, rows: number[]): void =>
 it("token-trace: the parse cache is reused only when the identity+version fingerprint matches exactly; same-inode rewrites always fully re-parse", () => {
 	// Inside the hot-read window use the on-disk parse as the "cold read" baseline: if the cache can change what is observed, they diverge here.
 	const coldAssert = (
-		paths: StewardPaths,
+		paths: OrdonPaths,
 		label: string,
 		includeRotated = false,
 	): string => {
@@ -1887,7 +1887,7 @@ it("token-trace: the parse cache is reused only when the identity+version finger
 	// A) Rollback scene: read [1,2] first, then rewrite the same inode in place as [9,2,3]. The old last line 2 and the
 	//    offset are unchanged, so the first "tail read from the last-line anchor" version wrongly returned [1,2,3]; here it must return [9,2,3].
 	const a = freshProject("trace-cache-rewrite-inplace");
-	mkdirSync(join(a.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(a.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(a.paths.tokenTrace, [1, 2]);
 	const inoA = statSync(a.paths.tokenTrace).ino;
 	expect(hotTs(a.paths), `the first read should be [1,2], actual ${hotTs(a.paths)}`).toBe("1,2");
@@ -1907,7 +1907,7 @@ it("token-trace: the parse cache is reused only when the identity+version finger
 	// B) First and last lines keep their position, only middle lines change and the size grows: [1,2,3] -> [1,9,3,4].
 	//    The old last line 3 and the offset stay put, so any "first/last line sentinel" wrongly returns [1,2,3,4].
 	const b = freshProject("trace-cache-rewrite-middle");
-	mkdirSync(join(b.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(b.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(b.paths.tokenTrace, [1, 2, 3]);
 	const inoB = statSync(b.paths.tokenTrace).ino;
 	expect(hotTs(b.paths), `the first read should be [1,2,3], actual ${hotTs(b.paths)}`).toBe(
@@ -1924,7 +1924,7 @@ it("token-trace: the parse cache is reused only when the identity+version finger
 
 	// C) Same-inode same-size rewrite: the size is unchanged, so only an mtime/ctime fingerprint mismatch can force a reparse.
 	const c = freshProject("trace-cache-same-size");
-	mkdirSync(join(c.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(c.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(c.paths.tokenTrace, [20, 21, 22]);
 	const inoCs = statSync(c.paths.tokenTrace).ino;
 	const sizeCs = statSync(c.paths.tokenTrace).size;
@@ -1943,7 +1943,7 @@ it("token-trace: the parse cache is reused only when the identity+version finger
 
 	// D) In-place truncation (same inode, smaller): stale records must not survive.
 	const d = freshProject("trace-cache-truncate");
-	mkdirSync(join(d.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(d.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(d.paths.tokenTrace, [40, 41, 42, 43]);
 	expect(hotTs(d.paths), `the first read should have 4 records, actual ${hotTs(d.paths)}`).toBe(
 		"40,41,42,43",
@@ -1957,7 +1957,7 @@ it("token-trace: the parse cache is reused only when the identity+version finger
 it("token-trace: the cache must not swallow appends/rotation/corrupt-line completions, nor leak across paths", () => {
 	// 1) After an append the next read must see it at once.
 	const e = freshProject("trace-cache-append");
-	mkdirSync(join(e.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(e.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(e.paths.tokenTrace, [1, 2]);
 	expect(hotTs(e.paths)).toBe("1,2");
 	appendFileSync(
@@ -2001,7 +2001,7 @@ it("token-trace: the cache must not swallow appends/rotation/corrupt-line comple
 
 	// 3) Rotation swaps the inode: `.1` becomes the old main file and the main file is rebuilt, so the cache must follow.
 	const f = freshProject("trace-cache-rotate");
-	mkdirSync(join(f.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(f.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(`${f.paths.tokenTrace}.1`, [1, 2]);
 	writeRows(f.paths.tokenTrace, [3, 4, 5]);
 	expect(hotTs(f.paths), `the two generations should merge to [1..5], actual ${hotTs(f.paths)}`).toBe(
@@ -2025,8 +2025,8 @@ it("token-trace: the cache must not swallow appends/rotation/corrupt-line comple
 	// 5) Switching paths does not bleed: two different trace paths stay independent and alternating reads do not affect each other.
 	const g1 = freshProject("trace-cache-switch-a");
 	const g2 = freshProject("trace-cache-switch-b");
-	mkdirSync(join(g1.dir, ".pi/steward/logs"), { recursive: true });
-	mkdirSync(join(g2.dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(g1.dir, ".pi/ordon/logs"), { recursive: true });
+	mkdirSync(join(g2.dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(g1.paths.tokenTrace, [61]);
 	writeRows(g2.paths.tokenTrace, [62, 63]);
 	expect(
@@ -2048,7 +2048,7 @@ it("token-trace: cache eviction under interleaved multi-path reads does not affe
 	const projects = [];
 	for (let i = 0; i < 40; i += 1) {
 		const p = freshProject(`trace-cache-many-${i}`);
-		mkdirSync(join(p.dir, ".pi/steward/logs"), { recursive: true });
+		mkdirSync(join(p.dir, ".pi/ordon/logs"), { recursive: true });
 		writeRows(p.paths.tokenTrace, [1000 + i]);
 		expect(hotTs(p.paths), `path ${i} first read should be correct`).toBe(String(1000 + i));
 		projects.push(p);
@@ -2062,7 +2062,7 @@ it("token-trace: cache eviction under interleaved multi-path reads does not affe
 
 it("token-trace: returned values are independent; caller mutations must not write back into the cache or other callers' values", () => {
 	const { dir, paths } = freshProject("trace-cache-isolation");
-	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(dir, ".pi/ordon/logs"), { recursive: true });
 	writeRows(paths.tokenTrace, [1, 2, 3]);
 
 	const first = readTokenTrace(paths, { env: {} });
@@ -2111,7 +2111,7 @@ it("token-trace: returned values are independent; caller mutations must not writ
 
 it("token-trace: reading 150k legal records from a single generation does not throw (avoiding spread-argument limits)", () => {
 	const { dir, paths } = freshProject("trace-cache-huge");
-	mkdirSync(join(dir, ".pi/steward/logs"), { recursive: true });
+	mkdirSync(join(dir, ".pi/ordon/logs"), { recursive: true });
 	// 150k legal short lines (version/kind/ts/agent.name only, ~65B each, ~9.3MB total):
 	// the old `out.push(...records)` is exactly what hits the V8 argument limit and throws RangeError at that magnitude.
 	const ROWS = 150_000;
@@ -2367,7 +2367,7 @@ it("model-cost: on route fallback and hot model switch, reconcile against the ne
 		`tiered and 1h long-cache billing should match exactly: ${tiered.cost} vs ${expectedTiered}`,
 	).toBeLessThan(1e-9);
 
-	// 6) extractSessionUsage (Boss /steward cost and TUI stats) reconciles the same way instead of inflating 185 turns 13-33x
+	// 6) extractSessionUsage (Boss /ordon cost and TUI stats) reconciles the same way instead of inflating 185 turns 13-33x
 	const sessionEntries = [
 		{ type: "message", message: msg1072 },
 		{ type: "message", message: msg1086 },
@@ -2385,7 +2385,7 @@ it("model-cost: on route fallback and hot model switch, reconcile against the ne
 	).toBeTruthy();
 });
 
-it("token-trace: multi-tool error attributes the failing tool (not the last tool), skips mid-conversation system patches, and preserves stewardReanchored across worktree release-dir", () => {
+it("token-trace: multi-tool error attributes the failing tool (not the last tool), skips mid-conversation system patches, and preserves ordonReanchored across worktree release-dir", () => {
 	const { LiveContext } = __load0;
 	const { classifyTriggerFromMessages } = __load4;
 	// 1) Multi-tool turn where an earlier tool errored and the final tool succeeded: must attribute the failing tool.
@@ -2396,7 +2396,7 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 		{ role: "toolResult", toolName: "create_task", isError: false, content: "ok" },
 		{ role: "toolResult", toolName: "board", isError: true, content: "board too long" },
 		{ role: "toolResult", toolName: "hire", isError: false, content: "hired" },
-		{ role: "custom", customType: "steward-context", content: "[STEWARD ACTIVE]" },
+		{ role: "custom", customType: "ordon-context", content: "[ORDON ACTIVE]" },
 	]);
 	expect(bossBatch).toEqual({
 		kind: "tool_result",
@@ -2433,7 +2433,7 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 		{ role: "toolResult", toolName: "bash", isError: false, content: "ok 1" },
 		{ role: "toolResult", toolName: "bash", isError: false, content: "ok 2" },
 		{ role: "system", content: "", toolsAdded: [{ name: "compress" }] },
-		{ role: "custom", customType: "steward-context", content: "[STEWARD ACTIVE]" },
+		{ role: "custom", customType: "ordon-context", content: "[ORDON ACTIVE]" },
 	]);
 	expect(withMidSystemPatch).toEqual({
 		kind: "tool_result",
@@ -2445,10 +2445,10 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 		prevToolResultChars: 8,
 	});
 
-	// 3) LiveContext.markDetached (called on worktree release-dir) keeps stewardReanchored: true when the same non-empty session reopens for the next task.
+	// 3) LiveContext.markDetached (called on worktree release-dir) keeps ordonReanchored: true when the same non-empty session reopens for the next task.
 	const live = new LiveContext();
 	const msg1 = [{ role: "user", content: "[from boss]\nNew task t-1" }];
-	live.apply("w1", msg1, { state: "[STEWARD ACTIVE t-1]", scope: "s1" });
+	live.apply("w1", msg1, { state: "[ORDON ACTIVE t-1]", scope: "s1" });
 	expect(live.didReanchor("w1"), "first anchor on cold start is not a re-anchor").toBe(false);
 
 	live.markDetached("w1");
@@ -2457,10 +2457,10 @@ it("token-trace: multi-tool error attributes the failing tool (not the last tool
 		{ role: "assistant", content: "finished t-1" },
 		{ role: "user", content: "[from boss]\nNew task t-2" },
 	];
-	live.apply("w1", msg2, { state: "[STEWARD ACTIVE t-2]", scope: "s2", reanchor: true });
-	expect(live.didReanchor("w1"), "re-anchoring after worktree release-dir must report stewardReanchored: true").toBe(true);
+	live.apply("w1", msg2, { state: "[ORDON ACTIVE t-2]", scope: "s2", reanchor: true });
+	expect(live.didReanchor("w1"), "re-anchoring after worktree release-dir must report ordonReanchored: true").toBe(true);
 
 	// Subsequent same-scope turn stays frozen and does not report reanchor.
-	live.apply("w1", [...msg2, { role: "assistant", content: "working" }], { state: "[STEWARD ACTIVE t-2]", scope: "s2" });
+	live.apply("w1", [...msg2, { role: "assistant", content: "working" }], { state: "[ORDON ACTIVE t-2]", scope: "s2" });
 	expect(live.didReanchor("w1")).toBe(false);
 });

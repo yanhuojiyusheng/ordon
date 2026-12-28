@@ -1,6 +1,6 @@
 /**
  * Git repository redirect environment variables inherited from a host process must never leak into
- * Steward's own git subprocesses: `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` would silently
+ * Ordon's own git subprocesses: `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` would silently
  * retarget add/commit/worktree operations at another repository.
  */
 export const GIT_REDIRECT_ENV_KEYS = [

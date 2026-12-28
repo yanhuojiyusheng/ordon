@@ -75,11 +75,11 @@ const pending = (id: string, name: string) => ({
 
 it("a statSync EACCES before the write does not abort saveApproval: the write still runs and the request is stored", async () => {
 	const { saveApproval } = await import("../../src/team/approval.js");
-	const { stewardPaths } = await import("../../src/project/paths.js");
+	const { ordonPaths } = await import("../../src/project/paths.js");
 	const { ensureDirs } = await import("../../src/team/team.js");
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-eacces-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-eacces-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		fsFault.statEaccesOnce = paths.approval;
 		const warnings: string[] = [];
@@ -96,11 +96,11 @@ it("a statSync EACCES before the write does not abort saveApproval: the write st
 
 it("a refused chmod on a stored unreadable approval is reported with the path and the reason instead of disappearing silently", async () => {
 	const { saveApproval } = await import("../../src/team/approval.js");
-	const { stewardPaths } = await import("../../src/project/paths.js");
+	const { ordonPaths } = await import("../../src/project/paths.js");
 	const { ensureDirs } = await import("../../src/team/team.js");
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-eperm-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-eperm-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(paths.approval, "previous bytes", "utf8");
 		chmodSync(paths.approval, 0o640);

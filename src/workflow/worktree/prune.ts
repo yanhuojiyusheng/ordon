@@ -1,7 +1,7 @@
 import { existsSync, linkSync, lstatSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE } from "../../project/lock.js";
-import { DEFAULT_TEAM, listTeamNames, stewardPaths } from "../../project/paths.js";
+import { DEFAULT_TEAM, listTeamNames, ordonPaths } from "../../project/paths.js";
 import { readRegularFileSync } from "../safe-read-file.js";
 import { git } from "../worktree-git-state.js";
 import { candidateRoots, candidateStateDirs, currentBranch, probeRef, probeRepo } from "./git-ops.js";
@@ -82,7 +82,7 @@ export function pruneStaleWorktreeLocks(
 	const removed: string[] = [];
 	const seenLockDirs = new Set<string>();
 	for (const r of roots) {
-		const locksDir = stewardPaths(r, teamName).locks;
+		const locksDir = ordonPaths(r, teamName).locks;
 		if (seenLockDirs.has(locksDir) || !existsSync(locksDir)) continue;
 		seenLockDirs.add(locksDir);
 		for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
@@ -236,13 +236,13 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 					const seized = `${target}.pruned.${process.pid}`;
 					// Unit tests use it to widen the "judged to act" window so a third party can rebuild a live placeholder meanwhile (see worktree.mjs).
 					// Handshake (same pattern as the claim seize in locks.ts): signal "judged stale, not yet seized", then wait for the parent's confirmation.
-					// `PI_STEWARD_TEST_PRUNE_DELAY_MS` is the hard upper bound of the pause; without PI_STEWARD_TEST_PRUNE_ACK_FILE the old fixed-window behavior is kept.
+					// `PI_ORDON_TEST_PRUNE_DELAY_MS` is the hard upper bound of the pause; without PI_ORDON_TEST_PRUNE_ACK_FILE the old fixed-window behavior is kept.
 					// Production paths are unaffected because it only runs when the delay env var is set.
-					const delayMs = Number(process.env.PI_STEWARD_TEST_PRUNE_DELAY_MS ?? 0);
+					const delayMs = Number(process.env.PI_ORDON_TEST_PRUNE_DELAY_MS ?? 0);
 					if (delayMs > 0) {
 						pauseAtTestGate(
-							"PI_STEWARD_TEST_PRUNE_SIGNAL_FILE",
-							"PI_STEWARD_TEST_PRUNE_ACK_FILE",
+							"PI_ORDON_TEST_PRUNE_SIGNAL_FILE",
+							"PI_ORDON_TEST_PRUNE_ACK_FILE",
 							delayMs,
 						);
 					}
@@ -309,7 +309,7 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 		}
 	}
 	if (isGit) {
-		// Clean only Steward's own worktree registrations whose directory is missing. A repository-wide `git worktree prune` would also
+		// Clean only Ordon's own worktree registrations whose directory is missing. A repository-wide `git worktree prune` would also
 		// clear registrations of ordinary worktrees the user moved away, and a public prune/clear must never cause that side effect.
 		const listed = git(root, ["worktree", "list", "--porcelain", "-z"]);
 		if (!listed.ok) {
@@ -391,13 +391,13 @@ function isSquashMergedIntoHead(root: string, branch: string): boolean {
 }
 
 /**
- * Scan and clean Steward orphan temporary branches no longer associated with any active worktree.
+ * Scan and clean Ordon orphan temporary branches no longer associated with any active worktree.
  * - Strictly conservative by default: delete only branches that are true ancestors of `HEAD` (`git branch -d`), never unmerged or externally squashed ones;
  * - By default also reclaim merged orphan branches of deregistered named teams whose team directory no longer exists (`includeDeletedTeams: true`);
  * - Only with an explicit `includeSquashed: true` are orphan branches deleted whose non-empty net changes `git cherry` confirms as squashed into `HEAD`;
  * - Only with an explicit `force: true` (used solely by `--force` clear/delete team) are all unchecked-out orphan branches under that team force-deleted.
  */
-export function pruneOrphanStewardBranches(
+export function pruneOrphanOrdonBranches(
 	dir: string,
 	activeBranches: ReadonlySet<string>,
 	teamName: string = DEFAULT_TEAM,
@@ -445,7 +445,7 @@ export function pruneOrphanStewardBranches(
 	const dryRun = options.dryRun ?? false;
 	const force = options.force ?? false;
 
-	const listed = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads/steward/", "refs/heads/steward-team/"]);
+	const listed = git(root, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ordon/", "refs/heads/ordon-team/"]);
 	if (!listed.ok) {
 		return {
 			...empty,
@@ -469,11 +469,11 @@ export function pruneOrphanStewardBranches(
 		if (!branch || protectedBranches.has(branch)) continue;
 		let inScope = false;
 		if (allTeams) {
-			inScope = branch.startsWith("steward/") || branch.startsWith("steward-team/");
+			inScope = branch.startsWith("ordon/") || branch.startsWith("ordon-team/");
 		} else if (branch.startsWith(currentPrefix)) {
 			inScope = true;
-		} else if (canPruneDeletedTeams && branch.startsWith("steward-team/")) {
-			const otherTeam = branch.slice("steward-team/".length).split("/")[0]?.trim() ?? "";
+		} else if (canPruneDeletedTeams && branch.startsWith("ordon-team/")) {
+			const otherTeam = branch.slice("ordon-team/".length).split("/")[0]?.trim() ?? "";
 			if (otherTeam && !existingTeamSegments.has(otherTeam)) {
 				inScope = true;
 			}
@@ -523,7 +523,7 @@ export function pruneMergedOrphanBranches(
 	activeBranches: ReadonlySet<string>,
 	teamName: string = DEFAULT_TEAM,
 ): string[] {
-	return pruneOrphanStewardBranches(dir, activeBranches, teamName, {
+	return pruneOrphanOrdonBranches(dir, activeBranches, teamName, {
 		includeDeletedTeams: false,
 		allTeams: false,
 		includeSquashed: false,
@@ -531,7 +531,7 @@ export function pruneMergedOrphanBranches(
 }
 
 /**
- * Clean the orphan temporary branches of a given team (cascaded reclaim by `/steward team clear` and `/steward team delete`):
+ * Clean the orphan temporary branches of a given team (cascaded reclaim by `/ordon team clear` and `/ordon team delete`):
  * - Default non-`--force` mode: reclaim merged branches and those whose net changes were squashed into HEAD, keeping branches with unmerged commits;
  * - `--force` mode: force-delete every unchecked-out temporary branch under that team prefix.
  */
@@ -540,7 +540,7 @@ export function pruneTeamOrphanBranches(
 	teamName: string,
 	options: { force?: boolean; includeSquashed?: boolean; dryRun?: boolean } = {},
 ): OrphanBranchPruneResult {
-	return pruneOrphanStewardBranches(dir, new Set(), teamName, {
+	return pruneOrphanOrdonBranches(dir, new Set(), teamName, {
 		includeDeletedTeams: false,
 		allTeams: false,
 		includeSquashed: options.includeSquashed ?? true,

@@ -1,4 +1,4 @@
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/rack/rack-protocol.ts";
 import * as __load1 from "../../src/workflow/metrics.ts";
@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { RackPool } from "../../src/rack/host.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { type MemberMessage, deferred, hireStaff, internals, mustGet } from "./_receipt-fixture.ts";
 import { lastMessage, sseReply, startStubModel } from "../workflow/_worktree-fixture.ts";
@@ -53,7 +53,7 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 
 	// 4) An untracked user notification is mixed in at the start offset: align to the user turn matching job.text so the answer is not misattributed.
 	const interleavedMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "user", content: [{ type: "text", text: "[ordon] old task already settled" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
 		{ role: "user", content: [{ type: "text", text: "[task from boss] run 6c65ff" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "6c65ff completed" }] },
@@ -64,7 +64,7 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 	// 5) Tracked, but the conversation has no matching user turn (history rebuilt by compaction / template expansion rewrote the body / cleared before delivery):
 	//    the reply of an adjacent untracked notification must not count as that task's result; the cursor does not advance and later alignment still works.
 	const unmatchedMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "user", content: [{ type: "text", text: "[ordon] old task already settled" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
 		{ role: "user", content: [{ type: "text", text: "[task from boss] run bbbb" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "bbbb completed" }] },
@@ -78,7 +78,7 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 
 	// 6) A formal empty-text sentinel (a task registered by wait-settled) has no body to match, so the existing range semantics stand.
 	const sentinelMessages = [
-		{ role: "user", content: [{ type: "text", text: "[steward] old task already settled" }] },
+		{ role: "user", content: [{ type: "text", text: "[ordon] old task already settled" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "received the old-task settlement notice" }] },
 	];
 	const [s1] = sliceInflightAnswers(sentinelMessages, [["wait1", { text: "", from: 0 }]]);
@@ -112,12 +112,12 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 	expect(alpha?.text === "alpha result", `the first job still slices its own range: ${JSON.stringify(alpha)}`).toBeTruthy();
 	expect(sentinel?.text === "" && sentinel?.error === undefined, `a later empty-body sentinel must not borrow the preceding reply: ${JSON.stringify(sentinel)}`).toBeTruthy();
 
-	// 9) A resume-wait sentinel (registered by `resume-wait` while the member waits) is woken by a custom `steward-receipt`
+	// 9) A resume-wait sentinel (registered by `resume-wait` while the member waits) is woken by a custom `ordon-receipt`
 	//    message: the member's plain-text reply after that custom message must be sliced out, never dropped as empty.
 	const resumeWaitMessages = [
 		{ role: "user", content: [{ type: "text", text: "initial task" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "initial reply" }] },
-		{ role: "custom", customType: "steward-receipt", content: [{ type: "text", text: "[steward] receipt: subordinate delivered" }] },
+		{ role: "custom", customType: "ordon-receipt", content: [{ type: "text", text: "[ordon] receipt: subordinate delivered" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Got it, I will review and continue." }] },
 	];
 	const [wokeAtCustom] = sliceInflightAnswers(resumeWaitMessages, [["p1", { text: "", from: 2, resumeWait: true }]]);
@@ -136,7 +136,7 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 	const nextTaskMessages = [
 		{ role: "user", content: [{ type: "text", text: "initial task" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "initial reply" }] },
-		{ role: "custom", customType: "steward-receipt", content: [{ type: "text", text: "[steward] receipt: subordinate delivered" }] },
+		{ role: "custom", customType: "ordon-receipt", content: [{ type: "text", text: "[ordon] receipt: subordinate delivered" }] },
 		{ role: "user", content: [{ type: "text", text: "[task from boss] new task" }] },
 		{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "new task result" }] },
 	];
@@ -163,7 +163,7 @@ it("rack settlement slicing: an assistant stopReason=error passes the real error
 });
 
 it("rack resume-wait end to end: a restored wait woken by a receipt custom message settles with the member's plain-text reply", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-resume-wait-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-resume-wait-"));
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -200,7 +200,7 @@ it("rack resume-wait end to end: a restored wait woken by a receipt custom messa
 			if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
 		}
 		expect(waiting, "resume-wait must arm the restored wait").toBe(true);
-		await pool.insert("w1", "[steward] receipt: subordinate delivered", undefined, "followUp");
+		await pool.insert("w1", "[ordon] receipt: subordinate delivered", undefined, "followUp");
 		const outcome = await resumed;
 		expect(outcome.status, `resume-wait woken by a receipt must settle with the reply, never unknown: ${JSON.stringify(outcome)}`).toBe("done");
 		expect(outcome.text, `resume-wait receipt wake body: ${JSON.stringify(outcome)}`).toContain("PLAIN REPLY TO RECEIPT");
@@ -290,13 +290,13 @@ it("rack preflight gating: concurrent prompts pass preflight serially so they ne
 });
 
 it("finishTask aborting a waiting main task and rescheduling a concurrent one sends the settlement notice via say, never an insert that jumps the new turn", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-finish-requeue-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-finish-requeue-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "lead", codename: "Mira", role: "manager", department: "Fix Division" }]);
 		saveTeam(paths, team);
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-finish-requeue", deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-finish-requeue", deliverToBoss: () => {} });
 		const inserts: MemberMessage[] = [];
 		const says: MemberMessage[] = [];
 		let releaseT2: (() => void) | undefined;

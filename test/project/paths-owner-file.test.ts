@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
 import { basename, join } from "node:path";
-import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferOwnerFile, ordonPaths } from "../../src/project/paths.ts";
 
-const paths = stewardPaths("/tmp/steward-owner-file-probe");
+const paths = ordonPaths("/tmp/ordon-owner-file-probe");
 const ownerName = (sessionId: string) => basename(bossBufferOwnerFile(paths, sessionId));
 
 /** The truncated result must not contain a lone `%`: that would mean a `%XX` escape got sliced in half. */
@@ -55,7 +55,7 @@ it("paths/bossBufferOwnerFile: distinct long sessionIds sharing the first 120 ch
 	expect(ownerName(c), `the fix must keep distinct ids apart: ${c.slice(-1)} vs ${d.slice(-1)}`).not.toBe(ownerName(d));
 
 	// Stable across a fresh paths object (a restart must find the same owner file): two different inputs, same result.
-	const freshPaths = stewardPaths("/tmp/steward-owner-file-probe");
+	const freshPaths = ordonPaths("/tmp/ordon-owner-file-probe");
 	expect(bossBufferOwnerFile(freshPaths, a), "the name must not depend on the paths object identity").toBe(bossBufferOwnerFile(paths, a));
 });
 

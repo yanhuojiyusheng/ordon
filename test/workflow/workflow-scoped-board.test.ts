@@ -3,15 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createBoardTool } from "../../src/tools/boss/board.js";
 import { handleMemberBoardForHost } from "../../src/workflow/delivery/member-rpc.js";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -27,7 +27,7 @@ afterEach(async () => {
 });
 
 function makeProject(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-wf-board-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wf-board-"));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -36,8 +36,8 @@ function fakeCtx(): ExtensionToolContext {
 	return {} as ExtensionToolContext;
 }
 
-function createRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function createRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -49,7 +49,7 @@ function createRuntime(dir: string): StewardRuntime {
 describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and shared budget)", () => {
 	it("inherits Boss root workflow board across active descendants, stays clean-room for explorer, and auto-clears on finish_wf", async () => {
 		const dir = makeProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -147,7 +147,7 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 		});
 
 		// Boss state block shows Workflow board FIRST, then Team board, inside one [BOARD] section.
-		const bossState = rt.stewardState()?.state ?? "";
+		const bossState = rt.ordonState()?.state ?? "";
 		expect(bossState).toContain(`Workflow board (${rootWfId}):`);
 		expect(bossState).toContain("Team board:");
 		expect(bossState.indexOf(`Workflow board (${rootWfId}):`)).toBeLessThan(bossState.indexOf("Team board:"));
@@ -183,7 +183,7 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 			goal: "Evaluate project from user perspective",
 		});
 		expect(nextRoot.ok).toBe(true);
-		const bossAfter = rt.stewardState()?.state ?? "";
+		const bossAfter = rt.ordonState()?.state ?? "";
 		expect(bossAfter).not.toContain(`Workflow board (${rootWfId}):`);
 		expect(bossAfter).not.toContain("Audit rule: one bug per fix.");
 		expect(bossAfter).toContain("Team convention: keep commits atomic.");
@@ -196,7 +196,7 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 
 	it("stores pipeline workflow board on workflows.json, renders it in get_wf, enforces 800-char shared budget, and keeps Boss state uncluttered", async () => {
 		const dir = makeProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -277,7 +277,7 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 		expect(writeRes.isError).toBeFalsy();
 
 		// Boss state block does NOT dump child pipeline boards (only Boss root workflows appear there).
-		const bossState = rt.stewardState()?.state ?? "";
+		const bossState = rt.ordonState()?.state ?? "";
 		expect(bossState).not.toContain(`Workflow board (${wfId}):`);
 
 		// Active worker alice sees workflow board prioritized within 800-char [BOARD] budget with get_wf truncation pointer.
@@ -315,7 +315,7 @@ describe("workflow-scoped board (board({ wfId }) lifecycle, inheritance, and sha
 
 	it("enforces manager-scoped board({ wfId }) permissions via member RPC", async () => {
 		const dir = makeProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [

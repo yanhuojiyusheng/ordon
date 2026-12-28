@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	authorizeExecutionToolCall,
 	authorizeShellCommand,
@@ -33,10 +33,10 @@ afterEach(() => {
 describe("Linux bwrap writable worktree sandbox", () => {
 	it("builds a minimal --ro-bind / / --bind <ownWorktree> argv and rejects root or escaping gitdirs", () => {
 		if (process.platform !== "linux") return;
-		const base = mkdtempSync(join(tmpdir(), "steward-wt-sandbox-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-wt-sandbox-"));
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
-		const wt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-1");
+		const wt = join(repo, ".pi", "ordon", "teams", "default", "worktrees", "wf-1");
 		const wtGitDir = join(repo, ".git", "worktrees", "wf-1");
 		const outsideDir = join(base, "outside");
 		mkdirSync(wt, { recursive: true });
@@ -98,10 +98,10 @@ describe("Linux bwrap writable worktree sandbox", () => {
 
 	it("integrates with exec-policy chokepoint: wraps isolated worktree bash before env prefixing and degrades cleanly when bwrap is unavailable", () => {
 		if (process.platform !== "linux") return;
-		const base = mkdtempSync(join(tmpdir(), "steward-wt-policy-sandbox-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-wt-policy-sandbox-"));
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
-		const wt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-2");
+		const wt = join(repo, ".pi", "ordon", "teams", "default", "worktrees", "wf-2");
 		mkdirSync(wt, { recursive: true });
 
 		const hasBwrapBinary = Boolean(worktreeSandboxCommand("true", wt, { useTmpOverlay: false }));
@@ -151,9 +151,9 @@ describe("Linux bwrap writable worktree sandbox", () => {
 	});
 
 	it("AcceptanceRunner executes checks through sandboxWrap when supplied", async () => {
-		const base = mkdtempSync(join(tmpdir(), "steward-accept-wrap-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-accept-wrap-"));
 		tmpDirs.push(base);
-		const paths = stewardPaths(base);
+		const paths = ordonPaths(base);
 		const runner = new AcceptanceRunner();
 		const wrappedCommands: string[] = [];
 		const run = await runner.runChecks({
@@ -174,7 +174,7 @@ describe("Linux bwrap writable worktree sandbox", () => {
 
 	it("auto-binds .git/worktrees/<id> and verified personal scratch-* worktrees while blocking spoofed/sibling gitdirs and frozen task dirs", () => {
 		if (process.platform !== "linux") return;
-		const base = mkdtempSync(join(tmpdir(), "steward-wt-gitdir-auto-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-wt-gitdir-auto-"));
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
 		const outside = join(base, "outside");
@@ -187,7 +187,7 @@ describe("Linux bwrap writable worktree sandbox", () => {
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		const wt1 = join(paths.root, "worktrees", "wf-1");
 		const wtSibling = join(paths.root, "worktrees", "wf-sibling");
 		const ownWorktreesDir = join(paths.members, "w1", "worktrees");
@@ -198,10 +198,10 @@ describe("Linux bwrap writable worktree sandbox", () => {
 
 		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
 		mkdirSync(ownWorktreesDir, { recursive: true });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/wf-1", wt1], { cwd: repo });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/wf-sibling", wtSibling], { cwd: repo });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/scratch-exp", scratchOk], { cwd: repo });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/t-frozen", frozenTaskWt], { cwd: repo });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/wf-1", wt1], { cwd: repo });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/wf-sibling", wtSibling], { cwd: repo });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/scratch-exp", scratchOk], { cwd: repo });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/t-frozen", frozenTaskWt], { cwd: repo });
 		mkdirSync(scratchFakeDir, { recursive: true });
 		symlinkSync(outside, scratchSymlink);
 
@@ -301,7 +301,7 @@ describe("Linux bwrap writable worktree sandbox", () => {
 	});
 
 	it("delegates foreign-path bash write isolation to active Linux bwrap while statically guarding shared .git/commondir mutations", () => {
-		const base = mkdtempSync(join(tmpdir(), "steward-wt-kernel-split-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-wt-kernel-split-"));
 		tmpDirs.push(base);
 		const repo = join(base, "repo");
 		copyTemplateRepoInto(repo, {
@@ -312,10 +312,10 @@ describe("Linux bwrap writable worktree sandbox", () => {
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		const wt = join(paths.root, "worktrees", "wf-split");
 		mkdirSync(join(paths.root, "worktrees"), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/wf-split", wt], { cwd: repo });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/wf-split", wt], { cwd: repo });
 
 		// 1) Shared `.git/commondir` mutating commands stay statically blocked
 		const blockedCommonDirCmds = [

@@ -1,6 +1,6 @@
 /**
  * Archived workflow topology (`archivedTopologyOf` + `appendWorkflowHistory` redaction): archived
- * workflows keep enough static graph shape for `/steward view` to draw them after the live ledger drops them.
+ * workflows keep enough static graph shape for `/ordon view` to draw them after the live ledger drops them.
  */
 
 import { readFileSync } from "node:fs";

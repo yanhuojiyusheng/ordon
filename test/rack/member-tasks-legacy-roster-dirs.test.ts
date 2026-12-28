@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { memberDir, statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { memberDir, statusFile, ordonPaths } from "../../src/project/paths.ts";
 import { actingVacantDeptsOf, readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { actingVacantDeptsOfActor } from "../../src/team/dept-tree.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
@@ -54,8 +54,8 @@ interface JsonMemberView {
 }
 
 it("rack/member-tasks legacy roster paths: flat sessionFile rosters still read canonical members/<dir> status, session and worktrees", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-roster-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-legacy-roster-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -151,8 +151,8 @@ it("rack/member-tasks legacy roster paths: flat sessionFile rosters still read c
 });
 
 it("rack/member-tasks legacy roster paths: a recorded in-members session file with a non-standard name is read as-is", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-recorded-session-file-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-recorded-session-file-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -218,8 +218,8 @@ it("rack/member-tasks legacy roster paths: a recorded in-members session file wi
 });
 
 it("rack/member-tasks legacy roster paths: a legacy role=boss member downgraded to worker by loadTeam is rendered and visible as a worker", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-boss-role-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-legacy-boss-role-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -270,8 +270,8 @@ it("rack/member-tasks legacy roster paths: a legacy role=boss member downgraded 
 });
 
 it("rack/member-tasks legacy roster paths: legacy default-department aliases normalize like loadTeam on profiles and the JSON overview", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-dept-alias-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-legacy-dept-alias-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -329,8 +329,8 @@ it("rack/member-tasks legacy roster paths: legacy default-department aliases nor
 });
 
 it("rack/member-tasks legacy roster paths: a department card's stale/non-manager manager is cleared like loadTeam", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-dept-manager-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-dept-manager-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -375,8 +375,8 @@ it("rack/member-tasks legacy roster paths: a department card's stale/non-manager
 });
 
 it("rack/member-tasks legacy roster paths: rejected managers and cyclic department parents match loadTeam", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cycle-and-rejected-manager-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cycle-and-rejected-manager-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		writeFileSync(
@@ -428,9 +428,9 @@ it("rack/member-tasks legacy roster paths: a members/<dir> or members/ symlink p
 		void worktree;
 	};
 	for (const variant of ["member-dir", "members-root"] as const) {
-		const dir = mkdtempSync(join(tmpdir(), `steward-escape-${variant}-`));
-		const outside = mkdtempSync(join(tmpdir(), `steward-outside-${variant}-`));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), `ordon-escape-${variant}-`));
+		const outside = mkdtempSync(join(tmpdir(), `ordon-outside-${variant}-`));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		try {
 			writeFileSync(
@@ -495,9 +495,9 @@ it("rack/member-tasks legacy roster paths: a members/<dir> or members/ symlink p
 
 it("rack/member-tasks legacy roster paths: a leaf status.json or worktrees/<taskId> symlink pointing outside the team state is never followed", () => {
 	for (const variant of ["status-leaf", "worktree-leaf", "worktree-leaf-index"] as const) {
-		const dir = mkdtempSync(join(tmpdir(), `steward-leaf-escape-${variant}-`));
-		const outside = mkdtempSync(join(tmpdir(), `steward-leaf-outside-${variant}-`));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), `ordon-leaf-escape-${variant}-`));
+		const outside = mkdtempSync(join(tmpdir(), `ordon-leaf-outside-${variant}-`));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		try {
 			writeFileSync(
@@ -575,9 +575,9 @@ it("rack/member-tasks legacy roster paths: a leaf status.json or worktrees/<task
 it("rack/member-tasks legacy roster paths: settlement diff/fingerprint and integration preview ignore a worktree-index path symlinked outside the team state", () => {
 	const git = (cwd: string, ...args: string[]): string =>
 		execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-	const dir = mkdtempSync(join(tmpdir(), "steward-wt-index-escape-"));
-	const outside = mkdtempSync(join(tmpdir(), "steward-wt-index-outside-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wt-index-escape-"));
+	const outside = mkdtempSync(join(tmpdir(), "ordon-wt-index-outside-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		// Outside standalone git repository with an uncommitted change: any read/`snapshotWorktreeCommit` against it
@@ -654,7 +654,7 @@ it("rack/member-tasks legacy roster paths: settlement diff/fingerprint and integ
 				kind: "task",
 				owner: "w1",
 				ownerGeneration: 1,
-				branch: "steward/wf-evil",
+				branch: "ordon/wf-evil",
 				base: "main",
 				baseCommit: outsideHead,
 				createdAt: 1,
@@ -696,8 +696,8 @@ it("rack/member-tasks legacy roster paths: settlement diff/fingerprint and integ
 it("rack/member-tasks legacy roster paths: a real member worktree-index record (root = project repository root) still computes settlement drift", () => {
 	const git = (cwd: string, ...args: string[]): string =>
 		execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-	const dir = mkdtempSync(join(tmpdir(), "steward-index-drift-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-index-drift-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	try {
 		git(dir, "init", "-b", "main");
@@ -713,7 +713,7 @@ it("rack/member-tasks legacy roster paths: a real member worktree-index record (
 		const memberWorktrees = join(paths.members, "eng-worker-Bo-w1", "worktrees");
 		mkdirSync(memberWorktrees, { recursive: true });
 		const wtPath = join(memberWorktrees, "wf-ok");
-		git(dir, "worktree", "add", "-b", "steward/wf-ok", wtPath, "main");
+		git(dir, "worktree", "add", "-b", "ordon/wf-ok", wtPath, "main");
 		writeFileSync(join(wtPath, "src", "base.ts"), "export const v = 2; // task\n", "utf8");
 		git(wtPath, "add", ".");
 		git(wtPath, "commit", "-m", "task change");
@@ -777,7 +777,7 @@ it("rack/member-tasks legacy roster paths: a real member worktree-index record (
 				kind: "task",
 				owner: "w1",
 				ownerGeneration: 1,
-				branch: "steward/wf-ok",
+				branch: "ordon/wf-ok",
 				base: "main",
 				baseCommit,
 				createdAt: 1,

@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { MemberIdentity, WorktreeEvent } from "../../src/workflow/runtime-types.ts";
 import { freshRepo, internals, okOf, recordOf, trackRuntime } from "./_worktree-fixture.ts";
 
@@ -26,7 +26,7 @@ interface DirOp {
  */
 function raceRuntime(tag: string) {
 	const dir = freshRepo(tag);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -37,7 +37,7 @@ function raceRuntime(tag: string) {
 	team.departments = [{ name: "core", manager: "m1", members: ["m1", "m2"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const ops: DirOp[] = [];
 	rt.pool.rebindRole = async () => true;
 	rt.pool.say = async () => {};
@@ -170,7 +170,7 @@ it("a generation change in the reply window suppresses the deferred residency", 
 	const { dir, rt, ops, dept, init } = raceRuntime("wt-mgr-rebind-generation");
 	const reply = init(1);
 	// Same member, same department and worktree, but a new incarnation: the old reply must not act for it.
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	const m1 = recordOf(team.members.m1, "member m1");
 	m1.generation = (m1.generation ?? 1) + 1;
@@ -189,7 +189,7 @@ it("a changed home record in the reply window suppresses the deferred residency"
 	const { dir, rt, ops, dept, init } = raceRuntime("wt-mgr-rebind-record-change");
 	const reply = init();
 	// m1 is moved to another department before the deferred bind resumes; its home record is no longer the captured core record.
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	const m1 = recordOf(team.members.m1, "member m1");
 	m1.department = "docs";

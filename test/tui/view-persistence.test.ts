@@ -1,11 +1,11 @@
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
-import { MessageAnimator, StewardViewComponent, ViewFeed, buildViewSnapshot, computeLayout, createPalette, renderViewLines as renderViewLinesImpl } from "../../src/tui/view/index.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { MessageAnimator, OrdonViewComponent, ViewFeed, buildViewSnapshot, computeLayout, createPalette, renderViewLines as renderViewLinesImpl } from "../../src/tui/view/index.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
 import { acquireProjectLock, ProjectBusyError, withFileLock } from "../../src/project/lock.js";
-import { createTeamDir, deleteTeamState, logLockPath, wipeStewardState } from "../../src/project/paths.js";
+import { createTeamDir, deleteTeamState, logLockPath, wipeOrdonState } from "../../src/project/paths.js";
 import { dev, nth, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
 /** runtime / feed private state: the test reads in-flight promises, the worktree singleton and the timeline binding directly. */
@@ -32,7 +32,7 @@ import { UUID_RE, fakeTheme, makeTeamFixture, makeSnapshotSource } from "./_view
 
 it("view/tasks-persistence: in-flight and done/stopped history survives restart and keeps dispatch direction", async () => {
 	const { dir, paths } = freshProject("view-tasks-persist");
-	const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-tasks-1", deliverToBoss: () => {} });
+	const rt1 = new OrdonRuntime({ cwd: dir, sessionId: "sess-tasks-1", deliverToBoss: () => {} });
 	rt1.pool.insert = async () => "";
 	rt1.pool.say = async () => {};
 	rt1.pool.abort = async () => {};
@@ -77,7 +77,7 @@ it("view/tasks-persistence: in-flight and done/stopped history survives restart 
 		await runtimeInner(rt1).taskPromises.get(tInFlight.taskId);
 		await rt1.stopAndWait();
 
-		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-tasks-2", deliverToBoss: () => {} });
+		const rt2 = new OrdonRuntime({ cwd: dir, sessionId: "sess-tasks-2", deliverToBoss: () => {} });
 		rt2.pool.insert = async () => "";
 		rt2.pool.say = async () => {};
 		rt2.pool.abort = async () => {};
@@ -127,13 +127,13 @@ it("view/snapshot-frame: the normal entry loads the worktree map once per frame 
 	const { dir, paths } = freshProject("view-snapshot-worktree-once");
 	const team = makeTeamFixture(1, 2);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-view-snapshot-frame", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-view-snapshot-frame", deliverToBoss: () => {} });
 	rt.pool.insert = async () => "";
 	rt.pool.say = async () => {};
 	rt.pool.abort = async () => {};
 	const activeTask = "t-frame-worktree";
 	let loads = 0;
-	let branch = `steward/${activeTask}`;
+	let branch = `ordon/${activeTask}`;
 	let realWorktreeList;
 	try {
 		rt.reload();
@@ -175,7 +175,7 @@ it("view/snapshot-frame: the normal entry loads the worktree map once per frame 
 		expect(memberOf(first)?.worktreeBranch, `member cards should share the in-frame worktree branch: ${JSON.stringify(memberOf(first))}`).toBe(branch);
 		expect(first.tasks.find((task) => task.taskId === activeTask)?.worktreeBranch, `in-flight tasks should share the in-frame worktree branch: ${JSON.stringify(first.tasks)}`).toBe(branch);
 
-		branch = `steward/${activeTask}-next`;
+		branch = `ordon/${activeTask}-next`;
 		loads = 0;
 		const second = buildViewSnapshot(source, feed, { ...snapshotCtx, now: 2 });
 		expect(loads, `the next frame should reload the worktree map once, actual ${loads} times`).toBe(1);
@@ -207,7 +207,7 @@ it("view/tasks-panel: the k task panel shows in-flight and history, switches tab
 				text: "Check module A edge cases and add tests",
 				createdAt: 40_000,
 				startedAt: 42_000,
-				worktreeBranch: "steward/t-run-1",
+				worktreeBranch: "ordon/t-run-1",
 			},
 			{
 				taskId: "t-wait-2",
@@ -271,14 +271,14 @@ it("view/tasks-panel: the k task panel shows in-flight and history, switches tab
 		}
 	}
 
-	// StewardViewComponent interaction loop: k opens -> watch in-flight flow -> Tab switches to history -> Enter opens details -> Esc returns level by level.
+	// OrdonViewComponent interaction loop: k opens -> watch in-flight flow -> Tab switches to history -> Enter opens details -> Esc returns level by level.
 	let closed = false;
 	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -391,11 +391,11 @@ it("view/replay-bubble: r replay and timeline restart recovery keep the extended
 
 	const source = makeSnapshotSource(makeTeamFixture(1, 2));
 	const fakeTui = dev<TUI>({ terminal: { rows: 40, columns: 140 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed2,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0.2, tokens: 8000 }),
@@ -437,11 +437,11 @@ it("view/detail-scroll: after detail logs overscroll, keys react immediately wit
 	});
 	const feed = new ViewFeed();
 	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -862,10 +862,10 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 		'import { existsSync, writeFileSync } from "node:fs";',
 		`const { ViewFeed } = await import(${JSON.stringify(feedUrl)});`,
 		"const [timeline, windowFile, goFile, readyFile, startedFile, doneFile, stallFile, tag] = process.argv.slice(1);",
-		"const slowMs = Number(process.env.STEWARD_R29_SLOW_ATTACH_MS ?? 0);",
+		"const slowMs = Number(process.env.ORDON_R29_SLOW_ATTACH_MS ?? 0);",
 		"if (slowMs > 0) await new Promise((resolve) => setTimeout(resolve, slowMs));",
-		"const lateMs = Number(process.env.STEWARD_R29_LATE_WRITER_MS ?? 0);",
-		"const lateTag = process.env.STEWARD_R29_LATE_WRITER_TAG;",
+		"const lateMs = Number(process.env.ORDON_R29_LATE_WRITER_MS ?? 0);",
+		"const lateTag = process.env.ORDON_R29_LATE_WRITER_TAG;",
 		"const bornAt = Date.now();",
 		"const feed = new ViewFeed();",
 		"feed.attachTimeline(timeline);",
@@ -1271,18 +1271,18 @@ it("view/timeline-compact: a push that times out on the lock spools its line and
 	}
 });
 
-it("view/timeline-lock: holding the timeline lock across wipeStewardState keeps the lock file in place and exclusively held", () => {
+it("view/timeline-lock: holding the timeline lock across wipeOrdonState keeps the lock file in place and exclusively held", () => {
 	const { dir, paths } = freshProject("view-timeline-lock-wipe");
 	const lockFile = logLockPath(paths.timeline);
-	expect(lockFile).toBe(join(dir, ".pi", "steward-locks", "teams", "default", "logs", "timeline.jsonl.lock"));
+	expect(lockFile).toBe(join(dir, ".pi", "ordon-locks", "teams", "default", "logs", "timeline.jsonl.lock"));
 	writeFileSync(paths.timeline, "", "utf8");
 	withFileLock(lockFile, () => {
-		wipeStewardState(dir);
+		wipeOrdonState(dir);
 		expect(existsSync(paths.timeline), "wipe should remove the team timeline").toBe(false);
-		expect(existsSync(lockFile), "wipeStewardState must not unlink the permanent timeline lock").toBe(true);
+		expect(existsSync(lockFile), "wipeOrdonState must not unlink the permanent timeline lock").toBe(true);
 		expect(
 			() => acquireProjectLock(lockFile, "exclusive"),
-			"the timeline lock must stay exclusively held after wipeStewardState",
+			"the timeline lock must stay exclusively held after wipeOrdonState",
 		).toThrow(ProjectBusyError);
 	});
 	expect(() => acquireProjectLock(lockFile, "exclusive")()).not.toThrow();
@@ -1292,7 +1292,7 @@ it("view/timeline-lock: holding the timeline lock across deleteTeamState keeps t
 	const { dir } = freshProject("view-timeline-lock-delete");
 	const teamPaths = createTeamDir(dir, "alpha");
 	const lockFile = logLockPath(teamPaths.timeline);
-	expect(lockFile).toBe(join(dir, ".pi", "steward-locks", "teams", "alpha", "logs", "timeline.jsonl.lock"));
+	expect(lockFile).toBe(join(dir, ".pi", "ordon-locks", "teams", "alpha", "logs", "timeline.jsonl.lock"));
 	mkdirSync(teamPaths.logs, { recursive: true });
 	writeFileSync(teamPaths.timeline, "", "utf8");
 	withFileLock(lockFile, () => {

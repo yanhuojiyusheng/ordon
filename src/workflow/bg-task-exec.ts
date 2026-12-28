@@ -6,7 +6,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { memberWorktreesDir, type StewardPaths } from "../project/paths.js";
+import { memberWorktreesDir, type OrdonPaths } from "../project/paths.js";
 import { authorizeShellCommand, deriveExecutionPolicy } from "../rack/worktree-guard.js";
 import { actingSuperiorOfDepartment, isSameOrDirectChildDepartment } from "../team/department.js";
 import type { Member, Team } from "../team/types.js";
@@ -23,7 +23,7 @@ import { computeWorktreeContentFingerprint } from "./worktree-fingerprint.js";
 
 export interface BgTaskExecHost {
 	readonly cwd: string;
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	readonly team: Team;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
 	readonly closing: boolean;
@@ -85,7 +85,7 @@ export function runBgTaskForHost(
 	actorGeneration?: number,
 ): BgTaskActionResult {
 	if (host.closing || host.stopped) {
-		return { ok: false, text: "steward is shut down" };
+		return { ok: false, text: "ordon is shut down" };
 	}
 	host.reload();
 	const isBoss = owner === "boss";
@@ -139,7 +139,7 @@ export function runBgTaskForHost(
 	}
 
 	if (host.isPaused) {
-		return { ok: false, code: "PAUSED", text: "The team is paused; call resume (or /steward resume) before starting a background task." };
+		return { ok: false, code: "PAUSED", text: "The team is paused; call resume (or /ordon resume) before starting a background task." };
 	}
 	const command = params.command?.trim() ?? "";
 	if (!command) {

@@ -1,10 +1,10 @@
 import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, type Stats, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
-import { isRole, isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
+import { isRole, isThinkingLevel, type Role, type OrdonConfig, type ThinkingLevel } from "./types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
@@ -150,7 +150,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
  * The original path is never renamed, moved or deleted: a rename would be a non-atomic check-then-act (another process can install a fresh request in
  * the gap) and could move *that* request into a quarantine file, so only the bytes we actually read are copied out and the original stays in place.
  */
-export function loadApproval(paths: StewardPaths, warnings?: string[]): HireRequest | undefined {
+export function loadApproval(paths: OrdonPaths, warnings?: string[]): HireRequest | undefined {
 	const snapshot = readApprovalSnapshot(paths);
 	if (snapshot.kind === "missing") return undefined;
 	if (snapshot.kind === "unreadable") {
@@ -165,7 +165,7 @@ export function loadApproval(paths: StewardPaths, warnings?: string[]): HireRequ
 }
 
 /** One descriptor-backed read of the exact bytes; the descriptor keeps "what we read" identical even if the path is replaced mid-read. */
-function readApprovalSnapshot(paths: StewardPaths):
+function readApprovalSnapshot(paths: OrdonPaths):
 	| { kind: "missing" }
 	| { kind: "unreadable"; reason: string }
 	| { kind: "text"; text: string } {
@@ -237,7 +237,7 @@ const reportedApprovalBackups = new Map<string, string>();
  * makes the worst case "a stale copy exists" instead of "a new request vanished"; the original stays readable, so a later `saveApproval` replaces it
  * with the ordinary atomic write.
  */
-export function backupUnreadableApproval(paths: StewardPaths, text: string, reason: string, warnings?: string[]): string | undefined {
+export function backupUnreadableApproval(paths: OrdonPaths, text: string, reason: string, warnings?: string[]): string | undefined {
 	const hash = createHash("sha256").update(text).digest("hex").slice(0, 8);
 	const backup = `${paths.approval}.corrupt-${hash}`;
 	let backupReady = existsSync(backup);
@@ -268,7 +268,7 @@ export function backupUnreadableApproval(paths: StewardPaths, text: string, reas
 /** Push one approval warning to the sink, or to stderr when no sink was supplied (a swallowed warning is worse than a noisy one). */
 function notifyApprovalWarning(warnings: string[] | undefined, message: string): void {
 	if (warnings) warnings.push(message);
-	else console.warn(`[pi-steward] ${message}`);
+	else console.warn(`[ordon] ${message}`);
 }
 
 /**
@@ -295,7 +295,7 @@ function redactApprovalRequest(request: HireRequest): HireRequest {
 	};
 }
 
-export function saveApproval(paths: StewardPaths, request: HireRequest, warnings?: string[]): string {
+export function saveApproval(paths: OrdonPaths, request: HireRequest, warnings?: string[]): string {
 	const unreadableOriginal = !hasReadBits(paths.approval);
 	if (unreadableOriginal) chmodSyncIfPossible(paths.approval, { addOwnerReadWrite: true });
 	writeJsonAtomic(paths.approval, redactApprovalRequest(request));
@@ -361,7 +361,7 @@ function approvalReadFailure(path: string): string | undefined {
 }
 
 /** Repair the state where the roster was already committed but the approval is still pending. */
-export function reconcileApproval(paths: StewardPaths, config: StewardConfig, warnings?: string[]): HireRequest | undefined {
+export function reconcileApproval(paths: OrdonPaths, config: OrdonConfig, warnings?: string[]): HireRequest | undefined {
 	const current = loadApproval(paths, warnings);
 	if (current?.status !== "pending") return current;
 	try {
@@ -415,14 +415,14 @@ export function isEmptyTeam(memberCount: number): boolean {
  */
 export function firstBatchNotice(): string {
 	return [
-		"The team is not formed yet: first members need user approval. A pending request opens the approval panel automatically; reopen it with /steward status.",
+		"The team is not formed yet: first members need user approval. A pending request opens the approval panel automatically; reopen it with /ordon status.",
 		"What you can do meanwhile: read-only research, keep the root task plan up to date, and wait for the user to handle the approval; do not edit files, do not assign work to members, and do not close the root task early.",
 	].join("\n");
 }
 
 /** One-line summary of a request (shared by the panel, notify and logs).
  * `name` / `codename` / `reason` are model- and user-authored (and a hand-edited team.json bypasses the hire checks), while this line
- * ends up in the `/steward status` notify body, so each dynamic value is sanitized before it is spliced in. */
+ * ends up in the `/ordon status` notify body, so each dynamic value is sanitized before it is spliced in. */
 export function describeRequest(request: HireRequest): string {
 	const who = request.members
 		.map((m) => (m.codename ? `${sanitizeCellText(m.name)} (${sanitizeCellText(m.codename)})` : sanitizeCellText(m.name)))

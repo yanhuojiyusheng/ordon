@@ -12,16 +12,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 
-import { memberDirName, stewardPaths } from "../../src/project/paths.ts";
+import { memberDirName, ordonPaths } from "../../src/project/paths.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { freshRepo, trackTempDir } from "./_worktree-fixture.ts";
 
 /** An outside victim directory plus a `members/<dir>` symlink that points at it. */
 function escapingMemberDir(repo: string, name: string): { victim: string; link: string } {
-	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "steward-wt-victim-")));
+	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-wt-victim-")));
 	writeFileSync(join(victim, "keep.txt"), "must survive\n");
-	const members = stewardPaths(repo).members;
+	const members = ordonPaths(repo).members;
 	mkdirSync(members, { recursive: true });
 	const link = join(members, memberDirName(name, 1));
 	symlinkSync(victim, link);
@@ -39,7 +39,7 @@ it("worktree: createWorktree refuses a member directory symlinked outside member
 
 	expect(existsSync(join(victim, "worktrees")), "no worktree directory may be created in the outside target").toBe(false);
 	expect(existsSync(join(victim, "keep.txt")), "the victim directory content must be untouched").toBe(true);
-	expect(wt.git(repo, ["branch", "--list", "steward/t-escape-create"]).stdout.trim(), "no branch may be left behind").toBe("");
+	expect(wt.git(repo, ["branch", "--list", "ordon/t-escape-create"]).stdout.trim(), "no branch may be left behind").toBe("");
 	expect(existsSync(link), "the symlink still exists").toBe(true);
 });
 
@@ -52,7 +52,7 @@ it("worktree: removeWorktree refuses a recorded member path behind an outside sy
 	writeFileSync(join(victimPath, "inside.txt"), "outside scene\n");
 	const record: WorktreeRecord = {
 		...seeded,
-		path: join(stewardPaths(repo).members, memberDirName("fixsym", 1), "worktrees", "t-escape-remove"),
+		path: join(ordonPaths(repo).members, memberDirName("fixsym", 1), "worktrees", "t-escape-remove"),
 		owner: "fixsym",
 	};
 
@@ -65,7 +65,7 @@ it("worktree: removeWorktree refuses a recorded member path behind an outside sy
 it("worktree: the worktree index rebuild does not resurrect a path behind an outside member-dir symlink", () => {
 	const repo = freshRepo("wt-member-escape-index");
 	const { victim } = escapingMemberDir(repo, "fixsym");
-	const state = stewardPaths(repo).root;
+	const state = ordonPaths(repo).root;
 	const index = join(state, "worktree-index");
 	mkdirSync(index, { recursive: true });
 	const outside = join(victim, "worktrees", "t-escape-index");
@@ -75,13 +75,13 @@ it("worktree: the worktree index rebuild does not resurrect a path behind an out
 		join(index, "t-escape-index.json"),
 		JSON.stringify({
 			taskId: "t-escape-index",
-			path: join(stewardPaths(repo).members, memberDirName("fixsym", 1), "worktrees", "t-escape-index"),
+			path: join(ordonPaths(repo).members, memberDirName("fixsym", 1), "worktrees", "t-escape-index"),
 			base: "main",
 			baseCommit: wt.git(repo, ["rev-parse", "HEAD"]).stdout.trim(),
 			createdAt: 1,
 			owner: "fixsym",
 			ownerGeneration: 1,
-			branch: "steward/t-escape-index",
+			branch: "ordon/t-escape-index",
 		}),
 		"utf8",
 	);

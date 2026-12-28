@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { logRuntimeWarning } from "../../src/extension/steward.js";
+import { logRuntimeWarning } from "../../src/extension/ordon.js";
 import { appendCrashLog, formatErrorDetail } from "../../src/project/crash-log.js";
 
 function crashProbeFunction(): string {
@@ -41,7 +41,7 @@ it("crash-log: formatErrorDetail always returns a string for Symbol/function/und
 });
 
 it("crash-log: appendCrashLog and logRuntimeWarning keep entries for Symbol/function/toJSON-undefined errors", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-crashlog-unserializable-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-crashlog-unserializable-"));
 	try {
 		const cases: { label: string; error: unknown; expected: string }[] = [
 			{ label: "symbol", error: Symbol("symbol-boom"), expected: "Symbol(symbol-boom)" },

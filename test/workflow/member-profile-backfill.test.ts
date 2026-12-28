@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { legacyLogFile, type StewardPaths } from "../../src/project/paths.ts";
+import { legacyLogFile, type OrdonPaths } from "../../src/project/paths.ts";
 import {
 	profileKey,
 	profileStorageOf,
@@ -11,7 +11,7 @@ import {
 import { appendTaskHistory } from "../../src/workflow/task-history.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
-function appendDoneHistory(paths: StewardPaths, taskId: string, target: string, durationMs = 70_000): void {
+function appendDoneHistory(paths: OrdonPaths, taskId: string, target: string, durationMs = 70_000): void {
 	appendTaskHistory(paths, {
 		version: 1,
 		taskId,

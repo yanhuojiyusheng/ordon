@@ -479,18 +479,18 @@ describe("worktree-guard-pnpm-launcher-passthrough", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-pnpm-launcher-guard-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-pnpm-launcher-guard-"));
 		fixtures.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { branch: "master", files: { "README.md": "base\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const stewardBase = join(repo, ".pi", "steward", "teams", "default");
-		const ownWt = join(stewardBase, "members", "w1", "worktrees", "t-own");
-		const siblingWt = join(stewardBase, "members", "w2", "worktrees", "t-sib");
-		mkdirSync(join(stewardBase, "members", "w1", "worktrees"), { recursive: true });
-		mkdirSync(join(stewardBase, "members", "w2", "worktrees"), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
+		const ordonBase = join(repo, ".pi", "ordon", "teams", "default");
+		const ownWt = join(ordonBase, "members", "w1", "worktrees", "t-own");
+		const siblingWt = join(ordonBase, "members", "w2", "worktrees", "t-sib");
+		mkdirSync(join(ordonBase, "members", "w1", "worktrees"), { recursive: true });
+		mkdirSync(join(ordonBase, "members", "w2", "worktrees"), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
 
 		return { root, repo, ownWt, siblingWt };
 	}
@@ -674,7 +674,7 @@ describe("worktree-guard-brace-segments", () => {
 
 describe("worktree-guard-redirect-and-attached-launchers", () => {
 	it("blocks fd/noclobber redirections inside git stash and shared commondir mutation commands", () => {
-		const tmp = mkdtempSync(join(tmpdir(), "steward-redir-guard-"));
+		const tmp = mkdtempSync(join(tmpdir(), "ordon-redir-guard-"));
 		try {
 			const repo = join(tmp, "repo");
 			copyTemplateRepoInto(repo, { branch: "master", files: { "a.txt": "a\n" } });

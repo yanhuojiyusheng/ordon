@@ -94,7 +94,7 @@ export function checkBossWaitForHost(
 	if (host.isPaused) {
 		return {
 			allowed: false,
-			reason: "The team is paused; no need to wait. Call resume (or /steward resume) to continue work.",
+			reason: "The team is paused; no need to wait. Call resume (or /ordon resume) to continue work.",
 		};
 	}
 	host.reloadAssignedTasks();
@@ -629,7 +629,7 @@ export function deliverBarrierReleaseForHost(
 	// The merged text stands for every surviving receipt in the batch: route it through the normal receipt path carrying their versioned markers, so each
 	// real sink (boss queue/file, manager insert, durable handover book) settles them and an in-memory park keeps them for the next recovery.
 	return hooks.routeReceipt(entry.owner, effectiveText, {
-		from: "steward",
+		from: "ordon",
 		taskId: activeCollected[0]?.taskId ?? taskId,
 		department: host.team.members[entry.owner]?.department,
 		...(receipts.length > 0 ? { receiptsDone: receipts } : {}),
@@ -804,8 +804,8 @@ export function notifyStuckForHost(
 			: undefined;
 	// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
 	// before announcing "receipt out". An ambiguous delivery failure only warns to prevent duplicate handover.
-	const delivered = hooks.routeReceipt(route, messageFrom("steward", text), {
-		from: "steward",
+	const delivered = hooks.routeReceipt(route, messageFrom("ordon", text), {
+		from: "ordon",
 		taskId: status.taskId,
 		department: task?.assignerDepartment,
 		generation: task?.assignerGeneration,

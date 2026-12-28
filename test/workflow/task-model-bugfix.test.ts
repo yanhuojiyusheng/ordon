@@ -1,7 +1,7 @@
 import { expect, it, type TestContext } from "vitest";
 import { buildSampleTeam, deferred, drainPending, initGitRepo, root, rtOf, typeScriptStripUnsupported, type TestRuntime } from "./_task-model-fixture.ts";
 import * as hostModule from "../../src/rack/host.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load0 from "../../src/workflow/task-journal.ts";
 
 import { spawn, } from "node:child_process";
@@ -48,7 +48,7 @@ it("task-model/rack-strip-types: src/rack/rack.ts launches directly and answers 
 
 it("task-model/bug1-cancel-abort: finish_task(cancelled) immediately aborts the background turn, triggers Rack abort and releases the main-directory write lock", async () => {
 	// 1) Test RackPool.runTask directly: signal.abort() during the wait must release it at once and call abort(name).
-	const dirPool = mkdtempSync(join(tmpdir(), "steward-bug1-pool-"));
+	const dirPool = mkdtempSync(join(tmpdir(), "ordon-bug1-pool-"));
 	const pool = new hostModule.RackPool({ cwd: dirPool, rackSize: 2, sessionsDir: join(dirPool, "sessions") });
 	try {
 		const abortedMembers: string[] = [];
@@ -67,10 +67,10 @@ it("task-model/bug1-cancel-abort: finish_task(cancelled) immediately aborts the 
 	}
 
 	// 2) End-to-end runtime: after cancelling a main-directory write task the member round ends immediately and later writers are no longer stuck on the main-directory write lock.
-	const dir = initGitRepo("steward-bug1-rt-");
+	const dir = initGitRepo("ordon-bug1-rt-");
 	try {
 		buildSampleTeam(dir);
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const enteredW1 = deferred<void>();
 		const enteredW2 = deferred<void>();
 		const abortCalls: string[] = [];
@@ -114,10 +114,10 @@ it("task-model/bug1-cancel-abort: finish_task(cancelled) immediately aborts the 
 });
 
 it("task-model/bug3-restart-pending-review: a task awaiting acceptance persists to disk and can still be closed via finish_task after reopening the same session", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-bug3-restart-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bug3-restart-"));
 	try {
 		buildSampleTeam(dir);
-		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
+		const rt1: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
 		rt1.pool.runTask = async () => ({ status: "done", text: "Conclusion: fixed, awaiting acceptance" });
 		const t1 = await rt1.createTask("w1", "fix the API boundary");
 		await rt1.settlePending(2000);
@@ -125,8 +125,8 @@ it("task-model/bug3-restart-pending-review: a task awaiting acceptance persists 
 		expect(rt1.assignedTasksOf("w1")[0]?.state, "a completed first round should enter pending_review").toBe("pending_review");
 		await rt1.stopAndWait();
 
-		// Simulate restarting the same session: a brand-new StewardRuntime instance.
-		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
+		// Simulate restarting the same session: a brand-new OrdonRuntime instance.
+		const rt2: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
 		rt2.pool.say = async () => {};
 		rt2.pool.insert = async () => "";
 		const restored = rt2.assignedTasksOf("w1");
@@ -139,7 +139,7 @@ it("task-model/bug3-restart-pending-review: a task awaiting acceptance persists 
 		await rt2.stopAndWait();
 
 		// Restart again: a closed task must not come back to life.
-		const rt3: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
+		const rt3: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug3", deliverToBoss: () => {} }));
 		expect(rt3.assignedTasksOf("w1").length, "a closed task must not come back after another restart").toBe(0);
 		rt3.stop();
 	} finally {
@@ -149,13 +149,13 @@ it("task-model/bug3-restart-pending-review: a task awaiting acceptance persists 
 
 it("task-model/bug4-concurrent-reviewer: a busy reviewer's second parallel task joins pending/wait/reload and gets a fallback receipt", async () => {
 	const { readTasks } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-bug4-conc-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bug4-conc-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
 		const holdR1 = deferred<void>();
 		const enteredR1 = deferred<void>();
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug4", deliverToBoss: (text: string) => {
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug4", deliverToBoss: (text: string) => {
 			bossMsgs.push(text);
 		} }));
 		rt.pool.setContext = async () => {};
@@ -226,13 +226,13 @@ it("task-model/bug4-concurrent-reviewer: a busy reviewer's second parallel task 
 });
 
 it("task-model/bug5-finish-before-turn-end: when a task is accepted before the original turn ends, a later plain reply must not overwrite the report or resend a duplicate receipt", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-bug5-finish-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bug5-finish-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
 		const entered = deferred<void>();
 		const holdTurn = deferred<void>();
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug5", deliverToBoss: (text: string) => {
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug5", deliverToBoss: (text: string) => {
 			bossMsgs.push(text);
 		} }));
 		rt.pool.setContext = async () => {};
@@ -281,10 +281,10 @@ it("task-model/bug5-finish-before-turn-end: when a task is accepted before the o
 });
 
 it("task-model/bug6-lock-conflict-mainwriter: when the prepareTaskWorkspace ledger update throws, the in-memory main-directory write lock rolls back automatically and later write tasks are not stuck", async () => {
-	const dir = initGitRepo("steward-bug6-lock-");
+	const dir = initGitRepo("ordon-bug6-lock-");
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug6", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug6", deliverToBoss: () => {} }));
 		const enteredW2 = deferred<void>();
 		rt.pool.runTask = async (name) => {
 			if (name === "w2") enteredW2.resolve();
@@ -315,11 +315,11 @@ it("task-model/bug6-lock-conflict-mainwriter: when the prepareTaskWorkspace ledg
 	}
 });
 
-it("task-model/bug7-stop-clears-tasks: /steward stop clears cancelled active/queued tasks and re-anchors [TASKS] while keeping submitted pending_review tasks", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-bug7-stop-"));
+it("task-model/bug7-stop-clears-tasks: /ordon stop clears cancelled active/queued tasks and re-anchors [TASKS] while keeping submitted pending_review tasks", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bug7-stop-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-bug7", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-bug7", deliverToBoss: () => {} }));
 		const pushed: Array<{ name: string; state: string }> = [];
 		const origSetContext = rt.pool.setContext.bind(rt.pool);
 		rt.pool.setContext = async (name, ctx) => {

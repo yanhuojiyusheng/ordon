@@ -14,13 +14,13 @@ describe("worktree-guard-bool-option-allowlist", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-bool-opts-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-bool-opts-"));
 		fixtures.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
 		return { repo, ownWt };
 	}
 
@@ -136,13 +136,13 @@ describe("worktree-guard-dashdash-boolean-options", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-pkg-dd-bool-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-pkg-dd-bool-"));
 		fixtures.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
 		return { repo, ownWt };
 	}
 
@@ -264,13 +264,13 @@ describe("worktree-guard-pkg-option-values", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-wt-pkg-opts-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-wt-pkg-opts-"));
 		cleanupDirs.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-q", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), { recursive: true });
+		execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
 		return { repo, ownWt };
 	}
 

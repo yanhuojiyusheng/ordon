@@ -14,9 +14,9 @@ import { join } from "node:path";
 import { types } from "node:util";
 import { expect, it } from "vitest";
 import { acquireProjectLock, ProjectBusyError } from "../../src/project/lock.ts";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { createPlanTool } from "../../src/tools/boss/plan.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	readTaskLedger,
 	TaskStore,
@@ -27,7 +27,7 @@ import { freshProject } from "../helpers/fixture.ts";
 import { ledgerBytes, NO_RETRY, sameBytes } from "./_ledger-fixture.ts";
 
 /** A legal ledger row carrying every nested shape the tracker must follow (notes array, plan.steps array, run object). */
-function buildRecord(paths: ReturnType<typeof stewardPaths>, taskId: string): UnifiedTaskRecord {
+function buildRecord(paths: ReturnType<typeof ordonPaths>, taskId: string): UnifiedTaskRecord {
 	return {
 		taskId,
 		target: "wang",
@@ -43,14 +43,14 @@ function buildRecord(paths: ReturnType<typeof stewardPaths>, taskId: string): Un
 	};
 }
 
-function seedLedger(paths: ReturnType<typeof stewardPaths>, records: UnifiedTaskRecord[]): void {
+function seedLedger(paths: ReturnType<typeof ordonPaths>, records: UnifiedTaskRecord[]): void {
 	writeTaskLedger(paths, new Map(records.map((rec) => [rec.taskId, rec])));
 }
 
 it("task-store-tracker/C1: nested array pushes (notes / plan.steps) persist even when `markDirty` is never called", () => {
 	const fixture = freshProject("store-tracker-nested-array");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -76,7 +76,7 @@ it("task-store-tracker/C1: nested array pushes (notes / plan.steps) persist even
 it("task-store-tracker/C2: nested object field updates (run.sender / run.generation / run.started) persist without `markDirty`", () => {
 	const fixture = freshProject("store-tracker-nested-object");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -101,7 +101,7 @@ it("task-store-tracker/C2: nested object field updates (run.sender / run.generat
 it("task-store-tracker/C3: `Map.delete` inside `mutate` persists without `markDirty` and leaves the other rows intact", () => {
 	const fixture = freshProject("store-tracker-delete");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1"), buildRecord(paths, "t-2")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -121,7 +121,7 @@ it("task-store-tracker/C3: `Map.delete` inside `mutate` persists without `markDi
 it("task-store-tracker/C4: `Map.clear` inside `mutate` persists an empty ledger without `markDirty`", () => {
 	const fixture = freshProject("store-tracker-clear");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1"), buildRecord(paths, "t-2")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -140,7 +140,7 @@ it("task-store-tracker/C4: `Map.clear` inside `mutate` persists an empty ledger 
 it("task-store-tracker/C5: a spread `set` rewrite persists field updates without `markDirty` while keeping untouched nested data", () => {
 	const fixture = freshProject("store-tracker-spread-set");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -164,7 +164,7 @@ it("task-store-tracker/C5: a spread `set` rewrite persists field updates without
 it("task-store-tracker/C6: memory rows and disk reads stay plain data (no tracking proxy leaks out)", () => {
 	const fixture = freshProject("store-tracker-no-proxy");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -193,7 +193,7 @@ it("task-store-tracker/C6: memory rows and disk reads stay plain data (no tracki
 it("task-store-tracker/C7: a throwing callback propagates its error and persists nothing, even after a nested push", () => {
 	const fixture = freshProject("store-tracker-throw");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 		const before = ledgerBytes(paths);
@@ -223,7 +223,7 @@ it("task-store-tracker/C7: a throwing callback propagates its error and persists
 it("task-store-tracker/C8: spread set rewrites and returned tracked objects/spreads never leak proxies into memory, afterWrite, or mutation.value", () => {
 	const fixture = freshProject("store-tracker-untrack-deep");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 
@@ -267,7 +267,7 @@ it("task-store-tracker/C8: spread set rewrites and returned tracked objects/spre
 
 it("task-store-tracker/C9: repeated unchanged boss plan calls return structuredClone-able details (regression for DataCloneError in Pi emitContext)", async () => {
 	const fixture = freshProject("store-tracker-plan-unchanged-clone");
-	const runtime = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-plan-clone", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-plan-clone", deliverToBoss: () => {} });
 	try {
 		runtime.start();
 		const root = await runtime.createTask("boss", "Audit and fix proxy leaks");
@@ -306,7 +306,7 @@ it("task-store-tracker/C9: repeated unchanged boss plan calls return structuredC
 it("task-store-tracker/C10: afterWrite runs after releasing state.sqlite lock so companion persistence never nests inside withStateLock", () => {
 	const fixture = freshProject("store-tracker-afterwrite-unlocked");
 	try {
-		const paths = stewardPaths(fixture.dir);
+		const paths = ordonPaths(fixture.dir);
 		seedLedger(paths, [buildRecord(paths, "t-lock-1")]);
 		const store = new TaskStore(paths, { retry: NO_RETRY });
 

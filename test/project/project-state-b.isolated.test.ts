@@ -1,14 +1,14 @@
 /** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
+import { runOrdonCommand } from "../../src/index.js";
 import * as __load20 from "../../src/extension/plan-entry.js";
-import * as __load17 from "../../src/extension/steward.js";
+import * as __load17 from "../../src/extension/ordon.js";
 import * as __load21 from "../../src/project/atomic-file.js";
 import * as __load0 from "../../src/project/config.js";
 import * as __load9 from "../../src/project/lock.js";
 import * as __load5 from "../../src/project/paths.js";
-import type { StewardPaths } from "../../src/project/paths.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import type { OrdonPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import * as __load18 from "../../src/prompts/boss.js";
 import * as __load16 from "../../src/rack/worktree-guard.js";
 import * as __load14 from "../../src/team/team.js";
@@ -88,8 +88,8 @@ afterEach(() => {
 const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
 const SRC_ROOT = fileURLToPath(new URL("../../src", import.meta.url));
 
-/** Test doubles for the ExtensionAPI / context of the `/steward` command cases (only the subset the cases call). */
-type StewardCtxShape = {
+/** Test doubles for the ExtensionAPI / context of the `/ordon` command cases (only the subset the cases call). */
+type OrdonCtxShape = {
 	cwd: string;
 	mode?: string;
 	hasUI?: boolean;
@@ -105,14 +105,14 @@ type StewardCtxShape = {
 	isIdle?: () => boolean;
 	hasPendingMessages?: () => boolean;
 };
-type CommandShape = { handler: (args: string, ctx: StewardCtxShape) => Promise<void> | void };
-type HandlerShape = (event: unknown, ctx: StewardCtxShape) => unknown;
+type CommandShape = { handler: (args: string, ctx: OrdonCtxShape) => Promise<void> | void };
+type HandlerShape = (event: unknown, ctx: OrdonCtxShape) => unknown;
 
 /**
  * Every temp dir created via `mkdtempSync` in this file registers here and `afterEach` removes the leftovers.
  *
  * The in-case `try/finally rmSync` blocks all stay (fail fast); this only covers "an assertion blew up first"
- * or "a newly added one-off repo forgot its finally", so a full run leaves no `steward-*` debris in `/tmp`.
+ * or "a newly added one-off repo forgot its finally", so a full run leaves no `ordon-*` debris in `/tmp`.
  * The boundary forbids touching `test/helpers/fixture.ts`, so this file keeps its own copy (not `trackTempDir`:
  * that writes an ownership marker, which would pollute cases asserting on dir contents).
  */
@@ -125,12 +125,12 @@ afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** The pi-steward repo root (for cases that need the real repo / CLI scripts). */
+/** The ordon repo root (for cases that need the real repo / CLI scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 /** A one-off git repo (worktree cases need a real repo; the boundary forbids touching `test/helpers/`, so this file keeps its own). */
 const freshRepo = (tag: string, withGit = true): string => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	if (withGit) {
 		const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
@@ -167,21 +167,21 @@ it("lock unavailable: SQLITE_READONLY (errcode 8) and unknown-code mapping bound
 it("multi-team: dirs, separate logs, locks, and clear/delete are strictly isolated", async () => {
 	
 	const {
-		stewardPaths,
+		ordonPaths,
 		createTeamDir,
 		listTeamNames,
 		readActiveTeam,
 		writeActiveTeam,
 		activeTeamFile,
-		wipeStewardState,
+		wipeOrdonState,
 		deleteTeamState,
 		normalizeTeamName,
 	} = __load5;
 	const { ensureDirs, saveTeam, loadTeam } = __load14;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-multiteam-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-multiteam-")));
 	try {
-		const defPaths = stewardPaths(dir, "default");
+		const defPaths = ordonPaths(dir, "default");
 		ensureDirs(defPaths);
 		saveTeam(defPaths, {
 			...loadTeam(defPaths),
@@ -209,14 +209,14 @@ it("multi-team: dirs, separate logs, locks, and clear/delete are strictly isolat
 		expect(readActiveTeam(dir), "the active-team pointer should persist").toBe("beta");
 
 		// Clearing default must not wipe alpha / beta or their logs.
-		wipeStewardState(dir, "default");
+		wipeOrdonState(dir, "default");
 		expect(!existsSync(defPaths.tokenTrace) && !existsSync(defPaths.team), "clearing default should remove default's roster and logs").toBeTruthy();
 		expect(readFileSync(alphaPaths.tokenTrace, "utf8").includes("alpha"), "clearing default must never touch alpha logs").toBeTruthy();
 		expect(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clearing default must never touch beta logs").toBeTruthy();
 		expect(readActiveTeam(dir), "clearing default should not break the active-team pointer").toBe("beta");
 
 		// Clearing alpha wipes only alpha's content, keeps the alpha team dir and leaves beta alone.
-		wipeStewardState(dir, "alpha");
+		wipeOrdonState(dir, "alpha");
 		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.tokenTrace), "clearing alpha should empty its logs and keep the empty team dir").toBeTruthy();
 		expect(readFileSync(betaPaths.tokenTrace, "utf8").includes("beta"), "clearing alpha must not affect beta").toBeTruthy();
 
@@ -257,7 +257,7 @@ it("multi-team: deleteTeamState does not touch the lock dir (resident and side l
 	const { withStateLock, withWorktreeLockRegistry } = __load9;
 	const { ensureDirs } = __load14;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-locks-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-team-locks-")));
 	try {
 		const alphaPaths = createTeamDir(dir, "alpha");
 		const betaPaths = createTeamDir(dir, "beta");
@@ -305,23 +305,23 @@ it("multi-team: deleteTeamState does not touch the lock dir (resident and side l
 	}
 });
 
-it("multi-team: three-layer config inheritance (global → project → team) and PI_STEWARD_TEAM isolation", async () => {
+it("multi-team: three-layer config inheritance (global → project → team) and PI_ORDON_TEAM isolation", async () => {
 	
-	const { stewardPaths, createTeamDir, writeActiveTeam } = __load5;
+	const { ordonPaths, createTeamDir, writeActiveTeam } = __load5;
 	const { loadConfig } = __load0;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-multiteam-cfg-")));
-	const globalDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-multiteam-global-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-multiteam-cfg-")));
+	const globalDir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-multiteam-global-")));
 	const globalFile = join(globalDir, "config.json");
-	const prevEnv = process.env.PI_STEWARD_TEAM;
+	const prevEnv = process.env.PI_ORDON_TEAM;
 	try {
 		writeFileSync(
 			globalFile,
 			JSON.stringify({ rackSize: 3, bossDelivery: "queue", roleModels: { worker: "g-worker", reviewer: "g-rev", manager: "g-manager" }, roleThinking: { worker: "medium", reviewer: "high", manager: "high" } }),
 			"utf8",
 		);
-		const defPaths = stewardPaths(dir, "default");
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
+		const defPaths = ordonPaths(dir, "default");
+		mkdirSync(join(dir, ".pi/ordon"), { recursive: true });
 		writeFileSync(
 			defPaths.projectConfig,
 			JSON.stringify({ bossDelivery: "steer", roleModels: { worker: "p-worker", reviewer: false, manager: "" }, roleThinking: { worker: "medum", manager: null } }),
@@ -355,19 +355,19 @@ it("multi-team: three-layer config inheritance (global → project → team) and
 				!fastCfg.roleThinking?.manager, `a named team should inherit through global→project→team, and an invalid team value falls back to its parent: ${JSON.stringify(fastCfg)}`).toBeTruthy();
 
 		writeActiveTeam(dir, "default");
-		process.env.PI_STEWARD_TEAM = "fast";
-		expect(stewardPaths(dir).teamName, "PI_STEWARD_TEAM should override the active-team pointer").toBe("fast");
-		expect(stewardPaths(dir, "default").teamName, "an explicit teamName should take precedence over the env var").toBe("default");
+		process.env.PI_ORDON_TEAM = "fast";
+		expect(ordonPaths(dir).teamName, "PI_ORDON_TEAM should override the active-team pointer").toBe("fast");
+		expect(ordonPaths(dir, "default").teamName, "an explicit teamName should take precedence over the env var").toBe("default");
 	} finally {
-		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
-		else process.env.PI_STEWARD_TEAM = prevEnv;
+		if (prevEnv === undefined) delete process.env.PI_ORDON_TEAM;
+		else process.env.PI_ORDON_TEAM = prevEnv;
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(globalDir, { recursive: true, force: true });
 	}
 });
 
 it("multi-team: worktree dirs, branch prefixes, and cleanup are isolated per team without interference", async () => {
-	const { createTeamDir, wipeStewardState, worktreeArtifacts } = __load5;
+	const { createTeamDir, wipeOrdonState, worktreeArtifacts } = __load5;
 	const { createWorktree, loadWorktrees, removeWorktree, worktreeBranch } = __load15;
 	const { isIsolatedWorktreeDir } = __load16;
 
@@ -376,8 +376,8 @@ it("multi-team: worktree dirs, branch prefixes, and cleanup are isolated per tea
 	const recDef = createWorktree({ root: repo, taskId: "t-same", teamName: "default" });
 	const recAlpha = createWorktree({ root: repo, taskId: "t-same", teamName: "alpha" });
 
-	expect(recDef.branch, `the default branch should stay steward/t-same: ${recDef.branch}`).toBe("steward/t-same");
-	expect(recAlpha.branch === worktreeBranch("t-same", "alpha") && recAlpha.branch === "steward-team/alpha/t-same", `the alpha branch should carry a team isolation prefix: ${recAlpha.branch}`).toBeTruthy();
+	expect(recDef.branch, `the default branch should stay ordon/t-same: ${recDef.branch}`).toBe("ordon/t-same");
+	expect(recAlpha.branch === worktreeBranch("t-same", "alpha") && recAlpha.branch === "ordon-team/alpha/t-same", `the alpha branch should carry a team isolation prefix: ${recAlpha.branch}`).toBeTruthy();
 	expect(recDef.path !== recAlpha.path && recAlpha.path.includes("/teams/alpha/worktrees/"), `the alpha worktree path should be separate: ${recAlpha.path}`).toBeTruthy();
 	expect(isIsolatedWorktreeDir(recAlpha.path), "worktree-guard must recognize worktree dirs under a named team").toBeTruthy();
 
@@ -387,21 +387,21 @@ it("multi-team: worktree dirs, branch prefixes, and cleanup are isolated per tea
 	// After removing default's worktree, clearing default must not be blocked by alpha's worktree nor wipe alpha.
 	expect(removeWorktree(recDef, { force: true }).ok, "should be able to remove the default worktree").toBeTruthy();
 	expect(worktreeArtifacts(repo, "default").length === 0 && worktreeArtifacts(repo, "alpha").length > 0, "worktreeArtifacts should count independently per team").toBeTruthy();
-	wipeStewardState(repo, "default");
+	wipeOrdonState(repo, "default");
 	expect(existsSync(recAlpha.path), "after clearing default the alpha worktree must remain intact").toBeTruthy();
 	expect(removeWorktree(recAlpha, { force: true, teamName: "alpha" }).ok, "clean up the alpha worktree").toBeTruthy();
 });
 
-it("multi-team: only the user can switch via /steward team, transparent to the boss, and each team records its own token-trace", async () => {
+it("multi-team: only the user can switch via /ordon team, transparent to the boss, and each team records its own token-trace", async () => {
 	const { execFileSync } = await import("node:child_process");
-	const { default: registerSteward } = __load17;
+	const { default: registerOrdon } = __load17;
 	const { buildBossPrompt } = __load18;
-	const { stewardPaths, readActiveTeam } = __load5;
-	const { StewardPanel } = __load19;
+	const { ordonPaths, readActiveTeam } = __load5;
+	const { OrdonPanel } = __load19;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-multiteam-ext-")));
-	const prevEnv = process.env.PI_STEWARD_TEAM;
-	delete process.env.PI_STEWARD_TEAM;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-multiteam-ext-")));
+	const prevEnv = process.env.PI_ORDON_TEAM;
+	delete process.env.PI_ORDON_TEAM;
 	const commands = new Map<string, CommandShape>();
 	const tools: { name: string }[] = [];
 	const handlers = new Map<string, HandlerShape[]>();
@@ -418,9 +418,9 @@ it("multi-team: only the user can switch via /steward team, transparent to the b
 		getActiveTools: () => [],
 		getAllTools: () => [],
 		setActiveTools: () => {},
-	} as unknown as Parameters<typeof registerSteward>[0];
+	} as unknown as Parameters<typeof registerOrdon>[0];
 	const notices: { text: string; level?: string }[] = [];
-	const ctx: StewardCtxShape = {
+	const ctx: OrdonCtxShape = {
 		cwd: dir,
 		mode: "tui",
 		hasUI: true,
@@ -444,12 +444,12 @@ it("multi-team: only the user can switch via /steward team, transparent to the b
 	};
 
 	try {
-		registerSteward(pi);
+		registerOrdon(pi);
 		// 1) Boss tools must not contain multi-team management tools (transparent to boss).
 		expect(!tools.some((t) => /team/i.test(t.name)), `the boss tool set should expose no multi-team switch/management interface: ${tools.map((t) => t.name).join(", ")}`).toBeTruthy();
 
-		const cmd = commands.get("steward")!;
-		expect(cmd, "should register the /steward command").toBeTruthy();
+		const cmd = commands.get("ordon")!;
+		expect(cmd, "should register the /ordon command").toBeTruthy();
 
 		// 2) Create and switch to the named team perf.
 		await cmd.handler("team create perf", ctx);
@@ -457,18 +457,18 @@ it("multi-team: only the user can switch via /steward team, transparent to the b
 		expect(sentUserMessages.length, "switching teams must never inject system messages into the boss conversation").toBe(0);
 
 		// 3) Neither the boss prompt nor the dynamic state block mentions perf or any multi-team wording.
-		const perfPaths = stewardPaths(dir, "perf");
+		const perfPaths = ordonPaths(dir, "perf");
 		const bossPrompt = buildBossPrompt(perfPaths);
 		expect(!bossPrompt.includes("perf") && !bossPrompt.includes("teams/"), "the boss system prompt should be transparent to team names").toBeTruthy();
 		const ctxResult = handlers.get("context_with_system")?.[0]?.({ messages: [{ role: "user", content: "hi" }] }, ctx);
 		expect(!JSON.stringify(ctxResult ?? "").includes("perf"), "the dynamic state block should not expose team names to the boss").toBeTruthy();
 
 		// 4) The user-side TUI status line shows [perf]; the default team shows no label.
-		const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
+		const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as unknown as ConstructorParameters<typeof OrdonPanel>[1];
 		const panelArgs = { lines: () => [], focus: undefined, currentTask: undefined };
-		const perfPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "perf" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme, () => false, () => "zh");
-		const defPanel = new StewardPanel({ ...panelArgs, paths: { teamName: "default" } as unknown as StewardPaths } as unknown as ConstructorParameters<typeof StewardPanel>[0], theme, () => false, () => "zh");
-		expect(perfPanel.render(100).join("\n").includes("steward [perf]"), "a non-default team should show [perf] in the user status bar").toBeTruthy();
+		const perfPanel = new OrdonPanel({ ...panelArgs, paths: { teamName: "perf" } as unknown as OrdonPaths } as unknown as ConstructorParameters<typeof OrdonPanel>[0], theme, () => false, () => "zh");
+		const defPanel = new OrdonPanel({ ...panelArgs, paths: { teamName: "default" } as unknown as OrdonPaths } as unknown as ConstructorParameters<typeof OrdonPanel>[0], theme, () => false, () => "zh");
+		expect(perfPanel.render(100).join("\n").includes("ordon [perf]"), "a non-default team should show [perf] in the user status bar").toBeTruthy();
 		expect(!defPanel.render(100).join("\n").includes("[default]"), "the default-team status bar stays as-is without [default]").toBeTruthy();
 
 		// 5) analyze-tokens --team should read the named team's own logs.
@@ -500,8 +500,8 @@ it("multi-team: only the user can switch via /steward team, transparent to the b
 		// Clean up the extension shutdown.
 		for (const fn of handlers.get("session_shutdown") ?? []) await fn({ reason: "exit" }, ctx);
 	} finally {
-		if (prevEnv === undefined) delete process.env.PI_STEWARD_TEAM;
-		else process.env.PI_STEWARD_TEAM = prevEnv;
+		if (prevEnv === undefined) delete process.env.PI_ORDON_TEAM;
+		else process.env.PI_ORDON_TEAM = prevEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -518,15 +518,15 @@ it("multi-team: team delete --force only clears the target team's isolated dir a
 	const hasBranch = (branch: string): boolean => git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).ok;
 	const notes: string[] = [];
 	const commands = new Map<string, CommandShape>();
-	const registerSteward = (__load17).default;
+	const registerOrdon = (__load17).default;
 	const pi = {
 		registerCommand: (name: string, def: CommandShape) => commands.set(name, def),
 		registerTool: () => {},
 		on: () => {},
-	} as unknown as Parameters<typeof registerSteward>[0];
-	registerSteward(pi);
-	const cmd = commands.get("steward")!;
-	const ctx: StewardCtxShape = {
+	} as unknown as Parameters<typeof registerOrdon>[0];
+	registerOrdon(pi);
+	const cmd = commands.get("ordon")!;
+	const ctx: OrdonCtxShape = {
 		cwd: dir,
 		sessionManager: { getSessionId: () => "sess-mt-2", getSessionFile: () => join(dir, "boss-session.jsonl"), getEntries: () => [] },
 		ui: { notify: (msg: string) => notes.push(msg), confirm: async () => true, theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t } },
@@ -536,7 +536,7 @@ it("multi-team: team delete --force only clears the target team's isolated dir a
 		await cmd.handler("team use alpha", ctx);
 		notes.length = 0;
 		await cmd.handler("team delete beta --force", ctx);
-		expect(!existsSync(join(dir, ".pi/steward/teams/beta")), `the beta team dir should be deleted: ${notes.join(" | ")}`).toBeTruthy();
+		expect(!existsSync(join(dir, ".pi/ordon/teams/beta")), `the beta team dir should be deleted: ${notes.join(" | ")}`).toBeTruthy();
 		expect(existsSync(alphaRec.path) && hasBranch(alphaRec.branch), "deleting beta must never touch alpha's isolated dir and branch").toBeTruthy();
 		expect(!existsSync(betaRec.path) && !hasBranch(betaRec.branch), `beta's isolated dir and branch should be cleaned up too: ${notes.join(" | ")}`).toBeTruthy();
 	} finally {
@@ -546,14 +546,14 @@ it("multi-team: team delete --force only clears the target team's isolated dir a
 
 it("lock hardening: the worktree-locks registry persists against POSIX races, createWorktree rolls back on index failure, and a fire handover-book anomaly loses no in-memory cleanup", async () => {
 	const { hireMembers, saveTeam, loadTeam, ensureDirs } = __load14;
-	const { stewardPaths } = __load5;
+	const { ordonPaths } = __load5;
 	const { acquireWorktreeLock, removeHeldLockFile, createWorktree, worktreeLockFile, git } = __load15;
 	const { spawn } = await import("node:child_process");
 
 	// 1) worktree-locks.sqlite serialisation guard: after reclaiming a single worktree-*.sqlite the resident registry lock file stays
-	const dir1 = trackTemp(mkdtempSync(join(tmpdir(), "steward-wt-reg-")));
+	const dir1 = trackTemp(mkdtempSync(join(tmpdir(), "ordon-wt-reg-")));
 	try {
-		const paths = stewardPaths(dir1);
+		const paths = ordonPaths(dir1);
 		const lockPath = worktreeLockFile(dir1, "t-reg-1");
 		const release = acquireWorktreeLock(lockPath, "exclusive");
 		expect(existsSync(join(paths.locks, "worktree-locks.sqlite")), "should create the resident worktree-locks.sqlite registry lock").toBeTruthy();
@@ -568,7 +568,7 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 	const dir2 = freshRepo("wt-rollback-busy", true);
 	let holder: ReturnType<typeof import("node:child_process").spawn> | undefined;
 	try {
-		const paths2 = stewardPaths(dir2);
+		const paths2 = ordonPaths(dir2);
 		mkdirSync(paths2.locks, { recursive: true });
 		const stateLock = join(paths2.locks, "state.sqlite");
 		holder = spawn(process.execPath, [
@@ -591,7 +591,7 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 			createErr = error;
 		}
 		expect(createErr, "createWorktree should throw when state.sqlite is held").toBeTruthy();
-		expect(!git(dir2, ["show-ref", "--verify", "--quiet", "refs/heads/steward/t-rollback-1"]).ok, "after an index write failure the just-created orphan branch must be rolled back").toBeTruthy();
+		expect(!git(dir2, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-rollback-1"]).ok, "after an index write failure the just-created orphan branch must be rolled back").toBeTruthy();
 		expect(!existsSync(join(paths2.root, "worktrees", "t-rollback-1")), "after an index write failure the just-created checkout dir must be rolled back").toBeTruthy();
 		holder.kill("SIGKILL");
 		holder = undefined;
@@ -604,9 +604,9 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 	}
 
 	// 3) After fire() commits the roster it must not report a bogus failure or skip in-memory cleanup even when vacateDepartment fails
-	const dir3 = trackTemp(mkdtempSync(join(tmpdir(), "steward-fire-vacate-")));
+	const dir3 = trackTemp(mkdtempSync(join(tmpdir(), "ordon-fire-vacate-")));
 	try {
-		const paths3 = stewardPaths(dir3);
+		const paths3 = ordonPaths(dir3);
 		ensureDirs(paths3);
 		const team = loadTeam(paths3);
 		hireMembers(team, paths3, [
@@ -619,7 +619,7 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 		mkdirSync(join(paths3.root, "handover.json"), { recursive: true });
 
 		const forgotten: string[] = [];
-		const rt = new runtimeModule.StewardRuntime({ cwd: dir3, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new runtimeModule.OrdonRuntime({ cwd: dir3, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.forget = (name: string) => { forgotten.push(name); };
 		try {
 			const res = await rt.fire(["m1"]);
@@ -636,7 +636,7 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 });
 
 it("subdir start (cwd ≠ repoRoot): worktrees and the index anchor to cwd, while worktreeArtifacts covers repo-root leftovers and isolates sibling sub-packages", async () => {
-	const { worktreeArtifacts, wipeStewardState, deleteTeamState, createTeamDir } = __load5;
+	const { worktreeArtifacts, wipeOrdonState, deleteTeamState, createTeamDir } = __load5;
 	const { createWorktree, loadWorktrees, removeWorktree } = __load15;
 
 	const repo = freshRepo("monorepo-subdir", true);
@@ -645,24 +645,24 @@ it("subdir start (cwd ≠ repoRoot): worktrees and the index anchor to cwd, whil
 	mkdirSync(pkgA, { recursive: true });
 	mkdirSync(pkgB, { recursive: true });
 	try {
-		// 1) Create a worktree under the sub-dir pkgA: the checkout and index anchor at pkgA/.pi/steward/, while the git root is still repo
+		// 1) Create a worktree under the sub-dir pkgA: the checkout and index anchor at pkgA/.pi/ordon/, while the git root is still repo
 		const recA = createWorktree({ root: pkgA, taskId: "t-pkg-a" });
 		expect(recA.root, `record.root should be the git repo root: ${recA.root}`).toBe(repo);
-		expect(recA.stateRoot === pkgA && recA.path.startsWith(join(pkgA, ".pi", "steward")), `the worktree should anchor to the subdir cwd: ${recA.path}`).toBeTruthy();
+		expect(recA.stateRoot === pkgA && recA.path.startsWith(join(pkgA, ".pi", "ordon")), `the worktree should anchor to the subdir cwd: ${recA.path}`).toBeTruthy();
 		expect(loadWorktrees(pkgA).some((r) => r.taskId === "t-pkg-a"), "loadWorktrees(pkgA) should see pkgA's worktree").toBeTruthy();
 		expect(worktreeArtifacts(pkgA).length, "worktreeArtifacts(pkgA) should hit the uncleaned worktree").toBeGreaterThan(0);
 		expect(worktreeArtifacts(pkgB).length, "the sibling sub-package pkgB should not see pkgA's worktree by mistake").toBe(0);
 
-		// wipeStewardState(pkgA) must be blocked by the outstanding worktree
+		// wipeOrdonState(pkgA) must be blocked by the outstanding worktree
 		let blockedA = false;
 		try {
-			wipeStewardState(pkgA);
+			wipeOrdonState(pkgA);
 		} catch (err) {
 			blockedA = String((err as Error).message).includes("worktree");
 		}
-		expect(blockedA, "a subdir wipeStewardState must block this subdir's unhandled worktrees").toBeTruthy();
+		expect(blockedA, "a subdir wipeOrdonState must block this subdir's unhandled worktrees").toBeTruthy();
 
-		// 2) Legacy compatibility: an unmerged worktree left under repo/.pi/steward/teams/legacy likewise blocks deleteTeamState("legacy") from sub-dir pkgB
+		// 2) Legacy compatibility: an unmerged worktree left under repo/.pi/ordon/teams/legacy likewise blocks deleteTeamState("legacy") from sub-dir pkgB
 		createTeamDir(pkgB, "legacy");
 		const recRootLegacy = createWorktree({ root: repo, taskId: "t-root-legacy", teamName: "legacy" });
 		expect(loadWorktrees(pkgB, "legacy").some((r) => r.taskId === "t-root-legacy"), "a subdir loadWorktrees should still discover a repo-root legacy worktree").toBeTruthy();
@@ -687,16 +687,16 @@ it("subdir start (cwd ≠ repoRoot): worktrees and the index anchor to cwd, whil
 
 it("StatusTracker.onActiveMs wiring: a member's accumulated active time persists monotonically to team.json and survives restarts", async () => {
 	const { hireMembers, saveTeam, loadTeam, ensureDirs } = __load14;
-	const { stewardPaths } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-active-ms-")));
+	const { ordonPaths } = __load5;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-active-ms-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Mia", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		try {
 			rt.tracker.begin("w1", "t-active-1");
 			await new Promise((resolve) => setTimeout(resolve, 25));
@@ -719,7 +719,7 @@ it("StatusTracker.onActiveMs wiring: a member's accumulated active time persists
 
 it("Pause persistence + releasing waitBarriers, PlanEntry isolation by teamName, and keeping the boss buffer across exit/switch", async () => {
 	const { hireMembers, saveTeam, loadTeam, ensureDirs } = __load14;
-	const { stewardPaths } = __load5;
+	const { ordonPaths } = __load5;
 	const { writePlanEntry, readPlanEntry } = __load20;
 
 	// 1) PlanEntry is isolated by teamName (old entries without teamName belong to default)
@@ -737,15 +737,15 @@ it("Pause persistence + releasing waitBarriers, PlanEntry isolation by teamName,
 	expect(readPlanEntry(fakeCtx, "beta"), "the empty team beta must not cross-read default/alpha PlanEntries").toBe(undefined);
 
 	// 2) Pause persistence + waitBarriers release + restart recovers talk-only members + boss buffer replays from disk
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-pause-persist-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-pause-persist-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Mia", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt1 = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt1 = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt1.pool.abort = async () => {};
 		rt1.pool.setContext = async () => {};
 		try {
@@ -762,9 +762,9 @@ it("Pause persistence + releasing waitBarriers, PlanEntry isolation by teamName,
 			rt1.stop();
 		}
 
-		// Simulate a restart / reload creating a new StewardRuntime: pause state, talk-only members and the boss buffer are restored automatically
+		// Simulate a restart / reload creating a new OrdonRuntime: pause state, talk-only members and the boss buffer are restored automatically
 		const replayed: { text: string; mode?: string }[] = [];
-		const rt2 = new runtimeModule.StewardRuntime({
+		const rt2 = new runtimeModule.OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, mode) => { replayed.push({ text, mode }); },
 			onChange: () => {},
@@ -793,7 +793,7 @@ it("Pause persistence + releasing waitBarriers, PlanEntry isolation by teamName,
 it("paths: an active-team pointer rename failure only cleans this run's tmp, keeping the old pointer and the original error", async () => {
 	
 	const { writeActiveTeam, activeTeamFile } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-active-team-tmp-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-active-team-tmp-")));
 	try {
 		writeActiveTeam(dir, "alpha");
 		const file = activeTeamFile(dir);
@@ -808,7 +808,7 @@ it("paths: an active-team pointer rename failure only cleans this run's tmp, kee
 		}
 		expect(failed, "writing the pointer must fail when the target is occupied by a dir (the old code threw on rename but left tmp)").toBeTruthy();
 		expect(statSync(file).isDirectory(), "a failed write must not touch the old target").toBeTruthy();
-		expect(!readdirSync(join(dir, ".pi/steward")).some((name) => name.includes(".tmp")), `a rename failure must not leave tmp behind: ${JSON.stringify(readdirSync(join(dir, ".pi/steward")))}`).toBeTruthy();
+		expect(!readdirSync(join(dir, ".pi/ordon")).some((name) => name.includes(".tmp")), `a rename failure must not leave tmp behind: ${JSON.stringify(readdirSync(join(dir, ".pi/ordon")))}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -821,7 +821,7 @@ it("atomic-file: a missing target with POSIX default ACL honors the inode's actu
 	
 	const { replaceFileAtomic } = __load21;
 	const { execFileSync } = await import("node:child_process");
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-atomic-acl-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-atomic-acl-")));
 	try {
 		const aclScript = [
 			"import ctypes, sys",
@@ -869,7 +869,7 @@ it("atomic-file: a missing target whose default ACL drops the owner write bit st
 	
 	const { writeFileAtomicIfAbsent } = __load21;
 	const { execFileSync } = await import("node:child_process");
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-absent-acl-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-absent-acl-")));
 	try {
 		const aclScript = [
 			"import ctypes, sys",
@@ -907,7 +907,7 @@ it("atomic-file: a missing target whose default ACL drops the owner write bit st
 it("atomic-file: a pre-existing same-name tmp sentinel is untouched and the write switches to this run's exclusively created temp name", async () => {
 	
 	const { replaceFileAtomic } = __load21;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-atomic-owned-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-atomic-owned-")));
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
@@ -925,7 +925,7 @@ it("atomic-file: a pre-existing same-name tmp sentinel is untouched and the writ
 it("atomic-file: a callback throw after the temp file is written still removes this run's tmp and rethrows the original error", async () => {
 	
 	const { replaceFileAtomic } = __load21;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-atomic-throw-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-atomic-throw-")));
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
@@ -952,7 +952,7 @@ it("atomic-file: a target with a private mode is never widened mid-write, and wi
 	
 	const { replaceFileAtomic } = __load21;
 	const { writeActiveTeam, activeTeamFile } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-atomic-mode-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-atomic-mode-")));
 	const umaskMode = 0o666 & ~process.umask();
 	try {
 		// Permissions-preserving entry (team.ts writeTextAtomic goes through the same helper): target 0o600, and the tmp file is 0o600 from creation.
@@ -1027,11 +1027,11 @@ it("atomic-file: a target with a private mode is never widened mid-write, and wi
 it("ensureDirs: when a concurrent foreground writes the board first, initializing an empty board must not wipe the written content", async () => {
 	
 	const { ensureDirs, writeBoard } = __load14;
-	const { stewardPaths, boardFile } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-race-")));
-	const fresh = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-fresh-")));
+	const { ordonPaths, boardFile } = __load5;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-race-")));
+	const fresh = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-fresh-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const board = boardFile(paths);
 		// An explicit gate: the second front end first writes the board through the production path, then pins the first front end's
 		// "three-state verdict" to "missing", reproducing the race window where "judged missing, then `wx` hits EEXIST". It pins the
@@ -1067,9 +1067,9 @@ it("ensureDirs: when a concurrent foreground writes the board first, initializin
 		expect(gated, `an empty-board creation should hit the tri-state check exactly once, actual ${gated}; board path ${board}`).toBe(1);
 
 		// Original init semantics kept: a brand-new state dir still gets an empty board.
-		expect(ensureDirs(stewardPaths(fresh)).length, "a fresh dir init should produce no warnings").toBe(0);
-		expect(existsSync(boardFile(stewardPaths(fresh))), "a fresh dir init must create the board").toBeTruthy();
-		expect(readFileSync(boardFile(stewardPaths(fresh)), "utf8"), "a fresh board's content should be the empty string").toBe("");
+		expect(ensureDirs(ordonPaths(fresh)).length, "a fresh dir init should produce no warnings").toBe(0);
+		expect(existsSync(boardFile(ordonPaths(fresh))), "a fresh dir init must create the board").toBeTruthy();
+		expect(readFileSync(boardFile(ordonPaths(fresh)), "utf8"), "a fresh board's content should be the empty string").toBe("");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(fresh, { recursive: true, force: true });
@@ -1077,9 +1077,9 @@ it("ensureDirs: when a concurrent foreground writes the board first, initializin
 });
 
 it("ensureDirs: when the board path is occupied by a dir report the exact path and reason, deleting or overwriting nothing", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-dir-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-dir-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const board = paths.board;
 		mkdirSync(board, { recursive: true });
 		// When a directory occupies the path, `existsSync` says "exists", the old implementation skipped creation, startup stayed silent and later reads/writes failed with EISDIR.
@@ -1096,9 +1096,9 @@ it("ensureDirs: when the board path is occupied by a dir report the exact path a
 });
 
 it("ensureDirs: when the board path is a dangling link (POSIX) report the exact reason and neither delete nor modify the link", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-dangling-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-dangling-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const board = paths.board;
 		mkdirSync(paths.root, { recursive: true });
 		const missingTarget = join(dir, "no-such-board-target.md");
@@ -1119,9 +1119,9 @@ it("ensureDirs: when the board path is a dangling link (POSIX) report the exact 
 });
 
 it("ensureDirs: when the board is a valid old link to a regular file keep compatibility (no writes, zero warnings)", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-link-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-link-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const board = paths.board;
 		mkdirSync(paths.root, { recursive: true });
 		const real = join(dir, "real-board.md");
@@ -1139,10 +1139,10 @@ it("ensureDirs: when the board is a valid old link to a regular file keep compat
 it("ensureDirs: when a bad placeholder intrudes after the tri-state check, the EEXIST recheck still reports the exact reason", async () => {
 	
 	const { ensureDirs } = __load14;
-	const { stewardPaths, boardFile } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-race-bad-")));
+	const { ordonPaths, boardFile } = __load5;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-race-bad-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const board = boardFile(paths);
 		// Race: the first type check sees "missing", then a directory grabs the same path before `wx` (hitting EEXIST).
 		let gated = 0;
@@ -1178,9 +1178,9 @@ it("readBoard/readDepartmentBoard: a FIFO placeholder does not block the real re
 		ctx.skip("mkfifo is POSIX only");
 		return;
 	}
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-fifo-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-fifo-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		rmSync(paths.board, { force: true });
 		execFileSync("mkfifo", [paths.board]);
@@ -1193,8 +1193,8 @@ it("readBoard/readDepartmentBoard: a FIFO placeholder does not block the real re
 		writeFileSync(
 			probe,
 			`import { readBoard, readDepartmentBoard } from ${JSON.stringify(join(SRC_ROOT, "team/team.ts"))};\n` +
-				`import { stewardPaths } from ${JSON.stringify(join(SRC_ROOT, "project/paths.ts"))};\n` +
-				`const paths = stewardPaths(${JSON.stringify(dir)});\n` +
+				`import { ordonPaths } from ${JSON.stringify(join(SRC_ROOT, "project/paths.ts"))};\n` +
+				`const paths = ordonPaths(${JSON.stringify(dir)});\n` +
 				`process.stdout.write(JSON.stringify({ board: readBoard(paths), dept: readDepartmentBoard(paths, "docs") }));\n`,
 			"utf8",
 		);
@@ -1217,17 +1217,17 @@ it("readBoard/readDepartmentBoard: a FIFO placeholder does not block the real re
 	}
 });
 
-it("seedNewTeamConfig & /steward team create: snapshots merged project+global -> project -> global -> DEFAULT_CONFIG into teams/<name>/config.json and isolates existing teams from later changes", async () => {
+it("seedNewTeamConfig & /ordon team create: snapshots merged project+global -> project -> global -> DEFAULT_CONFIG into teams/<name>/config.json and isolates existing teams from later changes", async () => {
 	const { loadConfig, loadConfigForHost, seedNewTeamConfig, ConfigError, patchConfigFile, TEAM_CONFIG_SNAPSHOT_MARKER } = __load0;
 	const { createTeamDir } = __load5;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-seed-")));
-	const globalDir = trackTemp(mkdtempSync(join(tmpdir(), "steward-team-seed-global-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-team-seed-")));
+	const globalDir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-team-seed-global-")));
 	const globalFile = join(globalDir, "config.json");
-	const prevGlobalEnv = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	const prevGlobalEnv = process.env.PI_ORDON_GLOBAL_CONFIG;
 
 	try {
-		const defPaths = stewardPaths(dir, "default");
+		const defPaths = ordonPaths(dir, "default");
 		ensureDirs(defPaths);
 		writeFileSync(defPaths.team, JSON.stringify({ members: {} }), "utf8");
 
@@ -1253,12 +1253,12 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 				reviewPendingHire: async () => {},
 				currentTeam: () => "default",
 				switchTeam: async (name: string) => ({ ok: true, message: `switched ${name}` }),
-			}) as unknown as Parameters<typeof runStewardCommand>[1];
+			}) as unknown as Parameters<typeof runOrdonCommand>[1];
 
 		// 1) Neither project nor global exists -> writes concrete DEFAULT_CONFIG to teams/t-default/config.json.
-		process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
-		await runStewardCommand("team create t-default --stay", makeDeps());
-		const tDefaultPaths = stewardPaths(dir, "t-default");
+		process.env.PI_ORDON_GLOBAL_CONFIG = "none";
+		await runOrdonCommand("team create t-default --stay", makeDeps());
+		const tDefaultPaths = ordonPaths(dir, "t-default");
 		expect(existsSync(tDefaultPaths.config)).toBe(true);
 		expect(JSON.parse(readFileSync(tDefaultPaths.config, "utf8"))).toEqual({
 			...DEFAULT_CONFIG,
@@ -1276,9 +1276,9 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 			}),
 			"utf8",
 		);
-		process.env.PI_STEWARD_GLOBAL_CONFIG = globalFile;
-		await runStewardCommand("team create t-global --stay", makeDeps());
-		const tGlobalPaths = stewardPaths(dir, "t-global");
+		process.env.PI_ORDON_GLOBAL_CONFIG = globalFile;
+		await runOrdonCommand("team create t-global --stay", makeDeps());
+		const tGlobalPaths = ordonPaths(dir, "t-global");
 		expect(existsSync(tGlobalPaths.config)).toBe(true);
 		const tGlobalDisk = JSON.parse(readFileSync(tGlobalPaths.config, "utf8"));
 		expect(tGlobalDisk.language).toBe("zh");
@@ -1297,8 +1297,8 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 			}),
 			"utf8",
 		);
-		await runStewardCommand("team create t-merged --stay", makeDeps());
-		const tMergedPaths = stewardPaths(dir, "t-merged");
+		await runOrdonCommand("team create t-merged --stay", makeDeps());
+		const tMergedPaths = ordonPaths(dir, "t-merged");
 		const tMergedDisk = JSON.parse(readFileSync(tMergedPaths.config, "utf8"));
 		expect(tMergedDisk.language).toBe("zh"); // from global
 		expect(tMergedDisk.rackSize).toBe(4); // from global
@@ -1394,7 +1394,7 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 
 		// 4c) Legacy/hand-written team configs without the marker keep incremental global -> project -> team merging,
 		// including map keys added by lower layers.
-		const legacyPaths = stewardPaths(dir, "t-legacy");
+		const legacyPaths = ordonPaths(dir, "t-legacy");
 		mkdirSync(legacyPaths.root, { recursive: true });
 		writeFileSync(
 			legacyPaths.config,
@@ -1422,18 +1422,18 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 
 		// 6) Corrupt global config degrades gracefully with warning while seeding from project config.
 		writeFileSync(globalFile, "{ broken json", "utf8");
-		process.env.PI_STEWARD_GLOBAL_CONFIG = globalFile;
-		await runStewardCommand("team create t-bad-global --stay", makeDeps());
-		const tBadGlobalPaths = stewardPaths(dir, "t-bad-global");
+		process.env.PI_ORDON_GLOBAL_CONFIG = globalFile;
+		await runOrdonCommand("team create t-bad-global --stay", makeDeps());
+		const tBadGlobalPaths = ordonPaths(dir, "t-bad-global");
 		expect(existsSync(tBadGlobalPaths.config)).toBe(true);
 		expect(JSON.parse(readFileSync(tBadGlobalPaths.config, "utf8")).maxTeamSize).toBe(99);
 		expect(notes.some((n) => n.level === "warning" && n.text.includes("unreadable global config"))).toBe(true);
 
 		// 7) Corrupt project config fails closed WITHOUT leaving an orphan team directory behind!
 		writeFileSync(defPaths.projectConfig, "{ broken project", "utf8");
-		const badProjCandidate = stewardPaths(dir, "t-bad-proj");
+		const badProjCandidate = ordonPaths(dir, "t-bad-proj");
 		expect(() => seedNewTeamConfig(badProjCandidate, "")).toThrow(ConfigError);
-		await runStewardCommand("team create t-bad-proj --stay", makeDeps());
+		await runOrdonCommand("team create t-bad-proj --stay", makeDeps());
 		expect(existsSync(badProjCandidate.root)).toBe(false);
 		expect(notes.at(-1)?.level).toBe("error");
 
@@ -1446,8 +1446,8 @@ it("seedNewTeamConfig & /steward team create: snapshots merged project+global ->
 		expect(hostSnapshot.globalError).toBeUndefined();
 		expect(() => loadConfig(defPaths, globalFile)).toThrow(ConfigError);
 	} finally {
-		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
+		if (prevGlobalEnv === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = prevGlobalEnv;
 		rmSync(dir, { recursive: true, force: true });
 		rmSync(globalDir, { recursive: true, force: true });
 	}

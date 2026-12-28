@@ -47,7 +47,7 @@ it("M13: status json keeps only the tool name, never the raw command", () => {
 });
 
 it("M13: the injected block leaks neither tool args nor live tool state", () => {
-	const { buildStewardState } = injectModule;
+	const { buildOrdonState } = injectModule;
 	const team = fixtureTeam();
 	// fixtureTeam has no w1, so add one first; otherwise this row would never be rendered and the assertion would be vacuous.
 	team.members["w1"] = {
@@ -59,7 +59,7 @@ it("M13: the injected block leaks neither tool args nor live tool state", () => 
 		sessionFile: "",
 		generation: 1,
 	};
-	const built = buildStewardState({
+	const built = buildOrdonState({
 		task: "修 README",
 		team,
 		statuses: [
@@ -75,7 +75,7 @@ it("M13: the injected block leaks neither tool args nor live tool state", () => 
 
 // ---------------------------------------------------------------- M9: no overflow on narrow terminals
 it("M9: every panel row fits at 40 columns", () => {
-	const { StewardPanel } = uiModule;
+	const { OrdonPanel } = uiModule;
 	const rows = [
 		{
 			codename: "阿岩",
@@ -89,12 +89,12 @@ it("M9: every panel row fits at 40 columns", () => {
 		},
 		{ codename: "小满", name: "man", role: "worker", department: "docs", state: "idle" },
 	];
-	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
+	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof OrdonPanel>[1];
 	// Test both render paths: focused on someone (live window) and not focused (member rows + right-hand ghost).
 	for (const focus of ["project-survey-with-a-very-long-name", undefined]) {
-		const runtime = { lines: () => rows, focus } as unknown as ConstructorParameters<typeof StewardPanel>[0];
+		const runtime = { lines: () => rows, focus } as unknown as ConstructorParameters<typeof OrdonPanel>[0];
 		// Pin the language explicitly, so a change to the default cannot turn the layout assertions falsely green.
-		const panel = new StewardPanel(runtime, theme, () => false, () => "zh");
+		const panel = new OrdonPanel(runtime, theme, () => false, () => "zh");
 		for (const width of [40, 60, 120]) {
 			for (const line of panel.render(width)) {
 				expect(visibleWidth(line), `overflow at ${width} columns (focus=${focus ?? "none"}) (${visibleWidth(line)}): ${line}`).toBeLessThanOrEqual(width);
@@ -105,12 +105,12 @@ it("M9: every panel row fits at 40 columns", () => {
 
 // ---------------------------------------------------------------- bilingual: layout constraints in both panel languages
 it("6A: panel zh copy stays verbatim and en copy also fits", () => {
-	const { StewardPanel } = uiModule;
+	const { OrdonPanel } = uiModule;
 	const rows = [{ codename: "阿岩", name: "w1", role: "worker", department: "", state: "running" }];
-	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
-	const runtime = { lines: () => rows, focus: undefined } as unknown as ConstructorParameters<typeof StewardPanel>[0];
-	const zhPanel = new StewardPanel(runtime, theme, () => false, () => "zh");
-	const enPanel = new StewardPanel(runtime, theme, () => false, () => "en");
+	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof OrdonPanel>[1];
+	const runtime = { lines: () => rows, focus: undefined } as unknown as ConstructorParameters<typeof OrdonPanel>[0];
+	const zhPanel = new OrdonPanel(runtime, theme, () => false, () => "zh");
+	const enPanel = new OrdonPanel(runtime, theme, () => false, () => "en");
 
 	const zh = zhPanel.render(100).join("\n");
 	expect(zh.includes("对话对象 boss") && zh.includes("1 人") && zh.includes("1 运行"), `zh status bar keeps the legacy copy verbatim: ${zh}`).toBeTruthy();
@@ -126,7 +126,7 @@ it("6A: panel zh copy stays verbatim and en copy also fits", () => {
 
 it("M9: editor hint row is clipped by width too (no overflow in narrow terminals)", () => {
 	const { displayWidth, clipDisplay } = statusModule;
-	const hint = " ▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
+	const hint = " ▸ 正在和 阿岩(project-survey-with-a-very-long-name) 说话 · /ordon switch boss 回到 boss";
 	for (const width of [40, 60]) {
 		const clipped = clipDisplay(hint, width);
 		expect(displayWidth(clipped), `hint row overflows at ${width} columns: ${displayWidth(clipped)}`).toBeLessThanOrEqual(width);
@@ -181,7 +181,7 @@ it("TUI/focus-prompt-control: a forged codename cannot inject ESC/OSC/C1 into th
 	// Same visible width as the sanitized text, so clipping and the hint row stay correct.
 	const expected = uiModule.focusPrompt(clean, "en") ?? "";
 	expect(visibleWidth(out), `sanitizing must not change the visible width: ${JSON.stringify(out)}`).toBe(visibleWidth(expected));
-	// A forged focus name (the `/steward switch <codename>` argument is user input too) must not inject through the fallback either.
+	// A forged focus name (the `/ordon switch <codename>` argument is user input too) must not inject through the fallback either.
 	const broken = {
 		focus: `w${TUI_ESC}`,
 		lines: () => {
@@ -229,7 +229,7 @@ it("TUI/hire-dialog-control: forged hire fields cannot inject ESC/OSC/C1 into th
 	expect(!(captured[1] ?? "").includes("\x1b"), "the Chinese title is sanitized too").toBeTruthy();
 });
 
-it("TUI/notify-control: /steward switch notice with a forged codename carries no ESC/OSC/C1", () => {
+it("TUI/notify-control: /ordon switch notice with a forged codename carries no ESC/OSC/C1", () => {
 	const notices: string[] = [];
 	const deps = {
 		ctx: { ui: { notify: (text: string) => notices.push(text) } },

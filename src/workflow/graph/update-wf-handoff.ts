@@ -250,7 +250,7 @@ export async function rebindWorkflowNodeForHost(
 				code: "PAUSED",
 				wfId: cleanId,
 				nodeId: targetNode.id,
-				message: "The team is paused; call resume (or /steward resume) before resuming a loop-blocked workflow.",
+				message: "The team is paused; call resume (or /ordon resume) before resuming a loop-blocked workflow.",
 			};
 		}
 		const now = Date.now();
@@ -375,7 +375,7 @@ export async function rebindWorkflowNodeForHost(
 				code: "PAUSED",
 				wfId: cleanId,
 				nodeId: targetNode.id,
-				message: "The team is paused; call resume (or /steward resume) before recovering a blocked workflow node.",
+				message: "The team is paused; call resume (or /ordon resume) before recovering a blocked workflow node.",
 			};
 		}
 		if (wf.worktreeId && !targetNode.readOnly) {
@@ -563,7 +563,7 @@ export async function rebindWorkflowNodeForHost(
 			code: "PAUSED",
 			wfId: cleanId,
 			nodeId: targetNode.id,
-			message: "The team is paused; call resume (or /steward resume) before handing off or cutting over a running workflow node.",
+			message: "The team is paused; call resume (or /ordon resume) before handing off or cutting over a running workflow node.",
 		};
 	}
 

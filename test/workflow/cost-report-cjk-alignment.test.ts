@@ -17,7 +17,7 @@ function firstCell(line: string): { label: string; gap: number; rest: string } {
 }
 
 /**
- * Regression: `/steward cost --plain` (also the non-interactive `/steward cost` fallback) padded its first column with
+ * Regression: `/ordon cost --plain` (also the non-interactive `/ordon cost` fallback) padded its first column with
  * `String.prototype.padEnd`, i.e. by UTF-16 code units. A CJK character occupies 2 display columns, so a two-character
  * Chinese UI label or codename made that column 20–21 columns wide instead of 18 and drifted the `tok`/`$`/`cache`
  * columns 2–3 columns right — on exactly the rows a zh-language newcomer sees first.

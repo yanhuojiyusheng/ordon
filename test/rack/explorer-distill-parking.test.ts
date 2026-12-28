@@ -19,13 +19,13 @@ describe("explorer-distill-parking", () => {
 		return predicate();
 	}
 
-	const DISTILL_MARKER = "[steward explorer context distillation]";
+	const DISTILL_MARKER = "[ordon explorer context distillation]";
 
 	it("explorer distillation parks talk/say deliveries and replays them onto the clean root branch after the reset", async () => {
 		// Defect site: a followUp insert or a `say` arriving while the post-task distillation turn ran was consumed by that turn
 		// (its answer leaked into the seed) and then wiped by the root-branch reset, so the sender never got a reply.
 		const { RackPool } = hostModule;
-		const dir = mkdtempSync(join(tmpdir(), "steward-explorer-park-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-explorer-park-"));
 		trackTempDir(dir);
 		const agentDir = join(dir, "agent");
 		mkdirSync(agentDir, { recursive: true });
@@ -168,13 +168,13 @@ describe("distill-parked-say-refresh", () => {
 		return predicate();
 	}
 
-	const DISTILL_MARKER = "[steward explorer context distillation]";
+	const DISTILL_MARKER = "[ordon explorer context distillation]";
 
 	it("explorer distillation refreshes the agent context for a say parked during the reset", async () => {
 		// Defect site: releaseDistillParked appended parked receipts only to sessionManager, leaving agent.state.messages on
 		// the pre-reset branch, so the next model turn could not see the receipt when no parked prompt/steer forced a replay.
 		const { RackPool } = hostModule;
-		const dir = mkdtempSync(join(tmpdir(), "steward-distill-say-refresh-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-distill-say-refresh-"));
 		trackTempDir(dir);
 		const agentDir = join(dir, "agent");
 		mkdirSync(agentDir, { recursive: true });

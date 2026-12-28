@@ -33,12 +33,12 @@ const LOCKFILE_CANDIDATES = [
 ] as const;
 
 const STATE_PATHSPECS = [
-	":(exclude).pi/steward",
-	":(exclude).pi/steward/**",
-	":(exclude).pi/steward-locks",
-	":(exclude).pi/steward-locks/**",
-	":(exclude).steward",
-	":(exclude).steward/**",
+	":(exclude).pi/ordon",
+	":(exclude).pi/ordon/**",
+	":(exclude).pi/ordon-locks",
+	":(exclude).pi/ordon-locks/**",
+	":(exclude).ordon",
+	":(exclude).ordon/**",
 ];
 
 const WIN32_PATH_RE = /^(?:[A-Za-z]:|\\)/;
@@ -97,7 +97,7 @@ function hashGitOutputInto(cwd: string, args: string[], hash: ReturnType<typeof 
 	let tempDir: string | undefined;
 	let outFd: number | undefined;
 	try {
-		tempDir = mkdtempSync(join(tmpdir(), "steward-git-hash-"));
+		tempDir = mkdtempSync(join(tmpdir(), "ordon-git-hash-"));
 		// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
 		// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
 		// a marker failure must not break fingerprinting (the unmarked leftover is kept, never mis-deleted).
@@ -307,7 +307,7 @@ export function shortContentDigest(digest: string | undefined): string {
  * Pure read-only content digest for a Git worktree (never writes `.git/objects` or mutates `.git/index`):
  * - Clean working tree: `git:<HEAD^{tree}>` (exact same Git Tree SHA surfaced in `[CONTENT IDENTITY]`).
  * - Dirty working tree: `dirty:<sha256>` covering `HEAD^{tree}`, porcelain status, staged/unstaged diffs,
- *   and untracked project files (excluding Steward state dirs and excluding runtime `ENV:` / lockfiles).
+ *   and untracked project files (excluding Ordon state dirs and excluding runtime `ENV:` / lockfiles).
  * - Missing directory or failed Git probe: `undefined` (Fail-Closed).
  */
 export function computeWorktreeContentDigest(

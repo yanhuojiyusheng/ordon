@@ -1,5 +1,5 @@
 /**
- * Probe fixture for t-20261211071114: takes the very lock `/steward delivery` and `patchConfigFile` share
+ * Probe fixture for t-20261211071114: takes the very lock `/ordon delivery` and `patchConfigFile` share
  * (`${configPath}.lock`), patches the config while holding it, then keeps holding for `holdMs`.
  *
  * The parent runs the delivery command during that window: if the command really uses the same lock it must wait, and

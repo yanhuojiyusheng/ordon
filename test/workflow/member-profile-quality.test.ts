@@ -21,18 +21,18 @@ import {
 	type MemberProfilesStore,
 } from "../../src/workflow/member-profile.ts";
 import { appendTaskMetric } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory } from "../../src/workflow/task-history.ts";
 import { recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "src/workflow/engine.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "src/workflow/engine.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {
 	const dir = freshGitRepo(tag);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		idleCoalesceMs: 0,
@@ -189,7 +189,7 @@ describe("member profile quality & efficiency math and formatting", () => {
 	});
 
 	it("bounds rolling duration/token samples to 30 and keeps reviewer adoption idempotent", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-prof-cap-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-prof-cap-")));
 		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
 		for (let i = 1; i <= 35; i += 1) {
 			recordMemberTaskCompletion(storage, {
@@ -233,7 +233,7 @@ describe("member profile quality & efficiency math and formatting", () => {
 	});
 
 	it("keeps reviewed >= flagged >= adopted when crediting multiple adopted findings from a single completion", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-prof-adopt-order-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-prof-adopt-order-")));
 		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
 		recordMemberTaskCompletion(storage, {
 			taskId: "t-1",

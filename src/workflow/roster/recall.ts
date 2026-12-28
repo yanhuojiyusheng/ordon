@@ -220,7 +220,7 @@ function dropPendingStopped(host: RuntimeHost, stopped: ReadonlySet<string>): vo
  * Before clearing the ledger on stop/fire/suspend, persist unsettled round usage into `metrics.jsonl`:
  * - `reportedDone === true`: consume only the `reported` bucket and record it as `done` (preserving its submitted status);
  * - otherwise (in-flight `active` or crash-rehydrated `suspended` work): consume the bucket and record non-zero usage as
- *   `cancelled` so long-running rounds interrupted by `/steward stop`, `fire`, or department dissolve do not vanish from metrics.
+ *   `cancelled` so long-running rounds interrupted by `/ordon stop`, `fire`, or department dissolve do not vanish from metrics.
  */
 function settleMetricOnStop(host: RuntimeHost, rec: UnifiedTaskRecord): void {
 	if (rec.target === "boss" || host.closing) return;
@@ -365,8 +365,8 @@ export function flushStoppedTaskHistoryForHost(
 				...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
 				finishedAt: now,
 				durationMs: Math.max(0, now - rec.createdAt),
-				closedBy: "steward",
-				closedByLabel: "steward",
+				closedBy: "ordon",
+				closedByLabel: "ordon",
 				...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
 				...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
 				summary: reason,
@@ -421,7 +421,7 @@ export async function stopMemberWorkForHost<T>(
 		// The pause-session lock covers "stop → re-validation → ledger deletion → roster persist" as a whole; every exit must release it (releasing early loses the lock).
 		const release = host.lockPausedSessions(paused);
 		// The taskIds to handle must be snapshotted before stopping: `pool.abort` winds down running turns,
-		// clearing pending, so counting afterwards misses "the ones still running" and /steward stop would not clean up fully.
+		// clearing pending, so counting afterwards misses "the ones still running" and /ordon stop would not clean up fully.
 		for (const { taskId } of paused) stopped.add(taskId);
 		for (const [id, task] of host.pending) if (ownsTarget(task)) stopped.add(id);
 		// Snapshot references to "the entries to stop" before stopping: once the abort succeeds, turn wind-down removes them from pending
@@ -474,7 +474,7 @@ export async function stopMemberWorkForHost<T>(
 				if (state === "running" || state === "stuck" || state === "waiting") host.tracker.finish(name, "stopped", true);
 				await host.syncMemberContext(name, true).catch(() => {});
 			}));
-			if (host.stopped) throw new Error("steward is closed");
+			if (host.stopped) throw new Error("ordon is closed");
 			const failures = results.flatMap((result, index) => result.status === "rejected"
 				? [`${names[index]}：${(result.reason as Error).message}`] : []);
 			if (failures.length) throw new Error(`Could not confirm all stopped: ${failures.join(", ")}`);
@@ -557,7 +557,7 @@ export async function stopWorkForHost(host: RuntimeHost, target: string): Promis
 	const who = selected ? selected.member.codename : "all members";
 	const whoZh = selected ? selected.member.codename : "全体成员";
 	return stopMemberWorkForHost(host, names, (stopped, assigned, targets, markCommitted) => {
-		// Existing semantics of `/steward stop`: a real shutdown with the member still on the roster, so nothing more must be committed after the ledger cleanup.
+		// Existing semantics of `/ordon stop`: a real shutdown with the member still on the roster, so nothing more must be committed after the ledger cleanup.
 		const removed = clearStoppedLedgerForHost(host, stopped, assigned);
 		markCommitted();
 		flushStoppedTaskHistoryForHost(host, removed, "task stopped manually");
@@ -595,8 +595,8 @@ export async function compactWorkForHost(
 		const state = host.tracker.get(name)?.state;
 		if (state === "running" || state === "waiting" || state === "stuck") {
 			failures += 1;
-			results.push(`${who}: currently ${state}; wait for completion or run /steward stop ${name} first`);
-			resultsZh.push(`${who}：正在 ${state}，请等完工或先 /steward stop ${name}`);
+			results.push(`${who}: currently ${state}; wait for completion or run /ordon stop ${name} first`);
+			resultsZh.push(`${who}：正在 ${state}，请等完工或先 /ordon stop ${name}`);
 			continue;
 		}
 		try {
@@ -785,7 +785,7 @@ export async function fireForHost(
 			message: [
 				`Put ${list} on temporary leave (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
 				...(archived.length > 0 ? [`Archived: ${archived.map((entry) => entry.path).join(", ")}`] : []),
-				`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/steward recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
+				`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/ordon recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
 				// Roster persisted but ledger cleanup or handover registration failed: boss must see "members paused but the wrap-up has warnings"; never report failure falsely or skip the memory cleanup.
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
@@ -860,7 +860,7 @@ function queuedPoolTasksRefusalMessage(
 
 /**
  * Undelivered-handover guard shared by the paths that dissolve an empty department (`dept dissolve` and the empty-department
- * branch of `/steward dept suspend`): an empty department creates no recall snapshot, so its handover inbox would be orphaned
+ * branch of `/ordon dept suspend`): an empty department creates no recall snapshot, so its handover inbox would be orphaned
  * and later dropped by `clearOrphanedDepartmentHandovers`. Refuse until a manager handles the backlog.
  */
 function handoverBacklogRefusal(
@@ -922,7 +922,7 @@ export async function dissolveEmptyDepartmentForHost(
 		const who = snapMembers.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: false,
-			message: `Dissolve rejected: department "${department}" still has ${snapMembers.length} active member(s) (${who}). dept dissolve only allows dissolving empty shells; move members out first with dept({ action: "move", ... }) (or put them on temporary leave with fire); to put the whole department on leave, use /steward dept suspend ${department}.`,
+			message: `Dissolve rejected: department "${department}" still has ${snapMembers.length} active member(s) (${who}). dept dissolve only allows dissolving empty shells; move members out first with dept({ action: "move", ... }) (or put them on temporary leave with fire); to put the whole department on leave, use /ordon dept suspend ${department}.`,
 		};
 	}
 	const snapChildren = childDepartments(host.team, department);
@@ -1216,14 +1216,14 @@ export async function suspendDepartmentForHost(
 			message: [
 				`Dissolved "${department}"; ${list} put on temporary leave together (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
 				...(archive ? [`Archived: ${archive}`] : []),
-				`Whole department can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: /steward recall --dept ${department}; otherwise members leave automatically.`,
+				`Whole department can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: /ordon recall --dept ${department}; otherwise members leave automatically.`,
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
 			messageZh: [
 				`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 				...(archive ? [`归档：${archive}`] : []),
-				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/steward recall --dept ${department}；逾期自动离职。`,
+				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/ordon recall --dept ${department}；逾期自动离职。`,
 				...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
@@ -1380,8 +1380,8 @@ export async function recallForHost(
 	for (const name of depts) {
 		const dept = host.team.departments.find((d) => d.name === name);
 		if (dept && !dept.manager) {
-			hints.push(`"${name}" has no manager yet: /steward dept lead ${name} <member>`);
-			hintsZh.push(`「${name}」还没有部长：/steward dept lead ${name} <成员>`);
+			hints.push(`"${name}" has no manager yet: /ordon dept lead ${name} <member>`);
+			hintsZh.push(`「${name}」还没有部长：/ordon dept lead ${name} <成员>`);
 		}
 	}
 	const head =

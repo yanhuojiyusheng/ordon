@@ -8,7 +8,7 @@ import { redactCommandSecrets } from "../../workflow/report.js";
 import { readRegularFileSync } from "../../workflow/safe-read-file.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
-import { type StewardLanguage, fill, LIST_SEP, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, LIST_SEP, pickLang, TXT } from "./text.js";
 import type {
 	BossView,
 	CardBubble,
@@ -240,7 +240,7 @@ export interface ViewPreferences {
 export class ViewFeed {
 	private messages: ViewMessage[] = [];
 	/** UI language: injected from `ViewConfig.language` before every render, falling back to English announcements. */
-	private lang: StewardLanguage = "en";
+	private lang: OrdonLanguage = "en";
 	private bubbles = new Map<string, CardBubble>();
 	private activities = new Map<string, ActivitySeries>();
 	private transitions = new Map<string, CardTransition>();
@@ -265,7 +265,7 @@ export class ViewFeed {
 	private isOpen = false;
 	private unreadCount = 0;
 	private unreadMessages: ViewMessage[] = [];
-	/** Path of the persisted message pipeline file in the active team root (`.pi/steward/teams/<name>/logs/timeline.jsonl`). */
+	/** Path of the persisted message pipeline file in the active team root (`.pi/ordon/teams/<name>/logs/timeline.jsonl`). */
 	private timelineFile: string | undefined;
 
 	/**
@@ -296,7 +296,7 @@ export class ViewFeed {
 	}
 
 	/** UI language injected by the view layer from `ViewConfig.language` (only affects this instance's announcement fallback text; never persisted, no global mutable state). */
-	setLanguage(lang: StewardLanguage): void {
+	setLanguage(lang: OrdonLanguage): void {
 		this.lang = lang;
 	}
 
@@ -342,7 +342,7 @@ export class ViewFeed {
 	}
 
 	/**
-	 * Bind the active team's pipeline persistence file (`.pi/steward/teams/<name>/logs/timeline.jsonl`, also reading the legacy flat location in the same team root `<paths.root>/timeline.jsonl`),
+	 * Bind the active team's pipeline persistence file (`.pi/ordon/teams/<name>/logs/timeline.jsonl`, also reading the legacy flat location in the same team root `<paths.root>/timeline.jsonl`),
 	 * restoring history messages automatically on startup or project switch without triggering bubbles or unread badges.
 	 */
 	attachTimeline(filePath: string, legacyFilePath?: string): void {
@@ -456,7 +456,7 @@ export class ViewFeed {
 		}
 	}
 
-	/** Clear the in-memory pipeline and live state (used by `/steward clear`). */
+	/** Clear the in-memory pipeline and live state (used by `/ordon clear`). */
 	clearHistory(): void {
 		this.messages = [];
 		this.bubbles.clear();
@@ -477,7 +477,7 @@ export class ViewFeed {
 	}
 
 	/** Restore boss's most recent text output and tool names from the foreground Pi session history (only while memory is still empty; tool arguments excluded). `lang` defaults to this feed's UI language and may be injected explicitly because hydration runs before the first render's `setLanguage`. */
-	hydrateBossFromEntries(entries: readonly unknown[] | undefined, lang: StewardLanguage = this.lang): void {
+	hydrateBossFromEntries(entries: readonly unknown[] | undefined, lang: OrdonLanguage = this.lang): void {
 		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
 		const lines: string[] = [];
 		// M13: every restored line (assistant text and tool summaries alike) is redacted before clipping so secrets never reach the canvas.
@@ -1003,7 +1003,7 @@ function recordIdentity(msg: ViewMessage): string {
 	]);
 }
 
-function parseTimelineMessage(line: string, lang: StewardLanguage = "en"): ViewMessage | undefined {
+function parseTimelineMessage(line: string, lang: OrdonLanguage = "en"): ViewMessage | undefined {
 	try {
 		const raw = JSON.parse(line) as Record<string, unknown>;
 		if (!raw || typeof raw !== "object") return undefined;
@@ -1035,10 +1035,10 @@ function parseTimelineMessage(line: string, lang: StewardLanguage = "en"): ViewM
 	}
 }
 
-export function defaultNodeLabel(id: string, lang: StewardLanguage = "en"): string {
+export function defaultNodeLabel(id: string, lang: OrdonLanguage = "en"): string {
 	if (id === "user") return pickLang(lang, TXT.node.you);
 	if (id === "boss") return pickLang(lang, TXT.node.boss);
-	if (id === "system" || id === "steward") return "⚙ steward";
+	if (id === "system" || id === "ordon") return "⚙ ordon";
 	if (id.startsWith("dept:")) return fill(lang, TXT.node.inbox, { dept: id.slice(5) });
 	if (id.startsWith("pool:")) return `⊞ ${id.slice(5)}`;
 	return id;
@@ -1049,14 +1049,14 @@ function resolveNodeLabel(
 	id: string,
 	explicit: string | undefined,
 	labelOf: ((id: string) => string) | undefined,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): string {
 	if (explicit) return explicit;
 	if (
 		id === "user" ||
 		id === "boss" ||
 		id === "system" ||
-		id === "steward" ||
+		id === "ordon" ||
 		id.startsWith("dept:") ||
 		id.startsWith("pool:")
 	) {

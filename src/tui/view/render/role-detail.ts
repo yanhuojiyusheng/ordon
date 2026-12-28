@@ -9,7 +9,7 @@ import type { ViewLayout } from "../layout.js";
 import { formatClock, formatCost, formatDuration, formatTokens } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
 import { roleTasksOf } from "../task-tree.js";
-import { fill, labelPrefix, pickLang, type StewardLanguage, TXT } from "../text.js";
+import { fill, labelPrefix, pickLang, type OrdonLanguage, TXT } from "../text.js";
 import type { DepartmentView, DetailMode, RoleTaskEntry, ViewSnapshot } from "../types.js";
 import {
 	drawPlanStepRow,
@@ -181,7 +181,7 @@ export function drawDetailPane(
 		metaLines.push(
 			fill(lang, TXT.detail.bossState, {
 				state: bossStateText,
-				mode: b.inMode ? "steward" : pickLang(lang, TXT.detail.normalMode),
+				mode: b.inMode ? "ordon" : pickLang(lang, TXT.detail.normalMode),
 				model: b.model ?? placeholder,
 				thinking: b.thinkingLevel ?? placeholder,
 				dur: bossDurPart,
@@ -322,7 +322,7 @@ function drawRoleTaskListPane(input: {
 	maxY: number;
 	innerW: number;
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	tasks: readonly RoleTaskEntry[];
 	cursor: number;

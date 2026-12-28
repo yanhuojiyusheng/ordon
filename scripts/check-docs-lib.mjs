@@ -574,15 +574,15 @@ export function toolSetDiff(codeTools, docTools) {
 	};
 }
 
-/** Team-scoped state names that must never be hardcoded at the project-level `.pi/steward/` root. */
+/** Team-scoped state names that must never be hardcoded at the project-level `.pi/ordon/` root. */
 const TEAM_SCOPED_STATE =
-	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|verification|board\.md|map\.md|tasks\.json|team\.json|workflows\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json|member-profiles\.json|pause-state\.json|boss-buffer\.json)(?![\w-])/g;
-/** Concrete task directories: `.pi/steward/tasks/<id>/` (and the no-id `.pi/steward/tasks/` form). */
-const TEAM_SCOPED_TASKS = /(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/tasks\/[\w.<>/-]*/g;
+	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/ordon\/(agents|members|departments|boards|archive|logs|verification|board\.md|map\.md|tasks\.json|team\.json|workflows\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json|member-profiles\.json|pause-state\.json|boss-buffer\.json)(?![\w-])/g;
+/** Concrete task directories: `.pi/ordon/tasks/<id>/` (and the no-id `.pi/ordon/tasks/` form). */
+const TEAM_SCOPED_TASKS = /(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/ordon\/tasks\/[\w.<>/-]*/g;
 /** Fragments that are legitimately project-level: the global crash log. */
-const EXEMPT_FRAGMENTS = [/~\/\.pi\/steward\/logs\/crash\.log/g];
+const EXEMPT_FRAGMENTS = [/~\/\.pi\/ordon\/logs\/crash\.log/g];
 /** The project-level boss addendum stays legal only when the line describes a fallback/read, never an active write. */
-const PROJECT_BOSS_FALLBACK = /\.pi\/steward\/agents\/boss\.md/g;
+const PROJECT_BOSS_FALLBACK = /\.pi\/ordon\/agents\/boss\.md/g;
 const FALLBACK_CONTEXT = /\b(?:fallback|falls back|falling back|legacy|read-only|reads?)\b|回退|兼容|只读|读取/u;
 /**
  * An inline-code span is a worked example only when one of these markers immediately introduces it. A marker
@@ -627,8 +627,8 @@ const spanAt = (spans, index) => spans.find((span) => span.start <= index && ind
 const exampleIntroduces = (line, span) => EXAMPLE_MARKER.test(line.slice(0, span.open).trimEnd());
 
 /**
- * Report `${line}: ${path}` hits where a doc or comment writes team-scoped state under `.pi/steward/` at the project
- * root instead of the active team root `.pi/steward/teams/<name>/`. Project-wide paths stay legal: the shared config,
+ * Report `${line}: ${path}` hits where a doc or comment writes team-scoped state under `.pi/ordon/` at the project
+ * root instead of the active team root `.pi/ordon/teams/<name>/`. Project-wide paths stay legal: the shared config,
  * `active-team`, `tmp/`, the global crash log and the project-level `agents/boss.md` fallback. Inline-code example
  * paths that are themselves inline code and immediately introduced by an example marker ("for example", "such as",
  * "e.g.", "for instance") are ignored, while bare paths, unmarked inline code and every other inline-code path are

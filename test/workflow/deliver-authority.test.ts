@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { expect, it } from "vitest";
-import { memberDeliverableFile, memberDeliverablesDir, type StewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDeliverablesDir, type OrdonPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { QueuedTask } from "../../src/workflow/runtime-types.ts";
 import { describeForeignDeliveries } from "../../src/workflow/runtime-tasks.ts";
 import { type UnifiedTaskRecord, readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
@@ -14,7 +14,7 @@ import { queuedTaskOf, runtimeInternals } from "./_ledger-fixture.ts";
 
 type DeliverRequest = Extract<MemberRpcPayload, { kind: "deliver" }>;
 
-function seedTask(paths: StewardPaths, taskId: string, overrides: Partial<UnifiedTaskRecord> = {}): UnifiedTaskRecord {
+function seedTask(paths: OrdonPaths, taskId: string, overrides: Partial<UnifiedTaskRecord> = {}): UnifiedTaskRecord {
 	const rec: UnifiedTaskRecord = {
 		taskId,
 		target: "w1",
@@ -22,7 +22,7 @@ function seedTask(paths: StewardPaths, taskId: string, overrides: Partial<Unifie
 		assignerLabel: "boss",
 		text: "seed goal",
 		state: "pending_review",
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		createdAt: Date.now(),
 		generation: 1,
 		...overrides,
@@ -37,14 +37,14 @@ function seedTask(paths: StewardPaths, taskId: string, overrides: Partial<Unifie
  */
 async function deliverProject(
 	label: string,
-	seed: (paths: StewardPaths, team: Team) => void,
-	body: (ctx: { rt: StewardRuntime; paths: StewardPaths; team: Team }) => Promise<void>,
+	seed: (paths: OrdonPaths, team: Team) => void,
+	body: (ctx: { rt: OrdonRuntime; paths: OrdonPaths; team: Team }) => Promise<void>,
 ): Promise<void> {
 	const { dir, paths, team } = freshProject(label);
 	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 	seed(paths, team);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${label}`,
 		idleCoalesceMs: 0,
@@ -495,7 +495,7 @@ it("durable idempotency: a restarted host still recognizes the identical retry a
 			expect(readTaskLedger(paths).get(taskId)?.deliverableDigest, "the ledger must carry the content digest").toMatch(/^[0-9a-f]{64}$/);
 
 			// A fresh host process: new cache, same ledger and same deliverable directory.
-			const restarted = new StewardRuntime({
+			const restarted = new OrdonRuntime({
 				cwd: paths.projectRoot,
 				sessionId: "sess-durable-restarted",
 				idleCoalesceMs: 0,
@@ -606,7 +606,7 @@ it("durable idempotency after v2: a restarted host replays the identical rework 
 			expect(second.ok, `the rework must commit: ${second.text}`).toBe(true);
 			expect(second.details?.version).toBe(2);
 
-			const restarted = new StewardRuntime({
+			const restarted = new OrdonRuntime({
 				cwd: paths.projectRoot,
 				sessionId: "sess-durable-v2-restarted",
 				idleCoalesceMs: 0,
@@ -664,7 +664,7 @@ it("digest replay after restart: the recovered ledger row is re-verified against
 	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 	seedTask(paths, taskId, { state: "active" });
 	saveTeam(paths, team);
-	const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-replay-1", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
+	const rt1 = new OrdonRuntime({ cwd: dir, sessionId: "sess-replay-1", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
 	trackRuntime(rt1);
 	rt1.start();
 	try {
@@ -676,7 +676,7 @@ it("digest replay after restart: the recovered ledger row is re-verified against
 	const v1 = memberDeliverableFile(paths, "w1", taskId, 1, 1);
 	expect(existsSync(v1)).toBe(true);
 	rmSync(v1, { force: true });
-	const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-replay-2", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
+	const rt2 = new OrdonRuntime({ cwd: dir, sessionId: "sess-replay-2", idleCoalesceMs: 0, deliverToBoss: () => {}, onWarning: () => {} });
 	trackRuntime(rt2);
 	rt2.start();
 	try {
@@ -744,7 +744,7 @@ it("receipt recovery: a committed deliverable whose receipt never left is re-not
 	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 	seedTask(paths, taskId, { state: "active" });
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-receipt-recovery",
 		idleCoalesceMs: 0,

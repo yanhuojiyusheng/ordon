@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { ROLE_TOOLS, type MemberRpcReply, type RackEvent } from "../../src/rack/rack-protocol.ts";
 import {
 	checkWorktreeToolCall,
@@ -15,7 +15,7 @@ import {
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
 import { findOutOfScopePaths } from "../../src/workflow/brief.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import { TaskController } from "../../src/workflow/runtime-tasks.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -26,12 +26,12 @@ type RuntimeInternals = {
 	tasks: TaskController;
 };
 
-function internals(rt: StewardRuntime): RuntimeInternals {
+function internals(rt: OrdonRuntime): RuntimeInternals {
 	return rt as unknown as RuntimeInternals;
 }
 
 function callWorktreeRpc(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	member: string,
 	event: Omit<Extract<RackEvent, { kind: "worktree" }>, "kind" | "requestId" | "generation"> & { generation?: number },
 ): Promise<MemberRpcReply> {
@@ -55,7 +55,7 @@ function callWorktreeRpc(
 }
 
 function seedActiveTask(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	input: {
 		taskId: string;
 		target: string;
@@ -124,7 +124,7 @@ describe("worker experimental scratch worktrees", () => {
 
 	it("places worker scratch worktrees strictly under members/<ownDir>/worktrees/, allows worker drop on scratch only, and blocks worker drop on task worktrees", async () => {
 		const repo = freshRepo("worker-scratch-basic");
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -134,7 +134,7 @@ describe("worker experimental scratch worktrees", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: repo, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: repo, deliverToBoss: () => {} });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -172,7 +172,7 @@ describe("worker experimental scratch worktrees", () => {
 		const scratchPath1 = created1.details?.path as string;
 		const scratchBranch1 = created1.details?.branch as string;
 		expect(scratchId1).toBe("scratch-t-main-work-alt-fix");
-		expect(scratchBranch1).toBe("steward/scratch-t-main-work-alt-fix");
+		expect(scratchBranch1).toBe("ordon/scratch-t-main-work-alt-fix");
 		expect(dirname(scratchPath1)).toBe(join(dirname(w1.sessionFile), "worktrees"));
 		expect(existsSync(join(scratchPath1, ".git"))).toBe(true);
 
@@ -239,7 +239,7 @@ describe("worker experimental scratch worktrees", () => {
 
 	it("refuses scratch creation for readOnly or pending_review tasks and auto-reclaims scratches on merge, finish_task, fire, and prune", async () => {
 		const repo = freshRepo("worker-scratch-reclaim");
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -248,7 +248,7 @@ describe("worker experimental scratch worktrees", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: repo, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: repo, deliverToBoss: () => {} });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -338,7 +338,7 @@ describe("worker experimental scratch worktrees", () => {
 
 	it("worktree-guard allows editing own tool-created scratch worktree while blocking fake dirs, sibling scratches, node_modules, frozen tasks, and raw git worktree in bash", () => {
 		const repo = freshRepo("worker-scratch-guard");
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -478,7 +478,7 @@ describe("worker experimental scratch worktrees", () => {
 
 	it("host-proxied worktree({ action: 'commit' }) supports worker partial atomic commits with writeScope/freeze/redaction enforcement, manager dept commits, and linear finish_wf replay", async () => {
 		const repo = freshRepo("wt-commit-linear");
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -489,7 +489,7 @@ describe("worker experimental scratch worktrees", () => {
 		saveTeam(paths, team);
 
 		const bossDeliveries: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: repo,
 			deliverToBoss: (msg) => {
 				bossDeliveries.push(msg);
@@ -579,7 +579,7 @@ describe("worker experimental scratch worktrees", () => {
 		const stateRes = await callWorktreeRpc(rt, "w2", {
 			action: "commit",
 			message: "bad state",
-			files: [".pi/steward/config.json"],
+			files: [".pi/ordon/config.json"],
 		});
 		expect(stateRes.ok).toBe(false);
 
@@ -669,7 +669,7 @@ describe("worker experimental scratch worktrees", () => {
 		const repo = freshRepo("wt-commit-scope-parity");
 		const gitIn = (dir: string, ...args: string[]) =>
 			execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -774,7 +774,7 @@ describe("worker experimental scratch worktrees", () => {
 
 	it("linear replay preserves merge-commit content or fails atomically keeping the scene (clean sync, manual merge extras, first-commit conflict)", () => {
 		const repo = freshRepo("wt-linear-merge-integrity");
-		const paths = stewardPaths(repo);
+		const paths = ordonPaths(repo);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -783,7 +783,7 @@ describe("worker experimental scratch worktrees", () => {
 			{ name: "w2", codename: "Bo", role: "worker", department: "" },
 		]);
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: repo, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: repo, deliverToBoss: () => {} });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -835,7 +835,7 @@ describe("worker experimental scratch worktrees", () => {
 		gitIn(extra.path, "merge", "--no-commit", "--no-ff", "main");
 		writeFileSync(join(extra.path, "merge-extra.ts"), "export const mergeExtra = 1;\n");
 		gitIn(extra.path, "add", "merge-extra.ts");
-		gitIn(extra.path, "commit", "-m", "steward: sync with extra file");
+		gitIn(extra.path, "commit", "-m", "ordon: sync with extra file");
 		const extraBranch = gitIn(repo, "rev-parse", "--verify", `refs/heads/${extra.branch}`);
 		const rootBeforeExtra = gitIn(repo, "rev-parse", "HEAD");
 		const extraRes = rt.mergeWorktree("wf-linear-merge-extra", { strategy: "linear" });

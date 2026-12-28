@@ -13,7 +13,7 @@ import {
 } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
 import { roleTasksOf } from "../task-tree.js";
-import { fill, pickLang, type StewardLanguage, TXT } from "../text.js";
+import { fill, pickLang, type OrdonLanguage, TXT } from "../text.js";
 import type { DetailMode, Rect, ViewSnapshot, WfDetailMode } from "../types.js";
 import { workflowSelectedNode } from "../wf-pane.js";
 import { passesFilter, phaseLabel } from "./shared.js";
@@ -41,7 +41,7 @@ export function drawTopBar(
 
 	let x = 2;
 	const maxLeftX = Math.max(x, rightX - 1);
-	x += canvas.drawText(x, 0, ` pi-steward · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
+	x += canvas.drawText(x, 0, ` ordon · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
 
 	const alertIcon = palette.ascii ? "!" : "⚠";
 	const alertBadge = snapshot.alertCount > 0 ? ` ${alertIcon}${snapshot.alertCount} ` : undefined;
@@ -119,7 +119,7 @@ export function drawBusLabel(
 	const y = layout.busY;
 	const ascii = palette.ascii;
 	const arrowR = palette.icons.arrow.right;
-	const lang: StewardLanguage = state?.lang ?? "en";
+	const lang: OrdonLanguage = state?.lang ?? "en";
 	let segs: Array<[string, CellStyle]> = [[pickLang(lang, TXT.message.busLabel), palette.style("dim")]];
 	if (state) {
 		const flying = state.arrows
@@ -151,7 +151,7 @@ export function drawRecallBar(
 	rect: Rect,
 	palette: ViewPalette,
 	now: number,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): void {
 	const dash = palette.ascii ? "-" : "┄";
 	const items = snapshot.recalls.map((r) => {
@@ -412,7 +412,7 @@ export function drawBottomBar(
 export function helpOverlayGeometry(
 	layout: ViewLayout,
 	ascii: boolean,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { x: number; y: number; boxW: number; boxH: number; keyW: number } | undefined {
 	const rows = helpRows(lang);
 	const legend = helpLegend(ascii, lang);
@@ -431,7 +431,7 @@ export function helpOverlayGeometry(
 	};
 }
 
-function helpRows(lang: StewardLanguage = "en"): Array<[string, string]> {
+function helpRows(lang: OrdonLanguage = "en"): Array<[string, string]> {
 	const T = TXT.help;
 	return [
 		["Esc / q", pickLang(lang, T.close)],
@@ -449,7 +449,7 @@ function helpRows(lang: StewardLanguage = "en"): Array<[string, string]> {
 	];
 }
 
-function helpLegend(ascii: boolean, lang: StewardLanguage = "en"): Array<[string, string]> {
+function helpLegend(ascii: boolean, lang: OrdonLanguage = "en"): Array<[string, string]> {
 	const T = TXT.help;
 	return ascii
 		? [
@@ -462,7 +462,7 @@ function helpLegend(ascii: boolean, lang: StewardLanguage = "en"): Array<[string
 			];
 }
 
-export function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette, lang: StewardLanguage = "en"): void {
+export function drawHelpOverlay(canvas: Canvas, layout: ViewLayout, palette: ViewPalette, lang: OrdonLanguage = "en"): void {
 	const geo = helpOverlayGeometry(layout, palette.ascii, lang);
 	if (!geo) return;
 	const rows = helpRows(lang);

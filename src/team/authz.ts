@@ -20,7 +20,7 @@
 import type { Member, Role, Team, ThinkingLevel } from "./types.js";
 import { TeamError } from "./team.js";
 import { findBossDirectGateBlockerLike, findBossPoolGateBlockerLike } from "./target-policy.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import {
 	actingSuperiorOfDepartment,
 	actingSuperiorOfMember,
@@ -421,7 +421,7 @@ export function authorize(team: Team, request: Request): Verdict {
  *   `member/note.ts` keeps its own `authorize()` scope);
  * - members reporting directly to boss without a department, first-level current managers, and members temporarily under Boss's direct command while superior managers are vacant are allowed through;
  * - when a target member has an incumbent manager above and `overrideManager: true` is not explicitly declared, skipped-level penetration is denied and the responsible manager for that branch is named;
- * - human foreground commands (`/steward switch`) and low-level programmatic APIs (`runtime.createTask`) do not go through this gate.
+ * - human foreground commands (`/ordon switch`) and low-level programmatic APIs (`runtime.createTask`) do not go through this gate.
  */
 export function checkBossDirectCommandGate(
 	team: Team,
@@ -499,7 +499,7 @@ export function hireDepartment(team: Team, from: string, requested: string | und
  */
 export function applyHire(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	inputs: Array<{
 		name: string;
 		codename?: string;
@@ -512,7 +512,7 @@ export function applyHire(
 		temporary?: boolean;
 		departmentTemporary?: boolean;
 	}>,
-	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
+	hired: (t: Team, p: OrdonPaths, i: typeof inputs) => Member[],
 	options?: { maxDepth?: number; warnings?: string[] },
 ): Member[] {
 	// Confirm before placing that this batch cannot create a department without a manager (throwing after that would leave half a batch placed).

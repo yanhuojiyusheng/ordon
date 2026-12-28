@@ -7,7 +7,7 @@ import { ZERO_USAGE, type MemberUsage } from "../../src/team/types.js";
 import { registerBossTools } from "../../src/tools/boss/index.js";
 import { createMemberTools } from "../../src/tools/member/index.js";
 import { readTaskMetrics } from "../../src/workflow/metrics.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo, internals } from "./_worktree-fixture.js";
@@ -81,7 +81,7 @@ it("execution-mode contract: stateful/mutex tools (including create_wf/update_wf
 
 it("in-flight settleWorktree serialization and new-task start waiting: a new task does not jump the queue before the merge finishes, starts from the latest HEAD after it, and two settles do not step on each other", async () => {
 	const dir = freshRepo("settle-barrier");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
 			{ name: "m1", codename: "Manny", role: "manager", department: "Platform" },
@@ -173,7 +173,7 @@ it("in-flight settleWorktree serialization and new-task start waiting: a new tas
 
 it("settleWorktree(merge) waits for an already-reported task's in-flight wrap-up to release the worktree lock, while still refusing unfinished tasks immediately", async () => {
 	const dir = freshRepo("settle-wait-delivered-wrapup");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let finishTurnGate: (() => void) | undefined;
 	try {
 		await hireApproved(runtime, [
@@ -328,7 +328,7 @@ it("rack post-done seal: non-escalated sole-task report(done) defers emission an
 
 it("finish_task(done) refuses to close a task whose isolated worktree still holds unmerged changes, succeeds after merge, and still allows cancel", async () => {
 	const dir = freshRepo("finish-blocks-unmerged-wt");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
 			{ name: "w1", codename: "Yu", role: "worker", department: "" },
@@ -386,7 +386,7 @@ it("finish_task(done) refuses to close a task whose isolated worktree still hold
 
 it("finish_task(done) waits for an already-reported task's closing stop turn so final turn usage is not truncated from metrics.jsonl", async () => {
 	const dir = freshRepo("finish-waits-tail-metrics");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let finishTurnGate: (() => void) | undefined;
 	try {
 		await hireApproved(runtime, [
@@ -402,7 +402,7 @@ it("finish_task(done) waits for an already-reported task's closing stop turn so 
 		const rt = runtime as unknown as {
 			usageOf: () => { usage: MemberUsage; cost: number };
 			delivery: { deliverReport: (m: unknown, e: unknown) => void };
-			paths: StewardRuntime["paths"];
+			paths: OrdonRuntime["paths"];
 		};
 		rt.usageOf = () => ({ usage: { ...usage }, cost });
 		const pool = runtime.pool as unknown as {

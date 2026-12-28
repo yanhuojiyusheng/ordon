@@ -2,10 +2,10 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { memberDeliverableFile, memberDir, memberDirOf, memberSessionFile, MemberPathEscapeError, notesFile, reportFile, SessionFileEscapeError, statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDir, memberDirOf, memberSessionFile, MemberPathEscapeError, notesFile, reportFile, SessionFileEscapeError, statusFile, ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam, setStatus } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 
 const dirs: string[] = [];
@@ -16,9 +16,9 @@ afterEach(() => {
 const owners = { members: {} };
 
 function project(tag: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-${tag}-`));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	mkdirSync(paths.members, { recursive: true });
 	return { dir, paths, canonical: join(paths.members, "w1", "session.jsonl") };
 }
@@ -37,9 +37,9 @@ it("session containment: a normal relative path is anchored at the team root, wh
 });
 
 it("session containment: a missing members root without dangling ancestors still accepts a normal relative path", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-session-missing-root-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-session-missing-root-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const warnings: string[] = [];
 	const accepted = memberSessionFile(paths, owners, "w1", 1, "members/w1/session.jsonl", warnings);
 	expect(accepted, "a missing members root under normal directories must keep the anchored path").toBe(join(paths.members, "w1", "session.jsonl"));
@@ -66,11 +66,11 @@ it("session containment: an intermediate dangling symlink is rejected before and
 });
 
 it("session containment: a missing members root with a dangling ancestor link is rejected", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-session-dangling-root-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-session-dangling-root-"));
 	dirs.push(dir);
 	const outsideRoot = join(dir, "outside-root");
 	symlinkSync(outsideRoot, join(dir, ".pi"));
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const warnings: string[] = [];
 	expect(() => memberSessionFile(paths, owners, "w1", 1, "members/w1/session.jsonl", warnings), "a dangling .pi ancestor leaves no safe path, so it must fail loudly").toThrow(SessionFileEscapeError);
 	expect(warnings.join("\n"), "the dangling root ancestor must be observable").toContain("escapes the members root");
@@ -108,9 +108,9 @@ it("session containment: a symlinked members/<name> makes the canonical fallback
 });
 
 it("session containment: a symlinked members root makes every path unsafe and is rejected", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-session-root-link-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-session-root-link-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const outsideDir = join(dir, "outside-members");
 	mkdirSync(outsideDir);
 	mkdirSync(dirname(paths.members), { recursive: true });
@@ -131,9 +131,9 @@ it("session containment: an ordinary in-root per-member path keeps working and d
 });
 
 it("session containment: an outside members root does not make the whole roster unloadable; the affected member is marked unavailable and reported", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-session-load-team-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-session-load-team-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const outsideDir = join(dir, "outside-members");
 	mkdirSync(outsideDir);
@@ -168,9 +168,9 @@ it("session containment: an outside members root does not make the whole roster 
 });
 
 it("runtime containment: a repaired members root lets the same running process dispatch a formerly degraded member again", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-runtime-heal-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-runtime-heal-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const outsideDir = join(dir, "outside");
 	mkdirSync(outsideDir);
@@ -184,7 +184,7 @@ it("runtime containment: a repaired members root lets the same running process d
 		})}\n`,
 		"utf8",
 	);
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-heal", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-heal", deliverToBoss: () => {} });
 	try {
 		const pool = runtime.pool as unknown as {
 			refreshMemberAvailability?: (member: string) => { sessionFile?: string; unavailable?: string } | undefined;
@@ -201,9 +201,9 @@ it("runtime containment: a repaired members root lets the same running process d
 });
 
 it("runtime containment: an externally linked member directory degrades notes only and never aborts start or dispatch", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-runtime-notes-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-runtime-notes-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const outsideDir = join(dir, "outside");
 	mkdirSync(outsideDir);
@@ -216,7 +216,7 @@ it("runtime containment: an externally linked member directory degrades notes on
 		})}\n`,
 		"utf8",
 	);
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-notes-escape", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-notes-escape", deliverToBoss: () => {} });
 	const pool = runtime.pool as unknown as { setContext: () => Promise<void>; runTask: () => Promise<{ status: string; text: string }> };
 	pool.setContext = async () => {};
 	pool.runTask = async () => ({ status: "done", text: "done" });
@@ -232,9 +232,9 @@ it("runtime containment: an externally linked member directory degrades notes on
 });
 
 it("status containment: one member's unusable session path degrades that member only and never aborts the whole status refresh", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-status-hydrate-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-status-hydrate-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const outsideDir = join(dir, "outside-w2");
 	// The whole `members` root is an outside symlink (the reported case): every member's recorded path escapes, and an unguarded replay throws.
@@ -277,9 +277,9 @@ it("status containment: one member's unusable session path degrades that member 
 });
 
 it("member path boundary: member-scoped status/notes/deliverables refuse an outside symlink on the members root or the member directory", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-member-boundary-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-member-boundary-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const outsideDir = join(dir, "outside-members");
 	mkdirSync(outsideDir, { recursive: true });
@@ -306,9 +306,9 @@ it("member path boundary: member-scoped status/notes/deliverables refuse an outs
 
 it("member path boundary: a roster member's canonical directory symlinked outside or dangling is rejected by all derived paths", () => {
 	for (const mode of ["outside", "dangling"] as const) {
-		const dir = mkdtempSync(join(tmpdir(), `steward-member-boundary-canonical-${mode}-`));
+		const dir = mkdtempSync(join(tmpdir(), `ordon-member-boundary-canonical-${mode}-`));
 		dirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const canonicalDir = join(paths.members, "eng-worker-Ada-w1");
 		if (mode === "outside") {

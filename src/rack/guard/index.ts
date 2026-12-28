@@ -28,7 +28,7 @@ export {
 	managerNeedsReadOnlyBash,
 	isManagerRootRepoWritePath,
 	isReadOnlyTaskAllowedWritePath,
-	remapRelativeStewardTmpPath,
+	remapRelativeOrdonTmpPath,
 	findWriteScopeViolationPath,
 	resolveWorktreeBinDir,
 	resolveWorktreeBinDirs,

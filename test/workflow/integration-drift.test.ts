@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { formatIntegrationDriftBlock } from "../../src/workflow/acceptance.js";
 import {
@@ -13,11 +13,11 @@ import {
 	runIntegrationCandidateChecks,
 } from "../../src/workflow/acceptance-runner.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -79,11 +79,11 @@ async function waitUntil(pred: () => boolean, timeoutMs = 10_000, label = "condi
 
 function listIntegrationTmpDirs(dir: string): string[] {
 	const out: string[] = [];
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	for (const tmpRoot of [paths.tmp, join(paths.root, "tmp")]) {
 		if (!existsSync(tmpRoot)) continue;
 		for (const name of readdirSync(tmpRoot)) {
-			if (name.startsWith("integration-") || name.startsWith("steward-integration-")) out.push(name);
+			if (name.startsWith("integration-") || name.startsWith("ordon-integration-")) out.push(name);
 		}
 	}
 	return out;
@@ -105,10 +105,10 @@ it("formatIntegrationDriftBlock returns empty string when there is no drift", ()
 });
 
 it("Layer 1: detects pre-deliver base commits via merge-base, overlapping files, related modules, and affected symbols", () => {
-	const dir = freshGitRepo("steward-drift-l1");
+	const dir = freshGitRepo("ordon-drift-l1");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-b");
-	gitIn(dir, "worktree", "add", "-b", "steward/task-b", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-b");
+	gitIn(dir, "worktree", "add", "-b", "ordon/task-b", wtDir, baseC0);
 
 	// Worker B edits caller.mjs (same module as api.mjs) while still on C0.
 	writeFileSync(
@@ -170,10 +170,10 @@ it("Layer 1: detects pre-deliver base commits via merge-base, overlapping files,
 });
 
 it("drift detects cross-directory base renames against the worker's old path and keeps deleted-file symbols", () => {
-	const dir = freshGitRepo("steward-drift-rename");
+	const dir = freshGitRepo("ordon-drift-rename");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-rename");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-rename", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-rename");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-rename", wtDir, baseC0);
 
 	writeFileSync(
 		join(wtDir, "src", "workflow", "api.mjs"),
@@ -205,13 +205,13 @@ it("drift detects cross-directory base renames against the worker's old path and
 });
 
 it("drift keeps directory writeScope entries from polluting related-module detection", () => {
-	const dir = freshGitRepo("steward-drift-dirscope");
+	const dir = freshGitRepo("ordon-drift-dirscope");
 	writeFileSync(join(dir, "src", "root-helper.mjs"), "export const rootHelper = 1;\n", "utf8");
 	gitIn(dir, "add", "src/root-helper.mjs");
 	gitIn(dir, "commit", "-m", "add root helper");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-dirscope");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-dirscope", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-dirscope");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-dirscope", wtDir, baseC0);
 	const snap = captureWorktreeFingerprint(wtDir, dir, "master");
 
 	writeFileSync(join(dir, "src", "root-helper.mjs"), "export const rootHelper = 2;\n", "utf8");
@@ -244,10 +244,10 @@ it("drift keeps directory writeScope entries from polluting related-module detec
 });
 
 it("drift keeps overlap and symbol analysis on a diverged base", () => {
-	const dir = freshGitRepo("steward-drift-diverged");
+	const dir = freshGitRepo("ordon-drift-diverged");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-diverged");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-diverged", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-diverged");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-diverged", wtDir, baseC0);
 	writeFileSync(
 		join(wtDir, "src", "workflow", "api.mjs"),
 		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}-worker`;\n}\n',
@@ -281,12 +281,12 @@ it("drift keeps overlap and symbol analysis on a diverged base", () => {
 });
 
 it("trial merge overlay includes non-ASCII untracked files and untracked symlinks", async () => {
-	const dir = freshGitRepo("steward-drift-overlay");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-drift-overlay");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-overlay");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-overlay", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-overlay");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-overlay", wtDir, baseC0);
 	const unicodeName = "\u6587\u6863.txt";
 	writeFileSync(join(wtDir, unicodeName), "worker-notes\n", "utf8");
 	symlinkSync(unicodeName, join(wtDir, "notes-link.txt"));
@@ -320,7 +320,7 @@ function createTestRuntime(
 	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
 ) {
 	const bossMessages: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		idleCoalesceMs: 0,
@@ -356,8 +356,8 @@ function createTestRuntime(
 }
 
 it("Layer 2: catches silent semantic integration drift after clean git merge and cleans up ephemeral worktree", async () => {
-	const dir = freshGitRepo("steward-drift-semantic");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-drift-semantic");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const { rt, gates, boundDirs } = createTestRuntime(dir, "boss-drift-semantic", [
 		{ name: "hai", codename: "Hai", role: "worker" },
@@ -421,14 +421,14 @@ it("Layer 2: catches silent semantic integration drift after clean git merge and
 });
 
 it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", async () => {
-	const dir = freshGitRepo("steward-drift-matrix");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-drift-matrix");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
 
 	// 1. Compatible overlapping drift: master adds a new export to src/workflow/api.mjs; worker edits caller.mjs.
-	const wtPass = join(dir, ".pi", "steward", "worktrees", "wt-pass");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-pass", wtPass, baseC0);
+	const wtPass = join(dir, ".pi", "ordon", "worktrees", "wt-pass");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-pass", wtPass, baseC0);
 	writeFileSync(
 		join(wtPass, "src", "workflow", "caller.mjs"),
 		'import { resolveTarget } from "./api.mjs";\nconst out = resolveTarget("ok", "t-1");\nif (out !== "ok:t-1") throw new Error(out);\n',
@@ -436,8 +436,8 @@ it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", as
 	);
 
 	// 2. Conflicting drift: worker modifies line 1 of src/workflow/api.mjs incompatibly with master.
-	const wtConflict = join(dir, ".pi", "steward", "worktrees", "wt-conflict");
-	gitIn(dir, "worktree", "add", "-b", "steward/wt-conflict", wtConflict, baseC0);
+	const wtConflict = join(dir, ".pi", "ordon", "worktrees", "wt-conflict");
+	gitIn(dir, "worktree", "add", "-b", "ordon/wt-conflict", wtConflict, baseC0);
 	writeFileSync(
 		join(wtConflict, "src", "workflow", "api.mjs"),
 		'export function resolveTarget(host, taskId) {\n\treturn `${host}::${taskId}`;\n}\n',
@@ -463,8 +463,8 @@ it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", as
 		baseBranch: "master",
 		checks: [
 			"node src/workflow/caller.mjs",
-			// Integration worktree lives under `.pi/steward/tmp/steward-integration-*/wt` with `.steward-tmp-owner.json` on the outer container dir (not inside `wt`).
-			'test -f ../.steward-tmp-owner.json && test ! -e .steward-tmp-owner.json && case "$PWD" in */.pi/steward/tmp/steward-integration-*/wt) exit 0;; *) exit 1;; esac',
+			// Integration worktree lives under `.pi/ordon/tmp/ordon-integration-*/wt` with `.ordon-tmp-owner.json` on the outer container dir (not inside `wt`).
+			'test -f ../.ordon-tmp-owner.json && test ! -e .ordon-tmp-owner.json && case "$PWD" in */.pi/ordon/tmp/ordon-integration-*/wt) exit 0;; *) exit 1;; esac',
 		],
 		runner,
 	});
@@ -501,7 +501,7 @@ it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", as
 });
 
 it("bare deliver receipt (without acceptance pipeline) surfaces [Integration Drift] on overlapping base changes", async () => {
-	const dir = freshGitRepo("steward-drift-bare");
+	const dir = freshGitRepo("ordon-drift-bare");
 	const { rt, bossMessages, gates, boundDirs } = createTestRuntime(dir, "boss-drift-bare", [
 		{ name: "hai", codename: "Hai", role: "worker" },
 	]);
@@ -543,10 +543,10 @@ it("bare deliver receipt (without acceptance pipeline) surfaces [Integration Dri
 });
 
 it("keeps directory-only writeScope sibling files out of overlappingFiles and folds multiple siblings per directory", () => {
-	const dir = freshGitRepo("steward-drift-dir-fold");
+	const dir = freshGitRepo("ordon-drift-dir-fold");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-dir");
-	gitIn(dir, "worktree", "add", "-b", "steward/task-dir", wtDir, baseC0);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", "wt-dir");
+	gitIn(dir, "worktree", "add", "-b", "ordon/task-dir", wtDir, baseC0);
 
 	// Worker adds its own file inside `test/workflow/` while declaring directory writeScope `test/workflow/`.
 	mkdirSync(join(wtDir, "test", "workflow"), { recursive: true });

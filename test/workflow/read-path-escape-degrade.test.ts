@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 
 import type { RackPool } from "../../src/rack/host.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { buildMemberState } from "../../src/workflow/inject.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
 import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
@@ -21,7 +21,7 @@ import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.t
 
 /** Replace `members/<dir>` with a symlink to an outside directory, so every derived artifact of that member escapes `members/`. */
 function escapeDirAt(memberDir: string): void {
-	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "steward-member-escape-")));
+	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-member-escape-")));
 	rmSync(memberDir, { recursive: true, force: true });
 	symlinkSync(victim, memberDir);
 }
@@ -43,7 +43,7 @@ it("workflow/read-path-escape: worktree department resolution degrades to \"unkn
 		taskId: "t-escaped-dept",
 		root: fixture.dir,
 		path: join(fixture.dir, "escaped-worktree"),
-		branch: "steward/t-escaped-dept",
+		branch: "ordon/t-escaped-dept",
 		base: "main",
 		createdAt: 1,
 		owner: "ghost",
@@ -78,8 +78,8 @@ it("workflow/read-path-escape: the injected [NOTES] pointer is dropped instead o
 });
 
 it("workflow/read-path-escape: firing a member whose archive needs an escaped report path still succeeds", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-read-escape-roster-"));
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-read-escape", deliverToBoss: () => {} }));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-read-escape-roster-"));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-read-escape", deliverToBoss: () => {} }));
 	try {
 		const { paths, team } = buildSampleTeam(dir);
 		// An old row without `reportPath`: the archive has to resolve it from the escaped member directory.

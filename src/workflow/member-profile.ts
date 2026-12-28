@@ -1,5 +1,5 @@
 /**
- * Objective per-member capability & completion profiles (`.pi/steward/teams/<name>/member-profiles.json`).
+ * Objective per-member capability & completion profiles (`.pi/ordon/teams/<name>/member-profiles.json`).
  *
  * Records only verifiable facts — familiar modules (derived from real modified/reviewed paths), completed task counts,
  * first-pass acceptance counts, cumulative rework counts, and recent completed task titles — with zero subjective scoring.
@@ -28,7 +28,7 @@ const MAX_ADOPTED_REVIEW_IDS = 50;
 const MIN_PERCENT_SAMPLE = 3;
 const MAX_RECENT_TITLE_CHARS = 64;
 const CONTAINER_DIRS = new Set(["src", "test", "tests", "lib", "app", "apps", "packages", "pkg", "modules", "internal", "cmd"]);
-const IGNORED_PATH_PREFIXES = [".pi/steward", ".steward", "node_modules", ".git"];
+const IGNORED_PATH_PREFIXES = [".pi/ordon", ".ordon", "node_modules", ".git"];
 const FILE_EXT_RE = /\.[A-Za-z0-9]{1,8}$/;
 const ROOT_CONFIG_RE = /\.(?:json|ya?ml|toml|ini|lock|cjs|mjs|config\.[A-Za-z0-9]+)$/i;
 
@@ -126,7 +126,7 @@ export interface MemberProfileRecord {
 	firstCheckPassCount?: number;
 	/** Rolling window (up to 30 most recent) of task execution durations in ms (for median calculation). */
 	durationSamples?: number[];
-	/** Rolling window (up to 30 most recent) of total tokens consumed (`usage.total`, matching `/steward cost`, for median calculation). */
+	/** Rolling window (up to 30 most recent) of total tokens consumed (`usage.total`, matching `/ordon cost`, for median calculation). */
 	tokenSamples?: number[];
 	/** Objective review-specific metrics (populated for `reviewOf` tasks and `reviewer`-role completions). */
 	reviewStats?: MemberReviewStats;
@@ -161,7 +161,7 @@ export interface ProfileCompletionInput {
 	fallbackText?: string;
 	/** Objective task execution duration in ms (accumulated active duration from metrics, or phase fallback). */
 	durationMs?: number;
-	/** Objective total tokens consumed by this task (`usage.total`, consistent with `/steward cost`). */
+	/** Objective total tokens consumed by this task (`usage.total`, consistent with `/ordon cost`). */
 	tokens?: number;
 	/** Objective first-round programmatic check result (`true` = all passed on first delivery, `false` = failed, `undefined` = no checks). */
 	firstCheckPassed?: boolean;
@@ -632,7 +632,7 @@ export function formatProfileDuration(ms: number): string {
 	return remMin > 0 ? `${hours}h${String(remMin).padStart(2, "0")}m` : `${hours}h`;
 }
 
-/** Compact human-readable token count (`850`, `18.4k`, `1.25M`, `1.00B`, `1.00T`), matching `/steward cost` `usage.total`. */
+/** Compact human-readable token count (`850`, `18.4k`, `1.25M`, `1.00B`, `1.00T`), matching `/ordon cost` `usage.total`. */
 export function formatProfileTokens(tokens: number): string {
 	if (!Number.isFinite(tokens) || tokens <= 0) return "0";
 	if (tokens < 1_000) {
@@ -1126,11 +1126,11 @@ function readStoreForMutation(
 }
 
 /** Convenience helper to read member profiles straight from a team state root (used by both foreground and rack subprocess). */
-export function readMemberProfilesFromRoot(stewardRoot: string): MemberProfilesStore {
+export function readMemberProfilesFromRoot(ordonRoot: string): MemberProfilesStore {
 	return readMemberProfiles(
-		join(stewardRoot, MEMBER_PROFILES_FILENAME),
-		[join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")],
-		{ metricsPaths: [join(stewardRoot, "logs", "metrics.jsonl"), join(stewardRoot, "metrics.jsonl")] },
+		join(ordonRoot, MEMBER_PROFILES_FILENAME),
+		[join(ordonRoot, "logs", "task-history.jsonl"), join(ordonRoot, "task-history.jsonl")],
+		{ metricsPaths: [join(ordonRoot, "logs", "metrics.jsonl"), join(ordonRoot, "metrics.jsonl")] },
 	);
 }
 

@@ -1,12 +1,12 @@
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
+import { runOrdonCommand } from "../../src/index.js";
 import { loadConfig } from "../../src/project/config.js";
 import { statusFile } from "../../src/project/paths.js";
 import { getStatus, hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as dialogMod from "../../src/tui/dialog.js";
-import { Canvas, MessageAnimator, StewardViewComponent, StewardViewController, ViewFeed, assignDepartmentHueIndices, buildViewSnapshot, computeLayout, createPalette, filterMessages, formatCost, formatDuration, formatTokens, nextFilter, pathSegmentChar, renderSparkline, renderViewLines as renderViewLinesImpl, routeMessage, sanitizeCellText, sizeModeFor, summarizeMessage } from "../../src/tui/view/index.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { Canvas, MessageAnimator, OrdonViewComponent, OrdonViewController, ViewFeed, assignDepartmentHueIndices, buildViewSnapshot, computeLayout, createPalette, filterMessages, formatCost, formatDuration, formatTokens, nextFilter, pathSegmentChar, renderSparkline, renderViewLines as renderViewLinesImpl, routeMessage, sanitizeCellText, sizeModeFor, summarizeMessage } from "../../src/tui/view/index.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { TXT } from "../../src/tui/view/text.js";
 import * as statusModule from "../../src/workflow/status.js";
 import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
@@ -255,7 +255,7 @@ it("view/render: four size tiers, detail page and help overlay never overflow wi
 	const source = makeSnapshotSource(team, {
 		statuses,
 		recalls: [{ name: "old1", codename: "Zhao", department: "Frontend", deadline: 10_500 + 600_000, reason: "fire" }],
-		worktreeBranches: new Map([["T-12", "steward/T-12"]]),
+		worktreeBranches: new Map([["T-12", "ordon/T-12"]]),
 	});
 	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0.4, bossTokens: 20_000, now: 10_500 });
 	const anim = new MessageAnimator("on");
@@ -451,11 +451,11 @@ it("view/render: four size tiers, detail page and help overlay never overflow wi
 	expect(avgMs, `30-member team frame render is too slow：${avgMs.toFixed(2)}ms`).toBeLessThan(100);
 });
 
-it("view/controller: /steward view entry, keybindings, dialog auto-collapse/restore and config parsing", async () => {
+it("view/controller: /ordon view entry, keybindings, dialog auto-collapse/restore and config parsing", async () => {
 	// 1. Sub-command parsing calls openView.
 	let opened = false;
-	await runStewardCommand("view", {
-		runtime: dev<Parameters<typeof runStewardCommand>[1]["runtime"]>({ members: () => [] }),
+	await runOrdonCommand("view", {
+		runtime: dev<Parameters<typeof runOrdonCommand>[1]["runtime"]>({ members: () => [] }),
 		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 		ctx: { cwd: "/tmp", ui: { notify() {}, confirm: async () => false } },
 		resetAll() {},
@@ -464,7 +464,7 @@ it("view/controller: /steward view entry, keybindings, dialog auto-collapse/rest
 			opened = true;
 		},
 	});
-	expect(opened, "/steward view should open the view").toBeTruthy();
+	expect(opened, "/ordon view should open the view").toBeTruthy();
 
 	// 2. Dialog guard: open the view -> withDialogGuard auto-suspends -> auto-resumes once the dialog closes.
 	const feed = new ViewFeed();
@@ -472,14 +472,14 @@ it("view/controller: /steward view entry, keybindings, dialog auto-collapse/rest
 	const source = makeSnapshotSource(team);
 	let customOpens = 0;
 	let activeDone: ((value?: unknown) => void) | undefined;
-	let activeComp = dev<StewardViewComponent>(undefined);
+	let activeComp = dev<OrdonViewComponent>(undefined);
 	const fakeTui = { terminal: { rows: 28, columns: 100 }, requestRender() {} };
 	const fakeCtx = {
 		hasUI: true,
 		mode: "tui",
 		ui: {
 			notify() {},
-			custom(factory: (tui: unknown, theme: unknown, opts: unknown, done: () => void) => StewardViewComponent) {
+			custom(factory: (tui: unknown, theme: unknown, opts: unknown, done: () => void) => OrdonViewComponent) {
 				customOpens += 1;
 				return new Promise((resolve) => {
 					activeDone = resolve;
@@ -488,7 +488,7 @@ it("view/controller: /steward view entry, keybindings, dialog auto-collapse/rest
 			},
 		},
 	};
-	const ctrl = new StewardViewController(feed, dev<ConstructorParameters<typeof StewardViewController>[1]>({
+	const ctrl = new OrdonViewController(feed, dev<ConstructorParameters<typeof OrdonViewController>[1]>({
 		getCtx: () => fakeCtx,
 		getSource: () => source,
 		isInMode: () => true,
@@ -502,7 +502,7 @@ it("view/controller: /steward view entry, keybindings, dialog auto-collapse/rest
 	try {
 		expect(ctrl.open() && customOpens === 1 && ctrl.isOpen, "first open mounts the overlay").toBeTruthy();
 		// Component keyboard interaction: Tab selects, Enter opens details, Esc leaves details, Esc again closes.
-		expect(activeComp instanceof StewardViewComponent, "returns a StewardViewComponent instance").toBeTruthy();
+		expect(activeComp instanceof OrdonViewComponent, "returns a OrdonViewComponent instance").toBeTruthy();
 		const lines = activeComp.render(100);
 		expect(lines.length, "render should emit terminal-height rows").toBe(28);
 		activeComp.handleInput("\t");
@@ -517,9 +517,9 @@ it("view/controller: /steward view entry, keybindings, dialog auto-collapse/rest
 		activeComp.handleInput("k");
 		// h opens the help overlay (? no longer triggers it).
 		activeComp.handleInput("?");
-		expect(!activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/steward view 快捷键"), "? no longer opens help").toBeTruthy();
+		expect(!activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/ordon view 快捷键"), "? no longer opens help").toBeTruthy();
 		activeComp.handleInput("h");
-		expect(activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/steward view 快捷键"), "h opens the help overlay").toBeTruthy();
+		expect(activeComp.render(100).map((l) => stripTerminalSequences(l)).join("\n").includes("/ordon view 快捷键"), "h opens the help overlay").toBeTruthy();
 		activeComp.handleInput(" "); // any key closes help
 		activeComp.handleInput("\r");
 		activeComp.handleInput("\x1b"); // leave details
@@ -564,7 +564,7 @@ it("view/controller: team data failure shows a readable error row and auto-recov
 		},
 	});
 	let closed = 0;
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		dev<TUI>({ terminal: { rows: 28, columns: 100 }, requestRender() {} }),
 		fakeTheme("dark"),
 		feed,
@@ -624,8 +624,8 @@ it("view/controller: error screen retries at 500/1000/2000ms, auto-recovers with
 	});
 	let frames = 0;
 	let lastText = "";
-	let comp = dev<StewardViewComponent>(undefined);
-	comp = new StewardViewComponent(
+	let comp = dev<OrdonViewComponent>(undefined);
+	comp = new OrdonViewComponent(
 		dev<TUI>({
 			terminal: { rows: 28, columns: 100 },
 			requestRender() {
@@ -701,7 +701,7 @@ it("view/runtime: onViz telemetry covers hiring, notes, leave, recall and system
 	const events: Array<{ kind: string; action?: string; names?: string[]; messageKind?: string; from?: string; to?: string; taskId?: string }> = [];
 	const feed = new ViewFeed();
 	feed.setLanguage("zh");
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss() {},
 		onViz: (event) => {
@@ -740,10 +740,10 @@ it("view/runtime: onViz telemetry covers hiring, notes, leave, recall and system
 	}
 });
 
-it("view/feed: system-initiated temporary auto-release displays as system (⚙ steward) instead of boss", () => {
+it("view/feed: system-initiated temporary auto-release displays as system (⚙ ordon) instead of boss", () => {
 	const zhFeed = new ViewFeed();
 	zhFeed.setLanguage("zh");
-	// Simulate StewardRuntime's codenameOf fallback that returns the raw id ("system") for virtual nodes.
+	// Simulate OrdonRuntime's codenameOf fallback that returns the raw id ("system") for virtual nodes.
 	zhFeed.ingestVizEvent(
 		{
 			kind: "roster_event",
@@ -757,7 +757,7 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ s
 	);
 	const zhMsg = nth(zhFeed.allMessages(), 0);
 	expect(zhMsg.from).toBe("system");
-	expect(zhMsg.fromLabel).toBe("⚙ steward");
+	expect(zhMsg.fromLabel).toBe("⚙ ordon");
 	expect(zhMsg.to).toBe("system");
 	expect(zhMsg.toLabel).toBe("Lin");
 	expect(zhMsg.kind).toBe("roster");
@@ -775,7 +775,7 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ s
 			action: "fired",
 			names: ["tw1", "tw2"],
 			actor: "system",
-			actorLabel: "⚙ steward",
+			actorLabel: "⚙ ordon",
 			details: [
 				{ name: "tw1", codename: "Lin", role: "worker" },
 				{ name: "tw2", codename: "Kai", role: "worker" },
@@ -786,7 +786,7 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ s
 	);
 	const enMsg = nth(enFeed.allMessages(), 0);
 	expect(enMsg.from).toBe("system");
-	expect(enMsg.fromLabel).toBe("⚙ steward");
+	expect(enMsg.fromLabel).toBe("⚙ ordon");
 	expect(enMsg.toLabel).toBe("2 people");
 	expect(enMsg.summary).toContain("auto-released:");
 	expect(enMsg.summary).toContain("Lin·worker, Kai·worker");
@@ -841,14 +841,14 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 
 	// boss and member usage accumulate across reload / new sessions without double counting.
 	const usageProj = freshProject("view-usage-persist");
-	const rt1 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	const rt1 = new OrdonRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
 	const firstSync = rt1.syncBossUsage("sess-1", {
 		usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0, total: 3500 },
 		cost: 0.05,
 	});
 	expect(firstSync?.usage.total === 3500 && firstSync.cost === 0.05, "first sync records boss usage").toBeTruthy();
 	// Re-syncing the same data after an in-session reload must not add up twice.
-	const rt2 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	const rt2 = new OrdonRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
 	const reloadSync = rt2.syncBossUsage("sess-1", {
 		usage: { input: 1000, output: 500, cacheRead: 2000, cacheWrite: 0, total: 3500 },
 		cost: 0.05,
@@ -870,7 +870,7 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 	const flushedBoss = timingFeed1.flushBossTiming(175_000);
 	expect(flushedBoss.totalActiveMs === 75_000 && flushedBoss.priorRunMs === 75_000, `flushBossTiming settles 75s of runtime：${JSON.stringify(flushedBoss)}`).toBeTruthy();
 	rt2.persistBossTiming(flushedBoss);
-	const rt3 = new StewardRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
+	const rt3 = new OrdonRuntime({ cwd: usageProj.dir, deliverToBoss() {} });
 	expect(rt3.bossTiming().totalActiveMs === 75_000 && rt3.bossTiming().lastEventAt === 175_000, "boss active time and timestamp survive restart").toBeTruthy();
 	const timingFeed2 = new ViewFeed();
 	timingFeed2.hydrateBossTiming(flushedBoss);
@@ -909,7 +909,7 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 		// Stop settlement: one dedicated project per scenario + fixed clock, verifying exactly that both "after stop" and "after restart" equal this segment.
 		// A dedicated project is required: `stop()` does not change `state` (still running), so hydrating the same project again would inherit the previous 90s and make the lower-bound assertion falsely green.
 		const stopSegmentMs = 90_000;
-		const closers: Array<[string, (rt: StewardRuntime) => Promise<void> | void]> = [
+		const closers: Array<[string, (rt: OrdonRuntime) => Promise<void> | void]> = [
 			["stop", (rt) => Promise.resolve(rt.stop())],
 			["stopAndWait", (rt) => rt.stopAndWait()],
 		];
@@ -917,7 +917,7 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 			const proj = freshProject(`view-stop-flush-${label}`);
 			hireMembers(proj.team, proj.paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 			saveTeam(proj.paths, proj.team);
-			const rt = new StewardRuntime({ cwd: proj.dir, deliverToBoss() {} });
+			const rt = new OrdonRuntime({ cwd: proj.dir, deliverToBoss() {} });
 			const segment = rt.tracker.begin("w1", `T-${label}`);
 			segment.runStartedAt = NOW - stopSegmentMs;
 			await close(rt);
@@ -950,7 +950,7 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 		const pausedProj = freshProject("view-stop-flush-paused");
 		hireMembers(pausedProj.team, pausedProj.paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 		saveTeam(pausedProj.paths, pausedProj.team);
-		const pausedRt = new StewardRuntime({ cwd: pausedProj.dir, deliverToBoss() {} });
+		const pausedRt = new OrdonRuntime({ cwd: pausedProj.dir, deliverToBoss() {} });
 		const pausedSegment = pausedRt.tracker.begin("w1", "T-paused");
 		pausedSegment.runStartedAt = NOW - 45_000;
 		pausedRt.tracker.markPaused("w1", "T-paused");
@@ -1063,8 +1063,8 @@ it("view/controller: avoids 50ms 20fps spin when boss is running without visible
 	const feed = new ViewFeed();
 	feed.onBossTurnStart(1000);
 	const source = makeSnapshotSource(makeTeamFixture(1, 2));
-	let comp = dev<StewardViewComponent>(undefined);
-	comp = new StewardViewComponent(
+	let comp = dev<OrdonViewComponent>(undefined);
+	comp = new OrdonViewComponent(
 		dev<TUI>({
 			terminal: { rows: 28, columns: 100 },
 			requestRender() {},

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { createDepartment } from "../../src/team/department.js";
 import {
 	addRecall,
@@ -29,13 +29,13 @@ afterEach(() => {
 function freshTeam(prefix: string) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { paths, team: loadTeam(paths) };
 }
 
 it("recall: temporary explorers are exempt from per-scope uniqueness (department and boss-direct)", () => {
-	const { paths, team } = freshTeam("steward-recall-temp-explorer-");
+	const { paths, team } = freshTeam("ordon-recall-temp-explorer-");
 	hireMembers(team, paths, [{ name: "lead", codename: "Lin", role: "worker", department: "" }]);
 	createDepartment(team, paths, { name: "dev", manager: "lead" });
 	hireMembers(team, paths, [
@@ -61,7 +61,7 @@ it("recall: temporary explorers are exempt from per-scope uniqueness (department
 });
 
 it("recall: standing explorers may also coexist per department and boss-direct tier", () => {
-	const { paths, team } = freshTeam("steward-recall-perm-explorer-");
+	const { paths, team } = freshTeam("ordon-recall-perm-explorer-");
 	hireMembers(team, paths, [{ name: "lead", codename: "Lin", role: "worker", department: "" }]);
 	createDepartment(team, paths, { name: "dev", manager: "lead" });
 	hireMembers(team, paths, [
@@ -86,7 +86,7 @@ it("recall: standing explorers may also coexist per department and boss-direct t
 });
 
 it("recall: a non-temporary member cannot be restored into a temporary department recreated under the same name", () => {
-	const { paths, team } = freshTeam("steward-recall-temp-dept-");
+	const { paths, team } = freshTeam("ordon-recall-temp-dept-");
 	hireMembers(team, paths, [
 		{ name: "lead", codename: "Lin", role: "worker", department: "ops" },
 		{ name: "w1", codename: "Wren", role: "worker", department: "ops" },
@@ -109,7 +109,7 @@ it("recall: a non-temporary member cannot be restored into a temporary departmen
 });
 
 it("recall: a non-temporary manager cannot be restored into a temporary department either", () => {
-	const { paths, team } = freshTeam("steward-recall-temp-dept-mgr-");
+	const { paths, team } = freshTeam("ordon-recall-temp-dept-mgr-");
 	hireMembers(team, paths, [{ name: "m1", codename: "Milo", role: "manager", department: "ops" }]);
 	const m1 = team.members.m1!;
 	fireMembers(team, paths, ["m1"]);
@@ -126,7 +126,7 @@ it("recall: a non-temporary manager cannot be restored into a temporary departme
 });
 
 it("recall: temporary members still restore into a temporary department, and standing departments are unaffected", () => {
-	const { paths, team } = freshTeam("steward-recall-temp-allowed-");
+	const { paths, team } = freshTeam("ordon-recall-temp-allowed-");
 	hireMembers(team, paths, [
 		{ name: "slead", codename: "Sage", role: "manager", department: "squad", temporary: true, departmentTemporary: true },
 		{ name: "ts1", codename: "Tara", role: "worker", department: "squad", temporary: true },
@@ -148,7 +148,7 @@ it("recall: temporary members still restore into a temporary department, and sta
 });
 
 it("recall: a temporary manager cannot be restored as manager of a standing department", () => {
-	const { paths, team } = freshTeam("steward-recall-temp-mgr-standing-");
+	const { paths, team } = freshTeam("ordon-recall-temp-mgr-standing-");
 	hireMembers(team, paths, [
 		{ name: "tm", codename: "Toby", role: "manager", department: "squad", temporary: true, departmentTemporary: true },
 	]);
@@ -166,7 +166,7 @@ it("recall: a temporary manager cannot be restored as manager of a standing depa
 });
 
 it("recall: a temporary explorer on duty neither blocks a permanent explorer's recall nor is blocked by one", () => {
-	const { paths, team } = freshTeam("steward-recall-mixed-explorer-");
+	const { paths, team } = freshTeam("ordon-recall-mixed-explorer-");
 	hireMembers(team, paths, [
 		{ name: "p1", codename: "Echo", role: "explorer", department: "" },
 		{ name: "t1", codename: "Nova", role: "explorer", department: "", temporary: true },

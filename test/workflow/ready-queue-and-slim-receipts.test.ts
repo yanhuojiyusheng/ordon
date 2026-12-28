@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
@@ -18,13 +18,13 @@ import {
 	TAIL_LONG_TASK_MS,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { fastWorktreeConflictMarker } from "../../src/workflow/worktree.ts";
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 function resolveWorktreeGitDir(wtPath: string): string {
@@ -35,8 +35,8 @@ function resolveWorktreeGitDir(wtPath: string): string {
 }
 
 it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbound rows at 8, redacts secrets, and round-trips stripCapacityFooter", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-ready-unit-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-ready-unit-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "bai", codename: "Bai", role: "worker", department: "" },
@@ -244,7 +244,7 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/clears blocker & conflict, slims receipt hint, and powers Boss get_task(section='ready')", async () => {
 	const bossPayloads: string[] = [];
 	const dir = freshGitRepo("ready-runtime-e2e");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-ready-e2e",
 		idleCoalesceMs: 0,
@@ -415,7 +415,7 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 
 it("manager get_task(section='ready'): reads BLOCKED (conflict/failed/blocker/stuck) + ACCEPT locally from disk with direct-chain isolation", () => {
 	const dir = freshGitRepo("manager-ready-disk");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "lead", codename: "Lin", role: "manager", department: "dev" },
@@ -576,8 +576,8 @@ it("manager get_task(section='ready'): reads BLOCKED (conflict/failed/blocker/st
 });
 
 it("[READY] ownership: acting boss/manager inherit vacant-department tasks while non-acting dispatchers do not", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-ready-acting-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-ready-acting-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "dev-lead", codename: "Ada", role: "manager", department: "dev" },

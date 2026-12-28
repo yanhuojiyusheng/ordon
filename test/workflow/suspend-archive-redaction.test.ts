@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	type ArchiveFile,
 	archiveFile,
@@ -61,7 +61,7 @@ describe("suspend archive redaction", () => {
 		expect(md).toContain("- Report: curl https://[REDACTED]@example.com/report");
 		expect(md).toContain("- Note: use token=[REDACTED] before retry");
 		expect(md).toContain("- keep second line");
-		expect(md).toContain("> Recall: `/steward recall alex` (or whole department");
+		expect(md).toContain("> Recall: `/ordon recall alex` (or whole department");
 	});
 
 	it("redacts before clipping the 400-char task line so a straddling credential cannot leak a prefix", () => {
@@ -79,7 +79,7 @@ describe("suspend archive redaction", () => {
 
 	it("redacts secrets before writeArchive persists the markdown file", () => {
 		const dir = freshRepo("suspend-redaction-single", false);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const file = archiveFixture();
 		const path = writeArchive(paths, file);
 		const written = readFileSync(path, "utf8");
@@ -122,7 +122,7 @@ describe("suspend archive redaction", () => {
 
 	it("redacts reasons, board snapshots and nested archive references in department dissolve archives", () => {
 		const dir = freshRepo("suspend-redaction-dept", false);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const file = archiveFixture();
 		const archivePath = archiveFile(paths, file.name, file.firedAt);
 		const board = [

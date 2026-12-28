@@ -7,7 +7,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	acknowledgeHandover,
 	backlog,
@@ -42,7 +42,7 @@ const readRawDepartments = (paths: ReturnType<typeof freshProject>["paths"]) =>
 		}
 	).departments;
 
-const stubRuntimePool = (runtime: StewardRuntime): void => {
+const stubRuntimePool = (runtime: OrdonRuntime): void => {
 	runtime.tracker.hydrate();
 	runtime.pool.setMemberDir = async () => {};
 	runtime.pool.releaseMemberDir = async () => {};
@@ -152,7 +152,7 @@ describe("handover department key normalization", () => {
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			stubRuntimePool(runtime);
 			const internals = runtime as unknown as {
@@ -206,7 +206,7 @@ describe("handover department key normalization", () => {
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			stubRuntimePool(runtime);
 			const internals = runtime as unknown as {

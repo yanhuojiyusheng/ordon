@@ -13,7 +13,7 @@ import { createUpdateWfTool } from "../../src/tools/boss/update-wf.ts";
 import { findOutOfScopePaths, findWriteScopeOverlaps, formatTaskBrief, formatWriteScopeEntry, matchesScopePattern, matchesWriteScope, mergeTaskBrief, normalizeWriteScopeList, normalizeWriteScopeStrict, parseTaskBrief, scopePatternsOverlap, type WriteScopeEntry } from "../../src/workflow/brief.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { collectWriteScopeOverlapWarningsForHost } from "../../src/workflow/tasks/dispatch.ts";
 import { formatDeliverWorktreeDiffDetailed, inspectStepChangedFilesForWriteScope } from "../../src/workflow/worktree-show.ts";
@@ -32,7 +32,7 @@ describe("write-scope", () => {
 		return freshTemplateRepo(tag, {
 			branch: "master",
 			files: {
-				".gitignore": ".steward-tmp-owner.json\n",
+				".gitignore": ".ordon-tmp-owner.json\n",
 				"app.ts": "export const version = 1;\n",
 				"other.ts": "export const other = 1;\n",
 			},
@@ -44,7 +44,7 @@ describe("write-scope", () => {
 
 	function setupRuntime(tag: string) {
 		const dir = freshGitRepo(tag);
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-${tag}`,
 			idleCoalesceMs: 0,
@@ -82,7 +82,7 @@ describe("write-scope", () => {
 
 			expect(matchesWriteScope("src/team/approval.ts", ["src/team/approval.ts", "test/team/approval*.test.ts"])).toBe(true);
 			expect(matchesWriteScope("src/team/other.ts", ["src/team/approval.ts", "test/team/approval*.test.ts"])).toBe(false);
-			expect(findOutOfScopePaths(["src/team/approval.ts", "src/team/other.ts", ".pi/steward/tmp/note.md"], ["src/team/approval.ts"])).toEqual([
+			expect(findOutOfScopePaths(["src/team/approval.ts", "src/team/other.ts", ".pi/ordon/tmp/note.md"], ["src/team/approval.ts"])).toEqual([
 				"src/team/other.ts",
 			]);
 		});
@@ -173,7 +173,7 @@ describe("write-scope", () => {
 	});
 
 	describe("writeScope rack tool guard (A2)", () => {
-		it("blocks write/edit outside declared writeScope while allowing matching files, globs, and .pi/steward/tmp/", () => {
+		it("blocks write/edit outside declared writeScope while allowing matching files, globs, and .pi/ordon/tmp/", () => {
 			const repoDir = freshGitRepo("ws-guard");
 			const scope = ["src/team/approval.ts", "test/team/approval*.test.ts"];
 
@@ -192,7 +192,7 @@ describe("write-scope", () => {
 			expect(okGlob).toBeUndefined();
 
 			const okTmp = checkWorktreeToolCall(
-				{ toolName: "write", input: { path: ".pi/steward/tmp/scratch-note.md" } },
+				{ toolName: "write", input: { path: ".pi/ordon/tmp/scratch-note.md" } },
 				repoDir,
 				{ repoRoot: repoDir, writeScope: scope },
 			);
@@ -359,11 +359,11 @@ describe("write-scope", () => {
 
 			rt.pool.runTask = async (member) => {
 				const wtDir = boundDirs.get(member) ?? dir;
-				// Simulate shell-based out-of-scope edit to `other.ts` alongside in-scope `app.ts`, plus an allowed `.pi/steward/tmp/` note.
+				// Simulate shell-based out-of-scope edit to `other.ts` alongside in-scope `app.ts`, plus an allowed `.pi/ordon/tmp/` note.
 				writeFileSync(join(wtDir, "app.ts"), "export const version = 2;\n", "utf8");
 				writeFileSync(join(wtDir, "other.ts"), "export const other = 99;\n", "utf8");
-				mkdirSync(join(wtDir, ".pi", "steward", "tmp"), { recursive: true });
-				writeFileSync(join(wtDir, ".pi", "steward", "tmp", "notes.md"), "scratch\n", "utf8");
+				mkdirSync(join(wtDir, ".pi", "ordon", "tmp"), { recursive: true });
+				writeFileSync(join(wtDir, ".pi", "ordon", "tmp", "notes.md"), "scratch\n", "utf8");
 				wtPathReady();
 				await runHold;
 				return { status: "done", text: "done" };
@@ -860,7 +860,7 @@ describe("write-scope-overlap-directory", () => {
 				pending: new Map(),
 				isWriteTask: () => true,
 				codenameOf: (id: string) => team.members[id]?.codename ?? id,
-				worktreeOf: (taskId: string) => (taskId === "t-1" ? { taskId, path: "/tmp/wt-1", branch: "steward/t-1" } : undefined),
+				worktreeOf: (taskId: string) => (taskId === "t-1" ? { taskId, path: "/tmp/wt-1", branch: "ordon/t-1" } : undefined),
 			} as unknown as RuntimeHost;
 
 			const { warnings, parallelNotes } = collectWriteScopeOverlapWarningsForHost(host, "boss", "w3", ["test/workflow/"]);
@@ -883,7 +883,7 @@ describe("write-scope-structured", () => {
 		return freshTemplateRepo(tag, {
 			branch: "master",
 			files: {
-				".gitignore": ".steward-tmp-owner.json\n",
+				".gitignore": ".ordon-tmp-owner.json\n",
 				".github/workflows/ci.yml": "name: CI\n",
 				"runtime-tasks.ts": "export const a = 1;\nexport const b = 2;\n",
 				"other.ts": "export const other = 1;\n",
@@ -896,7 +896,7 @@ describe("write-scope-structured", () => {
 
 	function setupRuntime(tag: string) {
 		const dir = freshGitRepo(tag);
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-${tag}`,
 			deliverToBoss: () => {},
@@ -978,7 +978,7 @@ describe("write-scope-structured", () => {
 		});
 
 		it("enforces structured file/dir/path boundaries in checkWorktreeToolCall", () => {
-			const repoDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-ws-struct-guard-")));
+			const repoDir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-ws-struct-guard-")));
 			const scope: WriteScopeEntry[] = [
 				{ file: ".gitignore" },
 				{ dir: ".github" },
@@ -1214,43 +1214,43 @@ describe("write-scope-structured", () => {
 });
 
 describe("write-scope-tmp-root-anchor", () => {
-	describe("writeScope steward tmp allowlist is anchored to the repository root", () => {
+	describe("writeScope ordon tmp allowlist is anchored to the repository root", () => {
 		it("allows rooted tmp and team tmp paths", () => {
 			for (const path of [
-				".pi/steward/tmp/note.md",
-				".pi/steward/tmp/nested/note.md",
-				".pi/steward/teams/fix/tmp/note.md",
-				".steward/tmp/note.md",
-				".steward/teams/fix/tmp/note.md",
+				".pi/ordon/tmp/note.md",
+				".pi/ordon/tmp/nested/note.md",
+				".pi/ordon/teams/fix/tmp/note.md",
+				".ordon/tmp/note.md",
+				".ordon/teams/fix/tmp/note.md",
 			]) {
 				expect(matchesWriteScope(path, []), path).toBe(true);
 			}
-			expect(matchesWriteScope(".pi/steward/patches/fix.patch", [])).toBe(false);
-			expect(matchesWriteScope(".pi/steward/tmpx/note.md", [])).toBe(false);
+			expect(matchesWriteScope(".pi/ordon/patches/fix.patch", [])).toBe(false);
+			expect(matchesWriteScope(".pi/ordon/tmpx/note.md", [])).toBe(false);
 		});
 
 		it("rejects nested source-tree look-alike tmp paths unless explicitly in writeScope", () => {
 			for (const path of [
-				"src/x/.pi/steward/tmp/note.md",
-				"src/x/.pi/steward/teams/fix/tmp/note.md",
-				"pkg/src/.steward/tmp/note.md",
+				"src/x/.pi/ordon/tmp/note.md",
+				"src/x/.pi/ordon/teams/fix/tmp/note.md",
+				"pkg/src/.ordon/tmp/note.md",
 			]) {
 				expect(matchesWriteScope(path, []), path).toBe(false);
 				expect(matchesWriteScope(path, ["README.md"]), path).toBe(false);
 			}
-			expect(matchesWriteScope("src/x/.pi/steward/tmp/note.md", ["src/**"])).toBe(true);
+			expect(matchesWriteScope("src/x/.pi/ordon/tmp/note.md", ["src/**"])).toBe(true);
 
 			expect(
 				findOutOfScopePaths(
 					[
 						"src/ok.ts",
-						".pi/steward/tmp/note.md",
-						".pi/steward/teams/fix/tmp/team-note.md",
-						"src/x/.pi/steward/tmp/fake.md",
+						".pi/ordon/tmp/note.md",
+						".pi/ordon/teams/fix/tmp/team-note.md",
+						"src/x/.pi/ordon/tmp/fake.md",
 					],
 					["src/ok.ts"],
 				),
-			).toEqual(["src/x/.pi/steward/tmp/fake.md"]);
+			).toEqual(["src/x/.pi/ordon/tmp/fake.md"]);
 		});
 
 		it("keeps nested look-alike touched files in overlap detection while filtering rooted tmp files", () => {
@@ -1264,9 +1264,9 @@ describe("write-scope-tmp-root-anchor", () => {
 						state: "running",
 						writeScope: [],
 						touchedFiles: [
-							".pi/steward/tmp/note.md",
-							".pi/steward/teams/fix/tmp/team-note.md",
-							"src/x/.pi/steward/tmp/fake.md",
+							".pi/ordon/tmp/note.md",
+							".pi/ordon/teams/fix/tmp/team-note.md",
+							"src/x/.pi/ordon/tmp/fake.md",
 						],
 					},
 				],
@@ -1274,7 +1274,7 @@ describe("write-scope-tmp-root-anchor", () => {
 			);
 			expect(overlaps).toHaveLength(1);
 			expect(overlaps[0]!.hits.map((hit) => [hit.source, hit.otherPath])).toEqual([
-				["touched", "src/x/.pi/steward/tmp/fake.md"],
+				["touched", "src/x/.pi/ordon/tmp/fake.md"],
 			]);
 		});
 	});

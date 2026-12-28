@@ -32,7 +32,7 @@ export const childOf = (rack: InstanceType<typeof hostModule.RackProcess>) => {
 export const timerHost = globalThis as unknown as { setTimeout: unknown; clearTimeout: unknown };
 
 /** Global marker the extension entry point uses to block same-process recursive loading. */
-export const flagHost = globalThis as { __piStewardInRack?: boolean };
+export const flagHost = globalThis as { __piOrdonInRack?: boolean };
 
 /** Extract TCP port from a bound HTTP stub server. */
 export const portOf = (server: ReturnType<typeof createServer>): number => {
@@ -51,13 +51,13 @@ export async function until(predicate: () => boolean, timeoutMs: number, stepMs 
 	return predicate();
 }
 
-/** Each case gets its own crash log, which also isolates the host's ~/.pi/steward. */
+/** Each case gets its own crash log, which also isolates the host's ~/.pi/ordon. */
 export function crashScope() {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-routing-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-routing-"));
 	trackTempDir(dir);
 	const file = join(dir, "crash.log");
-	const saved = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = file;
+	const saved = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = file;
 	return {
 		file,
 		entries: (source?: string): string[] => {
@@ -67,8 +67,8 @@ export function crashScope() {
 		},
 		restore: () => {
 			// The host may never have set this variable at all: assigning would leave the string "undefined" behind.
-			if (saved === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-			else process.env.PI_STEWARD_CRASH_LOG = saved;
+			if (saved === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+			else process.env.PI_ORDON_CRASH_LOG = saved;
 			rmSync(dir, { recursive: true, force: true });
 		},
 	};

@@ -14,7 +14,7 @@ import { createUpdateWfTool } from "../../src/tools/boss/update-wf.ts";
 import { setCardLang } from "../../src/tools/card-lang.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "../../src/tools/member/plan.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 describe("boss-note-target-trim", () => {
@@ -29,7 +29,7 @@ describe("boss-note-target-trim", () => {
 		const { dir, paths, team } = freshProject(`boss-note-${tag}`);
 		hireMembers(team, paths, [{ name: "w1", codename: "Al", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		trackRuntime(runtime);
 		return { runtime };
 	}
@@ -64,7 +64,7 @@ describe("boss-talk-target-trim", () => {
 		const { dir, paths, team } = freshProject(tag);
 		hireMembers(team, paths, [{ name: "w1", codename: "Al", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {} });
 		trackRuntime(runtime);
 		const inserted: string[] = [];
 		const pool = runtime.pool as unknown as {
@@ -121,7 +121,7 @@ describe("hire-description", () => {
 			});
 
 			it(`${label} hire description points at where maxTeamSize is configured`, () => {
-				expect(tool.description).toContain(".pi/steward/config.json");
+				expect(tool.description).toContain(".pi/ordon/config.json");
 			});
 		}
 	});
@@ -198,7 +198,7 @@ describe("render-result-context-is-error", () => {
 	};
 
 	const theme = { fg: (color: string, text: string) => `<${color}>${text}</${color}>` } as unknown as Theme;
-	const fakeRuntime = { config: { language: "en" } } as unknown as StewardRuntime;
+	const fakeRuntime = { config: { language: "en" } } as unknown as OrdonRuntime;
 	const getRuntime = () => fakeRuntime;
 	const stubbed = (tool: unknown) => tool as unknown as Renderable;
 

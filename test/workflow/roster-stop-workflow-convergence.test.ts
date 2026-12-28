@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 /**
@@ -18,7 +18,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -35,7 +35,7 @@ function makeHarness(
 	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
 ) {
 	const dir = initGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: "" })));
@@ -43,7 +43,7 @@ function makeHarness(
 
 	const bossReceipts: string[] = [];
 	const running = new Set<string>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossReceipts.push(text);
@@ -74,7 +74,7 @@ function makeHarness(
 
 describe("workflow convergence when a member is stopped or fired mid-step", () => {
 	it("stopWork on a running read-only workflow step cancels and archives the workflow instead of leaving it running", async () => {
-		const h = makeHarness("steward-wf-stopwork-", [{ name: "r1", codename: "Chen", role: "reviewer" }]);
+		const h = makeHarness("ordon-wf-stopwork-", [{ name: "r1", codename: "Chen", role: "reviewer" }]);
 		const created = await h.rt.createWf("boss", { target: "r1", goal: "Audit a.ts" });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -99,7 +99,7 @@ describe("workflow convergence when a member is stopped or fired mid-step", () =
 	});
 
 	it("fire on a running write workflow step cancels the workflow, drops its worktree and archives cancelled", async () => {
-		const h = makeHarness("steward-wf-fire-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-wf-fire-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;

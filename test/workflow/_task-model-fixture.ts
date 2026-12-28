@@ -29,8 +29,8 @@ import type {
 	ReportEvent,
 } from "../../src/workflow/runtime-types.ts";
 import type { WorktreeRecord, WorkingTreeSnapshot } from "../../src/workflow/worktree.ts";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
-import type { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
+import type { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackTempDir } from "../helpers/fixture.ts";
 import { buildSampleTeam as buildSampleTeamRows, type SampleMemberInput } from "../helpers/team-factory.ts";
 
@@ -97,8 +97,8 @@ const SEED_MEMBERS: SampleMemberInput[] = [
 ];
 
 /** Create the directory and persist the seven-person roster; returns this directory's paths/team. */
-export function buildSampleTeam(dir: string): { paths: StewardPaths; team: Team } {
-	const paths = stewardPaths(dir);
+export function buildSampleTeam(dir: string): { paths: OrdonPaths; team: Team } {
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	buildSampleTeamRows(
 		team,
@@ -139,7 +139,7 @@ export async function assertRejects(
 
 /** Create a temporary git repository (already has one init commit); `freshTemplateRepo` reclaims the directory. */
 export function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", {
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", {
 		branch: "main",
 		files: { "README.md": "init\n" },
 		userName: "Test",
@@ -177,11 +177,11 @@ export function typeScriptStripUnsupported(): string | undefined {
  * so every case keeps passing `tsc`. Member types all reuse `src/`-exported public types, never widened to `unknown`/`any`.
  */
 /**
- * Test-double surface (the old runner poked private fields/internal controllers, 190+ sites in this domain). `StewardRuntime` has private members, so
- * declaring field by field is steadier than an intersection type: an intersection makes same-named private members incompatible. When one must be passed to a factory that only takes `StewardRuntime`,
- * narrow with `as unknown as StewardRuntime` at the call site.
+ * Test-double surface (the old runner poked private fields/internal controllers, 190+ sites in this domain). `OrdonRuntime` has private members, so
+ * declaring field by field is steadier than an intersection type: an intersection makes same-named private members incompatible. When one must be passed to a factory that only takes `OrdonRuntime`,
+ * narrow with `as unknown as OrdonRuntime` at the call site.
  */
-export interface TestRuntime extends Omit<StewardRuntime, never> {
+export interface TestRuntime extends Omit<OrdonRuntime, never> {
 	pending: Map<string, QueuedTask>;
 	concurrentTasks: Set<string>;
 	taskPromises: Map<string, Promise<void>>;
@@ -275,7 +275,7 @@ export interface TestWorktreeCoordinator {
 }
 
 /** Narrow the runtime to the test-double surface: private members are declared explicitly here, so call sites type-check as usual. */
-export function rtOf<T extends StewardRuntime>(runtime: T): TestRuntime {
+export function rtOf<T extends OrdonRuntime>(runtime: T): TestRuntime {
 	return runtime as unknown as TestRuntime;
 }
 
@@ -357,7 +357,7 @@ export async function withStubModelAgentDir<T>(
 	let envApplied = false;
 	const requests: string[] = [];
 	try {
-		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "steward-stub-agent-"));
+		agentDir = mkdtempSync(join(inject.agentDirParent ?? tmpdir(), "ordon-stub-agent-"));
 		const dir: string = agentDir;
 		const httpServer = createServer((req, res) => {
 			// Count occurrences only (never read the request body, let alone echo any credential), just enough to close the real rack's delivery loop.
@@ -435,9 +435,9 @@ export async function waitFor(check: () => boolean, timeoutMs = 5_000, label = "
 }
 
 /** Build a directory with an existing roster, reused by `beforeEach` (`afterEach` is covered by `trackTempDir`). */
-export function freshTaskModelDir(tag: string): { dir: string; paths: StewardPaths; team: Team } {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
-	const paths = stewardPaths(dir);
+export function freshTaskModelDir(tag: string): { dir: string; paths: OrdonPaths; team: Team } {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, []);
 	saveTeam(paths, team);

@@ -13,7 +13,7 @@ describe("toRelativeIfInside relative path boundary", () => {
 	const created: string[] = [];
 
 	const makeRoot = (): string => {
-		const root = mkdtempSync(join(tmpdir(), "steward-member-cwd-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-member-cwd-"));
 		created.push(root);
 		return root;
 	};
@@ -54,7 +54,7 @@ describe("attachMemberCwdBlock anchored [CWD] injection", () => {
 		const cwd = "/real/worktree";
 		const fresh: FreshBlock = {
 			state: [
-				"[STEWARD ACTIVE role=worker tasks=1]",
+				"[ORDON ACTIVE role=worker tasks=1]",
 				"[TEAM]",
 				"Manager: boss",
 				"[BOARD]",
@@ -73,7 +73,7 @@ describe("attachMemberCwdBlock anchored [CWD] injection", () => {
 		};
 		const out = attachMemberCwdBlock(fresh, cwd);
 		expect(out, "a fresh block must stay non-null").not.toBeNull();
-		expect(out!.state.startsWith(`[STEWARD ACTIVE role=worker tasks=1]\n[CWD]\n${cwd}\n[TEAM]`), `the real [CWD] must be inserted directly after the header: \n${out!.state}`).toBe(true);
+		expect(out!.state.startsWith(`[ORDON ACTIVE role=worker tasks=1]\n[CWD]\n${cwd}\n[TEAM]`), `the real [CWD] must be inserted directly after the header: \n${out!.state}`).toBe(true);
 		expect(out!.state.includes("[BOARD]\n[CWD]\n/fake/board") && out!.state.includes("[NOTES]\n[CWD]\n/fake/notes"), "literal payload lines must stay untouched").toBe(true);
 		expect(out!.scope).toBe("worker|direct|base|cwd=/real/worktree");
 		expect(out!.taskScopeBase).toBe("worker||base|cwd=/real/worktree");
@@ -86,7 +86,7 @@ describe("attachMemberCwdBlock anchored [CWD] injection", () => {
 		expect(again!.taskScopeEntries).toEqual({ t1: "active" });
 
 		const moved = attachMemberCwdBlock(out, "/real/worktree-2");
-		expect(moved!.state.startsWith("[STEWARD ACTIVE role=worker tasks=1]\n[CWD]\n/real/worktree-2\n[TEAM]"), `a cwd change must update the anchored section: \n${moved!.state}`).toBe(true);
+		expect(moved!.state.startsWith("[ORDON ACTIVE role=worker tasks=1]\n[CWD]\n/real/worktree-2\n[TEAM]"), `a cwd change must update the anchored section: \n${moved!.state}`).toBe(true);
 		expect(moved!.state.includes("[BOARD]\n[CWD]\n/fake/board") && moved!.state.includes("[NOTES]\n[CWD]\n/fake/notes"), "updating the anchored section must not touch payload lines").toBe(true);
 		expect(moved!.scope.endsWith("|cwd=/real/worktree-2")).toBe(true);
 	});
@@ -110,7 +110,7 @@ describe("attachMemberCwdBlock anchored [CWD] injection", () => {
 			tasks: [],
 		});
 		const attached = attachMemberCwdBlock(base, "/real/session-cwd");
-		expect(attached!.state.startsWith("[STEWARD ACTIVE role=worker dept=direct tasks=0]\n[CWD]\n/real/session-cwd\n[TEAM]"), `real cwd must lead the sections: \n${attached!.state}`).toBe(true);
+		expect(attached!.state.startsWith("[ORDON ACTIVE role=worker dept=direct tasks=0]\n[CWD]\n/real/session-cwd\n[TEAM]"), `real cwd must lead the sections: \n${attached!.state}`).toBe(true);
 		expect((attached!.state.match(/\[CWD\]/g) ?? []).length >= 3, "payload lines plus exactly one real [CWD] heading must remain").toBe(true);
 		expect(attachMemberCwdBlock(attached, "/real/session-cwd")!.state).toBe(attached!.state);
 	});

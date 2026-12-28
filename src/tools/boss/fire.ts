@@ -1,12 +1,12 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { assertSafeName, InvalidNameError } from "../../project/paths.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { setCardLang } from "../card-lang.js";
 import { bossFireParametersSchema, fireToolDocs } from "../org-tool-schemas.js";
 
 export function createFireTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossFireParametersSchema> {
 	const docs = fireToolDocs("boss");
 	return {

@@ -13,14 +13,14 @@ import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createWaitTool } from "../../src/tools/wait.ts";
 import { normalizeDeliverableFields } from "../../src/workflow/deliverable.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { DEFAULT_WAIT_IDLE_TIMEOUT_MS, type WaitRequest } from "../../src/workflow/wait-barrier.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
-const activeRuntimes: StewardRuntime[] = [];
+const activeRuntimes: OrdonRuntime[] = [];
 
-function trackRuntime(rt: StewardRuntime): StewardRuntime {
+function trackRuntime(rt: OrdonRuntime): OrdonRuntime {
 	activeRuntimes.push(rt);
 	return rt;
 }
@@ -33,14 +33,14 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
 	return { promise, resolve };
 }
 
-function emitRackEvent(rt: StewardRuntime, member: string, event: RackEvent): void {
+function emitRackEvent(rt: OrdonRuntime, member: string, event: RackEvent): void {
 	for (const handler of rt.pool.eventHandlers) {
 		handler(member, event);
 	}
 }
 
 function freshGitRepo(prefix: string): string {
-	const dir = freshTemplateRepo(`pi-steward-${prefix}`, { branch: "master", files: { "README.md": "# demo\n" }, userName: "Test", userEmail: "test@example.com" });
+	const dir = freshTemplateRepo(`ordon-${prefix}`, { branch: "master", files: { "README.md": "# demo\n" }, userName: "Test", userEmail: "test@example.com" });
 	cleanupDirs.push(dir);
 	return dir;
 }
@@ -77,7 +77,7 @@ it("P0 regression: Boss wait() with 0 active members and 1 running bg_task stays
 	const dir = freshGitRepo("wait-p0-bg-only");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-p0-bg",
 			idleCoalesceMs: 0,
@@ -115,14 +115,14 @@ it("P0 regression: Boss wait() with 0 active members and 1 running bg_task stays
 	expect(progress).toContain(`bg_task ${bgId}`);
 	expect(progress).toContain("pnpm check");
 
-	// Must NOT emit [steward WAIT OVER] while bg_task is running
+	// Must NOT emit [ordon WAIT OVER] while bg_task is running
 	await new Promise((r) => setTimeout(r, 120));
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 
-	// 2) Once bg_task finishes, Boss receives [BG TASK COMPLETE] and still zero spurious [steward WAIT OVER]
+	// 2) Once bg_task finishes, Boss receives [BG TASK COMPLETE] and still zero spurious [ordon WAIT OVER]
 	await waitFor(() => bossPayloads.some((p) => p.includes(`[BG TASK COMPLETE] ${bgId}`)));
 	await new Promise((r) => setTimeout(r, 80));
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 	expect(bossPayloads.some((p) => p.includes(`[BG TASK COMPLETE] ${bgId}`))).toBe(true);
 });
 
@@ -132,7 +132,7 @@ it("P0 regression: Manager wait() with 0 active subtasks and 1 running bg_task (
 	const memberInserts: Array<{ member: string; text: string }> = [];
 
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-p0-mgr",
 			idleCoalesceMs: 0,
@@ -214,12 +214,12 @@ it("P0 regression: Manager wait() with 0 active subtasks and 1 running bg_task (
 	rt.setBossState("waiting");
 	await new Promise((r) => setTimeout(r, 120));
 
-	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(memberInserts.some((m) => m.text.includes("[ordon WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// bg_task finishes and wakes m1 directly
 	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes(`[BG TASK COMPLETE] ${bgId}`)));
-	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(memberInserts.some((m) => m.text.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// Clean up in-flight manager task
 	mgrGate.resolve();
@@ -231,7 +231,7 @@ it("mode=all converges member tasks + bgTasks together, breaks immediately on bg
 	const dir = freshGitRepo("wait-all-mixed");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-all-mixed",
 			idleCoalesceMs: 0,
@@ -277,7 +277,7 @@ it("mode=all converges member tasks + bgTasks together, breaks immediately on bg
 
 	// Now bg1 finishes -> merged batch wakes Boss ONCE containing both receipts
 	await waitFor(() => bossPayloads.length === 1);
-	expect(bossPayloads[0]).toContain("[steward batch receipt] all 2 awaited tasks completed");
+	expect(bossPayloads[0]).toContain("[ordon batch receipt] all 2 awaited tasks completed");
 	expect(bossPayloads[0]).toContain(task.taskId);
 	expect(bossPayloads[0]).toContain(`[BG TASK COMPLETE] ${bg1Id}`);
 
@@ -327,14 +327,14 @@ it("mode=all converges member tasks + bgTasks together, breaks immediately on bg
 	const cancelRes = rt.runBgTask("boss", { action: "cancel", id: bgCancelId });
 	expect(cancelRes.ok).toBe(true);
 	await waitFor(() => bossPayloads.some((p) => p.includes(`background task ${bgCancelId} cancelled`)));
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 });
 
 it("events filter buffers non-matching progress/talk updates without waking early and flushes them on matching delivery/bg_complete", async () => {
 	const dir = freshGitRepo("wait-events-filter");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-events",
 			idleCoalesceMs: 0,
@@ -395,7 +395,7 @@ it("events filter buffers non-matching progress/talk updates without waking earl
 
 	// When bg_task completes, it matches "bg_complete" and flushes buffered progress + talk + bg receipt together
 	await waitFor(() => bossPayloads.length === 1);
-	expect(bossPayloads[0]).toContain("[steward wait wake]");
+	expect(bossPayloads[0]).toContain("[ordon wait wake]");
 	expect(bossPayloads[0]).toContain("halfway through scanning");
 	expect(bossPayloads[0]).toContain("quick FYI note");
 	expect(bossPayloads[0]).toContain(`[BG TASK COMPLETE] ${bgId}`);
@@ -420,7 +420,7 @@ it("events filter buffers non-matching progress/talk updates without waking earl
 	rt.setBossState("waiting");
 
 	await waitFor(() => bossPayloads.some((p) => p.includes(`[BG TASK COMPLETE] ${bgPassId}`)));
-	expect(bossPayloads[0]).toContain("[steward WAIT OVER]");
+	expect(bossPayloads[0]).toContain("[ordon WAIT OVER]");
 	expect(bossPayloads[0]).toContain(`[BG TASK COMPLETE] ${bgPassId}`);
 });
 
@@ -428,7 +428,7 @@ it("pending human hire approval keeps Boss wait() alive without false WAIT OVER 
 	const dir = freshGitRepo("wait-approval");
 	const bossPayloads: string[] = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-approval",
 			idleCoalesceMs: 0,
@@ -464,7 +464,7 @@ it("pending human hire approval keeps Boss wait() alive without false WAIT OVER 
 	expect(bossPayloads.length).toBe(0);
 
 	// Approval decision wakes Boss
-	rt.announceToBoss("[from steward]\n[Hire approval] Approved hire-test-1", false, {
+	rt.announceToBoss("[from ordon]\n[Hire approval] Approved hire-test-1", false, {
 		eventType: "approval",
 		guard: { category: "system", emittedAt: Date.now() },
 	});
@@ -514,7 +514,7 @@ it("manager wait_barrier with events filter buffers subordinate progress/talk an
 	const dir = freshGitRepo("wait-mgr-events");
 	const memberInserts: Array<{ member: string; text: string }> = [];
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-mgr-events",
 			idleCoalesceMs: 0,
@@ -580,7 +580,7 @@ it("manager wait_barrier with events filter buffers subordinate progress/talk an
 	// Manager's bg_task finishes -> matches "bg_complete" and flushes buffered updates + bg receipt together
 	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes(`[BG TASK COMPLETE] ${bgId}`)));
 	const flushed = memberInserts.find((m) => m.member === "m1" && m.text.includes(`[BG TASK COMPLETE] ${bgId}`))!.text;
-	expect(flushed).toContain("[steward wait wake]");
+	expect(flushed).toContain("[ordon wait wake]");
 	expect(flushed).toContain("still compiling");
 	expect(flushed).toContain("minor heads up");
 
@@ -593,7 +593,7 @@ it("P0 regression: wait() / wait({ targets: [wfId] }) / wait({ targets: [wfId], 
 	const bossPayloads: string[] = [];
 	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-p0-run",
 			idleCoalesceMs: 0,
@@ -654,7 +654,7 @@ it("P0 regression: wait() / wait({ targets: [wfId] }) / wait({ targets: [wfId], 
 	await waitFor(() => readWorkflowLedger(rt.paths).workflows[wfId]?.nodes.check?.state === "running");
 
 	// 1) Plain wait(), targeted mode="any", targeted mode="all", and events=["stalled"] are all allowed and
-	// MUST NOT trigger `[steward WAIT OVER]` while `check` is running!
+	// MUST NOT trigger `[ordon WAIT OVER]` while `check` is running!
 	expect(rt.checkBossWait({ mode: "any" }, false)).toEqual({ allowed: true });
 	expect(rt.checkBossWait({ mode: "any", tasks: [wfId] }, false)).toEqual({ allowed: true });
 	expect(rt.checkBossWait({ mode: "all", tasks: [wfId] }, false)).toEqual({ allowed: true });
@@ -663,14 +663,14 @@ it("P0 regression: wait() / wait({ targets: [wfId] }) / wait({ targets: [wfId], 
 	// Check plain wait()
 	rt.setBossState("waiting");
 	rt.checkWaitStalls();
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// Check events=["stalled"] wait
 	rt.setBossState("running");
 	rt.armWaitBarrier("boss", { mode: "any", events: ["stalled"] });
 	rt.setBossState("waiting");
 	rt.checkWaitStalls();
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// Check targeted mode="all" wait on wfId (previously failed because wfId is not in `this.pending`!)
 	rt.setBossState("running");
@@ -679,12 +679,12 @@ it("P0 regression: wait() / wait({ targets: [wfId] }) / wait({ targets: [wfId], 
 	expect(armedAll.tracking).toEqual([wfId]);
 	rt.setBossState("waiting");
 	rt.checkWaitStalls();
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 
-	// Wait for `{ run }` gate to finish -> wakes Boss cleanly with `[WF DONE]` and ZERO false `[steward WAIT OVER]`.
+	// Wait for `{ run }` gate to finish -> wakes Boss cleanly with `[WF DONE]` and ZERO false `[ordon WAIT OVER]`.
 	await waitFor(() => bossPayloads.some((p) => p.includes("[WF DONE]") && p.includes(wfId)));
 	await new Promise((r) => setTimeout(r, 80));
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
 	expect(bossPayloads.filter((p) => p.includes("[WF DONE]")).length).toBe(1);
 });
 
@@ -694,7 +694,7 @@ it("department workflow running { run } node keeps both waiting manager and wait
 	const memberInserts: Array<{ member: string; text: string }> = [];
 	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-dept-run",
 			idleCoalesceMs: 0,
@@ -763,12 +763,12 @@ it("department workflow running { run } node keeps both waiting manager and wait
 	emitRackEvent(rt, "m1", { kind: "waiting", generation: 1 });
 	rt.setBossState("waiting");
 	rt.checkWaitStalls();
-	expect(bossPayloads.some((p) => p.includes("[steward WAIT OVER]"))).toBe(false);
-	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(bossPayloads.some((p) => p.includes("[ordon WAIT OVER]"))).toBe(false);
+	expect(memberInserts.some((m) => m.text.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// When dept `{ run }` finishes, m1 receives `[WF DONE]` (no false WAIT OVER for m1 or Boss).
 	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[WF DONE]")));
-	expect(memberInserts.some((m) => m.text.includes("[steward WAIT OVER]"))).toBe(false);
+	expect(memberInserts.some((m) => m.text.includes("[ordon WAIT OVER]"))).toBe(false);
 
 	// Part 2: Real circular deadlock (`m1` waits on dept workflow whose agent node `w2` asks `m1` and waits)
 	// MUST STILL be caught by `detectWaitStalls`!
@@ -793,7 +793,7 @@ it("department workflow running { run } node keeps both waiting manager and wait
 	emitRackEvent(rt, "m1", { kind: "waiting", generation: 1 });
 	rt.checkWaitStalls();
 
-	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[steward DEADLOCK WARNING]")));
+	await waitFor(() => memberInserts.some((m) => m.member === "m1" && m.text.includes("[ordon DEADLOCK WARNING]")));
 	gates.get("w2")?.resolve();
 	await rt.finishWf("m1", { wfId: dlWfId, outcome: "cancelled" });
 	void dlTaskId;
@@ -804,7 +804,7 @@ it("wait({ targets: [wfA], events: ['delivery', 'blocker'] }) buffers unrelated 
 	const bossPayloads: string[] = [];
 	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-target-any",
 			idleCoalesceMs: 0,
@@ -901,7 +901,7 @@ it("wait({ targets: [wfA], events: ['delivery', 'blocker'] }) buffers unrelated 
 	emitRackEvent(rt, "w1", { kind: "settled", generation: 1 });
 
 	await waitFor(() => bossPayloads.length === 1);
-	expect(bossPayloads[0]).toContain("[steward wait wake]");
+	expect(bossPayloads[0]).toContain("[ordon wait wake]");
 	expect(bossPayloads[0]).toContain(wfA);
 	expect(bossPayloads[0]).toContain(wfB);
 	expect(bossPayloads[0]).not.toContain("wfA halfway");
@@ -936,7 +936,7 @@ it("manager wait idleTimeoutMs polls host stall detection within the watched sco
 	const memberInserts: Array<{ member: string; text: string }> = [];
 	const gates = new Map<string, ReturnType<typeof deferred<void>>>();
 	const rt = trackRuntime(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "[REDACTED]",
 			idleCoalesceMs: 0,

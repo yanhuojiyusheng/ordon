@@ -13,7 +13,7 @@
  */
 
 import { existsSync } from "node:fs";
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import type { Team } from "../team/types.js";
 import { isWorkflowQuiescent, type GraphWorkflowRecord } from "./graph-model.js";
@@ -711,23 +711,23 @@ export async function reconcileRuntimeStateForHost(
 	};
 }
 
-/** Format a bilingual human-readable report for `/steward doctor` and `/steward reconcile [--apply]`. */
+/** Format a bilingual human-readable report for `/ordon doctor` and `/ordon reconcile [--apply]`. */
 export function formatStateReconcileReport(
 	result: StateReconcileResult,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): string {
 	const zh = lang === "zh";
 	if (!result.applied) {
 		const r = result.before;
 		if (r.counts.total === 0) {
 			return zh
-				? "✓ Steward 状态一致性检查通过：未发现异常（tasks.json / workflows.json / history / worktree 全部一致）。"
-				: "✓ Steward state doctor: all clear (0 issues across tasks.json, workflows.json, history, and worktrees).";
+				? "✓ Ordon 状态一致性检查通过：未发现异常（tasks.json / workflows.json / history / worktree 全部一致）。"
+				: "✓ Ordon state doctor: all clear (0 issues across tasks.json, workflows.json, history, and worktrees).";
 		}
 		const lines: string[] = [
 			zh
-				? `Steward 状态诊断（预览，未修改磁盘）：发现 ${r.counts.total} 项问题（${r.counts.autoFixable} 项可自动安全修复，${r.counts.manual} 项需人工处理）`
-				: `Steward state doctor (preview only, no files modified): ${r.counts.total} issue(s) (${r.counts.autoFixable} auto-fixable, ${r.counts.manual} manual)`,
+				? `Ordon 状态诊断（预览，未修改磁盘）：发现 ${r.counts.total} 项问题（${r.counts.autoFixable} 项可自动安全修复，${r.counts.manual} 项需人工处理）`
+				: `Ordon state doctor (preview only, no files modified): ${r.counts.total} issue(s) (${r.counts.autoFixable} auto-fixable, ${r.counts.manual} manual)`,
 		];
 		for (const f of r.findings) {
 			const tag = f.autoFixable ? (zh ? "[可修复]" : "[auto-fix]") : zh ? "[需人工]" : "[manual]";
@@ -737,8 +737,8 @@ export function formatStateReconcileReport(
 		if (r.counts.autoFixable > 0) {
 			lines.push(
 				zh
-					? "提示：确认以上预览变更无误后，执行 /steward doctor --fix（或 /steward reconcile --apply）执行幂等修复。"
-					: "Hint: run /steward doctor --fix (or /steward reconcile --apply) to apply the safe auto-fixable changes above idempotently.",
+					? "提示：确认以上预览变更无误后，执行 /ordon doctor --fix（或 /ordon reconcile --apply）执行幂等修复。"
+					: "Hint: run /ordon doctor --fix (or /ordon reconcile --apply) to apply the safe auto-fixable changes above idempotently.",
 			);
 		}
 		return lines.join("\n");
@@ -746,8 +746,8 @@ export function formatStateReconcileReport(
 
 	const lines: string[] = [
 		zh
-			? `Steward 状态协调完成：执行 ${result.appliedCount} 项安全修复（修复前 ${result.before.counts.total} 项 -> 修复后剩余 ${result.after.counts.total} 项）`
-			: `Steward state reconcile complete: applied ${result.appliedCount} safe repair(s) (${result.before.counts.total} issue(s) before -> ${result.after.counts.total} remaining)`,
+			? `Ordon 状态协调完成：执行 ${result.appliedCount} 项安全修复（修复前 ${result.before.counts.total} 项 -> 修复后剩余 ${result.after.counts.total} 项）`
+			: `Ordon state reconcile complete: applied ${result.appliedCount} safe repair(s) (${result.before.counts.total} issue(s) before -> ${result.after.counts.total} remaining)`,
 	];
 	for (const a of result.actions) {
 		lines.push(`  ✓ ${zh ? a.zh : a.en}`);

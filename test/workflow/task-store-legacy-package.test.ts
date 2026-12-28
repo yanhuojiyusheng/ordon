@@ -9,7 +9,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
 import type { DiskTaskRecord } from "../../src/rack/member-tasks.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	readTaskLedger,
 	TaskStore,
@@ -385,7 +385,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 			createdAt: 2,
 		},
 	]);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: fixture.dir,
 		sessionId: "sess-corrupt-hot",
 		deliverToBoss: () => {},
@@ -395,7 +395,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 	try {
 		// Hot-state baseline: the normal read branch is unchanged.
 		const before = expectDefined(
-			rt.stewardState(),
+			rt.ordonState(),
 			"Precondition: before must exist",
 		);
 		expect(
@@ -415,7 +415,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 		// Hot-state corruption: the last successful snapshot is still in memory => mark it stale, and never claim idle/zero tasks.
 		writeFileSync(fixture.paths.tasks, "");
 		const hot = expectDefined(
-			rt.stewardState(),
+			rt.ordonState(),
 			"Precondition: hot must exist",
 		);
 		expect(
@@ -472,7 +472,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 			},
 		]);
 		const repaired = expectDefined(
-			rt.stewardState(),
+			rt.ordonState(),
 			"Precondition: repaired must exist",
 		);
 		expect(
@@ -494,7 +494,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 	}
 	// Cold state (another process, no successful snapshot at all): must not claim idle or zero tasks.
 	writeFileSync(fixture.paths.tasks, "");
-	cold = new StewardRuntime({
+	cold = new OrdonRuntime({
 		cwd: fixture.dir,
 		sessionId: "sess-corrupt-cold",
 		deliverToBoss: () => {},
@@ -502,7 +502,7 @@ it("task-ledger-persist/G1-Corrupt ledger must be explicitly marked: cold state 
 	stubPool(cold);
 	try {
 		const state = expectDefined(
-			cold.stewardState(),
+			cold.ordonState(),
 			"Precondition: state must exist",
 		);
 		expect(
@@ -768,7 +768,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 			},
 		]);
 	seedTwo();
-	const rb = new StewardRuntime({
+	const rb = new OrdonRuntime({
 		cwd: fixture.dir,
 		sessionId: "sess-corrupt-hot",
 		deliverToBoss: () => {},
@@ -776,7 +776,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 	stubPool(rb);
 	try {
 		const before = expectDefined(
-			rb.stewardState(),
+			rb.ordonState(),
 			"Precondition: before must exist",
 		);
 		expect(
@@ -795,7 +795,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 		).toBeTruthy();
 		writeFileSync(fixture.paths.tasks, "");
 		const hot = expectDefined(
-			rb.stewardState(),
+			rb.ordonState(),
 			"Precondition: hot must exist",
 		);
 		expect(
@@ -818,7 +818,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 			"Hot state must not masquerade as idle",
 		).toBeTruthy();
 		expect(
-			!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(
+			!/\[ORDON ACTIVE[^\]]*\btasks=\d/.test(
 				expectDefined(hot, "Precondition: hot must exist").state,
 			),
 			"Faulty boss header must not give unreliable task counts",
@@ -859,7 +859,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 			"get_task must still clearly distinguish corruption",
 		).toBeTruthy();
 		const again = expectDefined(
-			rb.stewardState(),
+			rb.ordonState(),
 			"Precondition: again must exist",
 		);
 		expect(
@@ -889,12 +889,12 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 		]);
 		rb.finish();
 		expect(
-			rb.stewardState()?.state.includes("WRAPPING UP"),
+			rb.ordonState()?.state.includes("WRAPPING UP"),
 			"Precondition: after a normal finish it should enter the settle block",
 		).toBeTruthy();
 		writeFileSync(fixture.paths.tasks, "");
 		const finishedFault = expectDefined(
-			rb.stewardState(),
+			rb.ordonState(),
 			"Precondition: finishedFault must exist",
 		);
 		expect(
@@ -913,7 +913,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 		).toBeTruthy();
 		seedTwo();
 		const repaired = expectDefined(
-			rb.stewardState(),
+			rb.ordonState(),
 			"Precondition: repaired must exist",
 		);
 		expect(
@@ -935,21 +935,21 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 	}
 	const emptyFixture = freshProject("ledger-corrupt-hot-empty");
 	buildTeam(emptyFixture);
-	const re = new StewardRuntime({
+	const re = new OrdonRuntime({
 		cwd: emptyFixture.dir,
 		sessionId: "sess-corrupt-hot-empty",
 		deliverToBoss: () => {},
 	});
 	stubPool(re);
 	try {
-		const baseline = re.stewardState();
+		const baseline = re.ordonState();
 		expect(
 			baseline,
 			"Precondition: empty ledger should still produce blocks normally",
 		).not.toBe(undefined);
 		writeFileSync(emptyFixture.paths.tasks, "");
 		const hotEmpty = expectDefined(
-			re.stewardState(),
+			re.ordonState(),
 			"Precondition: hotEmpty must exist",
 		);
 		expect(
@@ -966,7 +966,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 			"Previously read-empty must not masquerade as idle",
 		).toBeTruthy();
 		expect(
-			!/\[STEWARD ACTIVE[^\]]*\btasks=\d/.test(hotEmpty.state),
+			!/\[ORDON ACTIVE[^\]]*\btasks=\d/.test(hotEmpty.state),
 			"A previously read-empty boss header must not yield a count of 0",
 		).toBeTruthy();
 		const hotEmptyMember = expectDefined(
@@ -983,7 +983,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 		).toBeTruthy();
 		rmSync(emptyFixture.paths.tasks, { force: true });
 		expect(
-			!re.stewardState()?.state.includes("Ledger corrupted"),
+			!re.ordonState()?.state.includes("Ledger corrupted"),
 			"After fix, boss block clears the hint",
 		).toBeTruthy();
 		expect(
@@ -997,7 +997,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 	const coldFixture = freshProject("ledger-corrupt-cold");
 	buildTeam(coldFixture);
 	writeFileSync(coldFixture.paths.tasks, "");
-	const rc = new StewardRuntime({
+	const rc = new OrdonRuntime({
 		cwd: coldFixture.dir,
 		sessionId: "sess-corrupt-cold",
 		deliverToBoss: () => {},
@@ -1005,7 +1005,7 @@ it("task-ledger-persist/G2-Corrupt ledger must be explicitly marked: cold state 
 	stubPool(rc);
 	try {
 		const state = expectDefined(
-			rc.stewardState(),
+			rc.ordonState(),
 			"Precondition: state must exist",
 		);
 		expect(

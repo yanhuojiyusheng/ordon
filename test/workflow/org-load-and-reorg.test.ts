@@ -1,20 +1,20 @@
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeptTool as createBossDeptTool } from "../../src/tools/boss/dept.ts";
 import { createHireTool as createBossHireTool } from "../../src/tools/boss/hire.ts";
 import { createMemberDeptTool } from "../../src/tools/member/dept.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { initGitRepo, rtOf } from "./_task-model-fixture.ts";
 
 const TOOL_CTX = {} as ExtensionToolContext;
 
 describe("single recruiting choke point: hire(departments[].existingMembers) and seated-only dept(create)", () => {
 	it("Boss dept refuses legacy hireManager and unseated managers (redirecting to hire), and boss hire rejects flat members[].parentDepartment", async () => {
-		const dir = initGitRepo("steward-dept-seated-only-boss-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-dept-seated-only-boss-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
@@ -22,7 +22,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 		]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -88,8 +88,8 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 	});
 
 	it("Boss hire({ departments: [{ ..., existingMembers }] }) hires new staff and moves existing members in one call with upfront validation", async () => {
-		const dir = initGitRepo("steward-hire-existing-boss-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-hire-existing-boss-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
@@ -97,7 +97,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 		]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -152,8 +152,8 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 	});
 
 	it("Sitting manager refuses legacy dept.hireManager and creates sub-departments with existingMembers via hire({ departments })", async () => {
-		const dir = initGitRepo("steward-mgr-reorg-rpc-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-mgr-reorg-rpc-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "lead", codename: "Lead", role: "manager", department: "eng" },
@@ -163,7 +163,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 		]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({
+		const rawRt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => {},
 		});
@@ -256,8 +256,8 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 	});
 
 	it("hire(departments[].existingMembers) preflights implicit temporary departments and explorer uniqueness without orphan writes", async () => {
-		const dir = initGitRepo("steward-hire-dept-preflight-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-hire-dept-preflight-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
@@ -267,7 +267,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 		]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -301,8 +301,8 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 	});
 
 	it("hire(departments[].existingMembers) preflights unknown targets and implicit temporary departments atomically while allowing multiple explorers", async () => {
-		const dir = initGitRepo("steward-hire-existing-preflight-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-hire-existing-preflight-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
@@ -314,7 +314,7 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 		]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -392,13 +392,13 @@ describe("single recruiting choke point: hire(departments[].existingMembers) and
 	});
 
 	it("post-hire move failures return an explicit error instead of warning-success", async () => {
-		const dir = initGitRepo("steward-reorg-move-failure-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-reorg-move-failure-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "chen", codename: "Chen", role: "reviewer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};

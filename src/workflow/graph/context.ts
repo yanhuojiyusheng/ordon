@@ -1059,7 +1059,7 @@ export function ensureWorkflowDrainSnapshot(
 	if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return undefined;
 
 	// Ensure uncommitted project edits are checkpointed onto HEAD so the detached snapshot reflects the exact live content.
-	checkpointWorktreeCommit(wt.path, `steward(${wf.id}/snapshot): pin drain evaluation snapshot`);
+	checkpointWorktreeCommit(wt.path, `ordon(${wf.id}/snapshot): pin drain evaluation snapshot`);
 	const commit = headCommitOf(wt.path);
 	if (!commit) return undefined;
 
@@ -1102,14 +1102,14 @@ export function listChangedFilesSinceCommit(worktreeDir: string, sinceCommit: st
 	if (tracked.ok && tracked.stdout.trim()) {
 		for (const line of tracked.stdout.split(/\r?\n/)) {
 			const clean = line.trim();
-			if (clean && !clean.startsWith(".pi/steward")) out.add(clean);
+			if (clean && !clean.startsWith(".pi/ordon")) out.add(clean);
 		}
 	}
 	const untracked = git(worktreeDir, ["ls-files", "--others", "--exclude-standard"]);
 	if (untracked.ok && untracked.stdout.trim()) {
 		for (const line of untracked.stdout.split(/\r?\n/)) {
 			const clean = line.trim();
-			if (clean && !clean.startsWith(".pi/steward")) out.add(clean);
+			if (clean && !clean.startsWith(".pi/ordon")) out.add(clean);
 		}
 	}
 	return [...out];

@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import stewardExtension from "../../src/extension/steward.ts";
+import ordonExtension from "../../src/extension/ordon.ts";
 import { memberDeliverableFile } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createMemberPlanTool } from "../../src/tools/member/plan.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import {
 	advancePlanSteps,
@@ -131,13 +131,13 @@ it("plan/rpc: member plan syncs atomically over member_rpc (replace + advance + 
 		assignerLabel: "boss",
 		text: "implement feature",
 		state: "active",
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		createdAt: Date.now(),
 		generation: 1,
 	};
 	writeTaskLedger(paths, new Map([[taskId, seed]]));
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-plan-rpc",
 		idleCoalesceMs: 0,
@@ -269,7 +269,7 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 					assignerLabel: "boss",
 					text: "skipped plan work",
 					state: "active",
-					reportPath: join(paths.projectRoot, ".pi/steward", "skip.md"),
+					reportPath: join(paths.projectRoot, ".pi/ordon", "skip.md"),
 					createdAt: Date.now(),
 					generation: 1,
 					plan: makePlan(["in_progress", "pending", "pending"]),
@@ -284,7 +284,7 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 					assignerLabel: "boss",
 					text: "cancelled plan work",
 					state: "active",
-					reportPath: join(paths.projectRoot, ".pi/steward", "cancel.md"),
+					reportPath: join(paths.projectRoot, ".pi/ordon", "cancel.md"),
 					createdAt: Date.now(),
 					generation: 1,
 					plan: makePlan(["done", "done", "in_progress"]),
@@ -299,7 +299,7 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 					assignerLabel: "boss",
 					text: "rework missing response",
 					state: "active",
-					reportPath: join(paths.projectRoot, ".pi/steward", "fail.md"),
+					reportPath: join(paths.projectRoot, ".pi/ordon", "fail.md"),
 					createdAt: Date.now(),
 					generation: 1,
 					reworkCount: 1,
@@ -310,7 +310,7 @@ it("plan/deliver-honesty: >= 2 unfinished steps stay honest across deliverable a
 		]),
 	);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-plan-honesty",
 		idleCoalesceMs: 0,
@@ -502,7 +502,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 					assignerLabel: "boss",
 					text: "explore module",
 					state: "active",
-					reportPath: join(paths.projectRoot, ".pi/steward", "exp.md"),
+					reportPath: join(paths.projectRoot, ".pi/ordon", "exp.md"),
 					createdAt: Date.now(),
 					generation: 1,
 					plan: makePlan(["done", "done", "in_progress"]),
@@ -512,7 +512,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 	);
 
 	// 1) Explorer deliver auto-closes task AND completes final plan step consistently in .v1.md + task-history.jsonl.
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-plan-exp",
 		idleCoalesceMs: 0,
@@ -549,7 +549,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 			handlers.set(event, fn);
 		},
 		registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
-			if (name === "steward") commandHandler = def.handler;
+			if (name === "ordon") commandHandler = def.handler;
 		},
 		registerTool: (def: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => {
 			tools.set(def.name, def);
@@ -562,7 +562,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 		sendMessage: () => {},
 		sendUserMessage: () => {},
 	};
-	stewardExtension(pi as never);
+	ordonExtension(pi as never);
 	const ctx = {
 		cwd: dir,
 		hasUI: true,

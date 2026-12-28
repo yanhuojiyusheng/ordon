@@ -2,13 +2,13 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
+import { runOrdonCommand } from "../../src/index.js";
 import { sanitizeNotifyText } from "../../src/extension/commands.js";
 import { handleDeptCommand } from "../../src/extension/commands.js";
 import { describeRequest, type HireRequest } from "../../src/team/approval.js";
 import { loadTeam, saveTeam } from "../../src/team/team.js";
-import { stewardPaths } from "../../src/project/paths.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { ordonPaths } from "../../src/project/paths.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { renderGoalTreePlain } from "../../src/tui/cost/model.js";
 import type { CostGoalRow } from "../../src/tui/cost/types.js";
 import { makeCmdDeps } from "./helpers/make-command-deps.js";
@@ -40,8 +40,8 @@ it("N0: the notify wrapper sanitizes per line and keeps intentional newlines, CJ
 	noControl(body, "the notify body");
 });
 
-it("N1: /steward status pending-approval notify keeps no ESC/C0/C1 from a forged request", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-notify-status-"));
+it("N1: /ordon status pending-approval notify keeps no ESC/C0/C1 from a forged request", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notify-status-"));
 	const { deps, calls } = makeCmdDeps(dir);
 	const hostileRequest = {
 		id: `req${ESC}`,
@@ -56,7 +56,7 @@ it("N1: /steward status pending-approval notify keeps no ESC/C0/C1 from a forged
 	(deps.runtime as unknown as { pendingApproval: () => HireRequest }).pendingApproval = () => hostileRequest;
 	(deps.runtime as unknown as { lines: () => never[] }).lines = () => [];
 	deps.reviewPendingHire = async () => {};
-	await runStewardCommand("status", deps);
+	await runOrdonCommand("status", deps);
 	expect(calls.notify.length, `the pending approval must be reported: ${JSON.stringify(calls.notify)}`).toBe(1);
 	const text = calls.notify[0] ?? "";
 	noControl(text, "the status notice");
@@ -69,9 +69,9 @@ it("N1: /steward status pending-approval notify keeps no ESC/C0/C1 from a forged
 });
 
 it("N2: costReport().who is sanitized even when a hand-edited team.json bypasses the hire checks", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-notify-cost-"));
-	const paths = stewardPaths(dir);
-	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notify-cost-"));
+	const paths = ordonPaths(dir);
+	mkdirSync(join(dir, ".pi/ordon/teams/default"), { recursive: true });
 	const team = loadTeam(paths);
 	// Written directly: hireMembers would now reject the control characters, which is exactly the bypass being tested.
 	team.members.w1 = {
@@ -83,7 +83,7 @@ it("N2: costReport().who is sanitized even when a hand-edited team.json bypasses
 		sessionFile: "",
 	} as unknown as (typeof team)["members"][string];
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.reload();
 	const row = runtime.costReport().find((r) => r.name === "w1");
 	expect(row !== undefined, "the forged member must show up in the cost report").toBe(true);
@@ -92,14 +92,14 @@ it("N2: costReport().who is sanitized even when a hand-edited team.json bypasses
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("N3: /steward cost notify rows and the --detail goal tree carry no ESC/C0/C1", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-notify-cost-cmd-"));
+it("N3: /ordon cost notify rows and the --detail goal tree carry no ESC/C0/C1", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notify-cost-cmd-"));
 	const { deps, calls } = makeCmdDeps(dir);
 	const usage = { input: 7, output: 3, cacheRead: 0, cacheWrite: 0, total: 10 };
 	const hostileRow = { who: `Ada${ESC}(w1)`, name: "w1", role: "worker", tokens: 10, cost: 0.01, usage };
 	(deps.runtime as unknown as { costReport: () => (typeof hostileRow)[] }).costReport = () => [hostileRow];
 	deps.runtime.taskMetrics = () => [];
-	await runStewardCommand("cost", deps);
+	await runOrdonCommand("cost", deps);
 	expect(calls.notify.length, `the cost report must be reported: ${JSON.stringify(calls.notify)}`).toBe(1);
 	noControl(calls.notify[0] ?? "", "the cost report");
 	// The detail goal tree is a second builder: hostile task titles/targets/statuses must not reach the sink either.
@@ -131,8 +131,8 @@ it("N3: /steward cost notify rows and the --detail goal tree carry no ESC/C0/C1"
 	rmSync(dir, { recursive: true, force: true });
 });
 
-it("N4: /steward dept list notify sanitizes department name/parent/manager/members", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-notify-dept-"));
+it("N4: /ordon dept list notify sanitizes department name/parent/manager/members", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notify-dept-"));
 	const { deps, calls } = makeCmdDeps(dir);
 	const line = { name: `Infra${ESC}`, parent: `AI${OSC}`, depth: 2, manager: `Ada${C1}`, members: [`ev${ESC}il(w1)`], vacancy: false };
 	(deps.runtime as unknown as { departmentLines: () => (typeof line)[] }).departmentLines = () => [line];
@@ -147,7 +147,7 @@ it("N4: /steward dept list notify sanitizes department name/parent/manager/membe
 });
 
 it("N6: diff text keeps its tab indentation through the notify wrapper (two spaces per tab), CJK/newlines survive and the result is idempotent", () => {
-	// What `/steward worktree show` forwards: two tab-indented diff lines, one of them carrying an escape from the file content.
+	// What `/ordon worktree show` forwards: two tab-indented diff lines, one of them carrying an escape from the file content.
 	const raw = `${CJK} diff:\n\tconst a = 1;\n\t${ESC}const b = 2;\n${EMOJI}`;
 	const body = sanitizeNotifyText(raw);
 	const lines = body.split("\n");
@@ -167,9 +167,9 @@ it("N5: the notify choke point is structural — no extension module calls ctx.u
 	const { readFileSync } = await import("node:fs");
 	const { fileURLToPath } = await import("node:url");
 	const commandSrc = readFileSync(fileURLToPath(new URL("../../src/extension/commands.ts", import.meta.url)), "utf8");
-	const stewardSrc = readFileSync(fileURLToPath(new URL("../../src/extension/steward.ts", import.meta.url)), "utf8");
-	// commands.ts keeps one wrapper; steward.ts keeps the wrapper plus notifyReport (which sanitizes once and mirrors the body to stderr).
-	for (const [file, src, expected] of [["commands.ts", commandSrc, 1], ["steward.ts", stewardSrc, 2]] as const) {
+	const ordonSrc = readFileSync(fileURLToPath(new URL("../../src/extension/ordon.ts", import.meta.url)), "utf8");
+	// commands.ts keeps one wrapper; ordon.ts keeps the wrapper plus notifyReport (which sanitizes once and mirrors the body to stderr).
+	for (const [file, src, expected] of [["commands.ts", commandSrc, 1], ["ordon.ts", ordonSrc, 2]] as const) {
 		const lines = src.split("\n").filter((l) => /ctx\.ui\.notify\(|lastCtx\.ui\.notify\(/.test(l) && !l.trim().startsWith("//"));
 		expect(lines.length === expected, `${file} must keep exactly ${expected} sanitizing notify exits, actual: ${JSON.stringify(lines)}`).toBe(true);
 	}

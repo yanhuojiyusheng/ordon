@@ -9,10 +9,10 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { departmentOf } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function legacyMember(name: string, codename: string, role: string, department: string) {
@@ -36,12 +36,12 @@ function legacyRoster(dir: string, extra: Record<string, unknown> = {}) {
 
 function makePaths(prefix: string) {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths };
 }
 
-function diskTeam(paths: ReturnType<typeof stewardPaths>) {
+function diskTeam(paths: ReturnType<typeof ordonPaths>) {
 	return JSON.parse(readFileSync(paths.team, "utf8")) as {
 		departments: Array<{ name: string }>;
 		members: Record<string, { department?: string }>;
@@ -51,7 +51,7 @@ function diskTeam(paths: ReturnType<typeof stewardPaths>) {
 
 describe("legacy general department migration on loadTeam", () => {
 	it("loadTeam migrates the legacy general roster in memory, is idempotent, and keeps real departments", () => {
-		const { dir, paths } = makePaths("steward-legacy-general-load-");
+		const { dir, paths } = makePaths("ordon-legacy-general-load-");
 		writeFileSync(
 			paths.team,
 			JSON.stringify({
@@ -84,10 +84,10 @@ describe("legacy general department migration on loadTeam", () => {
 	});
 
 	it("rt.fire and rt.recall never write the unmigrated general roster back to memory or disk", async () => {
-		const { dir, paths } = makePaths("steward-legacy-general-fire-");
+		const { dir, paths } = makePaths("ordon-legacy-general-fire-");
 		writeFileSync(paths.team, JSON.stringify(legacyRoster(dir)), "utf8");
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-legacy-general", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-general", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		expect(departmentOf(rt.reload().members.w1!), "the constructed runtime is migrated").toBe("");
 
@@ -111,7 +111,7 @@ describe("legacy general department migration on loadTeam", () => {
 	});
 
 	it("a legacy recall snapshot holding department general is migrated on load and recall", async () => {
-		const { dir, paths } = makePaths("steward-legacy-general-recall-");
+		const { dir, paths } = makePaths("ordon-legacy-general-recall-");
 		const now = Date.now();
 		writeFileSync(
 			paths.team,
@@ -136,7 +136,7 @@ describe("legacy general department migration on loadTeam", () => {
 		const loaded = loadTeam(paths);
 		expect(loaded.recalls?.[0]?.member.department, "the load-time migration clears the recall snapshot").toBe("");
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		const recalled = await rt.recall("w3");
 		expect(recalled.ok, recalled.message).toBe(true);
@@ -147,7 +147,7 @@ describe("legacy general department migration on loadTeam", () => {
 	});
 
 	it("demotes a recalled legacy general manager to worker so boss-direct never holds a manager", async () => {
-		const { dir, paths } = makePaths("steward-legacy-general-recall-mgr-");
+		const { dir, paths } = makePaths("ordon-legacy-general-recall-mgr-");
 		const now = Date.now();
 		writeFileSync(
 			paths.team,
@@ -173,7 +173,7 @@ describe("legacy general department migration on loadTeam", () => {
 		expect(loaded.recalls?.[0]?.member.department).toBe("");
 		expect(loaded.recalls?.[0]?.member.role).toBe("worker");
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall-mgr", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall-mgr", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		const recalled = await rt.recall("gm1");
 		expect(recalled.ok, recalled.message).toBe(true);
@@ -183,7 +183,7 @@ describe("legacy general department migration on loadTeam", () => {
 	});
 
 	it("teardown safety: a normal roster round-trips through fire/recall unchanged", async () => {
-		const { dir, paths } = makePaths("steward-legacy-general-normal-");
+		const { dir, paths } = makePaths("ordon-legacy-general-normal-");
 		writeFileSync(
 			paths.team,
 			JSON.stringify({
@@ -198,7 +198,7 @@ describe("legacy general department migration on loadTeam", () => {
 			}),
 			"utf8",
 		);
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-legacy-normal", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-normal", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		const fired = await rt.fire(["w1"], "boss");
 		expect(fired.ok, fired.message).toBe(true);

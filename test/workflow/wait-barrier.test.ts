@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
-import registerSteward from "../../src/extension/steward.ts";
+import registerOrdon from "../../src/extension/ordon.ts";
 import type { ExtensionAPI as ExtensionApi } from "@earendil-works/pi-coding-agent";
 
 type HookHandler = (payload: unknown, ctx: unknown) => void | Promise<void>;
@@ -15,7 +15,7 @@ type ToolDef = {
 		...rest: unknown[]
 	) => Promise<{ isError?: boolean }>;
 };
-import { bossBufferFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferFile, ordonPaths } from "../../src/project/paths.ts";
 import {
 	ensureDirs,
 	hireMembers,
@@ -27,7 +27,7 @@ import {
 	renderHandover,
 	readHandover,
 } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
 import {
 	readTaskLedger,
@@ -50,7 +50,7 @@ type RuntimeView = {
 	config: { bossDelivery: string };
 };
 
-const view = (runtime: StewardRuntime): RuntimeView =>
+const view = (runtime: OrdonRuntime): RuntimeView =>
 	runtime as unknown as RuntimeView;
 
 type Hires = Parameters<typeof hireMembers>[2];
@@ -64,8 +64,8 @@ const MEMBERS: Hires = [
 
 /** Real-runtime fixture: turns hang on a gate, delivery and wake-ups are all replaced by recorders. */
 const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
-	const dir = mkdtempSync(join(tmpdir(), `steward-f7-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-f7-${tag}-`));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, members);
 	saveTeam(paths, team);
@@ -73,7 +73,7 @@ const makeRuntime = (tag: string, members: Hires = MEMBERS) => {
 	const warnings: string[] = [];
 	const inserts: { name: string; text: string }[] = [];
 	const gates = new Map<string, Gate>();
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text, delivery) => {
 			bossMsgs.push({ text, delivery });
@@ -1054,7 +1054,7 @@ it("stop re-validation failure after quiesce keeps the wait barrier and sends no
 	// When a concurrent roster change (here: another foreground moves w1 to boss-direct inside the stop window) fails that
 	// re-validation, `recoverQuiesced` restores the task, but the released barrier and the delivered notice cannot be rolled back.
 	const f = makeRuntime("stop-recheck-barrier");
-	const rt2 = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt2 = new OrdonRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(rt2);
 	try {
 		f.openGate("w1");
@@ -1089,7 +1089,7 @@ it("stop re-validation failure after quiesce keeps the wait barrier and sends no
 
 it("stop re-validation failure after quiesce does not wake a mode=any waiting assigner with a false cancelled notice", async () => {
 	const f = makeRuntime("stop-recheck-any");
-	const rt2 = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt2 = new OrdonRuntime({ cwd: f.dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(rt2);
 	try {
 		f.openGate("w1");
@@ -1117,7 +1117,7 @@ it("stop re-validation failure after quiesce does not wake a mode=any waiting as
 
 it("fire settles a boss mode=all wait barrier with one aggregate receipt and no WAIT OVER double wake", async () => {
 	// Red/green: after the stop is committed the ledger rows are gone; the roster finish callback's `checkWaitStalls()` ran
-	// before `notifyStoppedTasks`, misread the still-armed barrier as an orphan and steered `[steward WAIT OVER]`, then the
+	// before `notifyStoppedTasks`, misread the still-armed barrier as an orphan and steered `[ordon WAIT OVER]`, then the
 	// deferred notification fired a second `stopped/cancelled` steer.
 	const f = makeRuntime("fire-barrier-single");
 	try {
@@ -1133,7 +1133,7 @@ it("fire settles a boss mode=all wait barrier with one aggregate receipt and no 
 		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 		const msg = f.bossMsgs[0]!;
 		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
-		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[ordon batch receipt]");
 		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
 		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
 		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
@@ -1161,7 +1161,7 @@ it("department suspend settles a boss mode=all wait barrier with one aggregate r
 		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 		const msg = f.bossMsgs[0]!;
 		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
-		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[ordon batch receipt]");
 		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
 		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
 		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
@@ -1189,7 +1189,7 @@ it("temporary release teardown settles a boss mode=all wait barrier with one agg
 		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 		const msg = f.bossMsgs[0]!;
 		expect(msg.delivery, `the aggregate receipt keeps the queue delivery: ${JSON.stringify(msg)}`).toBe("queue");
-		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[steward batch receipt]");
+		expect(msg.text, `the receipt must be the merged batch receipt: ${msg.text}`).toContain("[ordon batch receipt]");
 		expect(msg.text, `the receipt must carry the cancelled task: ${msg.text}`).toContain(a.taskId);
 		expect(msg.text, `the receipt must carry the cancelled closeout: ${msg.text}`).toContain("stopped/cancelled");
 		expect(msg.text, `no WAIT OVER double wake may be emitted: ${msg.text}`).not.toContain("WAIT OVER");
@@ -1251,7 +1251,7 @@ it("suspendDepartment with a post-commit archive write failure still dissolves t
 		expect(suspended.ok, `the committed suspend must still report success with a warning: ${JSON.stringify(suspended)}`).toBe(true);
 		expect(suspended.message, `the archive write failure must not be swallowed: ${suspended.message}`).toContain("failed to write department archive");
 		expect(suspended.message, `no archived path may be claimed after a failed write: ${suspended.message}`).not.toContain("Archived:");
-		expect(suspended.messageZh?.split("\n")[1], "the recall instructions must follow the summary without an empty archive line").toContain("/steward recall --dept ops");
+		expect(suspended.messageZh?.split("\n")[1], "the recall instructions must follow the summary without an empty archive line").toContain("/ordon recall --dept ops");
 		expect(suspended.archive, "no archive path may be reported after a failed write").toBeUndefined();
 		expect(loadTeam(f.paths).members.sw, "the suspended member must be committed as removed").toBeUndefined();
 		expect(f.barrier("boss"), "the wait barrier must be settled and released").toBeFalsy();
@@ -1929,9 +1929,9 @@ it("gather-barrier scope regression: a real mutual wait inside the barrier must 
 });
 
 it("urgent routing and the Boss delivery/wait state machine: urgent passes through to the manager as steer, an explicit queue does not switch to steer at five messages, and agent_settled flushes the buffer and clears the barrier back to idle", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-urgent-queue-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-urgent-queue-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1944,7 +1944,7 @@ it("urgent routing and the Boss delivery/wait state machine: urgent passes throu
 		const bossDeliveries: { text: string; mode?: string }[] = [];
 		const memberInserts: { name: string; text: string; streaming?: string }[] =
 			[];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, mode) => {
 				bossDeliveries.push({ text, mode });
@@ -1966,7 +1966,7 @@ it("urgent routing and the Boss delivery/wait state machine: urgent passes throu
 			});
 			expect(memberInserts.length, "a routine receipt must be buffered while the manager runs").toBe(0);
 			rt.deliverReceipt("m1", "stuck alert!", {
-				from: "steward",
+				from: "ordon",
 				taskId: "t-2",
 				department: "eng",
 				urgent: true,
@@ -2026,7 +2026,7 @@ it("urgent routing and the Boss delivery/wait state machine: urgent passes throu
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		} as unknown as ExtensionApi;
-		registerSteward(pi);
+		registerOrdon(pi);
 		const ctx = {
 			cwd: dir,
 			isIdle: () => true,
@@ -2067,7 +2067,7 @@ it("P0 regression: after bossDelivery=queue accumulates >=5 messages, a failing 
 	const { dir } = freshProject("queue-rollback-6");
 	let deliverOk = false;
 	const delivered: { text: string; mode?: string }[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text, mode) => {
 			if (!deliverOk) return false;
@@ -2139,7 +2139,7 @@ it("P0 regression: agent_settled does not go waiting early while the buffer hold
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		} as unknown as ExtensionApi;
-		registerSteward(pi);
+		registerOrdon(pi);
 		const ctx = {
 			cwd: dir,
 			isIdle: () => !pendingFlag,
@@ -2219,7 +2219,7 @@ it("barrier/F7-16: on shutdown/reload the receipts gathered by the boss barrier 
 	// Build another runtime (simulating a same-session reload rebuild or a process restart) that only records boss deliveries.
 	const mkNext = (dir: string) => {
 		const delivered: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				delivered.push(text);
@@ -2509,9 +2509,9 @@ it("barrier/F7-17: legacy Chinese handover logs are still readable and their bod
 });
 
 it("shared rack crash preserves waiting manager via resumeWait instead of re-sending [TASK ...] and restores bare talk-turn wait timers", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-wait-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-crash-wait-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -2525,7 +2525,7 @@ it("shared rack crash preserves waiting manager via resumeWait instead of re-sen
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			onChange: () => {},
@@ -2614,16 +2614,16 @@ it("shared rack crash preserves waiting manager via resumeWait instead of re-sen
 });
 
 it("shared rack crash with multiple pending tasks: only the waiting task re-enters resumeWait, the queued sibling is delivered later and settles done", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-multi-wait-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-crash-multi-wait-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "m1", codename: "Joe", role: "manager", department: "eng" }]);
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
 		rt.pool.say = async () => {};
 		rt.pool.setContext = async () => {};
 		rt.pool.setMemberDir = async () => {};

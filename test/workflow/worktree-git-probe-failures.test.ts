@@ -2,23 +2,23 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as wt from "../../src/workflow/worktree.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshRepo, internals } from "./_worktree-fixture.ts";
 
 function indexFile(dir: string, record: wt.WorktreeRecord): string {
-	return join(stewardPaths(dir).root, "worktree-index", `${basename(record.path)}.json`);
+	return join(ordonPaths(dir).root, "worktree-index", `${basename(record.path)}.json`);
 }
 
 function setupTeam(dir: string): void {
-	const team = loadTeam(stewardPaths(dir));
-	hireMembers(team, stewardPaths(dir), [
+	const team = loadTeam(ordonPaths(dir));
+	hireMembers(team, ordonPaths(dir), [
 		{ name: "w1", codename: "Yan", role: "worker", department: "core" },
 		{ name: "w2", codename: "Qing", role: "worker", department: "core" },
 	]);
-	saveTeam(stewardPaths(dir), team);
+	saveTeam(ordonPaths(dir), team);
 }
 
 /** Put a PATH shim first that breaks only `git show-ref` with a non-zero, non-1 exit status. */
@@ -58,7 +58,7 @@ function installGitCommandFailure(dir: string, condition: string): () => void {
 it("worktree: git unavailable keeps live and dirty worktrees plus their indexes and reports a structured probe failure", async () => {
 	const dir = freshRepo("wt-git-unavailable");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const record = wt.createWorktree({ root: dir, taskId: "t-git-unavailable", owner: "w1", department: "core" });
 	const dirtyFile = join(record.path, "dirty.txt");
 	writeFileSync(dirtyFile, "uncommitted work\n");
@@ -89,7 +89,7 @@ it("worktree: git unavailable keeps live and dirty worktrees plus their indexes 
 it("worktree: a show-ref execution failure is unknown, not absent: an unmerged branch and its index survive prune with a structured failure", async () => {
 	const dir = freshRepo("wt-show-ref-failure");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const record = wt.createWorktree({ root: dir, taskId: "t-show-ref-failure", owner: "w1", department: "core" });
 	writeFileSync(join(record.path, "unmerged.txt"), "unmerged work\n");
 	wt.git(record.path, ["add", "unmerged.txt"], false);
@@ -121,7 +121,7 @@ it("worktree: a show-ref execution failure is unknown, not absent: an unmerged b
 it("worktree: a definitively absent branch still lets regular prune reclaim a gone checkout's index and branch", async () => {
 	const dir = freshRepo("wt-absent-branch");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const record = wt.createWorktree({ root: dir, taskId: "t-absent-branch", owner: "w1", department: "core" });
 	rmSync(record.path, { recursive: true, force: true });
 	try {
@@ -138,7 +138,7 @@ it("worktree: a definitively absent branch still lets regular prune reclaim a go
 it("worktree: a real non-git project still reclaims stale artifact directories and indexes", async () => {
 	const dir = freshRepo("wt-non-git-prune", false);
 	setupTeam(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const worktreesDir = join(paths.root, "worktrees");
 	const indexDir = join(paths.root, "worktree-index");
 	mkdirSync(worktreesDir, { recursive: true });
@@ -162,7 +162,7 @@ it("worktree: a real non-git project still reclaims stale artifact directories a
 
 it("worktree: the root finish_task wrap-up keeps a dirty worktree and its index when Git cannot be queried", async () => {
 	const dir = freshRepo("wt-root-wrapup-git-unavailable");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const record = wt.createWorktree({ root: dir, taskId: "t-root-wrapup-sweep", owner: "w1" });
 	const dirtyFile = join(record.path, "wrapup-dirty.txt");
 	writeFileSync(dirtyFile, "uncommitted wrap-up work\n");
@@ -187,8 +187,8 @@ it("worktree: the root finish_task wrap-up keeps a dirty worktree and its index 
 
 it("worktree: force discard reports an unverifiable orphan index as ok:false instead of a successful cleanup", async () => {
 	const dir = freshRepo("wt-discard-git-unavailable");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const paths = stewardPaths(dir);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
 	const indexDir = join(paths.root, "worktree-index");
 	mkdirSync(indexDir, { recursive: true });
 	const orphanIndex = join(indexDir, "t-orphan-probe.json");
@@ -241,7 +241,7 @@ it("worktree: a failed worktree-list probe is a structured failure, not an empty
 		expect(listed.probeFailures[0]?.detail, "the failure must say the registered worktrees are unverified").toContain("cannot verify the registered worktrees");
 		const artifacts = wt.pruneStaleWorktreeArtifactsDetailed(dir);
 		expect(artifacts.probeFailures.some((failure) => failure.detail.includes("pruning stale artifacts")), "artifact pruning must report the failed list probe").toBeTruthy();
-		const branches = wt.pruneOrphanStewardBranches(dir, new Set());
+		const branches = wt.pruneOrphanOrdonBranches(dir, new Set());
 		expect(branches.probeFailures.some((failure) => failure.detail.includes("checked out")), "orphan cleanup must report an unverifiable checked-out set").toBeTruthy();
 		expect(existsSync(record.path), "a list probe failure must not delete the live checkout").toBeTruthy();
 	} finally {
@@ -252,11 +252,11 @@ it("worktree: a failed worktree-list probe is a structured failure, not an empty
 
 it("worktree: a failed temporary-branch list probe is reported instead of acting like no branches", async () => {
 	const dir = freshRepo("wt-branch-list-probe-failure");
-	const branch = "steward/alpha/t-branch-list-probe";
+	const branch = "ordon/alpha/t-branch-list-probe";
 	expect(wt.git(dir, ["branch", branch, "HEAD"]).ok, "the orphan branch should be created").toBeTruthy();
 	const restorePath = installGitCommandFailure(dir, '[ "$1" = "for-each-ref" ]');
 	try {
-		const result = wt.pruneOrphanStewardBranches(dir, new Set(), "default");
+		const result = wt.pruneOrphanOrdonBranches(dir, new Set(), "default");
 		expect(result.probeFailures.length, `a failed branch list must be reported: ${JSON.stringify(result)}`).toBeGreaterThan(0);
 		expect(result.probeFailures[0]?.subject).toBe("temporary-branch-list");
 		expect(result.probeFailures[0]?.detail).toContain("cannot verify the temporary-branch list");
@@ -285,7 +285,7 @@ it("worktree: a detached HEAD is reported as 'detached', not as an unverifiable 
 it("coordinator: an unverifiable Git state is not misreported as a non-repository", async () => {
 	const dir = freshRepo("wt-coordinator-probe-wording");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const previousPath = process.env.PATH;
 	process.env.PATH = join(dir, ".empty-path");
 	mkdirSync(process.env.PATH, { recursive: true });
@@ -308,7 +308,7 @@ it("coordinator: an unverifiable Git state is not misreported as a non-repositor
 it("coordinator: an unreadable department-worktree HEAD rejects isolation instead of pretending it is detached", async () => {
 	const dir = freshRepo("wt-dept-head-unknown");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const ensured = internals(runtime).worktrees.ensureDepartmentWorktree("core", runtime.team);
 	expect(ensured.ok, `the department worktree must be ready before probing: ${JSON.stringify(ensured)}`).toBeTruthy();
 	if (!ensured.ok) throw new Error(ensured.message);
@@ -333,7 +333,7 @@ it("coordinator: an unreadable department-worktree HEAD rejects isolation instea
 it("coordinator: an unreadable main-repository HEAD rejects isolation instead of silently skipping it", async () => {
 	const dir = freshRepo("wt-main-head-unknown");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const restorePath = installGitCommandFailure(dir, '[ "$1" = "symbolic-ref" ]');
 	try {
 		let rejection: Error | undefined;
@@ -355,7 +355,7 @@ it("coordinator: an unreadable main-repository HEAD rejects isolation instead of
 it("coordinator: a real detached department worktree keeps the original 'no isolation' semantics", async () => {
 	const dir = freshRepo("wt-dept-head-detached");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const ensured = internals(runtime).worktrees.ensureDepartmentWorktree("core", runtime.team);
 	expect(ensured.ok, `the department worktree must be ready before detaching: ${JSON.stringify(ensured)}`).toBeTruthy();
 	if (!ensured.ok) throw new Error(ensured.message);
@@ -375,7 +375,7 @@ it("coordinator: a real detached department worktree keeps the original 'no isol
 it("worktree: a failed `git worktree list` probe is reported as a failed batch item, never as \"nothing to clean up\"", async () => {
 	const dir = freshRepo("wt-list-probe-dirty");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const record = wt.createWorktree({ root: dir, taskId: "t-list-probe", owner: "w1", department: "core" });
 	// Only the batch-listing probe breaks; creation and every single-worktree probe keep working, so the checkout really exists on disk.
 	const restorePath = installGitCommandFailure(dir, '[ "$1" = "worktree" ] && [ "$2" = "list" ]');
@@ -437,7 +437,7 @@ it("coordinator: an unborn repository lets a single writer create_task fall back
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	expect(wt.git(dir, ["init", "-q", "-b", "main"]).ok, "the fixture should be a git repository without a commit").toBeTruthy();
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		const created = await runtime.createTask("w1", "single writer in an unborn repository");
 		expect(created.taskId, `create_task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
@@ -481,8 +481,8 @@ it("worktree: a failed artifact deletion is reported as a probe failure and the 
 	if (process.platform === "win32") ctx.skip("permission-based deletion failures are POSIX-only");
 	const dir = freshRepo("wt-artifact-rm-failure");
 	setupTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const paths = stewardPaths(dir);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
 	const indexDir = join(paths.root, "worktree-index");
 	mkdirSync(indexDir, { recursive: true });
 	const staleIndex = join(indexDir, "t-stale-rm.json");

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { saveTeam } from "../../src/team/team.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import { buildTeam, doneOutcome, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
@@ -36,7 +36,7 @@ describe("resume-settled-row-skip", () => {
 		]);
 		const warnings: string[] = [];
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId,
 				deliverToBoss: () => {},
@@ -106,7 +106,7 @@ describe("resume-usage-backfill-order", () => {
 			{ taskId: "t-resume-ok", text: "resumed ticket", ...row, run: { sessionId, sender: "boss", generation: 1, acceptedAt } },
 			{ taskId: "t-resume-fail", text: "fails to enqueue", ...row, run: { sessionId, sender: "boss", generation: 1, acceptedAt } },
 		]);
-		const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} }));
+		const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} }));
 		stubPool(rt);
 		const activeIds = (): string[] => {
 			const member = rt.usageTracker.exportSnapshot().members.find((entry) => entry.member === "m_fix");

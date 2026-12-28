@@ -1,6 +1,6 @@
 /**
- * Regression (Tessa audit wave 4 Finding 7): `scripts/analyze-tokens.mjs` joined the raw `--team` / PI_STEWARD_TEAM /
- * active-team value into `.pi/steward/teams/<team>` without validation, so a traversal name escaped the project state
+ * Regression (Tessa audit wave 4 Finding 7): `scripts/analyze-tokens.mjs` joined the raw `--team` / PI_ORDON_TEAM /
+ * active-team value into `.pi/ordon/teams/<team>` without validation, so a traversal name escaped the project state
  * tree and read an outside `logs/token-trace.jsonl`.
  *
  * The script now validates team names with the same rules as `src/project/paths.ts` (`normalizeTeamName`), confines the
@@ -34,7 +34,7 @@ function makeTraversalFixture() {
 	created.push(base);
 	const project = join(base, "project");
 	const outside = join(base, "outside");
-	const teamsRoot = join(project, ".pi/steward/teams");
+	const teamsRoot = join(project, ".pi/ordon/teams");
 	mkdirSync(join(teamsRoot, "default", "logs"), { recursive: true });
 	mkdirSync(join(teamsRoot, "alpha", "logs"), { recursive: true });
 	mkdirSync(join(outside, "logs"), { recursive: true });
@@ -58,15 +58,15 @@ describe("analyze-tokens team name confinement", () => {
 		expect(res.stdout).not.toContain(outside);
 	});
 
-	it("rejects traversal, dot segments and separators from PI_STEWARD_TEAM and --team alike", () => {
+	it("rejects traversal, dot segments and separators from PI_ORDON_TEAM and --team alike", () => {
 		const { project } = makeTraversalFixture();
 		for (const bad of ["../../../../outside", "..", ".", "a/b", "a\\b", "..\\outside"]) {
 			const viaFlag = runScript(["--cwd", project, "--team", bad, "--json"]);
 			expect(viaFlag.status, `--team ${JSON.stringify(bad)} must be rejected`).not.toBe(0);
 			expect(viaFlag.stderr).toMatch(/Invalid team name/);
 			expect(viaFlag.stdout).not.toContain("OUTSIDE_SENTINEL_LEAK");
-			const viaEnv = runScript(["--cwd", project, "--json"], { PI_STEWARD_TEAM: bad });
-			expect(viaEnv.status, `PI_STEWARD_TEAM=${JSON.stringify(bad)} must be rejected`).not.toBe(0);
+			const viaEnv = runScript(["--cwd", project, "--json"], { PI_ORDON_TEAM: bad });
+			expect(viaEnv.status, `PI_ORDON_TEAM=${JSON.stringify(bad)} must be rejected`).not.toBe(0);
 			expect(viaEnv.stderr).toMatch(/Invalid team name/);
 			expect(viaEnv.stdout).not.toContain("OUTSIDE_SENTINEL_LEAK");
 		}
@@ -74,7 +74,7 @@ describe("analyze-tokens team name confinement", () => {
 
 	it("ignores an invalid/traversing active-team pointer and stays on the project's default team", () => {
 		const { project, outside, teamsRoot } = makeTraversalFixture();
-		writeFileSync(join(project, ".pi/steward/active-team"), "../../../../outside\n", "utf8");
+		writeFileSync(join(project, ".pi/ordon/active-team"), "../../../../outside\n", "utf8");
 		const res = runScript(["--cwd", project, "--json"]);
 		expect(res.status, `an invalid active-team pointer must not break the script: ${res.stderr}`).toBe(0);
 		const parsed = JSON.parse(res.stdout) as { source: string };

@@ -13,9 +13,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -31,13 +31,13 @@ const deferred = <T = void>() => {
 };
 
 async function setupTwoActiveTasks() {
-	const dir = mkdtempSync(join(tmpdir(), "steward-member-plan-status-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-member-plan-status-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "reviewer", department: "docs" }]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.pool.insert = async () => "";
 	rt.pool.say = async () => {};
 	const entered = deferred<void>();

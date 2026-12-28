@@ -3,11 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { loadConfig, patchConfigFile } from "../../src/project/config.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { resolveMemberModelConfig, type ModelResolutionTeamLike } from "../../src/rack/model-spec.js";
 import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 function sampleHierarchyTeam(overrides?: { l1Model?: string; l1Thinking?: "high" | "medium"; l2Model?: string }): ModelResolutionTeamLike {
 	return {
@@ -115,7 +115,7 @@ it("multi-level manager models and thinking levels: configured independently per
 });
 
 it("managerModels / managerThinking three-layer merge clearing and runtime.updateConfig hot reload", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-mgr-models-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-mgr-models-"));
 	const globalDir = join(dir, "fake-global");
 	mkdirSync(globalDir, { recursive: true });
 	const globalCfg = join(globalDir, "config.json");
@@ -130,7 +130,7 @@ it("managerModels / managerThinking three-layer merge clearing and runtime.updat
 	);
 
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -149,7 +149,7 @@ it("managerModels / managerThinking three-layer merge clearing and runtime.updat
 		expect(merged.managerThinking).toEqual({ "1": "high" });
 
 		// Runtime hot-updates managerModels.2 and verifies it takes effect immediately through resolvedModelOf
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setContext = async () => {};
 		try {
 			rt.setDefaultModel({ model: "anthropic/claude-opus-4-6", thinkingLevel: "high" });

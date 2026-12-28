@@ -1,7 +1,7 @@
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigPatch } from "../../project/config.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../../rack/model-spec.js";
-import { isThinkingLevel, type MemberRole, type StewardConfig } from "../../team/types.js";
+import { isThinkingLevel, type MemberRole, type OrdonConfig } from "../../team/types.js";
 import {
 	allDisabledSkillsLabel,
 	allLoadedSkillsLabel,
@@ -30,11 +30,11 @@ function parseBoolArg(raw: string): boolean | undefined {
 	return undefined;
 }
 
-/** Parse `/steward settings set <key> <value>` into a valid `ConfigPatch`. */
+/** Parse `/ordon settings set <key> <value>` into a valid `ConfigPatch`. */
 export function parseSettingCliAssignment(
 	keyRaw: string,
 	valueRaw: string,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { ok: true; patch: ConfigPatch; display: string } | { ok: false; message: string } {
 	const key = keyRaw.trim();
 	const val = valueRaw.trim();
@@ -43,8 +43,8 @@ export function parseSettingCliAssignment(
 			ok: false,
 			message:
 				pickLang(lang, {
-					en: "Usage: /steward settings set <key> <value> [--global|--project|--team]",
-					zh: "用法：/steward settings set <key> <value> [--global|--project|--team]",
+					en: "Usage: /ordon settings set <key> <value> [--global|--project|--team]",
+					zh: "用法：/ordon settings set <key> <value> [--global|--project|--team]",
 				}),
 		};
 	}
@@ -536,18 +536,18 @@ export function parseSettingCliAssignment(
 	}
 }
 
-/** Format the effective config summary (for non-interactive output or `/steward settings --plain`, rendered in `cfg.language`). */
-export function formatSettingsSummary(cfg: StewardConfig, configPath: string): string {
+/** Format the effective config summary (for non-interactive output or `/ordon settings --plain`, rendered in `cfg.language`). */
+export function formatSettingsSummary(cfg: OrdonConfig, configPath: string): string {
 	const lang = cfg.language ?? "en";
 	const header =
 		pickLang(lang, {
-			en: `Steward Active Settings (default write target: ${configPath})`,
-			zh: `Steward 当前生效配置（默认写入：${configPath}）`,
+			en: `Ordon Active Settings (default write target: ${configPath})`,
+			zh: `Ordon 当前生效配置（默认写入：${configPath}）`,
 		});
 	const footer =
 		pickLang(lang, {
-			en: "Quick set: /steward settings set <key> <value> [--global|--project|--team]",
-			zh: "快捷修改：/steward settings set <key> <value> [--global|--project|--team]",
+			en: "Quick set: /ordon settings set <key> <value> [--global|--project|--team]",
+			zh: "快捷修改：/ordon settings set <key> <value> [--global|--project|--team]",
 		});
 	return [
 		header,

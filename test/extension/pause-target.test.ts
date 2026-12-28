@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { freshProject } from "../helpers/fixture.ts";
-import { pauseStateFile, type StewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, type OrdonPaths } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import {
 	classifyBossFault,
@@ -9,9 +9,9 @@ import {
 	sanitizeBossFault,
 } from "../../src/workflow/boss-fault.ts";
 import { readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
-import installSteward from "../../src/extension/steward.ts";
+import installOrdon from "../../src/extension/ordon.ts";
 
 /**
  * The production class declares the pause snapshot and retry list as `private`; this reads them through a runtime view
@@ -25,7 +25,7 @@ type RuntimeView = {
 	retryMembers: Map<string, number>;
 };
 
-const view = (runtime: StewardRuntime): RuntimeView =>
+const view = (runtime: OrdonRuntime): RuntimeView =>
 	runtime as unknown as RuntimeView;
 
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -51,7 +51,7 @@ const makeRuntime = (
 
 	const inserts: { name: string; text: string }[] = [];
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onWarning: (message) => warnings.push(message),
@@ -77,11 +77,11 @@ const makeRuntime = (
 };
 
 /** The fixture.ts afterEach reclaims directories and child processes; this only stops the runtime first. */
-const dispose = (fixture: { runtime: StewardRuntime }) => {
+const dispose = (fixture: { runtime: OrdonRuntime }) => {
 	fixture.runtime.stop();
 };
 
-const writeJournal = (paths: StewardPaths, tasks: unknown[]) => {
+const writeJournal = (paths: OrdonPaths, tasks: unknown[]) => {
 	writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks }, null, "\t"));
 };
 
@@ -1046,7 +1046,7 @@ it("runtime pauseWork/resumeWork persists bossPaused & redacted bossFault across
 		expect(parsed.bossFault?.kind).toBe("rate_limit");
 
 		// A fresh runtime reloads the persisted bossPaused + bossFault state.
-		const peer = new StewardRuntime({ cwd: f.dir, deliverToBoss: () => {} });
+		const peer = new OrdonRuntime({ cwd: f.dir, deliverToBoss: () => {} });
 		try {
 			peer.tracker.hydrate();
 			peer.reload();
@@ -1068,15 +1068,15 @@ it("runtime pauseWork/resumeWork persists bossPaused & redacted bossFault across
 	}
 });
 
-it("extension: boss 429/network error auto-pauses active members (not Esc or retried errors), and /steward resume wakes both members and boss", async () => {
+it("extension: boss 429/network error auto-pauses active members (not Esc or retried errors), and /ordon resume wakes both members and boss", async () => {
 	type Handler = (...args: unknown[]) => unknown;
 	const { dir, paths, team } = freshProject("boss-auto-pause");
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 	saveTeam(paths, team);
 
-	const captured: StewardRuntime[] = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const captured: OrdonRuntime[] = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
@@ -1132,10 +1132,10 @@ it("extension: boss 429/network error auto-pauses active members (not Esc or ret
 	};
 
 	try {
-		installSteward(pi as unknown as Parameters<typeof installSteward>[0]);
-		const stewardCmd = commands.get("steward")?.handler;
-		expect(stewardCmd).toBeDefined();
-		await stewardCmd?.("status", ctx);
+		installOrdon(pi as unknown as Parameters<typeof installOrdon>[0]);
+		const ordonCmd = commands.get("ordon")?.handler;
+		expect(ordonCmd).toBeDefined();
+		await ordonCmd?.("status", ctx);
 		const rt = captured[0];
 		expect(rt).toBeDefined();
 		if (!rt) throw new Error("runtime not started");
@@ -1170,22 +1170,22 @@ it("extension: boss 429/network error auto-pauses active members (not Esc or ret
 		expect(rt.isPaused).toBe(true);
 		expect(rt.isBossPaused).toBe(true);
 		expect(rt.currentBossFault?.kind).toBe("rate_limit");
-		expect(notifications.some((n) => n.level === "warning" && n.text.includes("429") && n.text.includes("/steward resume"))).toBe(true);
+		expect(notifications.some((n) => n.level === "warning" && n.text.includes("429") && n.text.includes("/ordon resume"))).toBe(true);
 
-		// 4) /steward resume wakes both w1 and boss, clearing bossFault.
+		// 4) /ordon resume wakes both w1 and boss, clearing bossFault.
 		sentMessages.length = 0;
-		await stewardCmd?.("resume", ctx);
+		await ordonCmd?.("resume", ctx);
 		expect(rt.isPaused).toBe(false);
 		expect(rt.isBossPaused).toBe(false);
 		expect(rt.currentBossFault).toBeUndefined();
 		expect(
 			sentMessages.some(
 				(entry) =>
-					entry.msg.customType === "steward-resume" &&
+					entry.msg.customType === "ordon-resume" &&
 					String(entry.msg.content).includes("429 rate limit") &&
 					entry.opts?.triggerTurn === true,
 			),
-			`expected /steward resume to wake boss, got: ${JSON.stringify(sentMessages)}`,
+			`expected /ordon resume to wake boss, got: ${JSON.stringify(sentMessages)}`,
 		).toBe(true);
 
 		// 5) Boss error when the team is completely idle records bossFault without locking into paused state, and clears on next turn_start.
@@ -1198,22 +1198,22 @@ it("extension: boss 429/network error auto-pauses active members (not Esc or ret
 		onTurnStart({}, ctx);
 		expect(rt.currentBossFault).toBeUndefined();
 
-		// 6) Manual /steward pause while boss is running aborts boss and pauses boss too, and /steward resume wakes boss back up.
+		// 6) Manual /ordon pause while boss is running aborts boss and pauses boss too, and /ordon resume wakes boss back up.
 		bossIdle = false;
 		abortedBossCalls = 0;
-		await stewardCmd?.("pause hold on", ctx);
+		await ordonCmd?.("pause hold on", ctx);
 		expect(abortedBossCalls).toBe(1);
 		expect(rt.isPaused).toBe(true);
 		expect(rt.isBossPaused).toBe(true);
 
 		bossIdle = true;
 		sentMessages.length = 0;
-		await stewardCmd?.("resume", ctx);
+		await ordonCmd?.("resume", ctx);
 		expect(rt.isPaused).toBe(false);
 		expect(rt.isBossPaused).toBe(false);
-		expect(sentMessages.some((entry) => entry.msg.customType === "steward-resume" && entry.opts?.triggerTurn === true)).toBe(true);
+		expect(sentMessages.some((entry) => entry.msg.customType === "ordon-resume" && entry.opts?.triggerTurn === true)).toBe(true);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		for (const rt of captured) rt.stop();
 	}
 });

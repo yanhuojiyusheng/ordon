@@ -10,14 +10,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import type { GraphNodeInput } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { parseWorkflowRef } from "../../src/workflow/wf-refs.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readPendingWorktreeMergeMarker, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -27,7 +27,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-$/, ""), {
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-$/, ""), {
 		branch: "master",
 		files: {
 			"a.ts": "export const a = 1;\n",
@@ -50,8 +50,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface Harness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	runPrompts: Array<{ member: string; prompt: string }>;
 	bossReceipts: string[];
 	deliverAs: (
@@ -74,7 +74,7 @@ function makeHarness(
 	}>,
 ): Harness {
 	const dir = initGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -94,7 +94,7 @@ function makeHarness(
 	const bossReceipts: string[] = [];
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossReceipts.push(text);
@@ -177,7 +177,7 @@ function makeHarness(
 
 describe("graph-engine cross-workflow wake-up", () => {
 	it("wakes downstream workflow when upstream write pipeline enters awaiting_settlement", async () => {
-		const h = makeHarness("steward-graph-wake-settlement-", [
+		const h = makeHarness("ordon-graph-wake-settlement-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -227,7 +227,7 @@ describe("graph-engine cross-workflow wake-up", () => {
 	});
 
 	it("wakes downstream fail-edge workflow when upstream enters blocked, and does not re-dispatch after cancellation", async () => {
-		const h = makeHarness("steward-graph-wake-blocked-", [
+		const h = makeHarness("ordon-graph-wake-blocked-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
@@ -284,7 +284,7 @@ describe("graph-engine cross-workflow wake-up", () => {
 	});
 
 	it("auto-completes standalone read-only workflows returning verdict fail and still wakes downstream fail-edges", async () => {
-		const h = makeHarness("steward-graph-standalone-fail-", [
+		const h = makeHarness("ordon-graph-standalone-fail-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -331,7 +331,7 @@ describe("graph-engine cross-workflow wake-up", () => {
 
 describe("update_wf mirror guard", () => {
 	it("does not overwrite a rebuilt round node when the node is replaced during updateTask", async () => {
-		const h = makeHarness("steward-update-wf-race-round-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-update-wf-race-round-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Round 1 goal", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -393,7 +393,7 @@ describe("update_wf mirror guard", () => {
 	});
 
 	it("does not overwrite a settled node when it settles during updateTask", async () => {
-		const h = makeHarness("steward-update-wf-race-settle-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-update-wf-race-settle-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Round 1 goal", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -447,7 +447,7 @@ describe("update_wf mirror guard", () => {
 
 describe("finish_wf step taskId guard", () => {
 	it("rejects a workflow write step taskId instead of silently dropping merge", async () => {
-		const h = makeHarness("steward-finish-wf-step-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-finish-wf-step-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -470,7 +470,7 @@ describe("finish_wf step taskId guard", () => {
 	});
 
 	it("rejects a workflow eval step taskId instead of bypassing the verdict gate", async () => {
-		const h = makeHarness("steward-finish-wf-step-eval-", [{ name: "r1", codename: "Chen", role: "reviewer" }]);
+		const h = makeHarness("ordon-finish-wf-step-eval-", [{ name: "r1", codename: "Chen", role: "reviewer" }]);
 		const created = await h.rt.createWf("boss", { target: "r1", goal: "Review a.ts" });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -490,7 +490,7 @@ describe("finish_wf step taskId guard", () => {
 	});
 
 	it("clears pending-worktree-merges markers and workflow verification ledger when finish_wf merges and archives", async () => {
-		const h = makeHarness("steward-finish-wf-cleanup-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-finish-wf-cleanup-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -526,7 +526,7 @@ describe("finish_wf step taskId guard", () => {
 
 describe("temporary member auto-release in unified wf-* pipelines", () => {
 	it("auto-releases a standalone temporary reviewer once its read-only workflow completes and its turn ends", async () => {
-		const h = makeHarness("steward-wf-temp-ro-", [
+		const h = makeHarness("ordon-wf-temp-ro-", [
 			{ name: "r1", codename: "Chen", role: "reviewer", temporary: true },
 		]);
 		const created = await h.rt.createWf("boss", { target: "r1", goal: "Audit a.ts" });
@@ -547,7 +547,7 @@ describe("temporary member auto-release in unified wf-* pipelines", () => {
 	});
 
 	it("keeps temporary participants alive through multi-step pipelines and awaiting_settlement, then auto-releases them on finish_wf(done)", async () => {
-		const h = makeHarness("steward-wf-temp-multi-", [
+		const h = makeHarness("ordon-wf-temp-multi-", [
 			{ name: "w1", codename: "Ada", role: "worker", temporary: true },
 			{ name: "r1", codename: "Chen", role: "reviewer", temporary: true },
 		]);
@@ -593,7 +593,7 @@ describe("temporary member auto-release in unified wf-* pipelines", () => {
 	});
 
 	it("does not release a temporary member while another sibling workflow still references them", async () => {
-		const h = makeHarness("steward-wf-temp-sibling-", [
+		const h = makeHarness("ordon-wf-temp-sibling-", [
 			{ name: "w1", codename: "Ada", role: "worker", temporary: true },
 		]);
 		const wf1 = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
@@ -637,7 +637,7 @@ describe("temporary member auto-release in unified wf-* pipelines", () => {
 
 describe("loop re-entry preserves outer cycle bounds", () => {
 	it("blocks a 3-node cycle once b -> c (max=2) is exhausted instead of looping forever", async () => {
-		const h = makeHarness("steward-graph-loop-max3-", [
+		const h = makeHarness("ordon-graph-loop-max3-", [
 			{ name: "r1", codename: "Ada", role: "reviewer" },
 			{ name: "r2", codename: "Bob", role: "reviewer" },
 			{ name: "r3", codename: "Cid", role: "reviewer" },
@@ -675,7 +675,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 	});
 
 	it("resets inner cycle counters on outer re-entry while preserving a non-adjacent outer bound", async () => {
-		const h = makeHarness("steward-graph-loop-nested-", [
+		const h = makeHarness("ordon-graph-loop-nested-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 			{ name: "w3", codename: "Cid", role: "worker" },
@@ -730,7 +730,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 	});
 
 	it("cancels in-flight loop-body agent tasks on re-entry and ignores stale callbacks", async () => {
-		const h = makeHarness("steward-graph-loop-reentry-cancel-", [
+		const h = makeHarness("ordon-graph-loop-reentry-cancel-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 			{ name: "r1", codename: "Cid", role: "reviewer" },
@@ -824,7 +824,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 
 describe("workflow ledger prototype-key guards", () => {
 	it("returns clean not-found results for prototype-named wfIds without polluting Object.prototype", async () => {
-		const h = makeHarness("steward-workflow-proto-guard-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-workflow-proto-guard-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
 		const objectBefore = Object.getOwnPropertyNames(Object).sort();
 		const functionProtoBefore = Object.getOwnPropertyNames(Function.prototype).sort();
@@ -854,7 +854,7 @@ describe("workflow ledger prototype-key guards", () => {
 
 describe("non-boss run node worktree write guards", () => {
 	it("refuses manager run nodes that write to the repository root or another worktree", async () => {
-		const h = makeHarness("steward-run-guard-root-", [
+		const h = makeHarness("ordon-run-guard-root-", [
 			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
 		]);
 		const original = readFileSync(join(h.dir, "a.ts"), "utf8");
@@ -878,7 +878,7 @@ describe("non-boss run node worktree write guards", () => {
 	});
 
 	it("allows manager run nodes in an isolated worktree and boss run nodes in the repository root", async () => {
-		const h = makeHarness("steward-run-guard-allow-", [
+		const h = makeHarness("ordon-run-guard-allow-", [
 			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
 		]);
 		const managerRun = await h.rt.createWf("m1", {
@@ -906,7 +906,7 @@ describe("non-boss run node worktree write guards", () => {
 	});
 
 	it("blocks a non-boss run node at launch when a workflow ledger is mutated after creation", async () => {
-		const h = makeHarness("steward-run-guard-runtime-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-run-guard-runtime-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", {
 			nodes: {
 				seed: { target: "w1", goal: "Seed", writeScope: ["a.ts"] },
@@ -939,7 +939,7 @@ describe("non-boss run node worktree write guards", () => {
 
 describe("department manager finish_wf merge into own department main branch", () => {
 	it("allows an in-flight resident manager to merge its own department workflow via finish_wf (single and items batch)", async () => {
-		const h = makeHarness("steward-manager-finish-merge-", [
+		const h = makeHarness("ordon-manager-finish-merge-", [
 			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
 			{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
 		]);
@@ -1000,7 +1000,7 @@ describe("department manager finish_wf merge into own department main branch", (
 
 describe("workflow node task cancellation settlement", () => {
 	it("archives a read-only workflow as cancelled when its node task is cancelled and skips downstream dependents", async () => {
-		const h = makeHarness("steward-wf-cancel-readonly-", [
+		const h = makeHarness("ordon-wf-cancel-readonly-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -1043,7 +1043,7 @@ describe("workflow node task cancellation settlement", () => {
 	});
 
 	it("cancels a write workflow (drops worktree and archives cancelled) instead of leaving it awaiting_settlement", async () => {
-		const h = makeHarness("steward-wf-cancel-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-wf-cancel-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -1077,7 +1077,7 @@ describe("workflow node task cancellation settlement", () => {
 
 describe("finish_wf(done) worktree change probe fail-closed", () => {
 	it("still drops and archives a confirmed-clean workflow worktree when finish_wf(done) omits merge", async () => {
-		const h = makeHarness("steward-finish-clean-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-finish-clean-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "No-op step", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -1102,7 +1102,7 @@ describe("finish_wf(done) worktree change probe fail-closed", () => {
 	});
 
 	it("keeps dirty refusal and refuses an unverifiable worktree when git status fails", async () => {
-		const h = makeHarness("steward-finish-unknown-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const h = makeHarness("ordon-finish-unknown-", [{ name: "w1", codename: "Ada", role: "worker" }]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -1148,7 +1148,7 @@ describe("finish_wf(done) worktree change probe fail-closed", () => {
 
 describe("finish_wf per-item outcome", () => {
 	it("boss items batch honors mixed per-item outcomes (cancelled + done with merge)", async () => {
-		const h = makeHarness("steward-wf-item-outcome-boss-", [
+		const h = makeHarness("ordon-wf-item-outcome-boss-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -1206,7 +1206,7 @@ describe("finish_wf per-item outcome", () => {
 	});
 
 	it("member items batch honors mixed per-item outcomes for a department manager", async () => {
-		const h = makeHarness("steward-wf-item-outcome-member-", [
+		const h = makeHarness("ordon-wf-item-outcome-member-", [
 			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
 			{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
 			{ name: "w2", codename: "Bob", role: "worker", department: "dev" },
@@ -1275,7 +1275,7 @@ describe("finish_wf per-item outcome", () => {
 
 describe("loop re-entry preserves bounds on edges shared by overlapping cycles", () => {
 	it("blocks on a max edge shared with an overlapping cycle instead of resetting its count", async () => {
-		const h = makeHarness("steward-graph-loop-overlap-max-", [
+		const h = makeHarness("ordon-graph-loop-overlap-max-", [
 			{ name: "r1", codename: "A1", role: "worker" },
 			{ name: "r2", codename: "A2", role: "worker" },
 			{ name: "r3", codename: "A3", role: "worker" },
@@ -1338,7 +1338,7 @@ describe("loop re-entry preserves bounds on edges shared by overlapping cycles",
 
 describe("update_wf extendCycles and create_wf topology-clone rework", () => {
 	it("resumes a loop-blocked workflow via update_wf({ extendCycles, context, writeScope }) without rerunning upstream nodes and keeps format=definition valid", async () => {
-		const h = makeHarness("steward-extend-cycles-", [
+		const h = makeHarness("ordon-extend-cycles-", [
 			{ name: "r0", codename: "Scout", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Lin", role: "reviewer" },
@@ -1461,7 +1461,7 @@ describe("update_wf extendCycles and create_wf topology-clone rework", () => {
 	});
 
 	it("enforces fail-closed guards (non-loop block, paused, cumulative ceiling, self-healing edge hint) and unlocks forward max edges", async () => {
-		const h = makeHarness("steward-extend-guards-", [
+		const h = makeHarness("ordon-extend-guards-", [
 			{ name: "r1", codename: "A1", role: "reviewer" },
 			{ name: "r2", codename: "A2", role: "reviewer" },
 			{ name: "r3", codename: "A3", role: "reviewer" },
@@ -1553,7 +1553,7 @@ describe("update_wf extendCycles and create_wf topology-clone rework", () => {
 
 describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfId clone, and cross-wf refs", () => {
 	it("supports partial-patch nodes on same wfId (inheriting unmentioned nodes & edges) and injects [PRIOR ROUND] into non-independent entry nodes", async () => {
-		const h = makeHarness("steward-reuse-partial-", [
+		const h = makeHarness("ordon-reuse-partial-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Lin", role: "reviewer" },
 		]);
@@ -1624,7 +1624,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("clones both live and archived workflows via fromWfId with named-node partial patch and enforces scope/mutual-exclusion guards", async () => {
-		const h = makeHarness("steward-from-wfid-", [
+		const h = makeHarness("ordon-from-wfid-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Lin", role: "reviewer" },
 			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
@@ -1701,7 +1701,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(parseWorkflowRef("wf-abc@0").ok).toBe(false);
 		expect(parseWorkflowRef("wf-abc#a#b").ok).toBe(false);
 
-		const h = makeHarness("steward-wf-refs-", [
+		const h = makeHarness("ordon-wf-refs-", [
 			{ name: "r1", codename: "Lin", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "m1", codename: "Mgr", role: "manager", department: "dev" },
@@ -1800,7 +1800,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("routes addressable deliverable fragments (deliver({ items }) + refs wf-xxx#id) across parallel departments, re-verification, archived refs, and multi-node disambiguation", async () => {
-		const h = makeHarness("steward-wf-frag-refs-", [
+		const h = makeHarness("ordon-wf-frag-refs-", [
 			{ name: "r1", codename: "Lin", role: "reviewer" },
 			{ name: "lmgr", codename: "LifeMgr", role: "manager", department: "lifecycle" },
 			{ name: "mmgr", codename: "MaintMgr", role: "manager", department: "maintenance" },
@@ -1976,7 +1976,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports batch update_wf via wfId: string[] (including <wfId>/<nodeId>, refs broadcast, partial-failure isolation, batch extendCycles, and manager RPC)", async () => {
-		const h = makeHarness("steward-batch-update-", [
+		const h = makeHarness("ordon-batch-update-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 			{ name: "r1", codename: "Lin", role: "reviewer" },
@@ -2168,7 +2168,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports in-flight graph editing via update_wf (nodes/edges/output/preview) while enforcing immutability, verdict, isolation, and authz invariants", async () => {
-		const h = makeHarness("steward-inflight-patch-", [
+		const h = makeHarness("ordon-inflight-patch-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 			{ name: "r1", codename: "Rui", role: "reviewer" },
@@ -2413,7 +2413,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("keeps untouched run nodes compilable when update_wf adds a successor or create_wf clones the graph", async () => {
-		const h = makeHarness("steward-run-node-patch-", [
+		const h = makeHarness("ordon-run-node-patch-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -2460,7 +2460,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("skips external <wfId>/<nodeId> edges when the referenced node was skipped, left waiting on upstream block, or deleted by update_wf", async () => {
-		const h = makeHarness("steward-ext-ref-skip-", [
+		const h = makeHarness("ordon-ext-ref-skip-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 			{ name: "r1", codename: "Cai", role: "reviewer" },
@@ -2557,7 +2557,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("settles quiescent workflows stranded in running status during startup/resume recovery", async () => {
-		const h = makeHarness("steward-resume-quiescent-", [
+		const h = makeHarness("ordon-resume-quiescent-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Cai", role: "reviewer" },
 		]);
@@ -2627,7 +2627,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("holds non-read-only manager workflows at awaiting_settlement for rework and delays temporary department dissolve until finish_wf", async () => {
-		const h = makeHarness("steward-mgr-settle-", [
+		const h = makeHarness("ordon-mgr-settle-", [
 			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
 		]);
 		const tempHire = await h.rt.hire([
@@ -2730,7 +2730,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("blocks manager deliver() while a department sub-workflow remains open in workflows.json and unblocks once settled", async () => {
-		const h = makeHarness("steward-mgr-open-subwf-", [
+		const h = makeHarness("ordon-mgr-open-subwf-", [
 			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
 			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
 		]);
@@ -2786,7 +2786,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("cascade-cancels open child workflows (including awaiting_settlement and running { run } gates) when cancelling parent wf or Boss root", async () => {
-		const h = makeHarness("steward-cascade-cancel-", [
+		const h = makeHarness("ordon-cascade-cancel-", [
 			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
 			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
 			{ name: "w2", codename: "Bo", role: "worker", department: "eng" },
@@ -2875,7 +2875,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("hasActiveWorkflowForOwner and activeWorkflowIdsForOwner recognize replacement managers via canOwnWorkflow", async () => {
-		const h = makeHarness("steward-owner-handoff-", [
+		const h = makeHarness("ordon-owner-handoff-", [
 			{ name: "m1", codename: "Mina", role: "manager", department: "eng" },
 			{ name: "w1", codename: "Ada", role: "worker", department: "eng" },
 		]);
@@ -2920,7 +2920,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("update_wf topology edit respects extendCycles extraMax and createCreateWfTool only tags real pause refusals with PAUSED", async () => {
-		const h = makeHarness("steward-extra-max-paused-", [
+		const h = makeHarness("ordon-extra-max-paused-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Cai", role: "reviewer" },
 		]);
@@ -2985,7 +2985,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("allows boss to delete or rewire already-traversed join/summary and loop edges in-flight via update_wf", async () => {
-		const h = makeHarness("steward-rewire-traversed-", [
+		const h = makeHarness("ordon-rewire-traversed-", [
 			{ name: "w1", codename: "Min", role: "worker" },
 			{ name: "r1", codename: "Zhi", role: "reviewer" },
 			{ name: "r2", codename: "Ken", role: "reviewer" },
@@ -3099,7 +3099,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("drains parallel siblings with live notices, merges sibling failures into one re-entry, and clears stale back-edge fired tokens", async () => {
-		const h = makeHarness("steward-graph-parallel-backedge-drain-", [
+		const h = makeHarness("ordon-graph-parallel-backedge-drain-", [
 			{ name: "w1", codename: "Min", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3219,7 +3219,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("waits for parallel siblings before blocking when one sibling exhausts max budget, merges reasons, and unlocks via extendCycles", async () => {
-		const h = makeHarness("steward-graph-parallel-backedge-budget-", [
+		const h = makeHarness("ordon-graph-parallel-backedge-budget-", [
 			{ name: "w1", codename: "Min", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3284,7 +3284,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("blocks update_wf back-edge polarity flips, delete+re-add loop budget resets past MAX_TOTAL_LOOP_RUNS, and worker readOnly target pollution", async () => {
-		const h = makeHarness("steward-graph-update-safety-", [
+		const h = makeHarness("ordon-graph-update-safety-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Ben", role: "worker" },
 			{ name: "r1", codename: "Lin", role: "reviewer" },
@@ -3397,7 +3397,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("activates forward-edge sibling target unlocked by extendCycles instead of letting pendingLoopReentries wipe it", async () => {
-		const h = makeHarness("steward-graph-extend-vs-pending-reentry-", [
+		const h = makeHarness("ordon-graph-extend-vs-pending-reentry-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3472,7 +3472,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports 0-token race (join='any', cancelRest=true) auto-completing on the first winner and surfacing winner output in JSON", async () => {
-		const h = makeHarness("steward-graph-race-join-", [
+		const h = makeHarness("ordon-graph-race-join-", [
 			{ name: "e1", codename: "Echo", role: "explorer" },
 			{ name: "e2", codename: "Nova", role: "explorer" },
 		]);
@@ -3521,7 +3521,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("evaluates 2-of-3 quorum join with cancelRest short-circuiting on both early fail and early pass, piping deliverables transparently through join", async () => {
-		const h = makeHarness("steward-graph-quorum-join-", [
+		const h = makeHarness("ordon-graph-quorum-join-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3592,7 +3592,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("keeps waiting agent/run execution fields on a join-only update_wf node patch while still creating new pure join nodes", async () => {
-		const h = makeHarness("steward-graph-join-only-node-patch-", [
+		const h = makeHarness("ordon-graph-join-only-node-patch-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3643,7 +3643,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports incremental update_wf({ addEdges, removeEdges }) and lossless definition/fromWfId round-trip for join & loopGroup", async () => {
-		const h = makeHarness("steward-graph-incremental-edges-", [
+		const h = makeHarness("ordon-graph-incremental-edges-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3710,7 +3710,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("preserves distinct external #ref edges across create_wf, incremental add/removeEdges, edge-state remap, and definition/fromWfId clone", async () => {
-		const h = makeHarness("steward-graph-external-ref-edges-", [
+		const h = makeHarness("ordon-graph-external-ref-edges-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3807,7 +3807,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports immediate+drain (join: 'all', onFail: 'drain'): starts rework immediately while slow sibling drains on an immutable @c1 snapshot and steers version-tagged findings", async () => {
-		const h = makeHarness("steward-graph-immediate-drain-join-", [
+		const h = makeHarness("ordon-graph-immediate-drain-join-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3930,7 +3930,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("join onFail: 'drain' prioritizes a matching fail back-edge over an earlier-declared forward always edge for drain target, budget, and late findings", async () => {
-		const h = makeHarness("steward-graph-join-drain-backedge-priority-", [
+		const h = makeHarness("ordon-graph-join-drain-backedge-priority-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -3992,7 +3992,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("join onFail: 'drain' checks the fail back-edge budget so an exhausted loop waits for siblings instead of draining on an unbounded forward edge", async () => {
-		const h = makeHarness("steward-graph-join-drain-backedge-budget-", [
+		const h = makeHarness("ordon-graph-join-drain-backedge-budget-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -4070,7 +4070,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports 1-line edge drain shorthand ('{r1, r2} -> fix (fail, max=2, drain)') and safely records late @c1 notes without rolling back @c2 when rework finishes first", async () => {
-		const h = makeHarness("steward-graph-edge-drain-fast-rework-", [
+		const h = makeHarness("ordon-graph-edge-drain-fast-rework-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -4131,7 +4131,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("protects a pinned @cN snapshot from prune/drop while a read-only node runs or drains, and reclaims it after release", async () => {
-		const h = makeHarness("steward-graph-drain-snapshot-busy-", [
+		const h = makeHarness("ordon-graph-drain-snapshot-busy-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -4194,7 +4194,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("fails closed on a corrupt workflow ledger: prune and drop keep pinned snapshots, and reclaim resumes once the ledger is readable", async () => {
-		const h = makeHarness("steward-graph-snapshot-failclosed-", [
+		const h = makeHarness("ordon-graph-snapshot-failclosed-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Mira", role: "reviewer" },
 			{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -4253,7 +4253,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("fails closed on a corrupt workflow ledger: snapshot cap eviction refuses instead of deleting snapshots, and evicts again once readable", async () => {
-		const h = makeHarness("steward-graph-snapshot-evict-failclosed-", [
+		const h = makeHarness("ordon-graph-snapshot-evict-failclosed-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
@@ -4293,7 +4293,7 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 	});
 
 	it("supports named presets + nodes[id].use across fresh graphs, clean-room explorer pools, fromWfId live/archived clones, rework partial patches, and manager scope", async () => {
-		const h = makeHarness("steward-graph-presets-", [
+		const h = makeHarness("ordon-graph-presets-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "e1", codename: "Bea", role: "explorer" },
 			{ name: "e2", codename: "Cal", role: "explorer" },
@@ -4537,7 +4537,7 @@ describe("blocked round-ceiling unlock guards", () => {
 	it("refuses plain and handoff blocked unlocks when required retries cannot fit the round ceiling without changing state", async () => {
 		const reviewerIds = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
 		const h = makeHarness(
-			"steward-ceiling-unlock-",
+			"ordon-ceiling-unlock-",
 			[
 				...reviewerIds.map((id, i) => ({ name: id, codename: `Rev${i + 1}`, role: "reviewer" as const })),
 				{ name: "s8", codename: "Rev8", role: "reviewer" as const },
@@ -4608,7 +4608,7 @@ describe("blocked round-ceiling unlock guards", () => {
 	});
 
 	it("update_wf evolves an awaiting_settlement 1-node shortcut into a multi-node gate + independent inspect + fail-back loop while preserving completed work and wt/<wfId>", async () => {
-		const h = makeHarness("steward-graph-evolve-settlement-", [
+		const h = makeHarness("ordon-graph-evolve-settlement-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "e1", codename: "Eve", role: "explorer" },
 		]);
@@ -4724,7 +4724,7 @@ describe("blocked round-ceiling unlock guards", () => {
 	});
 
 	it("update_wf reports verification staleness when appending a write node to a verified awaiting_settlement workflow and reports detached completed nodes on rewiring", async () => {
-		const h = makeHarness("steward-graph-evolve-invalidation-", [
+		const h = makeHarness("ordon-graph-evolve-invalidation-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bo", role: "worker" },
 		]);

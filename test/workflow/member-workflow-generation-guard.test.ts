@@ -6,10 +6,10 @@
  * and step tasks.
  */
 import { expect, it } from "vitest";
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
@@ -25,7 +25,7 @@ function seedManagerTeam(tag: string) {
 
 /** One running write workflow owned by `m1` with a single bound step task. */
 function seedRunningWorkflow(
-	paths: Pick<StewardPaths, "workflows" | "locks">,
+	paths: Pick<OrdonPaths, "workflows" | "locks">,
 	wfId: string,
 	taskId: string,
 ): void {
@@ -70,7 +70,7 @@ function seedRunningWorkflow(
 }
 
 /** Fire the manager and hire the same name back (generation 1 -> 2), exactly like a real mid-flight rehire. */
-async function fireAndRehireManager(rt: StewardRuntime, name: string, codename: string, department: string): Promise<void> {
+async function fireAndRehireManager(rt: OrdonRuntime, name: string, codename: string, department: string): Promise<void> {
 	const fired = await rt.fire([name], "boss");
 	expect(fired.ok, `fire must succeed: ${fired.message}`).toBe(true);
 	const hired = await rt.hire([{ name, codename, role: "manager", department }]);
@@ -92,7 +92,7 @@ it("finish_wf: an in-flight fire+rehire refuses the stale cancel and keeps the g
 			text: "original step goal",
 		},
 	]);
-	const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-fin-wf", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-fin-wf", deliverToBoss: () => {} });
 	stubPool(rt);
 	runtimeInternals(rt).tasks.reloadAssignedTasks();
 	try {
@@ -150,7 +150,7 @@ it("update_wf: an in-flight fire+rehire refuses the stale edit and leaves the ge
 			text: "original step goal",
 		},
 	]);
-	const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-upd-wf", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-upd-wf", deliverToBoss: () => {} });
 	stubPool(rt);
 	runtimeInternals(rt).tasks.reloadAssignedTasks();
 	try {
@@ -198,7 +198,7 @@ it("update_wf: an in-flight fire+rehire refuses the stale edit and leaves the ge
 
 it("create_wf: a live member RPC keeps its generation through dispatch while a stale generation creates nothing", async () => {
 	const fixture = seedManagerTeam("gen-create-wf");
-	const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-create-wf", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-create-wf", deliverToBoss: () => {} });
 	stubPool(rt);
 	runtimeInternals(rt).tasks.reloadAssignedTasks();
 	let releaseWork!: () => void;

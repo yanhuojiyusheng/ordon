@@ -5,7 +5,7 @@
  *   In `context_with_system` we append a status block to the tail of messages on every request. When the next request arrives,
  *   the previous round's assistant reply sits exactly where that block used to be, so "request N" is no longer a prefix of
  *   "request N+1" and the implicit prompt cache (the OpenAI family has no explicit marker) freezes at the first injection point, with everything after it recomputed.
- *   The "large numbers of duplicated [STEWARD ACTIVE …]" seen in logs are the visible consequence of the same root cause.
+ *   The "large numbers of duplicated [ORDON ACTIVE …]" seen in logs are the visible consequence of the same root cause.
  *
  * Strategy (same as goal): **one block, one position, frozen within one run**.
  *   - The block anchors at the tail of messages only on "the first request that needs it", and every later request replays the same text at the same position;
@@ -22,12 +22,12 @@
 import { createHash } from "node:crypto";
 
 /** The message-type marker of the injected block, so it can be recognized in the transcript. */
-export const STEWARD_CONTEXT_TYPE = "steward-context";
+export const ORDON_CONTEXT_TYPE = "ordon-context";
 
 /** Only one block message per session; nothing persisted, the hook replays it on each call. */
 export interface LiveMessage {
 	role: "custom";
-	customType: typeof STEWARD_CONTEXT_TYPE;
+	customType: typeof ORDON_CONTEXT_TYPE;
 	content: string;
 	display: false;
 	timestamp: 0;
@@ -122,9 +122,9 @@ interface SessionRetention {
 	scannedBaseLen: number;
 	/** Whether this apply triggered a re-anchor because of a preceding change, a reanchor, transparent compression or a fallback refresh. */
 	lastReanchored?: boolean;
-	/** An external instruction (e.g. a user typing a `/steward` subcommand) asks the next request to re-anchor immediately. */
+	/** An external instruction (e.g. a user typing a `/ordon` subcommand) asks the next request to re-anchor immediately. */
 	pendingReanchor?: boolean;
-	/** Set when a member session is detached across a worktree release (`release-dir`): frees retained snapshots while preserving `stewardReanchored: true` telemetry when the same non-empty session re-anchors on the next task. */
+	/** Set when a member session is detached across a worktree release (`release-dir`): frees retained snapshots while preserving `ordonReanchored: true` telemetry when the same non-empty session re-anchors on the next task. */
 	detachedReanchor?: boolean;
 }
 
@@ -357,7 +357,7 @@ function detectExternalCompression(
 }
 
 function makeLiveMessage(content: string): LiveMessage {
-	return { role: "custom", customType: STEWARD_CONTEXT_TYPE, content, display: false, timestamp: 0 };
+	return { role: "custom", customType: ORDON_CONTEXT_TYPE, content, display: false, timestamp: 0 };
 }
 
 /**
@@ -419,7 +419,7 @@ export class LiveContext {
 		};
 		const prevScannedLen = session.scannedBaseLen;
 
-		// An external user command asks for an immediate refresh (e.g. /steward hire/dept/pause).
+		// An external user command asks for an immediate refresh (e.g. /ordon hire/dept/pause).
 		if (session.pendingReanchor) {
 			session.pendingReanchor = false;
 			reset();
@@ -564,7 +564,7 @@ export class LiveContext {
 	}
 
 	/**
-	 * Replay the currently retained `[STEWARD ACTIVE]` block verbatim at its frozen `anchorIndex` without
+	 * Replay the currently retained `[ORDON ACTIVE]` block verbatim at its frozen `anchorIndex` without
 	 * checking scope drift, `pendingReanchor`, or lazy-dirty turn counters. Used during internal in-cache
 	 * explorer distillation so concurrent `syncMemberContext` / board updates never pierce the hot prefix cache.
 	 * Returns `null` when no compatible retained anchor exists.
@@ -611,7 +611,7 @@ export class LiveContext {
 	/**
 	 * Release retained snapshots when a member session detaches from an isolated worktree (`release-dir`),
 	 * while remembering that this session already had a live anchor so reopening the same non-empty session
-	 * on the next task or rework still reports `didReanchor() === true` (`stewardReanchored: true`).
+	 * on the next task or rework still reports `didReanchor() === true` (`ordonReanchored: true`).
 	 */
 	markDetached(sessionKey: string): void {
 		const session = this.sessions.get(sessionKey);

@@ -9,10 +9,10 @@ import { execFileSync } from "node:child_process";
 import { utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { createWorktree, headCommitOf, listChangedFiles, type WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { checkpointSharedWorktreeForStep } from "../../src/workflow/worktree-coordinator.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
@@ -23,7 +23,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
@@ -36,8 +36,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<vo
 }
 
 it("replayed deliver checkpoints the shared worktree before advancing, so step2's writeScope excludes step1's file", async () => {
-	const dir = initGitRepo("steward-wf-replay-checkpoint-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wf-replay-checkpoint-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -47,7 +47,7 @@ it("replayed deliver checkpoints the shared worktree before advancing, so step2'
 	saveTeam(paths, team);
 
 	const gates = new Map<string, () => void>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -155,8 +155,8 @@ it("replayed deliver checkpoints the shared worktree before advancing, so step2'
 });
 
 it("recovery of a published workflow step row checkpoints the shared worktree before advancing to step2", async () => {
-	const dir = initGitRepo("steward-wf-recovery-checkpoint-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wf-recovery-checkpoint-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -169,7 +169,7 @@ it("recovery of a published workflow step row checkpoints the shared worktree be
 	const sessionId = "sess-wf-recovery-checkpoint";
 
 	const gates = new Map<string, () => void>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		deliverToBoss: () => true,
@@ -318,7 +318,7 @@ it("recovery of a published workflow step row checkpoints the shared worktree be
 });
 
 it("checkpointSharedWorktreeForStep reports a failed checkpoint commit through onWarning instead of throwing", () => {
-	const dir = initGitRepo("steward-wf-checkpoint-fail-");
+	const dir = initGitRepo("ordon-wf-checkpoint-fail-");
 	const record = createWorktree({ root: dir, taskId: "wf-fail", teamName: "default", allowDirty: true });
 	writeFileSync(join(record.path, "a.ts"), "export const a = 3;\n", "utf8");
 	const lockPath = git(record.path, ["rev-parse", "--git-path", "index.lock"]);

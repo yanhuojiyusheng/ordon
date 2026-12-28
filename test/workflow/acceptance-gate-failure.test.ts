@@ -12,7 +12,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
 	AcceptanceRunner,
@@ -21,7 +21,7 @@ import {
 } from "../../src/workflow/acceptance-runner.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { formatGateFailureDetail, formatGateSummary } from "../../src/workflow/graph/context.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -74,7 +74,7 @@ describe("structured run-gate failure reporting and step attribution", () => {
 			userName: "Test",
 			commitMessage: "init",
 		});
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 
 		const runner = new AcceptanceRunner();
@@ -129,7 +129,7 @@ describe("structured run-gate failure reporting and step attribution", () => {
 			userName: "Test",
 			commitMessage: "init",
 		});
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		mkdirSync(join(dir, "subpkg"), { recursive: true });
 		writeFileSync(join(dir, "subpkg", "marker.txt"), "SUBPKG_OK", "utf8");
@@ -160,14 +160,14 @@ describe("structured run-gate failure reporting and step attribution", () => {
 			userName: "Test",
 			commitMessage: "init",
 		});
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Min", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const bossMessages: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMessages.push(text);

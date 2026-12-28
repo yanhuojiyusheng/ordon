@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PlanEntry } from "../../extension/plan-entry.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.js";
 import { createBgTaskTool } from "./bg-task.js";
 import { createBoardTool } from "./board.js";
@@ -21,7 +21,7 @@ import { createWorktreeTool } from "./worktree.js";
 
 export function registerBossTools(
 	pi: ExtensionAPI,
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 	writePlanEntry: (entry: PlanEntry) => void,
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
 	onPause?: () => void,

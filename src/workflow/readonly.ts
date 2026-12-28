@@ -128,13 +128,13 @@ const PKG_SAFE_GLOBAL_VALUE_FLAGS = new Set(["-F", "--filter", "-C", "--dir", "-
 
 /*
  * Package-manager options that change the directory (or select workspace packages by path) a script runs from.
- * A read-only task may write `.pi/steward/tmp/**` (and the guard's write allowlist has no other writable place), so
- * `pnpm -C .pi/steward/tmp/pwn run check` would execute a planted `package.json` script in the degraded allowlist mode.
+ * A read-only task may write `.pi/ordon/tmp/**` (and the guard's write allowlist has no other writable place), so
+ * `pnpm -C .pi/ordon/tmp/pwn run check` would execute a planted `package.json` script in the degraded allowlist mode.
  * Directory values must therefore stay inside the read-only project tree and outside every writable scratch area.
  */
 const PKG_DIRECTORY_VALUE_FLAGS = new Set(["-c", "--dir", "--prefix", "--cwd"]);
 const PKG_SELECTOR_VALUE_FLAGS = new Set(["-f", "--filter", "--workspace"]);
-const PKG_STEWARD_TMP_PATH = /(?:^|\/)\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
+const PKG_ORDON_TMP_PATH = /(?:^|\/)\.(?:pi\/)?ordon\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
 const PKG_SYSTEM_TMP_PATH = /^(?:\/tmp|\/var\/tmp|\/private\/tmp|\/private\/var\/tmp)(?:\/|$)/;
 
 /* Nearest git project root for `cwd` (falling back to `cwd` itself), with symlinks resolved. */
@@ -180,7 +180,7 @@ function isSafePackageManagerOptionValue(flag: string, value: string, cwd?: stri
 	if (candidate.startsWith("~") || candidate.includes("$")) return false;
 	// Fold `.` segments and duplicate slashes first so normalized spellings cannot dodge the scratch-path checks.
 	const normalized = posix.normalize(candidate.replace(/\\/g, "/"));
-	if (PKG_STEWARD_TMP_PATH.test(normalized)) return false;
+	if (PKG_ORDON_TMP_PATH.test(normalized)) return false;
 	if (!cwd) {
 		// Without a cwd to resolve against: absolute values must not be system scratch, relative values must not climb.
 		if (isAbsolute(normalized)) return !PKG_SYSTEM_TMP_PATH.test(normalized);
@@ -190,20 +190,20 @@ function isSafePackageManagerOptionValue(flag: string, value: string, cwd?: stri
 	const resolved = canonicalPath(isAbsolute(normalized) ? normalized : resolve(cwd, normalized));
 	if (resolved !== root && !resolved.startsWith(`${root}/`)) return false;
 	const rel = resolved === root ? "" : resolved.slice(root.length + 1);
-	return !PKG_STEWARD_TMP_PATH.test(rel) && !PKG_STEWARD_TMP_PATH.test(resolved);
+	return !PKG_ORDON_TMP_PATH.test(rel) && !PKG_ORDON_TMP_PATH.test(resolved);
 }
 
 /*
- * Whether a test/typecheck positional path argument stays outside writable scratch areas (`.pi/steward/tmp`,
+ * Whether a test/typecheck positional path argument stays outside writable scratch areas (`.pi/ordon/tmp`,
  * `/tmp`, `~`, `$...`, or paths escaping the project tree). Prevents degraded read-only test runners
- * (`vitest`, `pnpm unit`, `pytest`, `mypy`, `go test`) from executing scripts planted in `.pi/steward/tmp/`.
+ * (`vitest`, `pnpm unit`, `pytest`, `mypy`, `go test`) from executing scripts planted in `.pi/ordon/tmp/`.
  */
 function isSafeReadOnlyTestPathArg(raw: string, cwd?: string): boolean {
 	const trimmed = raw.trim();
 	if (!trimmed) return true;
 	if (trimmed.startsWith("~") || trimmed.includes("$")) return false;
 	const normalized = posix.normalize(trimmed.replace(/\\/g, "/"));
-	if (PKG_STEWARD_TMP_PATH.test(normalized) || PKG_SYSTEM_TMP_PATH.test(normalized)) return false;
+	if (PKG_ORDON_TMP_PATH.test(normalized) || PKG_SYSTEM_TMP_PATH.test(normalized)) return false;
 	if (!cwd) {
 		return !normalized.split("/").includes("..");
 	}
@@ -211,7 +211,7 @@ function isSafeReadOnlyTestPathArg(raw: string, cwd?: string): boolean {
 	const resolved = canonicalPath(isAbsolute(normalized) ? normalized : resolve(cwd, normalized));
 	if (resolved !== root && !resolved.startsWith(`${root}/`)) return false;
 	const rel = resolved === root ? "" : resolved.slice(root.length + 1);
-	return !PKG_STEWARD_TMP_PATH.test(rel) && !PKG_STEWARD_TMP_PATH.test(resolved);
+	return !PKG_ORDON_TMP_PATH.test(rel) && !PKG_ORDON_TMP_PATH.test(resolved);
 }
 
 /* Read-only action flags allowed for `git config` (they must appear before `--` and must not mix in write/delete flags). */
@@ -1193,15 +1193,15 @@ export function ephemeralNodeModulesMounts(
 }
 
 /**
- * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/tmp` for a writable bind mount inside the read-only bwrap sandbox.
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/ordon/tmp` for a writable bind mount inside the read-only bwrap sandbox.
  *
  * Security invariants (fail-closed):
  * - refuses `/` and any non-existent or non-directory `projectRoot`;
- * - walks `.pi`, `.pi/steward`, and `.pi/steward/tmp` one segment at a time and refuses if any segment is a symbolic link or non-directory,
+ * - walks `.pi`, `.pi/ordon`, and `.pi/ordon/tmp` one segment at a time and refuses if any segment is a symbolic link or non-directory,
  *   preventing a pre-planted symlink from turning another repository or host directory writable via `bwrap --bind`;
  * - returns the canonical real path only when `realpathSync(tmpDir) === tmpDir` under `realpathSync(projectRoot)`.
  */
-export function resolveSafeStewardTmpDir(projectRoot: string): string | undefined {
+export function resolveSafeOrdonTmpDir(projectRoot: string): string | undefined {
 	const raw = projectRoot.trim();
 	if (!raw) return undefined;
 	let rootReal: string;
@@ -1215,7 +1215,7 @@ export function resolveSafeStewardTmpDir(projectRoot: string): string | undefine
 	if (rootReal === "/") return undefined;
 
 	let cur = rootReal;
-	for (const seg of [".pi", "steward", "tmp"] as const) {
+	for (const seg of [".pi", "ordon", "tmp"] as const) {
 		const next = join(cur, seg);
 		try {
 			const st = lstatSync(next);
@@ -1249,16 +1249,16 @@ export function resolveSafeStewardTmpDir(projectRoot: string): string | undefine
 }
 
 /**
- * Generates a `--bind` mount for `<projectRoot>/.pi/steward/tmp` inside the Linux read-only sandbox so read-only tasks
+ * Generates a `--bind` mount for `<projectRoot>/.pi/ordon/tmp` inside the Linux read-only sandbox so read-only tasks
  * (`reviewer`, `readOnly: true` workers, unsettled managers, and empty-team boss) can write, reuse across bash calls,
- * and clean up temporary logs/probes in `.pi/steward/tmp/` without hitting EROFS while keeping the entire repo and host read-only.
+ * and clean up temporary logs/probes in `.pi/ordon/tmp/` without hitting EROFS while keeping the entire repo and host read-only.
  */
-export function stewardTmpMount(
+export function ordonTmpMount(
 	projectRoot: string | undefined,
 	options: { tmpfsCoversTmp: boolean },
 ): string[] {
 	if (!projectRoot) return [];
-	const safeTmp = resolveSafeStewardTmpDir(projectRoot);
+	const safeTmp = resolveSafeOrdonTmpDir(projectRoot);
 	if (!safeTmp) return [];
 	if (options.tmpfsCoversTmp && isCoveredByTmpfs(safeTmp)) return [];
 	return ["--bind", safeTmp, safeTmp];
@@ -1274,19 +1274,19 @@ export function sanitizeSandboxCacheKey(raw: string | undefined): string {
 }
 
 /**
- * Safely resolves (and creates if absent) `<projectRoot>/.pi/steward/sandbox-cache/[<teamName>/]<cacheKey>`
+ * Safely resolves (and creates if absent) `<projectRoot>/.pi/ordon/sandbox-cache/[<teamName>/]<cacheKey>`
  * for cross-command per-member build/test caches inside Linux `bwrap` sandboxes (Go, Cargo, mypy, ruff,
  * uv, pip, Gradle, npm, XDG).
  *
- * Stored OUTSIDE `.pi/steward/tmp/` so shared scratch mounts (`stewardTmpMount`) never grant one
+ * Stored OUTSIDE `.pi/ordon/tmp/` so shared scratch mounts (`ordonTmpMount`) never grant one
  * member write access to another member's or Boss's cache (e.g. `gradle/init.d/*`). Each sandbox
  * bind-mounts ONLY its own leaf directory, and passing `teamName` isolates same-named members across
  * teams in the same repository (e.g. `default/w1` vs `perf/w1`).
  *
- * Fail-closed: walks `.pi`, `steward`, `sandbox-cache`, `[<teamName>]`, `<cacheKey>` one segment at
+ * Fail-closed: walks `.pi`, `ordon`, `sandbox-cache`, `[<teamName>]`, `<cacheKey>` one segment at
  * a time and refuses any symbolic link or non-directory.
  */
-export function resolveSafeStewardCacheDir(
+export function resolveSafeOrdonCacheDir(
 	projectRoot: string,
 	cacheKey?: string,
 	teamName?: string,
@@ -1305,8 +1305,8 @@ export function resolveSafeStewardCacheDir(
 	const safeKey = sanitizeSandboxCacheKey(cacheKey);
 	const safeTeam = teamName?.trim() ? sanitizeSandboxCacheKey(teamName) : undefined;
 	const segments = safeTeam
-		? ([".pi", "steward", "sandbox-cache", safeTeam, safeKey] as const)
-		: ([".pi", "steward", "sandbox-cache", safeKey] as const);
+		? ([".pi", "ordon", "sandbox-cache", safeTeam, safeKey] as const)
+		: ([".pi", "ordon", "sandbox-cache", safeKey] as const);
 	let cur = rootReal;
 	for (const seg of segments) {
 		const next = join(cur, seg);
@@ -1401,7 +1401,7 @@ function detachAndRemoveCacheLeaf(parentDir: string, leafName: string, trashPref
 
 /**
  * Best-effort, symlink-safe, non-blocking reclamation of a departed member's sandbox cache directory
- * (`<projectRoot>/.pi/steward/sandbox-cache/[<teamName>/]<member>`). Never creates missing dirs, never follows
+ * (`<projectRoot>/.pi/ordon/sandbox-cache/[<teamName>/]<member>`). Never creates missing dirs, never follows
  * symlinks, and deletes asynchronously after an atomic O(1) rename-aside so multi-GB build caches never stall
  * the event loop or race a subsequent hire with the same name.
  */
@@ -1410,8 +1410,8 @@ export function reclaimMemberSandboxCache(projectRoot: string, cacheKey: string,
 	const safeKey = sanitizeSandboxCacheKey(cacheKey);
 	const safeTeam = teamName?.trim() ? sanitizeSandboxCacheKey(teamName) : undefined;
 	const parentSegments = safeTeam
-		? ([".pi", "steward", "sandbox-cache", safeTeam] as const)
-		: ([".pi", "steward", "sandbox-cache"] as const);
+		? ([".pi", "ordon", "sandbox-cache", safeTeam] as const)
+		: ([".pi", "ordon", "sandbox-cache"] as const);
 	const parentDir = walkExistingSafeDirSegments(projectRoot, parentSegments);
 	if (!parentDir) return false;
 	return detachAndRemoveCacheLeaf(parentDir, safeKey, safeKey);
@@ -1419,29 +1419,29 @@ export function reclaimMemberSandboxCache(projectRoot: string, cacheKey: string,
 
 /**
  * Best-effort, symlink-safe, non-blocking reclamation of an entire team's sandbox cache directory
- * (`<projectRoot>/.pi/steward/sandbox-cache/<teamName>`) when a team is wiped or deleted.
+ * (`<projectRoot>/.pi/ordon/sandbox-cache/<teamName>`) when a team is wiped or deleted.
  */
 export function reclaimTeamSandboxCache(projectRoot: string, teamName: string): boolean {
 	if (!teamName.trim()) return false;
 	const safeTeam = sanitizeSandboxCacheKey(teamName);
-	const cacheRoot = walkExistingSafeDirSegments(projectRoot, [".pi", "steward", "sandbox-cache"]);
+	const cacheRoot = walkExistingSafeDirSegments(projectRoot, [".pi", "ordon", "sandbox-cache"]);
 	if (!cacheRoot) return false;
 	return detachAndRemoveCacheLeaf(cacheRoot, safeTeam, `team-${safeTeam}`);
 }
 
 /**
  * Build language-agnostic `--setenv` cache redirects for Linux `bwrap` sandboxes:
- * - prefers the isolated per-member `<projectRoot>/.pi/steward/sandbox-cache/<member>` directory (bind-mounted
+ * - prefers the isolated per-member `<projectRoot>/.pi/ordon/sandbox-cache/<member>` directory (bind-mounted
  *   individually per member) so Go/uv/mypy/ruff/pip/Gradle/npm caches survive across bash calls without
  *   polluting the repo, `$HOME`, or sibling members' caches;
- * - falls back to `/tmp/.steward-cache` when `/tmp` is tmpfs-mounted and no per-member cache mount exists;
+ * - falls back to `/tmp/.ordon-cache` when `/tmp` is tmpfs-mounted and no per-member cache mount exists;
  * - sets `CARGO_TARGET_DIR` in read-only sandboxes so `cargo check`/`cargo test`/`cargo clippy` do not hit `EROFS`.
  */
 function buildSandboxCacheEnv(
 	cacheDir: string | undefined,
 	options: { mountTmpfs: boolean; includeCargoTargetDir: boolean },
 ): string[] {
-	const base = cacheDir ?? (options.mountTmpfs ? "/tmp/.steward-cache" : undefined);
+	const base = cacheDir ?? (options.mountTmpfs ? "/tmp/.ordon-cache" : undefined);
 	if (!base) return [];
 	const env: string[] = [
 		"--setenv", "XDG_CACHE_HOME", `${base}/xdg`,
@@ -1642,11 +1642,11 @@ export function sandboxCommand(
 					tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 				});
-	const tmpMounts = target === "/" ? [] : stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
-	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
+	const tmpMounts = target === "/" ? [] : ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir =
 		target !== "/" && options?.projectRoot
-			? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey, options.teamName)
+			? resolveSafeOrdonCacheDir(options.projectRoot, options.cacheKey, options.teamName)
 			: undefined;
 	const cacheMounts =
 		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
@@ -1685,7 +1685,7 @@ export function sandboxCommand(
 		...nmMounts,
 		...tmpMounts,
 		...cacheMounts,
-		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
+		...(ordonTmpDir ? ["--setenv", "ORDON_TMP_DIR", ordonTmpDir] : []),
 		...cacheEnv,
 		"--chdir", target,
 		"--die-with-parent",
@@ -1900,7 +1900,7 @@ function discoverWorktreeGitDir(realWorktreeDir: string, projectRoot: string | u
 
 /**
  * Resolve verified personal `scratch-*` linked git worktrees under a member's `ownWorktreesDir`
- * (`<projectRoot>/.pi/steward/teams/<team>/members/<dir>/worktrees/scratch-*`).
+ * (`<projectRoot>/.pi/ordon/teams/<team>/members/<dir>/worktrees/scratch-*`).
  * Only real tool-created linked git worktrees matching `scratch-*` are returned — never `ownWorktreesDir` itself
  * (which may contain frozen task worktrees), never plain directories, and never symlinks.
  */
@@ -1948,7 +1948,7 @@ function resolveSafeOwnScratchWorktrees(
  *   `<projectRoot>/.git/worktrees/<id>` admin dir so git operations writing `index.lock` do not hit `EROFS`,
  *   verified personal `scratch-*` linked worktrees under `ownWorktreesDir` (and their git admin dirs),
  *   ephemeral `/tmp` tmpfs when cwd is not under `/tmp`, ephemeral `node_modules` overlay/tmpfs caches,
- *   and validated `.pi/steward/tmp`;
+ *   and validated `.pi/ordon/tmp`;
  * - redirects `XDG_CACHE_HOME` and `npm_config_cache` into `/tmp` when `/tmp` is tmpfs-mounted so build/test tools
  *   never fail on read-only `$HOME/.cache`.
  *
@@ -1987,10 +1987,10 @@ export function worktreeSandboxCommand(
 		tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 	});
-	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
-	const stewardTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
+	const tmpMounts = ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir = options?.projectRoot
-		? resolveSafeStewardCacheDir(options.projectRoot, options.cacheKey, options.teamName)
+		? resolveSafeOrdonCacheDir(options.projectRoot, options.cacheKey, options.teamName)
 		: undefined;
 	const cacheMounts =
 		rawCacheDir && !(mountTmpfs && !reboundProjectRoot && isCoveredByTmpfs(rawCacheDir))
@@ -2035,7 +2035,7 @@ export function worktreeSandboxCommand(
 		...nmMounts,
 		...tmpMounts,
 		...cacheMounts,
-		...(stewardTmpDir ? ["--setenv", "STEWARD_TMP_DIR", stewardTmpDir] : []),
+		...(ordonTmpDir ? ["--setenv", "ORDON_TMP_DIR", ordonTmpDir] : []),
 		...cacheEnv,
 		"--chdir", realOwn,
 		"--die-with-parent",

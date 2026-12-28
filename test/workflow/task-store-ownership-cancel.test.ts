@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { QueuedTask } from "../../src/workflow/runtime-types.ts";
 import {
 	readTaskLedger,
@@ -39,7 +39,7 @@ it("task-ledger-persist/E30-After submit report round aborted, and this task alr
 	const fixture = freshGitProject("ledger-settle-report-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-report-reassign",
 			deliverToBoss: () => {},
@@ -188,7 +188,7 @@ it("task-ledger-persist/E31-Lock busy at settlement (another frontend truly hold
 	const fixture = freshGitProject("ledger-settle-busy");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-busy",
 			deliverToBoss: () => {},
@@ -340,7 +340,7 @@ it("task-ledger-persist/E32-Reassigned by another before settlement lock acquisi
 	const fixture = freshGitProject("ledger-settle-pre-lock-reassign");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-pre-lock-reassign",
 			deliverToBoss: () => {},
@@ -482,7 +482,7 @@ it("task-ledger-persist/E24e-Normal cancellation (finishTask cancelled) must not
 	const fixture = freshGitProject("ledger-cancel-quiet");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-cancel-quiet",
 			deliverToBoss: () => {},
@@ -625,7 +625,7 @@ it("task-ledger-persist/E24b-Backward compatibility: normal createTask and resum
 	const fixture = freshProject("ledger-exec-compat");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-exec-compat",
 			deliverToBoss: () => {},

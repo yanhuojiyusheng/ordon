@@ -120,7 +120,7 @@ export function isolateFor(
 				if (useDeptBase && deptBase && options?.autoCheckpointBase === true) {
 					const cp = checkpointWorktreeCommit(
 						deptBase.path,
-						`steward(${deptBase.taskId}/pre-branch): auto-checkpoint before branching ${taskId}`,
+						`ordon(${deptBase.taskId}/pre-branch): auto-checkpoint before branching ${taskId}`,
 					);
 					if (cp.ok) {
 						checkpointed = true;
@@ -188,7 +188,7 @@ export function isolateFor(
 }
 
 /**
- * Ensure the team-level pipeline worktree (`<state>/worktrees/<wfId>`, branch `steward/<wfId>`, no `owner` field) exists.
+ * Ensure the team-level pipeline worktree (`<state>/worktrees/<wfId>`, branch `ordon/<wfId>`, no `owner` field) exists.
  * Idempotent: if already created for an earlier step or round on the same `wfId`, refreshes its `node_modules` projection and reuses it.
  */
 export function ensureWorkflowWorktree(
@@ -286,7 +286,7 @@ export function ensureWorkflowWorktree(
 		if (baseRecord && options.autoCheckpointBase !== false) {
 			const cp = checkpointWorktreeCommit(
 				baseRecord.path,
-				`steward(${baseRecord.taskId}/pre-branch): auto-checkpoint before branching ${wfId}`,
+				`ordon(${baseRecord.taskId}/pre-branch): auto-checkpoint before branching ${wfId}`,
 			);
 			if (!cp.ok) {
 				warnings.push(

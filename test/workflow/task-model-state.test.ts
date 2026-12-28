@@ -2,7 +2,7 @@ import { expect, it, } from "vitest";
 import { buildSampleTeam, callTool, deferred, rtOf, textOf, type TestRuntime } from "./_task-model-fixture.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import { LiveContext, type LiveMessage } from "../../src/extension/retention.ts";
-import { stewardPaths, taskBodyFile, } from "../../src/project/paths.ts";
+import { ordonPaths, taskBodyFile, } from "../../src/project/paths.ts";
 import { ROLE_TOOLS, type RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { ReportEvent } from "../../src/workflow/runtime-types.ts";
 import { authorize } from "../../src/team/authz.ts";
@@ -13,7 +13,7 @@ import * as __load1 from "../../src/tools/member/talk.ts";
 import * as injectModule from "../../src/workflow/inject.ts";
 
 const { buildMemberState, visibleTeamMembersFor, MEMBER_TASK_MAX_CHARS } = injectModule;
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load3 from "../../src/workflow/task-store.ts";
 
 import { existsSync, mkdtempSync, readFileSync, rmSync, } from "node:fs";
@@ -21,8 +21,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 
-it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibility, empty tasks say idle explicitly, and overlong tasks spill to disk", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-state-"));
+it("task-model/state: member [ORDON ACTIVE] blocks are isolated by role visibility, empty tasks say idle explicitly, and overlong tasks spill to disk", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-state-"));
 	try {
 		const { paths, team } = buildSampleTeam(dir);
 		writeBoard(paths, "shared board: only touch the theme-toggle cache, never public APIs");
@@ -72,8 +72,8 @@ it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibi
 		expect(d1State.state.includes("Reed") && d1State.state.includes("Wade") && d1State.state.includes("Sam"), "boss-direct members should see all managers and boss-direct peers").toBeTruthy();
 		expect(!d1State.state.includes("Ash") && !d1State.state.includes("Lena"), "boss-direct members must not see department ordinary members").toBeTruthy();
 
-		// 4) An over-long task body is persisted to .pi/steward/tasks/<taskId>.md; while active [TASKS] truncates and points there, and after pending_review it collapses to a one-line summary
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		// 4) An over-long task body is persisted to .pi/ordon/tasks/<taskId>.md; while active [TASKS] truncates and points there, and after pending_review it collapses to a one-line summary
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const hold = deferred<void>();
 		const entered = deferred<void>();
 		runtime.pool.runTask = async () => {
@@ -88,7 +88,7 @@ it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibi
 		expect(existsSync(spilledPath) && readFileSync(spilledPath, "utf8") === huge, "an overlong task should spill completely to tasks/<taskId>.md").toBeTruthy();
 		const w1ActiveCtx = runtime.memberContextOf("w1")!.state;
 		// The pointer must be the real absolute path of **this team's** state dir: a project-root-relative
-		// `.pi/steward/...` is unreadable inside an isolated checkout and, under a named team, would point at another team.
+		// `.pi/ordon/...` is unreadable inside an isolated checkout and, under a named team, would point at another team.
 		const spilledHint = taskBodyFile(paths, res.taskId);
 		expect(w1ActiveCtx.includes(`get_wf({ wfId: "${res.taskId}" })`) && w1ActiveCtx.includes(`read ${spilledHint}`), `the active state block should give get_wf plus the absolute full-text path ${spilledHint}: ${w1ActiveCtx}`).toBeTruthy();
 		hold.resolve();
@@ -103,11 +103,11 @@ it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibi
 });
 
 it("task-model/reanchor: the state block re-anchors as a single block, freezes within a run to preserve the cache, and board writes sync the whole team", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-reanchor-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-reanchor-"));
 	try {
 		buildSampleTeam(dir);
 		const pushed: Array<{ member: string; state: string; reanchor: boolean }> = [];
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const origSetContext = runtime.pool.setContext.bind(runtime.pool);
 		runtime.pool.setContext = async (member, ctx) => {
 			pushed.push({ member, state: ctx?.state ?? "", reanchor: Boolean(ctx?.reanchor) });
@@ -122,21 +122,21 @@ it("task-model/reanchor: the state block re-anchors as a single block, freezes w
 		const blockOf = (m: ChatMsg | LiveMessage): string | undefined => (m as { customType?: string }).customType;
 		const msg = (role: ChatMsg["role"], text: string): ChatMsg => ({ role, content: text });
 		const m1 = [msg("user", "[from boss]\nNew task t-1 (details in the latest [TASKS] state block below)")];
-		const out1 = live.apply("w1", m1, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: true });
-		expect(out1.filter((m) => blockOf(m) === "steward-context").length, "exactly 1 state block is allowed in the context").toBe(1);
-		expect(blockOf(out1.at(-1)!), "the first anchor should sit at the tail of the latest message").toBe("steward-context");
+		const out1 = live.apply("w1", m1, { state: "[ORDON ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: true });
+		expect(out1.filter((m) => blockOf(m) === "ordon-context").length, "exactly 1 state block is allowed in the context").toBe(1);
+		expect(blockOf(out1.at(-1)!), "the first anchor should sit at the tail of the latest message").toBe("ordon-context");
 
 		// No reanchor during tool calls in the same turn: the old position stays frozen, nothing appended at the tail, so the prompt cache hits
 		const m2 = [...m1, msg("assistant", "reading"), msg("user", "next tool")];
-		const out2 = live.apply("w1", m2, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: false });
-		expect(out2.filter((m) => blockOf(m) === "steward-context").length, "it stays a single block while frozen").toBe(1);
-		expect(blockOf(out2[1]!) === "steward-context" && blockOf(out2.at(-1)!) !== "steward-context", "freezing within a turn should stay at the original anchor, not chase the tail").toBeTruthy();
+		const out2 = live.apply("w1", m2, { state: "[ORDON ACTIVE]\n[TASKS]\n- t-1", scope: "s1", reanchor: false });
+		expect(out2.filter((m) => blockOf(m) === "ordon-context").length, "it stays a single block while frozen").toBe(1);
+		expect(blockOf(out2[1]!) === "ordon-context" && blockOf(out2.at(-1)!) !== "ordon-context", "freezing within a turn should stay at the original anchor, not chase the tail").toBeTruthy();
 
 		// A new task arrives with reanchor=true: delete the old block and insert a new one at the latest position
 		const m3 = [...m2, msg("user", "[from boss]\nNew task t-2 (details in the latest [TASKS] state block below)")];
-		const out3 = live.apply("w1", m3, { state: "[STEWARD ACTIVE]\n[TASKS]\n- t-1\n- t-2", scope: "s2", reanchor: true });
-		expect(out3.filter((m) => blockOf(m) === "steward-context").length, "re-anchoring must delete the old block, leaving only 1 current block").toBe(1);
-		expect(blockOf(out3.at(-1)!) === "steward-context" && (out3.at(-1) as LiveMessage).content.includes("t-2"), "the new block must land at the latest tail").toBeTruthy();
+		const out3 = live.apply("w1", m3, { state: "[ORDON ACTIVE]\n[TASKS]\n- t-1\n- t-2", scope: "s2", reanchor: true });
+		expect(out3.filter((m) => blockOf(m) === "ordon-context").length, "re-anchoring must delete the old block, leaving only 1 current block").toBe(1);
+		expect(blockOf(out3.at(-1)!) === "ordon-context" && (out3.at(-1) as LiveMessage).content.includes("t-2"), "the new block must land at the latest tail").toBeTruthy();
 
 		// A boss root-board edit syncs automatically to Boss-direct members and sitting L1 managers (not ordinary department workers); a department-board edit syncs to that department's staff.
 		runtime.writeBoard("board v2: fix R38 first");
@@ -165,7 +165,7 @@ it("task-model/reanchor: the state block re-anchors as a single block, freezes w
 });
 
 it("task-model/authz: the full create_task / finish_task / talk permission matrix (including boss-direct member constraints)", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-authz-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-authz-"));
 	try {
 		const { team } = buildSampleTeam(dir);
 
@@ -259,13 +259,13 @@ it("task-model/tool-docs: role-specific talk/report descriptions and a worker\'s
 	expect(!okEsc.isError && emitted.length === 1 && emitted[0]!.escalate === true && emitted[0]!.severity === "critical", "critical+reason escalation should be allowed").toBeTruthy();
 
 	// Runtime delivery: allowed to boss with a copy to the on-duty department manager + boss talk gate/signal/error states
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-esc-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-esc-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
 		const memberMsgs: Array<{ name: string; text: string }> = [];
 		const vizEvents: unknown[] = [];
-		const runtime: TestRuntime = rtOf(new StewardRuntime({
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => { bossMsgs.push(text); },
 			onViz: (ev) => vizEvents.push(ev),
@@ -279,16 +279,16 @@ it("task-model/tool-docs: role-specific talk/report descriptions and a worker\'s
 		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("[cc") && m.text.includes("data-corruption risk")), `the department manager should receive the cc: ${JSON.stringify(memberMsgs)}`).toBeTruthy();
 
 		// boss talk: blocked during the empty-team bootstrap, blocked for self-send, blocked when too long, blocked for a cancel signal, error on a delivery exception
-		const emptyDir = mkdtempSync(join(tmpdir(), "steward-talk-empty-"));
-		const emptyRt: TestRuntime = rtOf(new StewardRuntime({ cwd: emptyDir, deliverToBoss: () => {} }));
+		const emptyDir = mkdtempSync(join(tmpdir(), "ordon-talk-empty-"));
+		const emptyRt: TestRuntime = rtOf(new OrdonRuntime({ cwd: emptyDir, deliverToBoss: () => {} }));
 		emptyRt.setTask("empty-team bootstrap window");
-		const emptyBossTalk = createBossTalkTool(() => emptyRt as unknown as StewardRuntime);
+		const emptyBossTalk = createBossTalkTool(() => emptyRt as unknown as OrdonRuntime);
 		const draftBlocked = await callTool(emptyBossTalk, "bt1", { target: "w1", text: "start early" });
 		emptyRt.stop();
 		rmSync(emptyDir, { recursive: true, force: true });
 		expect(draftBlocked.isError && draftBlocked.details?.status === "blocked" && textOf(draftBlocked).includes("The team is still empty"), `talk during the empty-team bootstrap window must return status=blocked: ${JSON.stringify(draftBlocked)}`).toBeTruthy();
 
-		const bossTalk = createBossTalkTool(() => runtime as unknown as StewardRuntime);
+		const bossTalk = createBossTalkTool(() => runtime as unknown as OrdonRuntime);
 
 		const selfBlocked = await callTool(bossTalk, "bt2", { target: "boss", text: "talking to myself" });
 		expect(selfBlocked.isError && selfBlocked.details?.status === "blocked" && textOf(selfBlocked).includes("to yourself"), `the boss talking to itself must return status=blocked: ${JSON.stringify(selfBlocked)}`).toBeTruthy();
@@ -319,14 +319,14 @@ it("task-model/tool-docs: role-specific talk/report descriptions and a worker\'s
 });
 
 it("task-model/lifecycle: cross-department review↔fix collaboration, parallel activation guarding against AB-BA deadlock, and the report(done)→finish_task loop", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-abba-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-abba-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
 		const inserted: Array<{ name: string; text: string }> = [];
 		const holdRev = deferred<void>();
 		const holdFix = deferred<void>();
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: (text) => { bossMsgs.push(text); } }));
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => { bossMsgs.push(text); } }));
 		runtime.pool.runTask = async (name) => {
 			if (name === "m_rev") await holdRev.promise;
 			if (name === "m_fix") await holdFix.promise;
@@ -415,11 +415,11 @@ it("task-model/lifecycle: cross-department review↔fix collaboration, parallel 
 });
 
 it("task-model/fallback: when a member ends its turn without report(done), the fallback forwards to the assigner and reminds about finish_task", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-fallback-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-fallback-"));
 	try {
 		buildSampleTeam(dir);
 		const bossMsgs: string[] = [];
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: (text) => { bossMsgs.push(text); } }));
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => { bossMsgs.push(text); } }));
 		runtime.pool.runTask = async () => ({ status: "done", text: "Conclusion: I fixed it but forgot to call report" });
 		runtime.pool.insert = async () => "";
 
@@ -439,7 +439,7 @@ it("task-model/fallback: when a member ends its turn without report(done), the f
 it("task-model/redact: a failed turn\'s lastReportText must be redacted before persisting (idempotently) while the real reason is kept", async () => {
 	const { dir } = freshProject("tm-fail-redact");
 	buildSampleTeam(dir);
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const bearer = "ghp_abcdefghij1234567890";
 	// A failing outcome's error flows from the host into the ledger: feed an unmasked error straight into the execution pipeline to verify the on-disk fallback.
 	rt.pool.runTask = async () => ({ status: "failed", text: "", error: `upstream 401: Authorization: Bearer ${bearer}` });
@@ -448,7 +448,7 @@ it("task-model/redact: a failed turn\'s lastReportText must be redacted before p
 		const task = await rt.createTask("w1", "upstream call failed");
 		await rt.settlePending(3000);
 		const { readTaskLedger } = __load3;
-		const row = readTaskLedger(stewardPaths(dir)).get(task.taskId);
+		const row = readTaskLedger(ordonPaths(dir)).get(task.taskId);
 		const last = row?.lastReportText ?? "";
 		expect(last.includes("[REDACTED]"), `the failure body should keep the redaction marker: ${last}`).toBeTruthy();
 		expect(!last.includes(bearer), `the failure body must not carry the raw credential: ${last}`).toBeTruthy();

@@ -9,17 +9,17 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { handoverFile } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import type { WaitBarrierManager } from "../../src/workflow/wait-barrier.ts";
 
-type Paths = ReturnType<typeof stewardPaths>;
+type Paths = ReturnType<typeof ordonPaths>;
 
-const barriers = (runtime: StewardRuntime): WaitBarrierManager =>
+const barriers = (runtime: OrdonRuntime): WaitBarrierManager =>
 	(runtime as unknown as { waitBarriers: WaitBarrierManager }).waitBarriers;
 
 const seedTask = (
@@ -33,7 +33,7 @@ const seedTask = (
 		state: "active",
 		createdAt: Date.now(),
 		generation: 1,
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		...row,
 	} as UnifiedTaskRecord;
 	const ledger = readTaskLedger(paths);
@@ -72,13 +72,13 @@ interface Harness {
 	readonly paths: Paths;
 	readonly bossMsgs: string[];
 	readonly inserts: { name: string; text: string }[];
-	readonly make: (sessionId: string) => StewardRuntime;
+	readonly make: (sessionId: string) => OrdonRuntime;
 	readonly dispose: () => void;
 }
 
 function makeHarness(tag: string, members: Array<{ name: string; codename: string; role: "manager" | "worker"; department: string }>): Harness {
-	const dir = mkdtempSync(join(tmpdir(), `steward-handover-fallback-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-handover-fallback-${tag}-`));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, members);
@@ -86,8 +86,8 @@ function makeHarness(tag: string, members: Array<{ name: string; codename: strin
 	saveTeam(paths, team);
 	const bossMsgs: string[] = [];
 	const inserts: { name: string; text: string }[] = [];
-	const make = (sessionId: string): StewardRuntime => {
-		const rt = new StewardRuntime({
+	const make = (sessionId: string): OrdonRuntime => {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: (text: string) => {
@@ -125,7 +125,7 @@ it("handover fallback: an empty department hands the receipt to boss durably and
 		fireManagerBeforeDelivery(h, "m1");
 		const taskId = seedTask(h.paths, { taskId: "t-hf-empty", target: "w1", assigner: "m1", assignerDepartment: "" }).taskId;
 		const rt = h.make("sess-hf-empty-1");
-		let rt2: StewardRuntime | undefined;
+		let rt2: OrdonRuntime | undefined;
 		try {
 			const res = await rt.handleMemberRpc("w1", { ...deliverPayload(taskId, "empty-dept submission body"), requestId: "hf-empty-1" });
 			expect(res.ok, res.text).toBe(true);
@@ -164,7 +164,7 @@ it("handover fallback: a throwing handover-book write still hands the receipt to
 			assignerDepartment: "docs",
 		}).taskId;
 		const rt = h.make("sess-hf-throw-1");
-		let rt2: StewardRuntime | undefined;
+		let rt2: OrdonRuntime | undefined;
 		try {
 			// A corrupt handover book makes pushHandover throw inside queueHandover (state-lock contention takes the same branch).
 			writeFileSync(handoverFile(h.paths), "{broken", "utf8");

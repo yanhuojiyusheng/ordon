@@ -913,7 +913,7 @@ export function deliverableFileHash(filePath: string): string | undefined {
 	return createHash("sha256").update(result.bytes).digest("hex");
 }
 
-/** The content digest embedded in a deliverable document (`- Digest: <hex>`); files written by earlier steward versions carry none. */
+/** The content digest embedded in a deliverable document (`- Digest: <hex>`); files written by earlier ordon versions carry none. */
 export function deliverableFileDigest(filePath: string): string | undefined {
 	const text = readRegularFileSync(filePath);
 	if (text === undefined) return undefined;

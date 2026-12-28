@@ -3,7 +3,7 @@
  * per-unit merge (`strategy: "linear"`, optional `units: [...]`) onto a superior baseline branch.
  *
  * Zero extra Manager ceremony: every subordinate `finish_wf({ merge: true })` landed onto a
- * department branch (`--no-ff`) forms one atomic first-parent commit carrying `Steward-Unit: <wfId>`,
+ * department branch (`--no-ff`) forms one atomic first-parent commit carrying `Ordon-Unit: <wfId>`,
  * and direct Manager commits appear as regular single-parent units. Dependencies are inferred
  * mechanically from explicit workflow edges and zero-side-effect `git merge-tree --merge-base`
  * patch-applicability checks; `strategy: "linear"` preflights the entire selected sequence before
@@ -21,7 +21,7 @@ import {
 	inspectDepartmentDeliveryUnits,
 	runGit,
 	serializeDepartmentUnitsForJson,
-	STEWARD_UNIT_TRAILER,
+	ORDON_UNIT_TRAILER,
 	type DeliveryEvidenceConfidence,
 	type DeliveryEvidenceSource,
 	type DeliveryUnitEvidence,
@@ -40,7 +40,7 @@ export {
 	gitTrim,
 	inspectDepartmentDeliveryUnits,
 	serializeDepartmentUnitsForJson,
-	STEWARD_UNIT_TRAILER,
+	ORDON_UNIT_TRAILER,
 	type DeliveryEvidenceConfidence,
 	type DeliveryEvidenceSource,
 	type DeliveryUnitEvidence,
@@ -89,14 +89,14 @@ function isNestedDepartmentTarget(targetDir: string, deptRecord: WorktreeRecord)
 }
 
 function buildLinearCommitMessage(unit: DepartmentDeliveryUnit): string {
-	const cleanSubject = redactCommandSecrets(unit.title || unit.subject || `steward: ${unit.unitId}`).trim();
+	const cleanSubject = redactCommandSecrets(unit.title || unit.subject || `ordon: ${unit.unitId}`).trim();
 	const bodyLines: string[] = [];
 	if (unit.body.trim()) {
 		bodyLines.push(unit.body.trim());
 	}
 	const hasTrailer = extractUnitTrailers(unit.body).includes(unit.unitId);
 	if (!hasTrailer) {
-		bodyLines.push(`${STEWARD_UNIT_TRAILER}: ${unit.unitId}`);
+		bodyLines.push(`${ORDON_UNIT_TRAILER}: ${unit.unitId}`);
 	}
 	return bodyLines.length > 0 ? `${cleanSubject}\n\n${bodyLines.join("\n\n")}` : cleanSubject;
 }

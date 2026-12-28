@@ -4,22 +4,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
-import { teamNameFromStewardRoot } from "../../src/rack/member-cwd.js";
+import { teamNameFromOrdonRoot } from "../../src/rack/member-cwd.js";
 import {
 	ephemeralNodeModulesMounts,
 	hostCredentialMaskMounts,
 	reclaimMemberSandboxCache,
 	reclaimTeamSandboxCache,
-	resolveSafeStewardCacheDir,
-	resolveSafeStewardTmpDir,
+	resolveSafeOrdonCacheDir,
+	resolveSafeOrdonTmpDir,
 	sandboxAvailable,
 	sandboxCommand,
-	stewardTmpMount,
+	ordonTmpMount,
 	worktreeSandboxCommand,
 } from "../../src/workflow/readonly.js";
 
 it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node_modules referenced by the command; without an overlay only existing cache subdirectories are tmpfs-mounted", () => {
-	const root = mkdtempSync(join(tmpdir(), "steward-ro-nm-"));
+	const root = mkdtempSync(join(tmpdir(), "ordon-ro-nm-"));
 	try {
 		const nm = join(root, "node_modules");
 		const viteTemp = join(nm, ".vite-temp");
@@ -30,7 +30,7 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 		symlinkSync(outside, join(nm, ".cache"));
 
 		// A freshly created worktree has only node_modules, no .vite-temp
-		const wt = join(root, ".pi", "steward", "teams", "default", "worktrees", "t-demo");
+		const wt = join(root, ".pi", "ordon", "teams", "default", "worktrees", "t-demo");
 		const wtNm = join(wt, "node_modules");
 		mkdirSync(wtNm, { recursive: true });
 
@@ -63,7 +63,7 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 });
 
 it("inside the read-only bwrap sandbox: temporary writes to node_modules/.vite-temp are allowed (never persisted) while repo source writes stay hard-blocked", (ctx) => {
-	const root = mkdtempSync(join(tmpdir(), "steward-ro-bwrap-vite-"));
+	const root = mkdtempSync(join(tmpdir(), "ordon-ro-bwrap-vite-"));
 	try {
 		if (!sandboxAvailable(root)) {
 			ctx.skip("Linux bwrap userns is unavailable in this environment, skipping the live sandbox check");
@@ -99,35 +99,35 @@ it("inside the read-only bwrap sandbox: temporary writes to node_modules/.vite-t
 	}
 });
 
-it("stewardTmpMount: safely creates and bind-mounts .pi/steward/tmp while refusing symlinks and root /", () => {
-	const root = mkdtempSync(join(tmpdir(), "steward-ro-tmp-mount-"));
+it("ordonTmpMount: safely creates and bind-mounts .pi/ordon/tmp while refusing symlinks and root /", () => {
+	const root = mkdtempSync(join(tmpdir(), "ordon-ro-tmp-mount-"));
 	try {
-		// 1) Normal project root: creates real .pi/steward/tmp and returns --bind pair
-		const safeDir = resolveSafeStewardTmpDir(root);
-		const expected = join(realpathSync(root), ".pi", "steward", "tmp");
+		// 1) Normal project root: creates real .pi/ordon/tmp and returns --bind pair
+		const safeDir = resolveSafeOrdonTmpDir(root);
+		const expected = join(realpathSync(root), ".pi", "ordon", "tmp");
 		expect(safeDir).toBe(expected);
 		expect(existsSync(expected)).toBe(true);
-		expect(stewardTmpMount(root, { tmpfsCoversTmp: false })).toEqual(["--bind", expected, expected]);
+		expect(ordonTmpMount(root, { tmpfsCoversTmp: false })).toEqual(["--bind", expected, expected]);
 
 		// 2) Refuses `/` and non-existent directories
-		expect(resolveSafeStewardTmpDir("/")).toBeUndefined();
-		expect(resolveSafeStewardTmpDir(join(root, "does-not-exist"))).toBeUndefined();
+		expect(resolveSafeOrdonTmpDir("/")).toBeUndefined();
+		expect(resolveSafeOrdonTmpDir(join(root, "does-not-exist"))).toBeUndefined();
 
-		// 3) Refuses symlinked `.pi/steward/tmp` (prevents symlink escape via --bind)
-		const symRoot = mkdtempSync(join(tmpdir(), "steward-ro-tmp-sym-"));
+		// 3) Refuses symlinked `.pi/ordon/tmp` (prevents symlink escape via --bind)
+		const symRoot = mkdtempSync(join(tmpdir(), "ordon-ro-tmp-sym-"));
 		try {
 			const outside = join(symRoot, "outside");
 			mkdirSync(outside, { recursive: true });
-			mkdirSync(join(symRoot, ".pi", "steward"), { recursive: true });
-			symlinkSync(outside, join(symRoot, ".pi", "steward", "tmp"));
-			expect(resolveSafeStewardTmpDir(symRoot)).toBeUndefined();
-			expect(stewardTmpMount(symRoot, { tmpfsCoversTmp: false })).toEqual([]);
+			mkdirSync(join(symRoot, ".pi", "ordon"), { recursive: true });
+			symlinkSync(outside, join(symRoot, ".pi", "ordon", "tmp"));
+			expect(resolveSafeOrdonTmpDir(symRoot)).toBeUndefined();
+			expect(ordonTmpMount(symRoot, { tmpfsCoversTmp: false })).toEqual([]);
 		} finally {
 			rmSync(symRoot, { recursive: true, force: true });
 		}
 
-		// 4) guardReadOnlyTaskBashCall forwards repoRoot so bwrap args bind-mount .pi/steward/tmp
-		const record = { toolName: "bash", input: { command: "echo hi > .pi/steward/tmp/out.txt" } };
+		// 4) guardReadOnlyTaskBashCall forwards repoRoot so bwrap args bind-mount .pi/ordon/tmp
+		const record = { toolName: "bash", input: { command: "echo hi > .pi/ordon/tmp/out.txt" } };
 		const blocked = guardReadOnlyTaskBashCall(record, root, {
 			enableReadonlySandbox: true,
 			sandboxAvailable: () => true,
@@ -143,36 +143,36 @@ it("stewardTmpMount: safely creates and bind-mounts .pi/steward/tmp while refusi
 	}
 });
 
-it("read-only bwrap sandbox: .pi/steward/tmp is writable/deletable across calls while repo & .pi/steward state stay EROFS", (ctx) => {
-	const root = mkdtempSync(join(tmpdir(), "steward-ro-bwrap-tmp-"));
+it("read-only bwrap sandbox: .pi/ordon/tmp is writable/deletable across calls while repo & .pi/ordon state stay EROFS", (ctx) => {
+	const root = mkdtempSync(join(tmpdir(), "ordon-ro-bwrap-tmp-"));
 	try {
 		if (!sandboxAvailable(root)) {
 			ctx.skip("Linux bwrap userns unavailable in this environment");
 		}
 		writeFileSync(join(root, "src.ts"), "export const v = 1;\n");
-		mkdirSync(join(root, ".pi", "steward"), { recursive: true });
-		writeFileSync(join(root, ".pi", "steward", "config.json"), "{}\n");
+		mkdirSync(join(root, ".pi", "ordon"), { recursive: true });
+		writeFileSync(join(root, ".pi", "ordon", "config.json"), "{}\n");
 
-		// 1) Call 1 writes into .pi/steward/tmp/probe.txt inside read-only bwrap
-		const argvWrite = sandboxCommand("printf 'hello-probe' > .pi/steward/tmp/probe.txt", root, { projectRoot: root });
+		// 1) Call 1 writes into .pi/ordon/tmp/probe.txt inside read-only bwrap
+		const argvWrite = sandboxCommand("printf 'hello-probe' > .pi/ordon/tmp/probe.txt", root, { projectRoot: root });
 		expect(argvWrite).toBeTruthy();
 		execFileSync(argvWrite![0]!, argvWrite!.slice(1), { cwd: root, stdio: "pipe" });
-		const probePath = join(root, ".pi", "steward", "tmp", "probe.txt");
+		const probePath = join(root, ".pi", "ordon", "tmp", "probe.txt");
 		expect(existsSync(probePath)).toBe(true);
 		expect(readFileSync(probePath, "utf8")).toBe("hello-probe");
 
 		// 2) Call 2 reads it back across bash invocations and removes it cleanly
-		const argvReadDel = sandboxCommand("cat .pi/steward/tmp/probe.txt && rm .pi/steward/tmp/probe.txt", root, { projectRoot: root });
+		const argvReadDel = sandboxCommand("cat .pi/ordon/tmp/probe.txt && rm .pi/ordon/tmp/probe.txt", root, { projectRoot: root });
 		expect(argvReadDel).toBeTruthy();
 		const readOut = execFileSync(argvReadDel![0]!, argvReadDel!.slice(1), { cwd: root, encoding: "utf8" });
 		expect(readOut).toBe("hello-probe");
 		expect(existsSync(probePath)).toBe(false);
 
-		// 3) Writing to sibling .pi/steward/config.json or repo src.ts is still blocked with EROFS
+		// 3) Writing to sibling .pi/ordon/config.json or repo src.ts is still blocked with EROFS
 		for (const cmd of [
-			"echo bad > .pi/steward/config.json",
+			"echo bad > .pi/ordon/config.json",
 			"echo bad > src.ts",
-			"ln -s ../../src.ts .pi/steward/tmp/escape && echo bad > .pi/steward/tmp/escape",
+			"ln -s ../../src.ts .pi/ordon/tmp/escape && echo bad > .pi/ordon/tmp/escape",
 		]) {
 			const argv = sandboxCommand(cmd, root, { projectRoot: root });
 			expect(argv).toBeTruthy();
@@ -189,30 +189,30 @@ it("read-only bwrap sandbox: .pi/steward/tmp is writable/deletable across calls 
 			expect(/read-only/i.test(errOut), `expected Read-only error for ${cmd}, got: ${errOut}`).toBe(true);
 		}
 		expect(readFileSync(join(root, "src.ts"), "utf8")).toBe("export const v = 1;\n");
-		expect(readFileSync(join(root, ".pi", "steward", "config.json"), "utf8")).toBe("{}\n");
+		expect(readFileSync(join(root, ".pi", "ordon", "config.json"), "utf8")).toBe("{}\n");
 
-		// 4) Inside an isolated worktree (cwd !== projectRoot), `$STEWARD_TMP_DIR` points to the mounted writable project tmp dir.
-		const wtDir = join(root, ".pi", "steward", "teams", "default", "worktrees", "wf-bwrap");
+		// 4) Inside an isolated worktree (cwd !== projectRoot), `$ORDON_TMP_DIR` points to the mounted writable project tmp dir.
+		const wtDir = join(root, ".pi", "ordon", "teams", "default", "worktrees", "wf-bwrap");
 		mkdirSync(wtDir, { recursive: true });
-		const argvWt = sandboxCommand('printf "wt-ok" > "$STEWARD_TMP_DIR/wt-probe.txt" && cat "$STEWARD_TMP_DIR/wt-probe.txt"', wtDir, {
+		const argvWt = sandboxCommand('printf "wt-ok" > "$ORDON_TMP_DIR/wt-probe.txt" && cat "$ORDON_TMP_DIR/wt-probe.txt"', wtDir, {
 			projectRoot: root,
 		});
 		expect(argvWt).toBeTruthy();
 		expect(argvWt).toContain("--setenv");
-		expect(argvWt).toContain("STEWARD_TMP_DIR");
+		expect(argvWt).toContain("ORDON_TMP_DIR");
 		const wtOut = execFileSync(argvWt![0]!, argvWt!.slice(1), { cwd: wtDir, encoding: "utf8" });
 		expect(wtOut).toBe("wt-ok");
-		expect(readFileSync(join(root, ".pi", "steward", "tmp", "wt-probe.txt"), "utf8")).toBe("wt-ok");
+		expect(readFileSync(join(root, ".pi", "ordon", "tmp", "wt-probe.txt"), "utf8")).toBe("wt-ok");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
 });
 
 it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, and keeps /tmp writable when cwd is under /tmp", () => {
-	const fakeHome = mkdtempSync(join(tmpdir(), "steward-cred-home-"));
-	const fakeAgent = mkdtempSync(join(tmpdir(), "steward-cred-agent-"));
-	const repo = mkdtempSync(join(tmpdir(), "steward-tmp-repo-"));
-	const wt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-1");
+	const fakeHome = mkdtempSync(join(tmpdir(), "ordon-cred-home-"));
+	const fakeAgent = mkdtempSync(join(tmpdir(), "ordon-cred-agent-"));
+	const repo = mkdtempSync(join(tmpdir(), "ordon-tmp-repo-"));
+	const wt = join(repo, ".pi", "ordon", "teams", "default", "worktrees", "wf-1");
 	try {
 		mkdirSync(join(fakeHome, ".ssh"), { recursive: true });
 		mkdirSync(join(fakeHome, ".aws"), { recursive: true });
@@ -249,11 +249,11 @@ it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, a
 				const tmpfsIdx = roArgv.findIndex((v, i) => v === "--tmpfs" && roArgv[i + 1] === "/tmp");
 				const realRepo = realpathSync(repo);
 				const roBindRepoIdx = roArgv.findIndex((v, i) => v === "--ro-bind" && roArgv[i + 1] === realRepo && roArgv[i + 2] === realRepo);
-				const stewardTmp = join(realRepo, ".pi", "steward", "tmp");
-				const bindStewardTmpIdx = roArgv.findIndex((v, i) => v === "--bind" && roArgv[i + 1] === stewardTmp && roArgv[i + 2] === stewardTmp);
+				const ordonTmp = join(realRepo, ".pi", "ordon", "tmp");
+				const bindOrdonTmpIdx = roArgv.findIndex((v, i) => v === "--bind" && roArgv[i + 1] === ordonTmp && roArgv[i + 2] === ordonTmp);
 				expect(tmpfsIdx).toBeGreaterThan(-1);
 				expect(roBindRepoIdx).toBeGreaterThan(tmpfsIdx);
-				expect(bindStewardTmpIdx).toBeGreaterThan(roBindRepoIdx);
+				expect(bindOrdonTmpIdx).toBeGreaterThan(roBindRepoIdx);
 				expect(hasPair(roArgv, "--tmpfs", join(fakeHome, ".ssh"))).toBe(true);
 				expect(hasRoNull(roArgv, join(fakeHome, ".pi", "agent", "auth.json"))).toBe(true);
 			}
@@ -279,28 +279,28 @@ it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, a
 	}
 });
 
-it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cache dirs outside .pi/steward/tmp and pin TMPDIR=/tmp", () => {
-	const repo = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-"));
+it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cache dirs outside .pi/ordon/tmp and pin TMPDIR=/tmp", () => {
+	const repo = mkdtempSync(join(tmpdir(), "ordon-bwrap-cache-"));
 	const wt = join(repo, "wt");
 	mkdirSync(wt, { recursive: true });
 	try {
-		const cacheDir = resolveSafeStewardCacheDir(repo, "worker-1");
+		const cacheDir = resolveSafeOrdonCacheDir(repo, "worker-1");
 		const realRepo = realpathSync(repo);
-		const cacheRoot = join(realRepo, ".pi", "steward", "sandbox-cache");
+		const cacheRoot = join(realRepo, ".pi", "ordon", "sandbox-cache");
 		expect(cacheDir).toBe(join(cacheRoot, "worker-1"));
 		expect(existsSync(cacheDir!)).toBe(true);
-		// Must NOT live under globally writable `.pi/steward/tmp/`.
-		expect(cacheDir!.includes("/.pi/steward/tmp/")).toBe(false);
+		// Must NOT live under globally writable `.pi/ordon/tmp/`.
+		expect(cacheDir!.includes("/.pi/ordon/tmp/")).toBe(false);
 
-		// Path traversal characters in cacheKey are sanitized so cache never escapes `.pi/steward/sandbox-cache/`.
-		const escaped = resolveSafeStewardCacheDir(repo, "../../escape/name");
+		// Path traversal characters in cacheKey are sanitized so cache never escapes `.pi/ordon/sandbox-cache/`.
+		const escaped = resolveSafeOrdonCacheDir(repo, "../../escape/name");
 		expect(escaped?.startsWith(`${cacheRoot}/`)).toBe(true);
 
 		// Symlinked cache entry fails closed.
-		const outside = mkdtempSync(join(tmpdir(), "steward-bwrap-cache-out-"));
+		const outside = mkdtempSync(join(tmpdir(), "ordon-bwrap-cache-out-"));
 		try {
 			symlinkSync(outside, join(cacheRoot, "poisoned"));
-			expect(resolveSafeStewardCacheDir(repo, "poisoned")).toBeUndefined();
+			expect(resolveSafeOrdonCacheDir(repo, "poisoned")).toBeUndefined();
 		} finally {
 			rmSync(outside, { recursive: true, force: true });
 		}
@@ -352,8 +352,8 @@ it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cac
 			// Live bwrap isolation & TMPDIR check: member A persists its own cache, gets EROFS writing member B's cache,
 			// and succeeds even when host TMPDIR points at a non-existent `/tmp/<subdir>` shadowed by `--tmpfs /tmp`.
 			if (sandboxAvailable(wt)) {
-				const siblingCache = resolveSafeStewardCacheDir(repo, "boss")!;
-				const writeArgv = worktreeSandboxCommand('mkdir -p "$GOCACHE" && echo cached-go > "$GOCACHE/stamp" && mktemp "$TMPDIR/steward-tmp-XXXXXX"', wt, {
+				const siblingCache = resolveSafeOrdonCacheDir(repo, "boss")!;
+				const writeArgv = worktreeSandboxCommand('mkdir -p "$GOCACHE" && echo cached-go > "$GOCACHE/stamp" && mktemp "$TMPDIR/ordon-tmp-XXXXXX"', wt, {
 					projectRoot: repo,
 					cacheKey: "worker-persist",
 				})!;
@@ -387,26 +387,26 @@ it("sandboxCommand & worktreeSandboxCommand wire isolated per-member sandbox-cac
 	}
 });
 
-it("team-scopes sandbox-cache/<team>/<member>, extracts teamNameFromStewardRoot, and reclaims departed member/team caches safely without cross-team collisions", async () => {
-	expect(teamNameFromStewardRoot("/repo/.pi/steward/teams/default")).toBe("default");
-	expect(teamNameFromStewardRoot("/repo/.pi/steward/teams/perf")).toBe("perf");
-	expect(teamNameFromStewardRoot("/repo/.steward/teams/alpha")).toBe("alpha");
-	expect(teamNameFromStewardRoot("/repo/.pi/steward")).toBe("default");
-	expect(teamNameFromStewardRoot("/some/other/dir")).toBeUndefined();
+it("team-scopes sandbox-cache/<team>/<member>, extracts teamNameFromOrdonRoot, and reclaims departed member/team caches safely without cross-team collisions", async () => {
+	expect(teamNameFromOrdonRoot("/repo/.pi/ordon/teams/default")).toBe("default");
+	expect(teamNameFromOrdonRoot("/repo/.pi/ordon/teams/perf")).toBe("perf");
+	expect(teamNameFromOrdonRoot("/repo/.ordon/teams/alpha")).toBe("alpha");
+	expect(teamNameFromOrdonRoot("/repo/.pi/ordon")).toBe("default");
+	expect(teamNameFromOrdonRoot("/some/other/dir")).toBeUndefined();
 
-	const repo = mkdtempSync(join(tmpdir(), "steward-bwrap-team-cache-"));
+	const repo = mkdtempSync(join(tmpdir(), "ordon-bwrap-team-cache-"));
 	const wt = join(repo, "wt");
 	mkdirSync(wt, { recursive: true });
-	const outside = mkdtempSync(join(tmpdir(), "steward-bwrap-team-cache-out-"));
+	const outside = mkdtempSync(join(tmpdir(), "ordon-bwrap-team-cache-out-"));
 	writeFileSync(join(outside, "keep.txt"), "DO_NOT_DELETE", "utf8");
 	try {
 		const realRepo = realpathSync(repo);
-		const cacheRoot = join(realRepo, ".pi", "steward", "sandbox-cache");
+		const cacheRoot = join(realRepo, ".pi", "ordon", "sandbox-cache");
 
 		// Same member name `w1` across two teams gets distinct directories.
-		const defW1 = resolveSafeStewardCacheDir(repo, "w1", "default")!;
-		const perfW1 = resolveSafeStewardCacheDir(repo, "w1", "perf")!;
-		const perfW2 = resolveSafeStewardCacheDir(repo, "w2", "perf")!;
+		const defW1 = resolveSafeOrdonCacheDir(repo, "w1", "default")!;
+		const perfW1 = resolveSafeOrdonCacheDir(repo, "w1", "perf")!;
+		const perfW2 = resolveSafeOrdonCacheDir(repo, "w2", "perf")!;
 		expect(defW1).toBe(join(cacheRoot, "default", "w1"));
 		expect(perfW1).toBe(join(cacheRoot, "perf", "w1"));
 		writeFileSync(join(defW1, "stamp"), "default-w1");

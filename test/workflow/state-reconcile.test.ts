@@ -1,14 +1,14 @@
 /**
  * Cross-ledger state reconciliation, terminal propagation, Catch-22 deadlock prevention,
- * startup consistency checks, and `/steward doctor` / `/steward reconcile` CLI preview/apply tests.
+ * startup consistency checks, and `/ordon doctor` / `/ordon reconcile` CLI preview/apply tests.
  */
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { handleDoctorCommand } from "../../src/extension/commands.ts";
-import type { StewardCommandDeps } from "../../src/extension/steward.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import {
@@ -23,7 +23,7 @@ import {
 	readWorkflowLedger,
 	WORKFLOW_LEDGER_UNREADABLE_PREFIX,
 } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { closeOrphanedWorkflowStepTasksForHost } from "../../src/workflow/state-reconcile.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
@@ -40,9 +40,9 @@ function initRepo(tag: string): string {
 	});
 }
 
-function makeRuntime(tag: string): { dir: string; paths: ReturnType<typeof stewardPaths>; rt: StewardRuntime; warnings: string[] } {
+function makeRuntime(tag: string): { dir: string; paths: ReturnType<typeof ordonPaths>; rt: OrdonRuntime; warnings: string[] } {
 	const dir = initRepo(tag);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -52,7 +52,7 @@ function makeRuntime(tag: string): { dir: string; paths: ReturnType<typeof stewa
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onWarning: (msg) => warnings.push(msg),
@@ -72,7 +72,7 @@ function makeRuntime(tag: string): { dir: string; paths: ReturnType<typeof stewa
 	return { dir, paths, rt, warnings };
 }
 
-function seedBossRootAndOrphanStep(rt: StewardRuntime, paths: ReturnType<typeof stewardPaths>, opts: { wfId: string; stepTaskId: string; wfStatus: "completed" | "cancelled" }): string {
+function seedBossRootAndOrphanStep(rt: OrdonRuntime, paths: ReturnType<typeof ordonPaths>, opts: { wfId: string; stepTaskId: string; wfStatus: "completed" | "cancelled" }): string {
 	const rootTaskId = "t-boss-root";
 	const now = Date.now();
 	// 1) Archive `wfId` directly into workflow-history.jsonl (simulating a workflow that already completed & archived).
@@ -228,7 +228,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(readTaskHistory(paths).filter((h) => h.taskId === "t-restart-orphan")).toHaveLength(1);
 	});
 
-	it("supports /steward doctor preview and --fix / reconcile --apply across orphaned steps, superseded steps, quiescent workflows, and manual missing worktrees", async () => {
+	it("supports /ordon doctor preview and --fix / reconcile --apply across orphaned steps, superseded steps, quiescent workflows, and manual missing worktrees", async () => {
 		const { dir, paths, rt } = makeRuntime("reconcile-doctor-cli");
 		seedBossRootAndOrphanStep(rt, paths, {
 			wfId: "wf-doc-arch",
@@ -315,9 +315,9 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 			},
 			runtime: rt,
 			ui: { refresh: () => {} },
-		} as unknown as StewardCommandDeps;
+		} as unknown as OrdonCommandDeps;
 
-		// 1) `/steward doctor` (preview mode): reports exact planned state changes without mutating anything!
+		// 1) `/ordon doctor` (preview mode): reports exact planned state changes without mutating anything!
 		await handleDoctorCommand([], deps);
 		expect(notifications).toHaveLength(1);
 		expect(notifications[0]!.text).toContain("preview only");
@@ -328,7 +328,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(readTaskLedger(paths).has("t-superseded-check")).toBe(true);
 		expect(readWorkflowLedger(paths).workflows["wf-quiescent"]?.status).toBe("running");
 
-		// 2) `/steward reconcile --apply`: applies all safe repairs idempotently!
+		// 2) `/ordon reconcile --apply`: applies all safe repairs idempotently!
 		await handleDoctorCommand(["--apply"], deps);
 		expect(notifications).toHaveLength(2);
 		expect(notifications[1]!.text).toContain("reconcile complete");
@@ -337,7 +337,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(readWorkflowLedger(paths).workflows["wf-quiescent"]).toBeUndefined();
 		expect(readWorkflowHistoryMap(paths).get("wf-quiescent")?.status).toBe("completed");
 
-		// 3) Re-running `/steward doctor` after apply reports 0 issues (100% idempotent)!
+		// 3) Re-running `/ordon doctor` after apply reports 0 issues (100% idempotent)!
 		await handleDoctorCommand([], deps);
 		expect(notifications).toHaveLength(3);
 		expect(notifications[2]!.text).toContain("all clear");
@@ -459,9 +459,9 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(compareSemver("v22.19.0", "22.19.0")).toBe(0);
 		expect(compareSemver("v22.18.9", "22.19.0")).toBe(-1);
 
-		// Brand-new project with no `.pi/steward/` directory: doctor MUST NOT create any files or dirs.
+		// Brand-new project with no `.pi/ordon/` directory: doctor MUST NOT create any files or dirs.
 		const dir = initRepo("env-doctor-clean");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		expect(existsSync(paths.root)).toBe(false);
 
 		const clean = inspectEnvironmentReadiness(paths, {
@@ -492,7 +492,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(existsSync(paths.root)).toBe(false);
 
 		const cleanEn = formatEnvironmentReadinessReport(clean, "en");
-		expect(cleanEn).toContain("Steward Environment");
+		expect(cleanEn).toContain("Ordon Environment");
 		expect(cleanEn).toContain("✓ Node.js v24.2.0");
 		expect(cleanEn).toContain("✓ TypeScript runtime");
 		expect(cleanEn).toContain("✓ Git repository (main)");
@@ -502,7 +502,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(cleanEn).toContain("Ready to start");
 
 		// Warning state: sandbox falls back to allowlist + runtime drift + explicit role models.
-		mkdirSync(join(dir, ".pi", "steward"), { recursive: true });
+		mkdirSync(join(dir, ".pi", "ordon"), { recursive: true });
 		writeFileSync(
 			paths.projectConfig,
 			JSON.stringify({
@@ -545,7 +545,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(warnedEn).toContain("⚠ Read-only execution falls back to allowlist");
 		expect(warnedEn).toContain("⚠ Runtime version drift");
 		const warnedZh = formatEnvironmentReadinessReport(warned, "zh");
-		expect(warnedZh).toContain("Steward");
+		expect(warnedZh).toContain("Ordon");
 		expect(warnedZh).toContain("bwrap");
 		expect(warnedZh).not.toBe(warnedEn);
 		expect(warnedZh).toMatch(/[\u4e00-\u9fff]/);
@@ -573,7 +573,7 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(formatEnvironmentReadinessReport(blocked, "en")).toContain("Not ready (3 blocking issues)");
 	});
 
-	it("/steward doctor --env runs read-only env check, default doctor combines env + state, and --env --fix is refused", async () => {
+	it("/ordon doctor --env runs read-only env check, default doctor combines env + state, and --env --fix is refused", async () => {
 		const { dir, rt } = makeRuntime("doctor-env-cli");
 		const notifications: Array<{ text: string; level: string }> = [];
 		const deps = {
@@ -585,17 +585,17 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 			},
 			runtime: rt,
 			ui: { refresh: () => {} },
-		} as unknown as StewardCommandDeps;
+		} as unknown as OrdonCommandDeps;
 
 		await handleDoctorCommand(["--env"], deps);
 		expect(notifications).toHaveLength(1);
-		expect(notifications[0]!.text).toContain("Steward Environment");
-		expect(notifications[0]!.text).not.toContain("Steward state doctor");
+		expect(notifications[0]!.text).toContain("Ordon Environment");
+		expect(notifications[0]!.text).not.toContain("Ordon state doctor");
 
 		await handleDoctorCommand([], deps);
 		expect(notifications).toHaveLength(2);
-		expect(notifications[1]!.text).toContain("Steward Environment");
-		expect(notifications[1]!.text).toContain("Steward state doctor");
+		expect(notifications[1]!.text).toContain("Ordon Environment");
+		expect(notifications[1]!.text).toContain("Ordon state doctor");
 
 		await handleDoctorCommand(["--env", "--fix"], deps);
 		expect(notifications).toHaveLength(3);

@@ -28,8 +28,8 @@ const patched = (source: string, target: string): void => {
 syncBuiltinESMExports();
 
 const { updateTasks } = await import("../../../src/workflow/task-journal.ts");
-const { stewardPaths } = await import("../../../src/project/paths.ts");
-updateTasks(stewardPaths(cwd), (tasks) => [
+const { ordonPaths } = await import("../../../src/project/paths.ts");
+updateTasks(ordonPaths(cwd), (tasks) => [
 	...tasks,
 	{
 		taskId: "crash-row",

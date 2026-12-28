@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
-import { assertSafeName, legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type OrdonPaths } from "../project/paths.js";
 import { isContextMode, WORKTREE_FILE_CATEGORIES, type ContextMode, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
@@ -89,7 +89,7 @@ export interface TaskReviewVerdict {
 	at: number;
 }
 
-/* Unified single source of truth task record (version=2, persisted to the active team's `.pi/steward/teams/<name>/tasks.json`). */
+/* Unified single source of truth task record (version=2, persisted to the active team's `.pi/ordon/teams/<name>/tasks.json`). */
 export interface UnifiedTaskRecord {
 	taskId: string;
 	target: string;
@@ -163,7 +163,7 @@ export interface UnifiedTaskRecord {
 	worktreeId?: string;
 	/** Git HEAD commit SHA captured when this step started writing in a shared pipeline worktree (used for incremental `writeScope` verification). */
 	worktreeStartCommit?: string;
- /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/steward/tmp/` is writable). */
+ /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/ordon/tmp/` is writable). */
 	readOnly?: boolean;
 	/** Clean-room independent acceptance marker (explorer only; forces `readOnly: true` and inherits only the root task's unbiased requirement & acceptance criteria). */
 	independent?: boolean;
@@ -254,7 +254,7 @@ export interface WorktreeClaim {
 	 */
 	ownerPid?: number;
 	/**
-  * Runtime instance id of the claimant (optional): tells several `StewardRuntime` instances in one process apart (e.g. `/new`, a team switch, or a new instance after
+  * Runtime instance id of the claimant (optional): tells several `OrdonRuntime` instances in one process apart (e.g. `/new`, a team switch, or a new instance after
   * `stop()`), so a claim left behind by a stopped in-process instance is not kept forever by `ownerPid === process.pid`.
 	 */
 	ownerInstanceId?: string;
@@ -462,7 +462,7 @@ function sanitizeReviewVerdict(raw: unknown): TaskReviewVerdict | undefined {
  * A record-level fault (missing `taskId`/`target`) is not whole-package corruption: the main ledger still loads, and illegal entries go into `invalid` for diagnostics;
  * only "structure cannot be parsed at all" (0 bytes, broken JSON, top level not an object, version not 1, `tasks` not an array) makes it `broken`.
  */
-export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
+export function readLegacyAssigned(paths: OrdonPaths): LegacyAssignedRead {
 	const read = readRegularFileDetailedSync(paths.assignedTasks);
 	if (!read.ok && read.reason === "missing") return { status: "absent" };
 	if (!read.ok) {
@@ -620,7 +620,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 	return { status: "parsed", records, invalid, fingerprint };
 }
 
-function legacyChangedMessage(paths: StewardPaths): string {
+function legacyChangedMessage(paths: OrdonPaths): string {
 	return `legacy task ledger assigned-tasks.json changed after this read; the original file is kept and not cleaned up this time (the legacy package is only removed when its byte fingerprint still matches the one taken at read time): ${paths.assignedTasks}`;
 }
 
@@ -634,7 +634,7 @@ function legacyChangedMessage(paths: StewardPaths): string {
  * are never evidence (a live legacy order must not be hidden); broken rows are skipped. `taskId` is unique repo-wide and never recycled, and role/target play no part in the decision;
  * history is compacted to 500 lines, so very old closeouts that were trimmed cannot be recognised through it - such rows fall back to "never migrated" and are visible, only recovered, never hidden and never deleted from the legacy package.
  */
-function settledTaskIds(paths: StewardPaths): Set<string> {
+function settledTaskIds(paths: OrdonPaths): Set<string> {
 	const ids = new Set<string>();
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
 	const files = legacy === paths.taskHistory ? [paths.taskHistory] : [legacy, paths.taskHistory];
@@ -661,7 +661,7 @@ function settledTaskIds(paths: StewardPaths): Set<string> {
 }
 
 /* Re-reads the migrated list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken, without affecting the main path). */
-function readMigratedHeader(paths: StewardPaths): string[] {
+function readMigratedHeader(paths: OrdonPaths): string[] {
 	try {
 		const text = readRegularFileSync(paths.tasks);
 		if (text === undefined) return [];
@@ -676,7 +676,7 @@ function readMigratedHeader(paths: StewardPaths): string[] {
 }
 
 /* Re-reads the credential-less orphan list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken). */
-function readUnverifiedHeader(paths: StewardPaths): string[] {
+function readUnverifiedHeader(paths: OrdonPaths): string[] {
 	try {
 		const text = readRegularFileSync(paths.tasks);
 		if (text === undefined) return [];
@@ -690,12 +690,12 @@ function readUnverifiedHeader(paths: StewardPaths): string[] {
 	}
 }
 
-function legacyBrokenMessage(paths: StewardPaths, reason: string): string {
+function legacyBrokenMessage(paths: OrdonPaths, reason: string): string {
 	return `legacy task ledger assigned-tasks.json cannot be read (${reason}); the original file is kept and excluded from the merge; the main ledger tasks.json loads as usual: ${paths.assignedTasks}`;
 }
 
 function legacyUnmergedMessage(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	invalid: readonly string[],
 	unmerged: readonly string[],
 	unproven: readonly string[] = [],
@@ -708,11 +708,11 @@ function legacyUnmergedMessage(
 	return `legacy task ledger assigned-tasks.json could not be fully merged (${parts.join("; ")}); the original file is kept for manual confirmation: ${paths.assignedTasks}`;
 }
 
-function legacyUnverifiedMessage(paths: StewardPaths, unproven: readonly string[]): string {
+function legacyUnverifiedMessage(paths: OrdonPaths, unproven: readonly string[]): string {
 	return `legacy task ledger assigned-tasks.json has ${unproven.length} record(s) without migration evidence (${unproven.join(", ")}): re-added as visible but not recorded in the migrated list; the legacy package is kept for manual confirmation: ${paths.assignedTasks}`;
 }
 
-function snapshotUnmergedMessage(paths: StewardPaths, invalid: readonly string[]): string {
+function snapshotUnmergedMessage(paths: OrdonPaths, invalid: readonly string[]): string {
 	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an unusable legacy entry (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${paths.tasks}`;
 }
 
@@ -764,7 +764,7 @@ export interface TaskLedgerRead {
 	legacyUnverified: string[];
 }
 
-export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): TaskLedgerRead {
+export function readTaskLedgerState(paths: OrdonPaths, options: LegacyLedgerFaultSink = {}): TaskLedgerRead {
 	const map = new Map<string, UnifiedTaskRecord>();
  // Migration fact: a work order that was migrated in and later deleted by closeout/stop must not come back just because the legacy package still holds it.
 	const migrated = new Set<string>();
@@ -1539,7 +1539,7 @@ function trackLedgerMap(
 }
 
 /* Entry point for callers that only need the task table (the migrated legacy list is back-read/passed through on demand by the write side, see `TaskLedgerWriteOptions.legacyMigrated`). */
-export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
+export function readTaskLedger(paths: OrdonPaths, options: LegacyLedgerFaultSink = {}): Map<string, UnifiedTaskRecord> {
 	return readTaskLedgerState(paths, options).tasks;
 }
 
@@ -1775,7 +1775,7 @@ function redactTaskRecordForDisk(rec: UnifiedTaskRecord): UnifiedTaskRecord {
  * Before deleting, the legacy package's byte fingerprint is checked against the one seen at read time: a package changed by someone else after the read is always kept.
  */
 export function writeTaskLedger(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	tasks: ReadonlyMap<string, UnifiedTaskRecord>,
 	options: TaskLedgerWriteOptions = {},
 ): void {
@@ -1876,7 +1876,7 @@ export function toRunSnapshot(
 /* Why the ledger was not persisted: lock busy (retryable), read/parse corruption, or write IO failure. */
 /**
  * Reasons for not persisting:
- * - `busy`: the lock stayed held by another Steward process and the retry budget ran out (the callback never ran);
+ * - `busy`: the lock stayed held by another Ordon process and the retry budget ran out (the callback never ran);
  * - `read`: the ledger cannot be read or its JSON is broken (fail-closed, the callback never ran);
  * - `write`: the callback ran but the write failed (memory does not advance, memory and disk stay consistent);
  * - `callback`: the callback itself threw (including a rejected lock acquisition inside it); no retry can save that.
@@ -1958,7 +1958,7 @@ export interface TaskStoreDeps {
 
 /**
  * Unified task ledger manager:
- * - single source of truth `.pi/steward/teams/<name>/tasks.json` (version=2)
+ * - single source of truth `.pi/ordon/teams/<name>/tasks.json` (version=2)
  * - cross-foreground synchronous read-modify-write via `withStateLock`, syncing this process's in-memory Map
  *
  * The only legal write order is: **take the lock -> read disk -> run the callback once -> write disk -> sync memory only after success**.
@@ -1967,7 +1967,7 @@ export interface TaskStoreDeps {
  */
 export class TaskStore {
 	readonly records = new Map<string, UnifiedTaskRecord>();
-	private readonly paths: StewardPaths;
+	private readonly paths: OrdonPaths;
 	private readonly deps: TaskStoreDeps;
 	private statKey: string | undefined;
  /* Reason for the last failed disk read; cleared after a successful read. Entry points such as `getTaskText` use it to return a visible error instead of an empty ledger. */
@@ -1981,7 +1981,7 @@ export class TaskStore {
  /* The same not-persisted warning is reported once per 5 seconds, so one busy lock does not flood 20+ call sites into a warning storm. */
 	private lastWarning: { message: string; at: number } | undefined;
 
-	constructor(paths: StewardPaths, deps: TaskStoreDeps = {}) {
+	constructor(paths: OrdonPaths, deps: TaskStoreDeps = {}) {
 		this.paths = paths;
 		this.deps = deps;
 	}
@@ -2104,7 +2104,7 @@ export class TaskStore {
 				busy = error;
 			}
 		}
-		const message = `task ledger is busy (another Steward process holds the lock); nothing was persisted this time, please retry later: ${busy?.message ?? ""}`;
+		const message = `task ledger is busy (another Ordon process holds the lock); nothing was persisted this time, please retry later: ${busy?.message ?? ""}`;
   // Even strict mode warns: the caller receives a retryable error, while the user/foreground still needs the "this really was not persisted" hint;
   // only `closing` deliberately does not persist and never warns.
 		this.warn(options, message);

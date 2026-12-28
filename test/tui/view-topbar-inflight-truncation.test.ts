@@ -6,7 +6,7 @@
 
 import { expect, it } from "vitest";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
-import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.js";
+import { OrdonViewComponent, ViewFeed } from "../../src/tui/view/index.js";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
 const badge = (open: boolean) => (open ? "[In-flight 1]" : "In-flight 1");
@@ -24,11 +24,11 @@ function topRow(
 	});
 	const feed = new ViewFeed();
 	const fakeTui = dev<TUI>({ terminal: { rows: 30, columns: width }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -79,9 +79,9 @@ it("reserves alert badge width alongside in-flight badge so a long title never p
 });
 
 it("still renders a truncated task title at narrow widths where the in-flight badge cannot fit", () => {
-	// At width 58, remaining left space after project + right clock/cost is < taskBadgeW (15) but > 6,
+	// At width 53, remaining left space after project + right clock/cost is < taskBadgeW (15) but > 6,
 	// so the title should appear truncated rather than vanishing completely alongside the omitted badge.
-	const row = topRow(58, "NarrowTitleCheck", true);
+	const row = topRow(53, "NarrowTitleCheck", true);
 	expect(row).not.toContain(badge(true));
 	expect(row).toContain("Narrow");
 });

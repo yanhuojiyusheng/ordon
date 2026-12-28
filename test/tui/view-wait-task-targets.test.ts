@@ -6,7 +6,7 @@ import {
 	computeLayout,
 	createPalette,
 	renderViewLines,
-	StewardViewComponent,
+	OrdonViewComponent,
 	ViewFeed,
 	type RenderState,
 	type SnapshotSource,
@@ -189,11 +189,11 @@ it("view/detail-auto-hides-timeline: entering boss/member or task detail automat
 		ts: 10_000,
 	}));
 	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),

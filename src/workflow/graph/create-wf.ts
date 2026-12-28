@@ -646,7 +646,7 @@ export async function createWfForHost(
 	}
 
 	if (host.isPaused && req.preview !== true) {
-		return { ok: false, code: "PAUSED", message: "The team is paused; call resume (or /steward resume) before creating workflows." };
+		return { ok: false, code: "PAUSED", message: "The team is paused; call resume (or /ordon resume) before creating workflows." };
 	}
 
 	// 1b) Topology-clone rework (`create_wf({ wfId, context?, ... })` without nodes/target):

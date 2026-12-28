@@ -11,8 +11,8 @@ import {
 	resolveAdaptiveMaxWorkers,
 } from "../../vitest.config.ts";
 
-// Regression for the fork-budget path detection. The detector used to know only `/.../steward/worktrees/` and
-// `/.../steward/teams/<team>/worktrees/`, so a checkout under `members/<dir>/worktrees/<taskId>` (every member task
+// Regression for the fork-budget path detection. The detector used to know only `/.../ordon/worktrees/` and
+// `/.../ordon/teams/<team>/worktrees/`, so a checkout under `members/<dir>/worktrees/<taskId>` (every member task
 // worktree) or `departments/<deptId>/worktree` (department main branch) was judged "standalone" and got the full
 // standalone cap (12 on a 16-core host) while sibling worktrees ran `pnpm check` in parallel.
 const cpus = 16;
@@ -26,21 +26,21 @@ const budget = (checkoutRoot: string, envWorkers = "") =>
 
 describe("vitest.config adaptive fork budget", () => {
 	it("recognizes member task worktrees and quarters the budget", () => {
-		const path = "/repo/.pi/steward/teams/default/members/worker-a/worktrees/t-20261213091100-7e4735738f26/";
+		const path = "/repo/.pi/ordon/teams/default/members/worker-a/worktrees/t-20261213091100-7e4735738f26/";
 		expect(isIsolatedWorktreeCheckout(path), "member task worktree must count as isolated").toBe(true);
 		expect(budget(path)).toBe(isolated);
 	});
 
 	it("recognizes department main-branch worktrees (no trailing separator)", () => {
-		const path = "/repo/.pi/steward/teams/default/departments/dept-a/worktree";
+		const path = "/repo/.pi/ordon/teams/default/departments/dept-a/worktree";
 		expect(isIsolatedWorktreeCheckout(path), "department worktree must count as isolated").toBe(true);
 		expect(budget(path)).toBe(isolated);
 	});
 
 	it("keeps recognizing team-level and legacy state-root worktrees", () => {
 		for (const path of [
-			"/repo/.pi/steward/teams/default/worktrees/t-1/",
-			"/repo/.pi/steward/worktrees/t-1/",
+			"/repo/.pi/ordon/teams/default/worktrees/t-1/",
+			"/repo/.pi/ordon/worktrees/t-1/",
 		]) {
 			expect(isIsolatedWorktreeCheckout(path), `${path} must stay isolated`).toBe(true);
 			expect(budget(path)).toBe(isolated);
@@ -48,7 +48,7 @@ describe("vitest.config adaptive fork budget", () => {
 	});
 
 	it("recognizes the real checkout root, whichever layout it runs in", () => {
-		const here = "/repo/.pi/steward/teams/default/members/x/worktrees/t-1";
+		const here = "/repo/.pi/ordon/teams/default/members/x/worktrees/t-1";
 		expect(budget(`${here}/`)).toBe(budget(here));
 	});
 
@@ -56,9 +56,9 @@ describe("vitest.config adaptive fork budget", () => {
 		for (const path of [
 			"/repo",
 			"/repo/subdir/",
-			"/repo/.pi/steward/teams/default/",
-			"/repo/.pi/steward/teams/default/departments/dept-a/",
-			"/repo/.pi/steward/teams/default/members/x/worktree-index/",
+			"/repo/.pi/ordon/teams/default/",
+			"/repo/.pi/ordon/teams/default/departments/dept-a/",
+			"/repo/.pi/ordon/teams/default/members/x/worktree-index/",
 		]) {
 			expect(isIsolatedWorktreeCheckout(path), `${path} must not count as a worktree`).toBe(false);
 			expect(budget(path)).toBe(standalone);
@@ -66,17 +66,17 @@ describe("vitest.config adaptive fork budget", () => {
 	});
 
 	it("honours PI_UNIT_WORKERS inside a worktree and normalizes Windows separators", () => {
-		const windows = "C:\\repo\\.pi\\steward\\teams\\default\\members\\x\\worktrees\\t-1";
+		const windows = "C:\\repo\\.pi\\ordon\\teams\\default\\members\\x\\worktrees\\t-1";
 		expect(isIsolatedWorktreeCheckout(windows), "backslash paths must be recognized too").toBe(true);
 		expect(budget(windows, "5"), "an explicit PI_UNIT_WORKERS always wins").toBe(5);
 	});
 
 	it("gives integration verification snapshots (worktrees/snap-*) 75% of standalone budget (clamped to standalone)", () => {
-		const snapRoot = "/repo/.pi/steward/teams/default/worktrees/snap-a1b2c3d4";
-		const memberSnap = "/repo/.pi/steward/teams/default/members/m1/worktrees/snap-deadbeef/";
+		const snapRoot = "/repo/.pi/ordon/teams/default/worktrees/snap-a1b2c3d4";
+		const memberSnap = "/repo/.pi/ordon/teams/default/members/m1/worktrees/snap-deadbeef/";
 		expect(isSnapshotWorktreeCheckout(snapRoot)).toBe(true);
 		expect(isSnapshotWorktreeCheckout(memberSnap)).toBe(true);
-		expect(isSnapshotWorktreeCheckout("/repo/.pi/steward/teams/default/worktrees/wf-123")).toBe(false);
+		expect(isSnapshotWorktreeCheckout("/repo/.pi/ordon/teams/default/worktrees/wf-123")).toBe(false);
 		expect(budget(snapRoot)).toBe(Math.min(standalone, Math.max(2, Math.floor(standalone * 0.75))));
 		expect(budget(memberSnap)).toBe(Math.min(standalone, Math.max(2, Math.floor(standalone * 0.75))));
 		// Low-budget host (standalone=1) must never exceed standalone.
@@ -85,7 +85,7 @@ describe("vitest.config adaptive fork budget", () => {
 	});
 
 	it("never rounds the isolated low-budget quarter up above the standalone budget", () => {
-		const path = "/repo/.pi/steward/teams/default/members/worker-a/worktrees/t-low-budget";
+		const path = "/repo/.pi/ordon/teams/default/members/worker-a/worktrees/t-low-budget";
 		// Low-RAM/low-core hosts: standaloneBudget 1, 2, 3, 4. The old `|| 2` fallback turned floor(1/4)=0
 		// into 2 workers (exceeding standalone=1) and gave standalone 2–3 no reduction at all.
 		for (const [lowCpus, lowMemBytes] of [

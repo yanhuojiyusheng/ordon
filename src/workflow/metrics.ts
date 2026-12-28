@@ -3,14 +3,14 @@ import { dirname, join, resolve } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
-import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { legacyLogFile, type OrdonPaths } from "../project/paths.js";
 import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
 import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
-import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { redactCommandSecrets } from "./report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 
-/** Observability metrics of one settled task, appended line by line to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl`. */
+/** Observability metrics of one settled task, appended line by line to the active team's `.pi/ordon/teams/<name>/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
 	version: 1;
 	taskId: string;
@@ -194,7 +194,7 @@ export interface MetricsRollup {
 const metricsRetrySleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 /** Path of the rollup sidecar: it lives next to the detail file, so moving or clearing the logs path moves both together. */
-export function metricsRollupFile(paths: Pick<StewardPaths, "logs">): string {
+export function metricsRollupFile(paths: Pick<OrdonPaths, "logs">): string {
 	return join(paths.logs, "metrics-rollup.json");
 }
 
@@ -238,7 +238,7 @@ function sanitizeIntervals(raw: unknown): Array<[number, number]> {
 }
 
 /** Read the rollup tolerantly: a missing, truncated or malformed sidecar degrades to "no folded rows" instead of throwing. */
-export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRollup | undefined {
+export function readMetricsRollup(paths: Pick<OrdonPaths, "logs">): MetricsRollup | undefined {
 	// Non-blocking read: a FIFO/special file at the rollup path degrades to "no folded rows" instead of hanging.
 	const raw = readRegularFileSync(metricsRollupFile(paths));
 	if (raw === undefined) return undefined;
@@ -287,7 +287,7 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 }
 
 /** Materialize folded tasks as one synthetic detail row each, so `summarizeTaskMetrics` and cost reporting consume them unchanged. */
-export function rollupRows(paths: Pick<StewardPaths, "logs">): TaskMetricRecord[] {
+export function rollupRows(paths: Pick<OrdonPaths, "logs">): TaskMetricRecord[] {
 	const rollup = readMetricsRollup(paths);
 	if (!rollup) return [];
 	return rollup.tasks.map(
@@ -374,7 +374,7 @@ function redactMetricTitle(title: string): string {
 }
 
 /**
- * Append one task metric to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
+ * Append one task metric to the active team's `.pi/ordon/teams/<name>/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
  * prefix into the rollup once the detail file passes its line threshold.
  *
  * The append and the fold share the metrics lock, so a compaction's read-trim-rename can never swallow a concurrent append
@@ -385,7 +385,7 @@ function redactMetricTitle(title: string): string {
  * folded rows. Readers therefore take the *same* metrics lock (`readTaskMetrics`), so the window between the two renames is
  * invisible to them; cumulative accounting stays monotone only as long as no crash lands inside that window.
  */
-export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
+export function appendTaskMetric(paths: OrdonPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
 	const safeRecord = record.title === undefined ? record : { ...record, title: redactMetricTitle(record.title) };
 	const line = `${JSON.stringify(safeRecord)}\n`;
@@ -414,12 +414,12 @@ export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord):
 		Atomics.wait(metricsRetrySleepCell, 0, 0, intervalMs);
 	}
 	console.warn(
-		`[pi-steward] task metric of ${record.taskId} could not be written to ${paths.metrics} (gave up after retrying ${METRICS_LOCK_RETRY_BUDGET_MS}ms for the metrics lock): ${busy?.message ?? "lock is held by another process"}`,
+		`[ordon] task metric of ${record.taskId} could not be written to ${paths.metrics} (gave up after retrying ${METRICS_LOCK_RETRY_BUDGET_MS}ms for the metrics lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
 }
 
 /** Threshold compaction (the caller already holds the metrics lock); a failure only skips this round and never breaks the append. */
-function compactTaskMetrics(paths: StewardPaths): void {
+function compactTaskMetrics(paths: OrdonPaths): void {
 	try {
 		if (countMetricNewlines(paths.metrics) <= METRICS_COMPACT_THRESHOLD_LINES) return;
 		const records = parseMetricText(readRegularFileSync(paths.metrics) ?? "");
@@ -677,7 +677,7 @@ function metricRecordKey(r: TaskMetricRecord): string {
 	].join("\0");
 }
 
-type MetricPaths = Pick<StewardPaths, "root" | "logs" | "metrics" | "locks">;
+type MetricPaths = Pick<OrdonPaths, "root" | "logs" | "metrics" | "locks">;
 
 // Keep the last complete view only for the lifetime of its runtime's paths. Never expose its records to callers.
 const lastMetricSnapshot = new WeakMap<MetricPaths, TaskMetricRecord[]>();
@@ -697,7 +697,7 @@ export function readTaskMetrics(paths: MetricPaths): TaskMetricRecord[] {
 }
 
 /** Merge the rollup, the legacy file and the current detail file (see `readTaskMetrics`, which guards it with the metrics lock). */
-function readTaskMetricsUnlocked(paths: Pick<StewardPaths, "root" | "logs" | "metrics">): TaskMetricRecord[] {
+function readTaskMetricsUnlocked(paths: Pick<OrdonPaths, "root" | "logs" | "metrics">): TaskMetricRecord[] {
 	const legacy = legacyLogFile(paths, "metrics.jsonl");
 	const legacyRecords = legacy !== paths.metrics ? readMetricFile(legacy) : [];
 	// Folded rows are the oldest rows by construction: they lead the merge, so the newest detail row still wins the task status.
@@ -891,14 +891,14 @@ export function extractSessionUsage(
 	return summarizeSessionUsage(entries, modelRegistry);
 }
 
-/** Render the readable report for `/steward cost` and `/steward cost detail` (the first column keeps `name tokens tok` for E2E compatibility). */
+/** Render the readable report for `/ordon cost` and `/ordon cost detail` (the first column keeps `name tokens tok` for E2E compatibility). */
 export function renderCostReport(input: {
 	boss?: { usage: MemberUsage; cost: number };
 	members: readonly CostReportRow[];
 	metrics: readonly TaskMetricRecord[];
 	detail?: boolean;
 	/** UI language: human-facing report copy, defaulting to en when not passed (English unless the language is known). */
-	lang?: StewardLanguage;
+	lang?: OrdonLanguage;
 }): string[] {
 	const lines: string[] = [];
 	const totalUsage: MemberUsage = { ...ZERO_USAGE };
@@ -971,7 +971,7 @@ export function renderCostReport(input: {
 		const retries = summary.totalRetries > 0 ? t(`, retries ${summary.totalRetries}`, `，重试 ${summary.totalRetries} 次`) : "";
 		const cancelledEn = summary.cancelledTasks > 0 ? ` / cancelled ${summary.cancelledTasks}` : "";
 		const cancelledZh = summary.cancelledTasks > 0 ? ` / 取消 ${summary.cancelledTasks}` : "";
-		const hint = input.detail ? "" : t(" (/steward cost detail shows role breakdown and task details)", "（/steward cost detail 看角色分布与任务明细）");
+		const hint = input.detail ? "" : t(" (/ordon cost detail shows role breakdown and task details)", "（/ordon cost detail 看角色分布与任务明细）");
 		lines.push(
 			t(
 				`Tasks: ${summary.totalTasks} total (done ${summary.doneTasks} / failed ${summary.failedTasks}${cancelledEn}, success rate ${rate}), avg ${avg}, parallelism ${para}${retries}${hint}`,

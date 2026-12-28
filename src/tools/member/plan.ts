@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.ts";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.ts";
 import {
 	advancePlanSteps,
 	formatPlanReceipt,
@@ -59,7 +59,7 @@ export function createMemberPlanTool(
 	emit: EmitMemberEvent,
 	role?: string,
 	wasRecentlyReportedDone?: (taskId?: string) => boolean,
-	getLanguage?: () => StewardLanguage,
+	getLanguage?: () => OrdonLanguage,
 	callHost?: CallHostRpc,
 ) {
 	const allowMultiTask = role !== undefined && MULTI_TASK_ROLES.has(role);

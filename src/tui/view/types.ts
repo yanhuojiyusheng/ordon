@@ -2,7 +2,7 @@ import type { MemberState, MemberUsage, PoolRole, Role } from "../../team/types.
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { GetWfDefinitionPayload } from "../../workflow/wf-snapshot.js";
-import type { StewardLanguage } from "./text.js";
+import type { OrdonLanguage } from "./text.js";
 
 /** Visualization view config (the `view` field of config.json). */
 export interface ViewConfig {
@@ -11,7 +11,7 @@ export interface ViewConfig {
 	/** Force pure ASCII glyphs for terminals with incomplete fonts. */
 	ascii?: boolean;
 	/** UI language (from `config.json`'s `language`); defaults to en. */
-	language?: StewardLanguage;
+	language?: OrdonLanguage;
 }
 
 export type ViewMessageKind =
@@ -118,7 +118,7 @@ export interface TaskDeliverableView {
 
 export type TranscriptKind = "input" | "thinking" | "reply" | "tool_call" | "tool_result" | "system";
 
-/** One structured conversation block shown in the `/steward view` Boss/member detail pane. */
+/** One structured conversation block shown in the `/ordon view` Boss/member detail pane. */
 export interface TranscriptEntry {
 	kind: TranscriptKind;
 	/** Optional timestamp (epoch ms). */

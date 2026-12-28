@@ -1,5 +1,5 @@
 /**
- * Real-wiring regressions for boss task titles reviving from session snapshots after `/steward team clear|delete`.
+ * Real-wiring regressions for boss task titles reviving from session snapshots after `/ordon team clear|delete`.
  *
  * `writePlanEntry` used to stamp the session's current team unconditionally, so a clear/delete aimed at another team
  * (or at the current team after delete already switched to `default`) could not record a clear marker for the target
@@ -11,7 +11,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { readPlanEntry, writePlanEntry } from "../../src/extension/plan-entry.js";
-import install from "../../src/extension/steward.js";
+import install from "../../src/extension/ordon.js";
 import { freshProject } from "../helpers/fixture.js";
 
 type Handler = (...args: unknown[]) => unknown;
@@ -63,7 +63,7 @@ function mount(tag: string) {
 		sessionManager: sm,
 	};
 	const run = async (args: string): Promise<void> => {
-		await commands.get("steward")?.handler(args, ctx);
+		await commands.get("ordon")?.handler(args, ctx);
 	};
 	const start = async (): Promise<void> => {
 		await handlers.get("session_start")?.({ reason: "startup" }, ctx);
@@ -78,7 +78,7 @@ function mount(tag: string) {
 		const branch = sm.getBranch();
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i] as { type?: string; customType?: string; data?: unknown };
-			if (entry.type === "custom" && entry.customType === "steward-plan") return entry.data as PlanRecord;
+			if (entry.type === "custom" && entry.customType === "ordon-plan") return entry.data as PlanRecord;
 		}
 		return undefined;
 	};

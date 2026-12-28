@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { memberDeliverablesDir, stewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverablesDir, ordonPaths } from "../../src/project/paths.ts";
 import { alignPools } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { MemberPool } from "../../src/team/types.ts";
@@ -10,7 +10,7 @@ import { onWorkflowTaskDeliveredForHost, type WorkflowEngineHooks } from "../../
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
@@ -22,7 +22,7 @@ describe("create-wf-target-ambiguity", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -35,8 +35,8 @@ describe("create-wf-target-ambiguity", () => {
 	}
 
 	it("create_wf refuses a bare target matching both a member and a pool, while pool:<name> still resolves the pool", async () => {
-		const dir = initGitRepo("steward-create-wf-ambiguous-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-create-wf-ambiguous-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -55,7 +55,7 @@ describe("create-wf-target-ambiguity", () => {
 		saveTeam(paths, team);
 
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -96,7 +96,7 @@ describe("create-wf-target-ambiguity", () => {
 
 describe("deliver-replay-workflow-hook", () => {
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 8_000): Promise<void> {
@@ -109,8 +109,8 @@ describe("deliver-replay-workflow-hook", () => {
 	}
 
 	it("a committed workflow delivery replay still notifies the hook once without duplicating downstream work or versions", async () => {
-		const dir = initGitRepo("steward-wf-replay-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-wf-replay-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -121,7 +121,7 @@ describe("deliver-replay-workflow-hook", () => {
 
 		const gates = new Map<string, () => void>();
 		const bossMessages: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMessages.push(text);
@@ -244,7 +244,7 @@ describe("deliver-replay-workflow-hook", () => {
 
 describe("workflow-deliver-write-failure", () => {
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -258,7 +258,7 @@ describe("workflow-deliver-write-failure", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -266,7 +266,7 @@ describe("workflow-deliver-write-failure", () => {
 
 		const bossMessages: string[] = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMessages.push(text);
@@ -333,7 +333,7 @@ describe("workflow-deliver-write-failure", () => {
 
 	describe("workflow step deliverable write failure", () => {
 		it("does not advance the node, routes a failure receipt to boss, and allows a clean v1 retry", async () => {
-			const h = makeHarness("steward-wf-deliver-write-fail-");
+			const h = makeHarness("ordon-wf-deliver-write-fail-");
 			const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;
@@ -471,7 +471,7 @@ describe("workflow-name-keyed-maps", () => {
 
 	it("runtime workflow-scoped note for a legal member named 'constructor' survives persistence and shows in get_wf", async () => {
 		const { dir, paths } = freshProject("wf-name-keyed-note");
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		trackRuntime(runtime);
 		const hired = await runtime.hire([{ name: "constructor", codename: "Ct", role: "worker" }]);
 		expect(hired.ok && hired.status === "admitted", `hiring constructor must succeed: ${hired.message}`).toBe(true);
@@ -494,7 +494,7 @@ describe("workflow-owner-notify-stopping", () => {
 	function makeRuntime(tag: string) {
 		const dir = freshTemplateRepo(tag, { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		team.departments.push(
@@ -508,7 +508,7 @@ describe("workflow-owner-notify-stopping", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-${tag}`,
 			idleCoalesceMs: 0,
@@ -542,7 +542,7 @@ describe("workflow-owner-notify-stopping", () => {
 	}
 
 	function seedRunningWorkflow(
-		paths: ReturnType<typeof stewardPaths>,
+		paths: ReturnType<typeof ordonPaths>,
 		input: { id: string; owner: string; ownerDepartment: string },
 	): void {
 		const now = Date.now();
@@ -631,7 +631,7 @@ describe("workflow-owner-notify-stopping", () => {
 
 describe("workflow-rework-dept-pool", () => {
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -645,7 +645,7 @@ describe("workflow-rework-dept-pool", () => {
 
 	function makeHarness(prefix: string) {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -657,7 +657,7 @@ describe("workflow-rework-dept-pool", () => {
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -725,7 +725,7 @@ describe("workflow-rework-dept-pool", () => {
 
 	describe("boss rework of a department-pool workflow", () => {
 		it("resolves a department pool target against the existing workflow's ownerDepartment", async () => {
-			const h = makeHarness("steward-wf-rework-pool-");
+			const h = makeHarness("ordon-wf-rework-pool-");
 			const created = await h.rt.createWf("m1", { target: "engpool", goal: "Pool step", writeScope: ["a.ts"] });
 			expect(created.ok, created.message).toBe(true);
 			const wfId = created.wfId!;
@@ -768,7 +768,7 @@ describe("workflow-rework-dept-pool", () => {
 		});
 
 		it("refuses Boss update_wf on a queued department-pool node without overrideManager", async () => {
-			const h = makeHarness("steward-wf-update-dept-pool-");
+			const h = makeHarness("ordon-wf-update-dept-pool-");
 			// Keep w1 busy so the engpool step can only wait in the pool queue (row target `pool:engpool`).
 			const busy = await h.rt.createTask("w1", "Busy holding task", "m1", undefined, { readOnly: true });
 			await h.waitRunning("w1");

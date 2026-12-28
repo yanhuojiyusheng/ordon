@@ -9,7 +9,7 @@ import {
 describe("Single Security Chokepoint (exec-policy)", () => {
 	it("atomically derives readOnlyTask, deliveredFrozen, isolated, and mode from live task ledger snapshots", () => {
 		const repoRoot = "/tmp/fake-repo";
-		const wtCwd = `${repoRoot}/.pi/steward/teams/default/worktrees/wf-abc`;
+		const wtCwd = `${repoRoot}/.pi/ordon/teams/default/worktrees/wf-abc`;
 
 		// 1) Active read-only task on matching generation -> readOnlyTask=true, mode=readonly_sandbox
 		const roPolicy = deriveExecutionPolicy({
@@ -219,7 +219,7 @@ describe("Single Security Chokepoint (exec-policy)", () => {
 
 	it("bounds huge printf widths and precision in static shell scanning without OOM or RangeError", () => {
 		const repoRoot = "/tmp/fake-repo";
-		const wtCwd = `${repoRoot}/.pi/steward/teams/default/worktrees/wf-printf`;
+		const wtCwd = `${repoRoot}/.pi/ordon/teams/default/worktrees/wf-printf`;
 		const activePolicy = deriveExecutionPolicy({
 			actor: { kind: "member", name: "w1", role: "worker", generation: 1 },
 			cwd: wtCwd,

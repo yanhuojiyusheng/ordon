@@ -1,8 +1,8 @@
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { NOTE_PAUSED, NOTE_STOPPED } from "../../src/workflow/status.ts";
 import type { TaskController } from "../../src/workflow/runtime-tasks.ts";
 import { expect, it } from "vitest";
-import { reportFile, statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, statusFile, ordonPaths } from "../../src/project/paths.ts";
 import { locate } from "../../src/team/authz.ts";
 import { updateTasks } from "../../src/workflow/task-journal.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -14,9 +14,9 @@ import { MemberMessage, ReanchorRecord, deferred, hireStaff, internals, mustGet,
 
 
 it("C10: a member fired and rehired under the same name while the pause latch is held must not be written as interrupted", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-c10-generation-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-c10-generation-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -24,7 +24,7 @@ it("C10: a member fired and rehired under the same name while the pause latch is
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-c10", deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-c10", deliverToBoss: () => {} });
 		runtime.tracker.hydrate();
 
 		const started = new Map<string, WaitSignal>([
@@ -103,11 +103,11 @@ it("C10: a member fired and rehired under the same name while the pause latch is
 });
 
 it("C10-b route B: a generation swap inside the pause/resume window must not write the new generation as interrupted nor leave the old generation's retry and pause snapshots", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-b-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-c10b-b-"));
 	// Every gate is registered and then released in `finally`: a mid-assertion throw must not leave a dangling promise.
 	const gates = [];
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -116,7 +116,7 @@ it("C10-b route B: a generation swap inside the pause/resume window must not wri
 		saveTeam(paths, team);
 
 		const warnings: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-c10b-b",
 			deliverToBoss: () => {},
@@ -242,10 +242,10 @@ it("C10-b route B: a generation swap inside the pause/resume window must not wri
 });
 
 it("C10-b route A: a generation swap while awaiting the wake must not deliver the old wakePrompt to the new generation, nor falsely report a wake or write a tracker entry", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-a-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-c10b-a-"));
 	const gates = [];
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -255,7 +255,7 @@ it("C10-b route A: a generation swap while awaiting the wake must not deliver th
 		const oldSession = loadTeam(paths).members.w1?.sessionFile;
 
 		const warnings: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-c10b-a",
 			deliverToBoss: () => {},
@@ -331,10 +331,10 @@ it("C10-b route A: a generation swap while awaiting the wake must not deliver th
 });
 
 it("C10-b route C: a generation swap before `pool.insert` returns must not record 'resumed' against the new generation", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-c10b-c-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-c10b-c-"));
 	const gates = [];
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -343,7 +343,7 @@ it("C10-b route C: a generation swap before `pool.insert` returns must not recor
 		saveTeam(paths, team);
 
 		const warnings: string[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-c10b-c",
 			deliverToBoss: () => {},
@@ -414,7 +414,7 @@ it("C10-b route C: a generation swap before `pool.insert` returns must not recor
 	}
 });
 
-const holdAssignedTaskWrite = (runtime: StewardRuntime) => {
+const holdAssignedTaskWrite = (runtime: OrdonRuntime) => {
 	const reached = deferred<boolean>();
 	const gate = deferred();
 	const real = internals(runtime).tasks.mutateAssignedTasks.bind(internals(runtime).tasks);
@@ -430,7 +430,7 @@ const holdAssignedTaskWrite = (runtime: StewardRuntime) => {
 	return { reached: () => reached.promise, release: () => gate.resolve() };
 };
 
-const holdAbort = (runtime: StewardRuntime, name: string) => {
+const holdAbort = (runtime: OrdonRuntime, name: string) => {
 	const reached = deferred<boolean>();
 	const gate = deferred();
 	const real = runtime.pool.abort.bind(runtime.pool);
@@ -446,8 +446,8 @@ const holdAbort = (runtime: StewardRuntime, name: string) => {
 };
 
 const eStopScenario = (tag: string) => {
-	const dir = mkdtempSync(join(tmpdir(), `steward-e-stop-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-e-stop-${tag}-`));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireStaff(team, paths, [
 		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -463,7 +463,7 @@ const eStopScenario = (tag: string) => {
 		["w2", waitSignal()],
 		["w3", waitSignal()],
 	]);
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-e-${tag}`,
 		deliverToBoss: () => {},
@@ -493,7 +493,7 @@ const eStopScenario = (tag: string) => {
 	return { paths, runtime, inserts, warnings, started, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 };
 
-it("E: after /steward stop in the paused state, reset relies on the pause snapshot (5 positive / 9 negative cases, no blanket interrupted clearing)", async () => {
+it("E: after /ordon stop in the paused state, reset relies on the pause snapshot (5 positive / 9 negative cases, no blanket interrupted clearing)", async () => {
 	// Positive (1): a formal task is paused -> stop w1 -> idle plus "stopped" plus a cleared taskId.
 	{
 		const s = eStopScenario("pos1");

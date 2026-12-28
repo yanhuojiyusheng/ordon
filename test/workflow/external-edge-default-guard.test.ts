@@ -11,11 +11,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { copyTemplateRepoInto, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -44,8 +44,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface Harness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	runPrompts: Array<{ member: string; prompt: string }>;
 	waitRunning: (member: string) => Promise<void>;
 	deliverAs: (memberName: string, taskId: string, summary: string, verdict?: DeliverableVerdict) => void;
@@ -58,7 +58,7 @@ function makeHarness(
 	options: { git?: boolean } = {},
 ): Harness {
 	const dir = initProject(prefix, options.git !== false);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -70,7 +70,7 @@ function makeHarness(
 
 	const runPrompts: Array<{ member: string; prompt: string }> = [];
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 	trackRuntime(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -134,14 +134,14 @@ function makeHarness(
 	};
 }
 
-const edgeFrom = (paths: ReturnType<typeof stewardPaths>, wfId: string, from: string) => {
+const edgeFrom = (paths: ReturnType<typeof ordonPaths>, wfId: string, from: string) => {
 	const wf = readWorkflowLedger(paths).workflows[wfId]!;
 	return wf.edges.find((e) => e.from === from);
 };
 
 describe("external upstream default guard follows the real source kind", () => {
 	it("live workflows: isolate:false write defaults to always, read-only defaults to pass", async () => {
-		const h = makeHarness("steward-ext-guard-live-wf-", [
+		const h = makeHarness("ordon-ext-guard-live-wf-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Rhea", role: "reviewer" },
 			{ name: "w2", codename: "Bob", role: "worker" },
@@ -182,7 +182,7 @@ describe("external upstream default guard follows the real source kind", () => {
 
 	it("non-Git write workflows still default to always (no worktreeId is not read-only)", async () => {
 		const h = makeHarness(
-			"steward-ext-guard-nongit-",
+			"ordon-ext-guard-nongit-",
 			[
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "w2", codename: "Bob", role: "worker" },
@@ -209,7 +209,7 @@ describe("external upstream default guard follows the real source kind", () => {
 	});
 
 	it("archived tasks: history preserves readOnly and routes write=always vs read-only=pass", async () => {
-		const h = makeHarness("steward-ext-guard-hist-task-", [
+		const h = makeHarness("ordon-ext-guard-hist-task-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
@@ -259,7 +259,7 @@ describe("external upstream default guard follows the real source kind", () => {
 	});
 
 	it("archived workflows: topology decides write=always vs read-only=pass", async () => {
-		const h = makeHarness("steward-ext-guard-hist-wf-", [
+		const h = makeHarness("ordon-ext-guard-hist-wf-", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "r1", codename: "Rhea", role: "reviewer" },
 			{ name: "w2", codename: "Bob", role: "worker" },

@@ -2,7 +2,7 @@ import { rmSync } from "node:fs";
 import { expect, it } from "vitest";
 import { loadTeam } from "../../src/team/team.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 import { hireApproved } from "../helpers/team-factory.js";
 
@@ -11,11 +11,11 @@ type EmitUsage = (member: string, event: RackEvent) => void;
 async function makeUsageHarness(prefix: string): Promise<{
 	dir: string;
 	paths: ReturnType<typeof freshProject>["paths"];
-	rt: StewardRuntime;
+	rt: OrdonRuntime;
 	emit: EmitUsage;
 }> {
 	const { dir, paths } = freshProject(prefix);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const hired = await hireApproved(rt, [{ name: "w1", codename: "Wen", role: "worker" }]);
 	expect(hired.ok, JSON.stringify(hired)).toBe(true);
 	rt.start();

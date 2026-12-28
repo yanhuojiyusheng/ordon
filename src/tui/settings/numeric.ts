@@ -1,6 +1,6 @@
-import type { BilingualText, StewardLanguage } from "../../i18n/index.js";
+import type { BilingualText, OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigPatch } from "../../project/config.js";
-import type { StewardConfig } from "../../team/types.js";
+import type { OrdonConfig } from "../../team/types.js";
 import {
 	formatDurationMs,
 	formatRatio,
@@ -23,7 +23,7 @@ export interface DurationSettingMeta {
 	/** Whether `0` is allowed (Off / Unlimited). */
 	allowZeroOff?: boolean;
 	/** Read the exact stored millisecond value from config. */
-	getMs: (cfg: StewardConfig) => number;
+	getMs: (cfg: OrdonConfig) => number;
 	/** Build a ConfigPatch from an exact millisecond value. */
 	toPatchMs: (ms: number) => ConfigPatch;
 }
@@ -38,8 +38,8 @@ export interface NumericSettingSpec {
 	allowZeroOff?: boolean;
 	zeroHint?: BilingualText;
 	unitName: BilingualText;
-	getDisplayInt: (cfg: StewardConfig) => number;
-	formatDisplay: (cfg: StewardConfig, lang: StewardLanguage) => string;
+	getDisplayInt: (cfg: OrdonConfig) => number;
+	formatDisplay: (cfg: OrdonConfig, lang: OrdonLanguage) => string;
 	toPatch: (intVal: number) => ConfigPatch;
 	/** Exact millisecond metadata for duration settings so sub-unit values (e.g. `30s` / `500ms`) are never silently rounded or zeroed. */
 	duration?: DurationSettingMeta;
@@ -330,7 +330,7 @@ export function stepDurationMs(currentMs: number, meta: DurationSettingMeta, del
 	return cur;
 }
 
-export function initialNumericEditorText(spec: NumericSettingSpec, cfg: StewardConfig): string {
+export function initialNumericEditorText(spec: NumericSettingSpec, cfg: OrdonConfig): string {
 	if (spec.duration) {
 		const ms = spec.duration.getMs(cfg);
 		if (ms <= 0) return "0";

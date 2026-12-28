@@ -47,7 +47,7 @@ it("rack say: a receipt sent while a tool call is streaming lands after its tool
 	// Defect site: `say` appended a custom_message straight into sessionManager while the member was mid-turn,
 	// which put it between assistant(tool_calls) and its tool_result in the next request projection
 	// (assistant(tool_calls) → tool("No result provided") → user(receipt) → tool(actual result)).
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-say-stream-order-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-say-stream-order-")));
 	const agentDir = join(dir, "agent");
 	const workdir = join(dir, "wt");
 	mkdirSync(agentDir, { recursive: true });

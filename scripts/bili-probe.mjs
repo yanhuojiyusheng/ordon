@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
 const hostPath = fileURLToPath(new URL("../src/rack/host.ts", import.meta.url));
-const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
+const root = mkdtempSync(join(tmpdir(), "ordon-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
 // Manager-only management tools; talk is given to every role with peers constrained at runtime.
 const MANAGEMENT_TOOLS = ["board", "hire", "fire", "dept", "pool", "create_wf", "update_wf", "finish_wf", "bg_task", "note"];

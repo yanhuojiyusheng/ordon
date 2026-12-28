@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import {
 	AcceptanceRunner,
 	captureWorktreeFingerprint,
@@ -59,13 +59,13 @@ function freshRepoWithWeirdFiles(prefix: string): string {
 
 function addWorkerWorktree(dir: string, name: string): string {
 	const baseSha = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", name);
-	gitIn(dir, "worktree", "add", "-b", `steward/${name}`, wtDir, baseSha);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", name);
+	gitIn(dir, "worktree", "add", "-b", `ordon/${name}`, wtDir, baseSha);
 	return wtDir;
 }
 
 it("preserves raw quoted/backslash/newline/space/colon paths in integration drift", () => {
-	const dir = freshRepoWithWeirdFiles("steward-drift-weird-paths");
+	const dir = freshRepoWithWeirdFiles("ordon-drift-weird-paths");
 	const wtDir = addWorkerWorktree(dir, "wt-weird-drift");
 	writeWeirdFiles(wtDir, "worker\n");
 	writeWeirdFiles(dir, "master\n");
@@ -85,7 +85,7 @@ it("preserves raw quoted/backslash/newline/space/colon paths in integration drif
 });
 
 it("returns raw unmerged paths when a trial merge conflicts on weird filenames", async () => {
-	const dir = freshRepoWithWeirdFiles("steward-conflict-weird-paths");
+	const dir = freshRepoWithWeirdFiles("ordon-conflict-weird-paths");
 	const wtDir = addWorkerWorktree(dir, "wt-weird-conflict");
 	writeWeirdFiles(wtDir, "worker\n");
 	gitIn(wtDir, "add", "--", ...WEIRD_PATHS);
@@ -95,7 +95,7 @@ it("returns raw unmerged paths when a trial merge conflicts on weird filenames",
 	gitIn(dir, "commit", "-m", "master updates weird paths");
 
 	const res = await runIntegrationCandidateChecks({
-		paths: stewardPaths(dir),
+		paths: ordonPaths(dir),
 		taskId: "t-weird-conflict",
 		version: 1,
 		owner: "boss",

@@ -1,11 +1,11 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { parentOf } from "../../team/department.js";
 import { appendCompactCapacityLine } from "../../workflow/capacity.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { bossDeptParametersSchema, deptToolDocs } from "../org-tool-schemas.js";
 
 export function createDeptTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossDeptParametersSchema> {
 	const docs = deptToolDocs("boss");
 	return {

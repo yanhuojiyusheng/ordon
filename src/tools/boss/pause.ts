@@ -1,13 +1,13 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
 	reason: Type.Optional(Type.String({ description: "Pause reason (optional)" })),
 });
 
 export function createPauseTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 	onPause?: () => void,
 ): ToolDefinition<typeof parameters> {
 	return {

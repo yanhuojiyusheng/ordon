@@ -15,7 +15,7 @@ import {
 import { createPalette, type ViewThemeLike } from "../../src/tui/view/palette.ts";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	analyzeSchedulingCost,
 	BOSS_SCHEDULING_CATEGORY_ORDER,
@@ -205,11 +205,11 @@ describe("trace-extract subAction and status-injection metrics (M13-safe)", () =
 		expect(t1!.trigger.repeatedStatusChars).toBeGreaterThan(30);
 		expect(t1!.trigger.repeatedStatusChars!).toBeLessThanOrEqual(t1!.trigger.statusInjectChars!);
 
-		// Re-anchored steward-context is also measured
+		// Re-anchored ordon-context is also measured
 		const reanchorStats = extractStatusInjectionStats(
 			[
 				{ role: "assistant", content: "done" },
-				{ customType: "steward-context", content: "[STEWARD ACTIVE]\n[TEAM] bai: idle" },
+				{ customType: "ordon-context", content: "[ORDON ACTIVE]\n[TEAM] bai: idle" },
 			],
 			true,
 			new Set<string>(),
@@ -346,7 +346,7 @@ describe("verification-store repeat execution tracking", () => {
 		const fixture = freshGitProject("sched-closed-verify");
 		buildTeam(fixture);
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId: "sess-sched-closed-verify",
 				deliverToBoss: () => {},
@@ -801,12 +801,12 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 
 		const reanchoredGetWf = makeTurn({
 			trigger: { kind: "receipt", from: "system" },
-			cache: { stewardReanchored: true },
+			cache: { ordonReanchored: true },
 			action: { toolCalls: [{ name: "get_wf", argsChars: 40 }] },
 		});
 		const reanchoredGetTask = makeTurn({
 			trigger: { kind: "receipt", from: "system" },
-			cache: { stewardReanchored: true },
+			cache: { ordonReanchored: true },
 			action: { toolCalls: [{ name: "get_task", argsChars: 40 }] },
 		});
 		expect(classifyBossTurnCategory(reanchoredGetWf)).toBe("status_injection");
@@ -1074,7 +1074,7 @@ describe("cost view & plain-text scheduling integration", () => {
 				ts: t0 + 20_000,
 				turnIndex: 1,
 				trigger: { kind: "wait_timeout", from: "wait", repeatedStatusChars: 400, statusInjectChars: 800 },
-				cache: { stewardReanchored: true },
+				cache: { ordonReanchored: true },
 				action: { toolCalls: [{ name: "get_wf", argsChars: 20, subAction: "ready" }] },
 			}),
 			// Boss tool_result turn -> repeats identical get_wf(ready) with NO state change in between!
@@ -1603,7 +1603,7 @@ describe("cost view & plain-text scheduling integration", () => {
 				ts: t0 + 20_000,
 				turnIndex: 6,
 				trigger: { kind: "wait_timeout", from: "system", ...frozenStatus },
-				cache: { stewardReanchored: true },
+				cache: { ordonReanchored: true },
 				action: { toolCalls: [{ name: "get_wf", subAction: "ready", argsChars: 20 }] },
 			}),
 		];

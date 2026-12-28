@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
 	DepartmentView,
 	MemberView,
@@ -91,7 +91,7 @@ export interface LayoutOptions {
 	scrollY: number;
 	timelineMode: TimelineMode;
 	/** UI language: decides anchor labels such as `(you)` / `inbox` and the column width they occupy (defaults to en). */
-	lang?: StewardLanguage;
+	lang?: OrdonLanguage;
 }
 
 export function computeLayout(
@@ -171,8 +171,8 @@ export function computeLayout(
 	const anchors = new Map<string, NodeAnchor>();
 	anchors.set("user", { id: "user", label: pickLang(lang, TXT.node.you), rect: userNode, visible: mode !== "list" });
 	anchors.set("boss", { id: "boss", label: "boss", rect: bossCard, visible: true });
-	anchors.set("system", { id: "system", label: "⚙ steward", rect: systemNode, visible: mode !== "list" });
-	anchors.set("steward", { id: "system", label: "⚙ steward", rect: systemNode, visible: mode !== "list" });
+	anchors.set("system", { id: "system", label: "⚙ ordon", rect: systemNode, visible: mode !== "list" });
+	anchors.set("ordon", { id: "system", label: "⚙ ordon", rect: systemNode, visible: mode !== "list" });
 
 	const focusOrder: string[] = ["boss"];
 	for (const dept of snapshot.departments) {

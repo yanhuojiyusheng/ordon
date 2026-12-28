@@ -2,12 +2,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 
 const IGNORED_DIRS = new Set([
 	".git",
 	".pi",
-	".steward",
+	".ordon",
 	"node_modules",
 	"dist",
 	"build",
@@ -356,8 +356,8 @@ export function buildRepoSkeleton(
 	return compileSkeleton(root, files, options.maxChars ?? DEFAULT_MAX_CHARS).text;
 }
 
-/** Write the global repository skeleton to the state root `map.md` (default team `.pi/steward/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
-export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot): string | undefined {
+/** Write the global repository skeleton to the state root `map.md` (default team `.pi/ordon/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
+export function writeRepoSkeleton(paths: OrdonPaths, root = paths.projectRoot): string | undefined {
 	try {
 		const allFiles = collectSkeletonFiles(root, DEFAULT_MAX_DEPTH);
 		if (allFiles.length === 0) {
@@ -420,7 +420,7 @@ export function toRepoRelevantPath(root: string, hintPath: string): string | und
  * re-running `git ls-files` plus the per-file scan on every single tool result.
  */
 export function refreshRepoSkeleton(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	root = paths.projectRoot,
 	options: { hintPath?: string; now?: number; throttleMs?: number } = {},
 ): string | undefined {

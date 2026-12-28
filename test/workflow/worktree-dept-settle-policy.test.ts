@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/extension/commands.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as __load3 from "../../src/rack/worktree-guard.ts";
 import * as __load4 from "../../src/tools/boss/worktree.ts";
 import * as __load5 from "../../src/workflow/task-history.ts";
@@ -24,7 +24,7 @@ import { join } from "node:path";
 import * as __load1 from "../../src/team/team.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 it("departmentWorktreeId bounds: uppercase names avoid case collisions, git-illegal branch forms (.lock / .. / trailing dot) go through hashing and all pass git check-ref-format", () => {
 	const dir = freshRepo("wt-dept-id-edge");
@@ -46,7 +46,7 @@ it("departmentWorktreeId bounds: uppercase names avoid case collisions, git-ille
 it("nested merge resident protection: a manager's own verified RPC self-merge is allowed, another member's residency and CLI focus gain no exemption, and the drop criteria stay unchanged", async () => {
 	const dir = freshRepo("wt-target-resident");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -56,7 +56,7 @@ it("nested merge resident protection: a manager's own verified RPC self-merge is
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const dirOps: Array<{ op: string; member: string; targetDir?: string; expectedDir?: string }> = [];
 		rt.pool.setMemberDir = async (member: string, targetDir: string) => {
 		dirOps.push({ op: "set", member, targetDir });
@@ -117,8 +117,8 @@ it("nested merge resident protection: a manager's own verified RPC self-merge is
 					worktreeList: () => rt.worktreeList(),
 					settleWorktree: (
 						taskId: string,
-						action: Parameters<StewardRuntime["settleWorktree"]>[1],
-						options?: Parameters<StewardRuntime["settleWorktree"]>[2],
+						action: Parameters<OrdonRuntime["settleWorktree"]>[1],
+						options?: Parameters<OrdonRuntime["settleWorktree"]>[2],
 					) => rt.settleWorktree(taskId, action, options ?? {}),
 					inspectWorktree: (taskId: string) => rt.inspectWorktree(taskId),
 				},
@@ -164,7 +164,7 @@ it("nested merge refreshes repo-map: unmerged child worktrees stay out of the sk
 	const { ensureDirs } = __load1;
 	const dir = freshRepo("wt-skeleton-nested");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -174,7 +174,7 @@ it("nested merge refreshes repo-map: unmerged child worktrees stay out of the sk
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {
@@ -215,7 +215,7 @@ it("P0 regression: while the resident manager is in flight/waiting settleWorktre
 	const dir = freshRepo("wt-p0-active-claim");
 	try {
 		// Even for a live dir manually built with a .claim substring in its name (not ending in .claim), pruneStaleWorktreeArtifacts must not delete it by mistake
-		const liveSubDir = join(stewardPaths(dir).root, "worktrees", "dept-jwt.claim-live");
+		const liveSubDir = join(ordonPaths(dir).root, "worktrees", "dept-jwt.claim-live");
 		mkdirSync(liveSubDir, { recursive: true });
 		writeFileSync(join(liveSubDir, "keep.txt"), "important\n", "utf8");
 		wt.pruneStaleWorktreeArtifacts(dir);
@@ -223,14 +223,14 @@ it("P0 regression: while the resident manager is in flight/waiting settleWorktre
 		rmSync(liveSubDir, { recursive: true, force: true });
 
 		// 2) While a manager is in flight (running/waiting) and parked on the department main branch, settleWorktree(merge/drop) must refuse in the pre-check and never call releaseMemberDir; the manager dropping its own tree must be refused too
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "m1", codename: "Lin", role: "manager", department: "eng" }]);
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		let releaseCalls = 0;
 		const replies: string[] = [];
 		rt.pool.setMemberDir = async () => {};
@@ -278,7 +278,7 @@ it("P1/P2 regression: a handover releases the old manager and binds the new one,
 	const { ensureDirs, saveTeamNow } = __load1;
 	const dir = freshRepo("wt-p1-binding-lifecycle");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -288,7 +288,7 @@ it("P1/P2 regression: a handover releases the old manager and binds the new one,
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const dirOps: Array<{ op: string; member: string; targetDir?: string; expectedDir?: string }> = [];
 		rt.pool.rebindRole = async () => true;
 		rt.pool.say = async () => {};
@@ -353,7 +353,7 @@ it("P1/P2 regression: settleAllWorktrees releases resident managers, init on a l
 	const { ensureDirs } = __load1;
 	const dir = freshRepo("wt-p1-p2-resilience");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -363,7 +363,7 @@ it("P1/P2 regression: settleAllWorktrees releases resident managers, init on a l
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const replies: string[] = [];
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
@@ -425,7 +425,7 @@ it("P1 regression: a project root that is itself a git worktree is not misjudged
 	try {
 		// 1) The user starts pi inside a plain git worktree (the project root .git is a file pointer): with no worktreeLock and cwd === projectRoot it must not be misjudged as isolated
 		execFileSync("git", ["worktree", "add", "-b", "user-feat", externalWorktree, "HEAD"], { cwd: baseRepo });
-		expect(!isIsolatedWorktreeDir(externalWorktree, false, externalWorktree), "when the project root is itself a git worktree and holds no lock it must not be misjudged as a steward isolated directory").toBeTruthy();
+		expect(!isIsolatedWorktreeDir(externalWorktree, false, externalWorktree), "when the project root is itself a git worktree and holds no lock it must not be misjudged as a ordon isolated directory").toBeTruthy();
 		expect(managerNeedsReadOnlyBash(externalWorktree, false, externalWorktree), "when the project root is a git worktree a manager not yet inside the department worktree still needs the read-only bash sandbox").toBeTruthy();
 		const blockedInWtProj = checkWorktreeToolCall(
 			{ toolName: "write", input: { path: join(externalWorktree, "src.ts") } },
@@ -459,13 +459,13 @@ it("layered merge strategy: an internal department main branch uses a three-way 
 	const { parseWorktreeMergeArgs } = __load0;
 	const { ensureDirs } = __load1;
 
-	// 1) /steward worktree merge CLI argument parsing
+	// 1) /ordon worktree merge CLI argument parsing
 	const parsedCli = parseWorktreeMergeArgs(["t-100", "--no-ff", "-m", '"fix(lock): fix lock reentrancy"']);
 	expect(parsedCli.taskId === "t-100" && parsedCli.strategy === "no-ff" && parsedCli.message === "fix(lock): fix lock reentrancy", `CLI merge argument parsing does not match: ${JSON.stringify(parsedCli)}`).toBeTruthy();
 
 	const dir = freshRepo("wt-two-tier-merge");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -476,7 +476,7 @@ it("layered merge strategy: an internal department main branch uses a three-way 
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1", "w2"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.setContext = async () => {};
 		rt.pool.setMemberDir = async () => {};
 		try {
@@ -558,7 +558,7 @@ it("layered merge strategy: an internal department main branch uses a three-way 
 it("layered merge strategy: an explicit squash on a nested department target must be refused before any Git change and keep the worktree scene intact", async () => {
 	const dir = freshRepo("wt-nested-squash-refusal");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const { ensureDirs } = __load1;
 		ensureDirs(paths);
 		const team = loadTeam(paths);
@@ -569,7 +569,7 @@ it("layered merge strategy: an explicit squash on a nested department target mus
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.setContext = async () => {};
 		rt.pool.setMemberDir = async () => {};
 		try {
@@ -609,7 +609,7 @@ it("layered merge strategy: with both department levels resident and idle an exp
 	const { createWorktreeTool } = __load4;
 	const dir = freshRepo("wt-nested-precheck-idle");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -622,7 +622,7 @@ it("layered merge strategy: with both department levels resident and idle an exp
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const released: string[] = [];
 		const bound: Array<{ member: string; targetDir?: string }> = [];
 		rt.pool.setContext = async () => {};
@@ -692,7 +692,7 @@ it("layered merge strategy: the runtime entry judges by canonical target - a roo
 	const dir = freshRepo("wt-runtime-merge-target");
 	let rt;
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const { ensureDirs } = __load1;
 		ensureDirs(paths);
 		const team = loadTeam(paths);
@@ -708,7 +708,7 @@ it("layered merge strategy: the runtime entry judges by canonical target - a roo
 		wt.git(dir, ["add", "-A"]);
 		wt.git(dir, ["commit", "-q", "-m", "seed"]);
 
-		rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.setContext = async () => {};
 		rt.pool.setMemberDir = async () => {};
 		const patchParentPath = (taskId: string, parentPath: string) => {
@@ -720,7 +720,7 @@ it("layered merge strategy: the runtime entry judges by canonical target - a roo
 			// 1) An old record writes parentPath as a root alias: after canonicalisation it is still a root target, so the default squash, the default commit name and the map.md refresh must all happen.
 			const aliasWt = wt.createWorktree({ root: dir, taskId: "t-alias-root" });
 			patchParentPath("t-alias-root", `${dir}//`);
-			// The task title makes the runtime's default commit name distinguishable (the low-level fallback only writes `steward: <taskId>`).
+			// The task title makes the runtime's default commit name distinguishable (the low-level fallback only writes `ordon: <taskId>`).
 			const history = __load5;
 			const at = Date.now();
 			history.appendTaskHistory(paths, {
@@ -804,9 +804,9 @@ it("layered merge strategy: the runtime entry judges by canonical target - a roo
 
 it("default merge commit subject: an archived task older than the 200-row history display window still supplies its title", async () => {
 	const dir = freshRepo("wt-old-merge-title");
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);

@@ -302,7 +302,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 		calls.length === 0 || calls.every((tc) => CONTEXT_ONLY_TOOLS.has(tc.name) || tc.name === "get_wf" || tc.name === "get_task");
 	if (
 		isStatusAlertWake ||
-		(rec.cache?.stewardReanchored === true && onlyPassiveTools && trigger.kind !== "user")
+		(rec.cache?.ordonReanchored === true && onlyPassiveTools && trigger.kind !== "user")
 	) {
 		return "status_injection";
 	}

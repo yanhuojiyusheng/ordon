@@ -1,23 +1,23 @@
 import { expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.ts";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam, fireMembers, recallable, saveTeamNow } from "../../src/team/team.ts";
 import * as handoverModule from "../../src/workflow/handover.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import * as __load0 from "../../src/workflow/task-journal.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import type { Team } from "../../src/team/types.ts";
 import type { TaskController } from "../../src/workflow/runtime-tasks.ts";
 import type { QueuedTask } from "../../src/workflow/runtime-types.ts";
-import type { StewardRuntime as StewardRuntimeType } from "../../src/workflow/runtime.ts";
+import type { OrdonRuntime as OrdonRuntimeType } from "../../src/workflow/runtime.ts";
 
 // `pending` / `tasks` are runtime-internal (private) fields; the test needs to observe them directly, as the old script did,
 // so a structural assertion bypasses visibility instead of folding private fields into the class type (a private mismatch collapses to never).
-const pendingOf = (runtime: StewardRuntimeType): Map<string, QueuedTask> =>
+const pendingOf = (runtime: OrdonRuntimeType): Map<string, QueuedTask> =>
 	(runtime as unknown as { pending: Map<string, QueuedTask> }).pending;
-const tasksOf = (runtime: StewardRuntimeType): TaskController =>
+const tasksOf = (runtime: OrdonRuntimeType): TaskController =>
 	(runtime as unknown as { tasks: TaskController }).tasks;
 // The old script used Promise.withResolvers, which needs lib es2024; the test side hand-writes the equivalent.
 const deferred = <T = void>() => {
@@ -46,7 +46,7 @@ import {
 
 // The concurrent writer's persist step: re-read the latest roster inside the lock, mutate it, then land it with `saveTeamNow` (same shape as `commitRosterChange`).
 // It always pushes the revision past the snapshot held by the entry under test, so `saveTeam()` sees it as stale.
-const concurrentWrite = (paths: StewardPaths, mutate: (team: Team) => void) =>
+const concurrentWrite = (paths: OrdonPaths, mutate: (team: Team) => void) =>
 	withStateLock(paths, () => {
 		const disk = loadTeam(paths);
 		mutate(disk);
@@ -54,7 +54,7 @@ const concurrentWrite = (paths: StewardPaths, mutate: (team: Team) => void) =>
 	});
 
 // Injection point: after `reload()` returns (the in-memory snapshot is in place) and before the entry under test actually writes to disk.
-const injectAfterReload = (runtime: StewardRuntimeType, inject: () => void) => {
+const injectAfterReload = (runtime: OrdonRuntimeType, inject: () => void) => {
 	const original = runtime.reload.bind(runtime);
 	let done = false;
 	runtime.reload = () => {
@@ -69,17 +69,17 @@ const injectAfterReload = (runtime: StewardRuntimeType, inject: () => void) => {
 
 // ---------------------------------------------------------------- M1: concurrent hiring must not exceed the cap
 it("M1: two concurrent hire batches cannot both slip past the hard cap", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-m1-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m1-"));
+	const paths = ordonPaths(dir);
 	// Hard cap 2: two batches of 2 each; any batch on its own is "exactly at the cap",
 	// but submitting both together reaches 4 — one of them must be rejected at submit time.
 	saveTeam(paths, loadTeam(paths));
 	writeFileSync(
-		join(dir, ".pi/steward/config.json"),
+		join(dir, ".pi/ordon/config.json"),
 		JSON.stringify({ maxTeamSize: 2, absoluteApprovalThreshold: 2, growthApprovalThreshold: 1 }),
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	// An empty department means reporting to boss directly: this case tests the hard head-count cap, so department rules must not block it first.
 	const batch = (tag: string): Parameters<typeof runtime.hire>[0] => [
 		{ name: `${tag}1`, codename: `${tag}A`, role: "worker", department: "" },
@@ -96,10 +96,10 @@ it("M1: two concurrent hire batches cannot both slip past the hard cap", async (
 });
 
 it("M1: the roster changed while a request is pending, so approval rechecks capacity and duplicate names against the roster of that moment", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { saveApproval } = await import("../../src/team/approval.ts");
-	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m1b-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, Array.from({ length: 10 }, (_, i) => ({ name: `x${i + 1}`, role: "worker", department: "" })));
 	saveTeam(paths, team);
@@ -119,7 +119,7 @@ it("M1: the roster changed while a request is pending, so approval rechecks capa
 			{ name: "z3", codename: "Cy", role: "worker", department: "" },
 		],
 	});
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	expect(runtime.pendingApproval(), "a pending request should be loaded from disk").toBeTruthy();
 
 	// While this approval is pending, the other side exhausts the quota (simulating concurrent submits / manual file edits).
@@ -147,7 +147,7 @@ it("M1: the roster changed while a request is pending, so approval rechecks capa
 		first: true,
 		members: [{ name: "a", codename: "Max", role: "worker", department: "" }],
 	});
-	const approvalRuntime = new StewardRuntime({ cwd: again.dir, deliverToBoss: () => {} });
+	const approvalRuntime = new OrdonRuntime({ cwd: again.dir, deliverToBoss: () => {} });
 	hireMembers(again.team, again.paths, [{ name: "b", codename: "Max", role: "worker", department: "" }]);
 	saveTeam(again.paths, again.team);
 	const clash = await approvalRuntime.approveHire();
@@ -159,8 +159,8 @@ it("M1: the roster changed while a request is pending, so approval rechecks capa
 
 // ---------------------------------------------------------------- M6: usage writes must not overwrite members
 it("M6: an older roster written over the disk does not lose members (merge + revision)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m6-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m6-"));
+	const paths = ordonPaths(dir);
 	const mine = loadTeam(paths);
 	hireMembers(mine, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "docs" }]);
 	saveTeam(paths, mine);
@@ -185,7 +185,7 @@ it("M6: an older roster written over the disk does not lose members (merge + rev
 	expect(merged.members["w1"], "w1 should still be there").not.toBe(undefined);
 	expect((merged.revision ?? 0), `revision should increase: ${diskRevision} → ${merged.revision}`).toBeGreaterThan((diskRevision ?? 0));
 // ---- R1/R2: go through the real runtime entry points (fire / recall) instead of staging with saveTeam.
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const baseTeam = loadTeam(paths);
 	hireMembers(baseTeam, paths, [{ name: "w3", codename: "Cy", role: "worker", department: "" }]);
 	saveTeam(paths, baseTeam);
@@ -193,7 +193,7 @@ it("M6: an older roster written over the disk does not lose members (merge + rev
 // R1 (fails on the old behaviour): stopping is an async window. After it stops, after the roster re-check and before the write, another path
 // first writes the new version to disk — at that moment runtime.team is already a stale snapshot.
 // Old code merged by stale -> the on-disk copy (person still there) wins -> the just-fired person revives as a ghost member and the whole recall record is lost.
-	const r1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const r1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const r1Reload = r1.reload.bind(r1);
 	let r1Reloads = 0;
 	r1.reload = () => {
@@ -232,12 +232,12 @@ it("M6: an older roster written over the disk does not lose members (merge + rev
 
 // R2 (fails on the old behaviour): during the stop a same-named new generation appears on disk (concurrent rehire). The in-lock re-check must fail explicitly,
 // write not a single byte, and the new-generation member on disk must still be there.
-	const r2Dir = mkdtempSync(join(tmpdir(), "steward-m6-r2-"));
-	const r2Paths = stewardPaths(r2Dir);
+	const r2Dir = mkdtempSync(join(tmpdir(), "ordon-m6-r2-"));
+	const r2Paths = ordonPaths(r2Dir);
 	const r2Base = loadTeam(r2Paths);
 	hireMembers(r2Base, r2Paths, [{ name: "w4", codename: "Di", role: "worker", department: "" }]);
 	saveTeam(r2Paths, r2Base);
-	const r2 = new StewardRuntime({ cwd: r2Dir, deliverToBoss: () => {}, onChange: () => {} });
+	const r2 = new OrdonRuntime({ cwd: r2Dir, deliverToBoss: () => {}, onChange: () => {} });
 	const reloadOnce = r2.reload.bind(r2);
 	let reloads = 0;
 	r2.reload = () => {
@@ -269,7 +269,7 @@ it("roster: usage events update the same-generation member actually persisted", 
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	team.members.w1!.usage = { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, total: 30 };
 	saveTeam(paths, team);
-	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		runtime.start();
 		for (const handler of runtime.pool.eventHandlers) {
@@ -289,7 +289,7 @@ it("roster: usage events update the same-generation member actually persisted", 
 // Once the re-check failed (the roster was in fact untouched), the member was still in office but the orders had already been physically deleted.
 // All five cases below go through the real entry points runtime.fire / runtime.suspendDepartment / runtime.stopWork;
 // the race is staged only by temporarily replacing pool.abort (it is the first await inside stopMemberWork, exactly the boundary of the old code's "delete the ledger, then stop").
-const ledgerBytes = (paths: StewardPaths) => ({
+const ledgerBytes = (paths: OrdonPaths) => ({
 	tasks: readFileSync(paths.tasks, "utf8"),
 	assigned: existsSync(paths.assignedTasks) ? readFileSync(paths.assignedTasks, "utf8") : readFileSync(paths.tasks, "utf8"),
 });
@@ -308,7 +308,7 @@ type SeedAssigned = {
 	run?: unknown;
 	[key: string]: unknown;
 };
-const seedLedger = (paths: StewardPaths, tasks: SeedTask[], assigned: SeedAssigned[]) => {
+const seedLedger = (paths: OrdonPaths, tasks: SeedTask[], assigned: SeedAssigned[]) => {
 	if (existsSync(paths.assignedTasks)) rmSync(paths.assignedTasks, { force: true });
 	const byId = new Map<string, SeedAssigned>();
 	for (const rec of assigned ?? []) byId.set(rec.taskId, { ...rec });
@@ -344,12 +344,12 @@ const ledgerIds = (raw: string): string[] =>
 	(JSON.parse(raw)?.tasks ?? []).map((entry: { taskId: string }) => entry.taskId);
 type LedgerRecord = { taskId: string; state?: string; text?: string };
 const jsonTasks = (raw: string): LedgerRecord[] => JSON.parse(raw)?.tasks ?? [];
-const archiveMarkdown = (paths: StewardPaths) => readdirSync(paths.archive).filter((name) => name.endsWith(".md"));
+const archiveMarkdown = (paths: OrdonPaths) => readdirSync(paths.archive).filter((name) => name.endsWith(".md"));
 
 // Injection point is `lockPausedSessions` (the first call inside stopMemberWork; the backup and the re-check are already staged by then):
 // in the existing implementation "delete the ledger" comes after it, so only a concurrent change injected here is really mis-deleted by the old code.
 // Injecting on pool.abort would be too late — the old code has finished deleting by then (chen's probe needs an external snapshot to see the difference).
-const injectAtLock = (runtime: StewardRuntimeType, inject: () => void) => {
+const injectAtLock = (runtime: OrdonRuntimeType, inject: () => void) => {
 	const host = runtime as unknown as { lockPausedSessions: (tasks: SeedTask[]) => () => void };
 	const original = host.lockPausedSessions.bind(host);
 	let done = false;
@@ -366,7 +366,7 @@ const injectAtLock = (runtime: StewardRuntimeType, inject: () => void) => {
 // and the two in-memory sync lines below (`Object.assign(this.host.team, next)` + `markRosterSaved()`) are skipped entirely —
 // on disk the member is away, in memory still in office, and recall/archive/dispatch all follow memory: a permanent fork.
 it("stop: when the roster is already persisted but ledger cleanup fails, memory must stay in sync and recall/archive still actually work", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-cleanup-fail");
 	hireMembers(team, paths, [{ name: "k1", codename: "Kai", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -377,7 +377,7 @@ it("stop: when the roster is already persisted but ledger cleanup fails, memory 
 		[{ taskId: "t-k1", target: "k1", assigner: "boss", assignerLabel: "boss", text: "work in flight", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-k1.md") }],
 	);
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => {
 		receipts.push(text);
 	}, onChange: () => {} });
 	const realMutate = tasksOf(runtime).mutateAssignedTasks.bind(tasksOf(runtime));
@@ -419,7 +419,7 @@ it("stop: when the roster is already persisted but ledger cleanup fails, memory 
 });
 
 it("stop: a same-name member is rehired as a new generation and the recheck fails, so both ledgers must stay byte-identical (the new generation's work must not be deleted by name)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-newgen");
 	hireMembers(team, paths, [{ name: "v5", codename: "Ed", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -428,7 +428,7 @@ it("stop: a same-name member is rehired as a new generation and the recheck fail
 		[{ taskId: "t-old", target: "v5", text: "work of the old generation", sender: "boss", generation: 1, acceptedAt: 1 }],
 		[{ taskId: "t-old", target: "v5", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-old.md"), generation: 1 }],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 // The capture point sits right after the concurrent injection: the disk state at that moment is the real state "just written by another foreground",
 // and after this foreground's re-check fails it must not change one byte of it (byte-for-byte comparison); new-generation orders must not be lost either.
 	let concurrent: ReturnType<typeof ledgerBytes> | undefined;
@@ -464,7 +464,7 @@ it("stop: a same-name member is rehired as a new generation and the recheck fail
 });
 
 it("stop: the department only changed (same generation) and the recheck fails, so the member stays on duty and both ledgers stay byte-identical", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-dept");
 	hireMembers(team, paths, [
 		{ name: "dm", codename: "Nel", role: "manager", department: "unit-e" },
@@ -476,7 +476,7 @@ it("stop: the department only changed (same generation) and the recheck fails, s
 		[{ taskId: "t-w", target: "dw", text: "work of unit-e", sender: "boss", generation: 1, acceptedAt: 1 }],
 		[{ taskId: "t-w", target: "dw", assigner: "boss", assignerLabel: "boss", text: "work of unit-e", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-w.md"), generation: 1 }],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const before = ledgerBytes(paths);
 	try {
 		injectAtLock(runtime, () => {
@@ -499,7 +499,7 @@ it("stop: the department only changed (same generation) and the recheck fails, s
 });
 
 it("stop: a whole department is suspended and the recheck fails, so members stay on duty and both ledgers stay byte-identical", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-suspend");
 	hireMembers(team, paths, [
 		{ name: "sm", codename: "Nel", role: "manager", department: "unit-c" },
@@ -511,7 +511,7 @@ it("stop: a whole department is suspended and the recheck fails, so members stay
 		[{ taskId: "t-s", target: "sw", text: "work of unit-c", sender: "boss", generation: 1, acceptedAt: 1 }],
 		[{ taskId: "t-s", target: "sw", assigner: "boss", assignerLabel: "boss", text: "work of unit-c", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-s.md"), generation: 1 }],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const before = ledgerBytes(paths);
 	try {
 		injectAtLock(runtime, () => {
@@ -533,11 +533,11 @@ it("stop: a whole department is suspended and the recheck fails, so members stay
 });
 
 it("stop: a failed recheck must not leave an orphan archive (no new *.md under archive/)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-archive");
 	hireMembers(team, paths, [{ name: "v2", codename: "Bo", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const before = archiveMarkdown(paths);
 		injectAtLock(runtime, () => {
@@ -556,8 +556,8 @@ it("stop: a failed recheck must not leave an orphan archive (no new *.md under a
 	}
 });
 
-it("stop: /steward stop semantics do not regress, and after a real stop that member's records are really gone from both ledgers", async () => {
-	const { StewardRuntime } = runtimeModule;
+it("stop: /ordon stop semantics do not regress, and after a real stop that member's records are really gone from both ledgers", async () => {
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-clean");
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Yan", role: "worker", department: "" },
@@ -575,7 +575,7 @@ it("stop: /steward stop semantics do not regress, and after a real stop that mem
 			{ taskId: "t-b", target: "w2", assigner: "boss", assignerLabel: "boss", text: "w2's work", state: "active", createdAt: 2, reportPath: join(paths.root, "deliverables", "t-b.md"), generation: 1 },
 		],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const out = await runtime.stopWork("w1");
 		expect(out.ok, `stopping w1 should succeed: ${out.message}`).toBeTruthy();
@@ -592,11 +592,11 @@ it("stop: /steward stop semantics do not regress, and after a real stop that mem
 });
 
 it("stop: after a failed recheck a same-generation running task must go back to pending with a reset cancel signal (memory must not empty before disk)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-quiesce");
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const running = deferred();
 	const hold = deferred();
 	runtime.pool.runTask = async () => {
@@ -635,12 +635,12 @@ it("stop: after a failed recheck a same-generation running task must go back to 
 });
 
 it("stop: after a failed recheck the same-generation task really runs again instead of hanging in pending as a zombie", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-quiesce-rerun");
 	hireMembers(team, paths, [{ name: "r1", codename: "Ray", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => {
 		receipts.push(text);
 	}, onChange: () => {} });
 	const first = deferred();
@@ -692,11 +692,11 @@ it("stop: after a failed recheck the same-generation task really runs again inst
 });
 
 it("stop: a failed recheck never adopts a same-name new generation's tasks (only work of the snapshot generation goes back)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-quiesce-newgen");
 	hireMembers(team, paths, [{ name: "v5", codename: "Ed", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const running = deferred();
 	const hold = deferred();
 	runtime.pool.runTask = async () => {
@@ -745,7 +745,7 @@ it("stop: a failed recheck never adopts a same-name new generation's tasks (only
 });
 
 it("stop: when a same-name new generation already sits in pending within the window, stop by id exactly and neither the new generation's pending nor its ledger record may change after a failure", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-newgen-pending");
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -754,7 +754,7 @@ it("stop: when a same-name new generation already sits in pending within the win
 		[{ taskId: "t-old", target: "w1", text: "work of the old generation", sender: "boss", generation: 1, acceptedAt: 1 }],
 		[{ taskId: "t-old", target: "w1", assigner: "boss", assignerLabel: "boss", text: "work of the old generation", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-old.md") }],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 // Irreversible cleanup must happen only after the in-lock commit: a failed stop must not call mutateAssignedTasks even once.
 	const realMutate = tasksOf(runtime).mutateAssignedTasks.bind(tasksOf(runtime));
 	let assignedWrites = 0;
@@ -827,7 +827,7 @@ it("stop: when a same-name new generation already sits in pending within the win
 });
 
 it("stop: the roster changes in the window after the recheck passed but before the in-lock commit, so the ledger must still stay untouched (cleanup must come after the in-lock commit)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-late-write");
 	hireMembers(team, paths, [{ name: "w9", codename: "Ix", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -836,7 +836,7 @@ it("stop: the roster changes in the window after the recheck passed but before t
 		[{ taskId: "t-nine", target: "w9", text: "Ix's work", sender: "boss", generation: 1, acceptedAt: 1 }],
 		[{ taskId: "t-nine", target: "w9", assigner: "boss", assignerLabel: "boss", text: "Ix's work", state: "active", createdAt: 1, reportPath: join(paths.root, "deliverables", "t-nine.md") }],
 	);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const realMutate = tasksOf(runtime).mutateAssignedTasks.bind(tasksOf(runtime));
 	let assignedWrites = 0;
 	tasksOf(runtime).mutateAssignedTasks = (mutate, opts) => {
@@ -876,7 +876,7 @@ it("stop: the roster changes in the window after the recheck passed but before t
 });
 
 it("stop success: legacy data that only has assigned records and no journal must also be cleared by the stop", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-old-assigned");
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -894,7 +894,7 @@ it("stop success: legacy data that only has assigned records and no journal must
 			reportPath: join(paths.root, "deliverables", "t-old.md"),
 		}],
 	}));
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		tasksOf(runtime).loadAssignedTasks();
 		expect(runtime.assignedTasksOf("w1").some((rec) => rec.taskId === "t-old"), "precondition: the legacy assigned record must already be loaded into memory").toBeTruthy();
@@ -914,7 +914,7 @@ it("stop success: legacy data that only has assigned records and no journal must
 });
 
 it("stop success: an assigned record rewritten during the stop window (identity mismatch) must not be deleted", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-identity");
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -931,7 +931,7 @@ it("stop success: an assigned record rewritten during the stop window (identity 
 			reportPath: join(paths.root, "deliverables", "t-old.md"),
 		}],
 	}));
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		tasksOf(runtime).loadAssignedTasks();
 // After the snapshot is taken (at `lockPausedSessions`) rewrite that on-disk record into a different piece of work: it is no longer what this stop captured.
@@ -959,7 +959,7 @@ it("stop success: an assigned record rewritten during the stop window (identity 
 // `active()` is a double test of "object identity + signal not aborted", so late results are dropped at `if (!active()) return;`.
 // Work of the same-named new generation has another taskId, was not aborted, and settles normally.
 it("stop: a late settlement writes no report, sends no receipt and touches no ledger; paused records can still be recovered after a same-generation recheck failure", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { readTasks } = __load0;
 	const { dir, paths, team } = freshProject("roster-late-settle");
 	hireMembers(team, paths, [{ name: "o1", codename: "Otis", role: "worker", department: "" }]);
@@ -968,7 +968,7 @@ it("stop: a late settlement writes no report, sends no receipt and touches no le
 
 // Session A: really runs one order (runTask sticks), and the stop aborts it so that this order's conclusion resolves **late**.
 	const receipts: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-late", deliverToBoss: (text) => {
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-late", deliverToBoss: (text) => {
 		receipts.push(text);
 	} });
 	const running = deferred();
@@ -1025,7 +1025,7 @@ it("stop: a late settlement writes no report, sends no receipt and touches no le
 	}
 
 // Recovery: a new foreground with the same generation and session id must detect it and finish this paused task.
-	const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-late", deliverToBoss: () => {} });
+	const rt2 = new OrdonRuntime({ cwd: dir, sessionId: "sess-late", deliverToBoss: () => {} });
 	rt2.pool.runTask = async () => ({ status: "done", text: "text finished after recovery" });
 	try {
 		expect(rt2.hasPausedTasks(), "after a failed stop the paused record must still be detectable").toBeTruthy();
@@ -1046,9 +1046,9 @@ it("stop: a late settlement writes no report, sends no receipt and touches no le
 // What is really blocked is "creating a new file inside the state directory", and the temp file name is deterministic
 // （`src/team/team.ts:59` `const tmp = `${path}.${process.pid}.tmp``），
 // So place a **directory** at that path beforehand: exclusive creation (`O_EXCL`) then fails with EEXIST first (the old implementation hit EISDIR from `writeFileSync`):
-// Only this single roster submission is blocked; other writable paths (the lock DB under `.pi/steward-locks`) are unaffected.
+// Only this single roster submission is blocked; other writable paths (the lock DB under `.pi/ordon-locks`) are unaffected.
 it("stop: when the roster write fails nothing is deleted from the ledger and the member stays on duty both on disk and in memory", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-stop-team-save-fail");
 	hireMembers(team, paths, [{ name: "k1", codename: "Kai", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -1059,7 +1059,7 @@ it("stop: when the roster write fails nothing is deleted from the ledger and the
 	);
 	const before = ledgerBytes(paths);
 	const generationBefore = loadTeam(paths).members.k1?.generation;
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const blockPath = `${paths.team}.${process.pid}.tmp`;
 	try {
 		mkdirSync(blockPath);
@@ -1095,7 +1095,7 @@ it("stop: when the roster write fails nothing is deleted from the ledger and the
 // and the concurrent side writes via `withStateLock` + `saveTeamNow` (same shape as `commitRosterChange`), which always pushes the revision past it.
 
 // Final criterion: whether the receipt succeeds or not, the department must really be gone on disk with the dissolve mark left behind.
-const assertDeptDissolved = (paths: StewardPaths, name: string) => {
+const assertDeptDissolved = (paths: OrdonPaths, name: string) => {
 	const disk = loadTeam(paths);
 	const still = disk.departments.some((dept) => dept.name === name);
 	expect(!still, `the department "${name}" on disk must really be dissolved, but it is still there: ${disk.departments.map((d) => d.name).join(",")}`).toBeTruthy();
@@ -1103,7 +1103,7 @@ const assertDeptDissolved = (paths: StewardPaths, name: string) => {
 };
 
 it("concurrency: dissolving an empty department collides with a stale write, so the receipt must not fake success and the department on disk must really be dissolved", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-empty-dept-stale");
 	hireMembers(team, paths, [{ name: "d1", codename: "Dee", role: "manager", department: "empty-camp" }]);
 	saveTeam(paths, team);
@@ -1114,7 +1114,7 @@ it("concurrency: dissolving an empty department collides with a stale write, so 
 	expect(loadTeam(paths).departments.some((dept) => dept.name === "empty-camp"), "precondition: the empty department must still be on disk").toBeTruthy();
 	const revisionBefore = loadTeam(paths).revision;
 	let revisionAfterInject = 0;
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	injectAfterReload(runtime, () => {
 // Concurrent side: re-read inside the lock, add one person (reporting to boss, not touching the empty camp), write -> the revision is pushed up.
 		concurrentWrite(paths, (disk) => {
@@ -1144,14 +1144,14 @@ it("concurrency: dissolving an empty department collides with a stale write, so 
 // creation / re-appointment are overwritten by old values. All three cases inject one real disk write between "the entry read memory" and "it really writes".
 
 it("concurrency: a recall collides with another foreground's write, so it must really happen in memory and on disk (the old implementation was swallowed by the tombstone)", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-recall-race");
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Abe", role: "worker", department: "" },
 		{ name: "w2", codename: "Bo", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const fired = await runtime.fire(["w2"]);
 		expect(fired.ok, fired.message).toBeTruthy();
@@ -1187,11 +1187,11 @@ it("concurrency: a recall collides with another foreground's write, so it must r
 });
 
 it("concurrency: creating a department collides with another foreground's write, so the department and its manager role must really be persisted", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-dept-race");
 	hireMembers(team, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.rebindRole = (async () => {}) as unknown as typeof runtime.pool.rebindRole;
 	try {
 		const revisionBefore = loadTeam(paths).revision ?? 0;
@@ -1221,14 +1221,14 @@ it("concurrency: creating a department collides with another foreground's write,
 });
 
 it("concurrency: swapping the manager collides with another foreground's write, so dept.manager on disk must be swapped while the old manager's handover record stays unchanged", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths, team } = freshProject("roster-appoint-race");
 	hireMembers(team, paths, [
 		{ name: "m0", codename: "Owen", role: "manager", department: "docs" },
 		{ name: "m1", codename: "Abe", role: "worker", department: "docs" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.rebindRole = (async () => {}) as unknown as typeof runtime.pool.rebindRole;
 	runtime.pool.insert = async () => "";
 	try {

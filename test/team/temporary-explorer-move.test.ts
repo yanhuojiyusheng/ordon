@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { flattenHireParams } from "../../src/tools/hire-schema.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { trackRuntime } from "../helpers/fixture.js";
 import { initGitRepo, rtOf } from "../workflow/_task-model-fixture.js";
 
@@ -25,7 +25,7 @@ afterEach(() => {
 function freshTeam(prefix: string) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { paths, team: loadTeam(paths) };
 }
@@ -40,7 +40,7 @@ function freshTeam(prefix: string) {
 function seedRuntime(prefix: string) {
 	const dir = initGitRepo(prefix);
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "le", codename: "Lin", role: "manager", department: "eng" },
@@ -54,7 +54,7 @@ function seedRuntime(prefix: string) {
 		{ name: "t1", codename: "Mina", role: "explorer", department: "", temporary: true },
 	]);
 	saveTeam(paths, team);
-	const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(rawRt);
 	const rt = rtOf(rawRt);
 	rt.pool.insert = async () => "";
@@ -64,7 +64,7 @@ function seedRuntime(prefix: string) {
 
 describe("temporary explorer exemption on the move paths", () => {
 	it("moveInto: temporary explorers move into occupied scopes; permanent explorers stay exclusive", () => {
-		const { paths, team } = freshTeam("steward-temp-explorer-moveinto-");
+		const { paths, team } = freshTeam("ordon-temp-explorer-moveinto-");
 		hireMembers(team, paths, [
 			{ name: "le", codename: "Lin", role: "manager", department: "eng" },
 			{ name: "lq", codename: "Quinn", role: "manager", department: "qa" },
@@ -92,7 +92,7 @@ describe("temporary explorer exemption on the move paths", () => {
 	});
 
 	it("moveMemberToDirect: temporary and permanent explorers may join a direct tier with existing explorers", () => {
-		const { paths, team } = freshTeam("steward-temp-explorer-direct-");
+		const { paths, team } = freshTeam("ordon-temp-explorer-direct-");
 		hireMembers(team, paths, [
 			{ name: "le", codename: "Lin", role: "manager", department: "eng" },
 			{ name: "s1", codename: "Echo", role: "explorer", department: "eng" },
@@ -113,7 +113,7 @@ describe("temporary explorer exemption on the move paths", () => {
 	});
 
 	it("moveMemberToDirect: a permanent explorer may join a direct tier holding only a temporary explorer", () => {
-		const { paths, team } = freshTeam("steward-temp-explorer-direct-only-");
+		const { paths, team } = freshTeam("ordon-temp-explorer-direct-only-");
 		hireMembers(team, paths, [
 			{ name: "le", codename: "Lin", role: "manager", department: "eng" },
 			{ name: "s1", codename: "Echo", role: "explorer", department: "eng" },
@@ -124,7 +124,7 @@ describe("temporary explorer exemption on the move paths", () => {
 	});
 
 	it("moveMembers: temporary explorer moves into a department or direct tier that already holds explorers", async () => {
-		const { paths, rt } = seedRuntime("steward-temp-explorer-movemembers-");
+		const { paths, rt } = seedRuntime("ordon-temp-explorer-movemembers-");
 
 		// t1 (temporary, direct) -> "eng" (permanent s1 + temporary t2): previously rejected with
 		// 'department "eng" already has explorer "t2"'.
@@ -154,7 +154,7 @@ describe("temporary explorer exemption on the move paths", () => {
 	});
 
 	it("hireWithExistingMoves: both temporary and permanent explorers move cleanly into occupied departments", async () => {
-		const { paths, rt } = seedRuntime("steward-temp-explorer-hirewith-");
+		const { paths, rt } = seedRuntime("ordon-temp-explorer-hirewith-");
 
 		// t1 (temporary) carried into "qa" which contains only temporary t3: allowed.
 		const tempOk = await rt.hireWithExistingMoves(
@@ -188,11 +188,11 @@ describe("temporary explorer exemption on the move paths", () => {
 	});
 
 	it("standing explorer pools are exempt from the standalone <=1 standing explorer cap on both boss direct tier and departments", async () => {
-		const dir = initGitRepo("steward-standing-explorer-pool-");
+		const dir = initGitRepo("ordon-standing-explorer-pool-");
 		dirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
-		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rawRt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		trackRuntime(rawRt);
 		const rt = rtOf(rawRt);
 		rt.pool.insert = async () => "";

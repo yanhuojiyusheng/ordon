@@ -2,7 +2,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
 	extractDeliverableDecisionBrief,
@@ -10,13 +10,13 @@ import {
 	resolveReviewVerdict,
 	validateDeliverable,
 } from "../../src/workflow/deliverable.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { pendingGitState } from "../../src/workflow/worktree.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -32,7 +32,7 @@ afterEach(async () => {
 });
 
 function initGitRepo(prefix: string): string {
-	const dir = freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "shared.ts": "export const x = 1;\n", "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
+	const dir = freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "shared.ts": "export const x = 1;\n", "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
 	tmpDirs.push(dir);
 	return dir;
 }
@@ -63,8 +63,8 @@ it("deliver verdict: validates pass/fail, embeds header, gives precedence over s
 	expect(invalid.ok).toBe(false);
 
 	// Runtime E2E: explicit verdict persists on ledger and overrides neutral summary on linked reviewOf
-	const dir = initGitRepo("steward-verdict-e2e-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-verdict-e2e-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -73,7 +73,7 @@ it("deliver verdict: validates pass/fail, embeds header, gives precedence over s
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -125,8 +125,8 @@ it("deliver verdict: validates pass/fail, embeds header, gives precedence over s
 
 it("batch finish_task({ merge: true }) isolates merge conflicts (squash and no-ff) so non-conflicting siblings still merge cleanly", async () => {
 	for (const strategy of ["squash", "no-ff"] as const) {
-		const dir = initGitRepo(`steward-batch-conflict-${strategy}-`);
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo(`ordon-batch-conflict-${strategy}-`);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -136,7 +136,7 @@ it("batch finish_task({ merge: true }) isolates merge conflicts (squash and no-f
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

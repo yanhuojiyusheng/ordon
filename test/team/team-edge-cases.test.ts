@@ -10,7 +10,7 @@ import { assertDepartmentName, checkDepartments, createDepartment, departmentBy 
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createHireTool } from "../../src/tools/boss/hire.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 describe("department-control-chars", () => {
@@ -132,7 +132,7 @@ describe("parent-order", () => {
 
 	function setup(tag: string) {
 		const { dir, paths } = freshProject(tag);
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},

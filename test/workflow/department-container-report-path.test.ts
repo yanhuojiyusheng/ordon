@@ -2,14 +2,14 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
-function stubPool(rt: StewardRuntime): void {
+function stubPool(rt: OrdonRuntime): void {
 	rt.pool.rebindRole = async () => true;
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -21,8 +21,8 @@ function stubPool(rt: StewardRuntime): void {
 }
 
 it("a retargeted department container task recomputes reportPath under the new manager's member directory", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-container-report-path-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-container-report-path-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -33,7 +33,7 @@ it("a retargeted department container task recomputes reportPath under the new m
 	alignDepartments(team);
 	saveTeam(paths, team);
 
-	const creator = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const creator = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(creator);
 	stubPool(creator);
 	const container = await creator.createTask("m1", "Own the docs container task", "boss");
@@ -56,7 +56,7 @@ it("a retargeted department container task recomputes reportPath under the new m
 
 	// A fresh runtime finds the container row active in the ledger (not in its in-memory pending map), exactly the
 	// process-restart shape where the transfer branch retargets the container task to the new manager.
-	const fresh = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const fresh = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(fresh);
 	stubPool(fresh);
 	const appointed = await fresh.appointManager("docs", "m2");

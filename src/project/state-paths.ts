@@ -5,22 +5,22 @@
  */
 
 /**
- * Root directory of steward state.
+ * Root directory of ordon state.
  *
- * Lives in `.pi/steward` rather than `.steward` at the repo root so project-level state stays
+ * Lives in `.pi/ordon` rather than `.ordon` at the repo root so project-level state stays
  * grouped under `.pi/`.
  */
-export const STEWARD_DIR = ".pi/steward";
-/** Legacy location: old projects may still have `.steward/`. */
-export const LEGACY_STEWARD_DIR = ".steward";
-/** Cross-process SQLite lock root (kept outside `.pi/steward` so worktree diffs never see lock churn). */
-export const STEWARD_LOCK_DIR = ".pi/steward-locks";
-/** All Steward state directories excluded from Git merge/diff/status project pathspecs. */
-export const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR] as const;
+export const ORDON_DIR = ".pi/ordon";
+/** Legacy location: old projects may still have `.ordon/`. */
+export const LEGACY_ORDON_DIR = ".ordon";
+/** Cross-process SQLite lock root (kept outside `.pi/ordon` so worktree diffs never see lock churn). */
+export const ORDON_LOCK_DIR = ".pi/ordon-locks";
+/** All Ordon state directories excluded from Git merge/diff/status project pathspecs. */
+export const STATE_PATHS = [ORDON_DIR, ORDON_LOCK_DIR, LEGACY_ORDON_DIR] as const;
 
-/** Filename of the shared pause state snapshot inside a team root (`<stewardRoot>/pause-state.json`). */
+/** Filename of the shared pause state snapshot inside a team root (`<ordonRoot>/pause-state.json`). */
 export const PAUSE_STATE_FILE = "pause-state.json";
-/** Relative path of the archived workflow ledger inside a team root (`<stewardRoot>/...`). */
+/** Relative path of the archived workflow ledger inside a team root (`<ordonRoot>/...`). */
 export const WORKFLOW_HISTORY_REL = "logs/workflow-history.jsonl";
 /** Directory name holding per-task verification ledgers inside a team root. */
 export const VERIFICATION_DIR_NAME = "verification";

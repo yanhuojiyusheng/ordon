@@ -1,5 +1,5 @@
 /**
- * Half-screen interactive `/steward bg` overlay for inspecting background commands (`bg_task`) and their live output.
+ * Half-screen interactive `/ordon bg` overlay for inspecting background commands (`bg_task`) and their live output.
  *
  * Layout (anchored to the bottom half of the terminal):
  * - Left pane: all running and recent background tasks across boss and sitting managers (↑/↓ switches selection);
@@ -18,7 +18,7 @@ import {
 	type TuiMouseEventResult,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../i18n/index.js";
 import type { BgTaskView } from "../workflow/bg-tasks.js";
 import { formatDuration } from "../workflow/metrics.js";
 import { redactCommandSecrets } from "../workflow/report.js";
@@ -45,7 +45,7 @@ export interface BgOverlayHostBridge {
 	readOutput(id: string, maxLines?: number): BgTaskOutputSlice;
 	ownerLabel(owner: string): string;
 	getViewConfig(): ViewConfig | undefined;
-	getLanguage?(): StewardLanguage;
+	getLanguage?(): OrdonLanguage;
 	subscribe?(onChange: () => void): () => void;
 }
 
@@ -59,7 +59,7 @@ export interface BgOverlayRenderState {
 	output: BgTaskOutputSlice;
 	ownerLabel: (owner: string) => string;
 	now: number;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	/** Written back during render so key/mouse handlers clamp scrolling and perform hit-testing accurately. */
 	metricsOut?: BgOverlayMetrics;
 }
@@ -99,7 +99,7 @@ const COPY = {
 	reason: { en: "Reason: {reason}", zh: "原因: {reason}" },
 } as const satisfies Record<string, BilingualText>;
 
-function fillCopy(lang: StewardLanguage, text: BilingualText, vars: Record<string, string | number>): string {
+function fillCopy(lang: OrdonLanguage, text: BilingualText, vars: Record<string, string | number>): string {
 	return pickLang(lang, text).replace(/\{(\w+)\}/g, (_m, k: string) => String(vars[k] ?? ""));
 }
 
@@ -139,7 +139,7 @@ function statusVisual(
 	status: BgTaskView["status"],
 	palette: ViewPalette,
 	now: number,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): { icon: string; label: string; style: CellStyle } {
 	const ascii = palette.ascii;
 	switch (status) {
@@ -186,7 +186,7 @@ interface CachedBgWrappedOutput {
 	lastLine: string | undefined;
 	truncated: boolean;
 	innerW: number;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	palette: ViewPalette;
 	rows: Array<{ text: string; style: CellStyle }>;
 }
@@ -197,7 +197,7 @@ function buildWrappedBgOutput(
 	taskId: string,
 	output: BgTaskOutputSlice,
 	innerW: number,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	palette: ViewPalette,
 ): Array<{ text: string; style: CellStyle }> {
 	const lineCount = output.lines.length;
@@ -242,7 +242,7 @@ function buildWrappedBgOutput(
 	return wrappedOut;
 }
 
-/** Pure canvas renderer for the half-screen `/steward bg` overlay (unit-testable without a TTY). */
+/** Pure canvas renderer for the half-screen `/ordon bg` overlay (unit-testable without a TTY). */
 export function renderBgOverlayLines(
 	width: number,
 	height: number,
@@ -299,7 +299,7 @@ export function renderBgOverlayLines(
 	if (runningCount > 0) titleBits.push(fillCopy(lang, COPY.running, { n: runningCount }));
 	titleBits.push(fillCopy(lang, COPY.total, { n: tasks.length }));
 	const titleText = ` ${titleBits.join(" · ")} `;
-	const rightTag = " /steward bg ";
+	const rightTag = " /ordon bg ";
 	const rightTagW = visibleWidth(rightTag);
 	const titleMaxW = Math.max(4, W - 4 - (W >= rightTagW + 18 ? rightTagW : 0));
 	canvas.drawText(2, 0, titleText, palette.style("accent", { bold: true }), titleMaxW, true, ascii);
@@ -522,7 +522,7 @@ export class BgOverlayComponent implements Component {
 	private outputScroll = 0;
 	private followBottom = true;
 	private lastTasks: BgTaskView[] = [];
-	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: StewardLanguage; palette: ViewPalette } | undefined;
+	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: OrdonLanguage; palette: ViewPalette } | undefined;
 	private lastMetrics: BgOverlayMetrics = {
 		split: true,
 		splitX: 28,
@@ -588,7 +588,7 @@ export class BgOverlayComponent implements Component {
 		const height = bgOverlayHeight(this.tui.terminal?.rows || 24);
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);
-		const lang: StewardLanguage = this.bridge.getLanguage?.() ?? cfg?.language ?? "en";
+		const lang: OrdonLanguage = this.bridge.getLanguage?.() ?? cfg?.language ?? "en";
 
 		try {
 			const tasks = this.bridge.getTasks();
@@ -815,10 +815,10 @@ export class BgOverlayComponent implements Component {
 }
 
 /**
- * Half-screen `/steward bg` overlay controller.
+ * Half-screen `/ordon bg` overlay controller.
  *
  * Follows the same `open()` / `close()` / `suspend()` / `resume()` dialog-guard lifecycle as `CostOverlayController`
- * and `StewardViewController`: returns `false` on non-interactive terminals so the command handler prints plain text.
+ * and `OrdonViewController`: returns `false` on non-interactive terminals so the command handler prints plain text.
  */
 export class BgOverlayController {
 	private openPromise: Promise<void> | undefined;

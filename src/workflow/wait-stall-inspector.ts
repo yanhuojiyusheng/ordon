@@ -3,10 +3,10 @@
  * wait-timeout diagnostic formatting, and `/reload` wait-state snapshot/restore.
  */
 
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type { HireRequest } from "../team/approval.js";
-import type { StewardConfig, Team } from "../team/types.js";
+import type { OrdonConfig, Team } from "../team/types.js";
 import type { BgTaskManager } from "./bg-tasks.js";
 import type { StalledTargetDiagnostic } from "./delivery/wait-barriers.js";
 import type { FollowUpBatcher, SteerBatcher } from "./followup-batch.js";
@@ -24,8 +24,8 @@ import {
 } from "./wait-barrier.js";
 
 export interface WaitStallInspectorHost {
-	readonly paths: StewardPaths;
-	readonly config: StewardConfig;
+	readonly paths: OrdonPaths;
+	readonly config: OrdonConfig;
 	readonly team: Team;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
@@ -409,9 +409,9 @@ export class WaitStallInspector {
 			let notice: string;
 			if (stall.kind === "deadlock") {
 				const chain = stall.cycle.map((n) => (n === "boss" ? "boss" : this.host.codenameOf(n))).join(" → ");
-				notice = `[steward DEADLOCK WARNING] Circular wait detected (${chain}); all parties are waiting and will not advance on their own, so you were woken early to break the deadlock — decide, reply, or continue the task directly.`;
+				notice = `[ordon DEADLOCK WARNING] Circular wait detected (${chain}); all parties are waiting and will not advance on their own, so you were woken early to break the deadlock — decide, reply, or continue the task directly.`;
 			} else {
-				notice = "[steward WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight (they ended or are idle, so no further receipt will arrive); you were woken early — check the current state and continue.";
+				notice = "[ordon WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight (they ended or are idle, so no further receipt will arrive); you were woken early — check the current state and continue.";
 			}
 			const payload = buffered ? `${notice}\n\n${buffered}` : notice;
 			if (target === "boss") {

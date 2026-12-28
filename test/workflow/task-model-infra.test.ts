@@ -11,7 +11,7 @@ import {
 	isShapeReplayableMemberRpc,
 	MEMBER_RPC_SHAPE_REPLAY_TTL_MS,
 	memberRpcShapeKey,
-	StewardRuntime,
+	OrdonRuntime,
 } from "../../src/workflow/runtime.ts";
 
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, } from "node:fs";
@@ -22,7 +22,7 @@ import { createServer } from "node:http";
 it("task-model/model-stub-resource-failure: listen and both write failures all exit cleanly with no residue and the environment restored", async () => {
 	const saved = process.env.PI_CODING_AGENT_DIR;
 	// This case owns its parent dir: it only inspects temp dirs it created, so same-prefix dirs from parallel processes cannot cause false red or hide a leak.
-	const parentDir = mkdtempSync(join(tmpdir(), "steward-stub-resource-"));
+	const parentDir = mkdtempSync(join(tmpdir(), "ordon-stub-resource-"));
 	const blocker = createServer(() => {});
 	await new Promise<void>((resolve) => {
 		blocker.listen(0, "127.0.0.1", () => resolve());
@@ -56,13 +56,13 @@ it("task-model/model-stub-resource-failure: listen and both write failures all e
 // `handleMemberRpc`: the same requestId replays the finished receipt; a retry with a new id but the same shape joins the still-running first one;
 // a same-shape call arriving after the first finished is a genuinely new request and must run as usual.
 it("task-model/rpc-dedupe: retries do not duplicate persist/delivery (fake pool, no model credentials needed)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rpc-dedupe-"));
 	const gate = deferred<void>();
 	let gateOpen = false;
 	let runtime = undefined as TestRuntime | undefined;
 	try {
 		buildSampleTeam(dir);
-		runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} }));
+		runtime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "rpc-dedupe", deliverToBoss: () => {} }));
 		const inserted: Array<Parameters<TestRuntime["pool"]["insert"]>> = [];
 		// Only the RPC dedupe layer: block delivery with a fake insert, without spawning a real member session.
 		// The old code put the real pool inside this top-level block, so without model credentials the whole domain aborted and no summary was printed.
@@ -120,13 +120,13 @@ it("task-model/rpc-dedupe: retries do not duplicate persist/delivery (fake pool,
 // Real-pool coverage: the member rack uses a local model stub (isolated agentDir), so it needs no real credentials and never false-reds on an unrelated *_API_KEY.
 it("task-model/rpc-dedupe-real-pool: a new-id retry delivers only once on the real pool (local model stub)", async () => {
 	await withStubModelAgentDir(async (_agentDir, requests) => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-rpc-dedupe-real-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-rpc-dedupe-real-"));
 		const gate = deferred<void>();
 		let gateOpen = false;
 		let runtime: TestRuntime | undefined;
 		try {
 			buildSampleTeam(dir);
-			runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} }));
+			runtime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "rpc-dedupe-real", deliverToBoss: () => {} }));
 			const inserted: Array<Parameters<TestRuntime["pool"]["insert"]>> = [];
 			const realInsert = runtime.pool.insert.bind(runtime.pool);
 			runtime.pool.insert = (...args) => {
@@ -172,10 +172,10 @@ it("task-model/rpc-dedupe-real-pool: a new-id retry delivers only once on the re
 });
 
 it("task-model/delegate-empty-hire: an empty hire array must not silently fall back to creating a task", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-empty-hire-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-empty-hire-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-empty-hire", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-empty-hire", deliverToBoss: () => {} }));
 		const replies: string[] = [];
 		rt.pool.insert = async (_name, message) => {
 			replies.push(String(message ?? ""));
@@ -214,7 +214,7 @@ it("task-model/delegate-empty-hire: an empty hire array must not silently fall b
 
 it("task-model/project-lock-unwritable: an unwritable lock directory reports a readable error", async () => {
 	const { ProjectBusyError, acquireProjectLock } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-lock-ro-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-lock-ro-"));
 	try {
 		// a) The dir exists but is not writable: DatabaseSync fails to open (the old code threw raw SQLite text).
 		const locks = join(dir, "locks");
@@ -258,13 +258,13 @@ it("task-model/project-lock-unwritable: an unwritable lock directory reports a r
 // ledger with the same text (with `insert` already persisted but throwing, the old `.catch(() => queueHandover(...))` let the same receipt
 // be delivered a second time on backfill / restart replay).
 it("task-model/f7-stuck-route: the stuck reminder delivers before emit, and an error after insert lands adds no extra handover (no double delivery on restart)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-stuck-route-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-stuck-route-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const vizEvents: Array<{ summary?: string; landedAtEmit: number }> = [];
 		const warnings: string[] = [];
 		const landed: Array<{ name: string; text: string }> = [];
-		const runtime: TestRuntime = rtOf(new StewardRuntime({
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			sessionId: "stuck-route",
 			deliverToBoss: () => {},
@@ -299,9 +299,9 @@ it("task-model/f7-stuck-route: the stuck reminder delivers before emit, and an e
 });
 
 it("task-model/flush-followups: a failed member startup preserves every unsent receipt in order", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-flush-startup-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-flush-startup-"));
 	const { paths } = buildSampleTeam(dir);
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "startup", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "startup", deliverToBoss: () => {} });
 	try {
 		runtime.pool.ensureMember = async () => { throw new Error("member startup failed"); };
 		const { followUpBatcher } = runtime as unknown as { followUpBatcher: FollowUpBatcher };
@@ -319,10 +319,10 @@ it("task-model/flush-followups: a failed member startup preserves every unsent r
 });
 
 it("task-model/flush-followups: shutdown during startup saves an unsent receipt without waking anyone", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-flush-shutdown-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-flush-shutdown-"));
 	const { paths } = buildSampleTeam(dir);
 	const sent: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "shutdown", deliverToBoss: (text) => { sent.push(text); } });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "shutdown", deliverToBoss: (text) => { sent.push(text); } });
 	try {
 		const startup = deferred<never>();
 		runtime.pool.ensureMember = () => startup.promise;
@@ -340,12 +340,12 @@ it("task-model/flush-followups: shutdown during startup saves an unsent receipt 
 });
 
 it("task-model/flush-followups-reject: a rejected follow-up insert leaves one warning and no handover copy (no second delivery after restart)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-flush-fu-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-flush-fu-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const warnings: string[] = [];
 		const landed: Array<{ name: string; text: string }> = [];
-		const runtime: TestRuntime = rtOf(new StewardRuntime({
+		const runtime: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			sessionId: "flush-fu",
 			deliverToBoss: () => {},
@@ -384,9 +384,9 @@ it("task-model/flush-followups-reject: a rejected follow-up insert leaves one wa
  * and by then the ledger is dropped and it can only bail early). This pins down that fire/stop must not silently discard this turn's usage.
  */
 async function makeReportedDoneHold(tag: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-${tag}-`));
 	const { paths } = buildSampleTeam(dir);
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {}, onWarning: () => {} }));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {}, onWarning: () => {} }));
 	const entered = deferred<void>();
 	const release = deferred<void>();
 	let usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -505,11 +505,11 @@ it("task-model/rpc-shape-idempotency: strips PlanEvent.updatedAt and replays com
 
 	// 2) Live runtime short-TTL replay prevents duplicate idempotent overwrites, allows relative repeats (prepend),
 	// invalidates on intervening mutations (A -> B -> A), never replays errors, and expires after TTL
-	const dir = mkdtempSync(join(tmpdir(), "steward-rpc-shape-ttl-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rpc-shape-ttl-"));
 	let runtime: TestRuntime | undefined;
 	try {
 		buildSampleTeam(dir);
-		runtime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "rpc-shape-ttl", deliverToBoss: () => {} }));
+		runtime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "rpc-shape-ttl", deliverToBoss: () => {} }));
 
 		// Relative `board({ prepend })` is NOT swallowed when called twice within TTL.
 		const boardPrepend = { kind: "board", generation: 1, prepend: "line-twice" } as const;

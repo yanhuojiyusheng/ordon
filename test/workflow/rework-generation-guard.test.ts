@@ -8,7 +8,7 @@
 
 import { expect, it } from "vitest";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { type PendingEntry, buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
@@ -44,7 +44,7 @@ it("finish_task: a same-name rehire inside the settlement lock refuses the settl
 	seedLedger(fixture.paths, [
 		{ taskId: "t-fin", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "pending_review", reportedDone: true, text: "delivered" },
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-finish", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-finish", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 
@@ -61,7 +61,7 @@ it("wrap-up: a partial root cleanup never claims Auto-cleaned and reports the fa
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-wrapup", deliverToBoss: () => {}, onWarning: (message: string) => warnings.push(message) }),
+		new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-wrapup", deliverToBoss: () => {}, onWarning: (message: string) => warnings.push(message) }),
 	);
 	stubPool(rt);
 	rt.pruneWorktrees = (() => ({
@@ -86,7 +86,7 @@ it("wrap-up: a partial root cleanup never claims Auto-cleaned and reports the fa
 it("create_task: a same-name rehire inside the ledger write refuses the dispatch of the previous generation", async () => {
 	const fixture = freshGitProject("gen-insert");
 	buildTeam(fixture);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-insert", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-insert", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 
@@ -105,7 +105,7 @@ it("update_task: a same-name rehire inside the ledger lock refuses the edit of t
 	seedLedger(fixture.paths, [
 		{ taskId: "t-upd", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "original goal" },
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-update", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-update", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 
@@ -124,7 +124,7 @@ it("finish_task: a stage-1 stale-generation refusal echoes the refusal instead o
 	seedLedger(fixture.paths, [
 		{ taskId: "t-fin-wording", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "delivered" },
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-finish-wording", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-finish-wording", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 	// `cancelled` always walks the stage-1 abort probe (a ledger write before the row is deleted), which is where the in-lock generation recheck sits.

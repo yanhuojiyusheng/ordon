@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
@@ -18,11 +18,11 @@ import {
 	recordManagerDepartmentOutcome,
 	recordMemberTaskCompletion,
 } from "../../src/workflow/member-profile.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { appendTaskHistory } from "../../src/workflow/task-history.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -67,8 +67,8 @@ async function waitUntil(pred: () => boolean, timeoutMs = 8_000, label = "condit
 }
 
 it("pure explorer findings extraction, store persistence, idempotency, and role-specific profile rendering", () => {
-	const dir = freshDir("steward-role-prof-pure");
-	const paths = stewardPaths(dir);
+	const dir = freshDir("ordon-role-prof-pure");
+	const paths = ordonPaths(dir);
 	const storage = profileStorageOf(paths);
 
 	// 1) Explorer findings extraction splits unique vs cross-confirmed against sibling reviewer modules.
@@ -202,9 +202,9 @@ it("pure explorer findings extraction, store persistence, idempotency, and role-
 });
 
 it("E2E runtime attribution: Explorer independent acceptance + followUpOf adoption + reset cost, and Manager department ops", async () => {
-	const dir = freshDir("steward-role-prof-e2e");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-role-prof-e2e");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-role-prof",
 		idleCoalesceMs: 0,
@@ -350,8 +350,8 @@ it("E2E runtime attribution: Explorer independent acceptance + followUpOf adopti
 });
 
 it("extracts explorer findings from body without double-counting and backfills reviewer/explorer role stats", () => {
-	const dir = freshDir("steward-role-prof-regress");
-	const paths = stewardPaths(dir);
+	const dir = freshDir("ordon-role-prof-regress");
+	const paths = ordonPaths(dir);
 	const storage = profileStorageOf(paths);
 
 	const risks = "No behavior change in the default path.";
@@ -474,8 +474,8 @@ it("extracts explorer findings from body without double-counting and backfills r
 });
 
 it("sanitizeExplorerStats clamps first-priority and repro counts when their denominators are zero", () => {
-	const dir = freshDir("steward-explorer-stats-clamp");
-	const paths = stewardPaths(dir);
+	const dir = freshDir("ordon-explorer-stats-clamp");
+	const paths = ordonPaths(dir);
 	const storage = profileStorageOf(paths);
 	mkdirSync(dirname(storage.profilesPath), { recursive: true });
 	writeFileSync(
@@ -549,9 +549,9 @@ it("extractPathMentionsFromText captures repo-relative paths while ignoring URLs
 });
 
 it("reviewer workflow auto-close honors explicit deliverable verdict fail and populates reviewed modules from prompt/deliverable paths", async () => {
-	const dir = freshDir("steward-role-prof-explicit-verdict");
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({
+	const dir = freshDir("ordon-role-prof-explicit-verdict");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-rev-verdict",
 		idleCoalesceMs: 0,

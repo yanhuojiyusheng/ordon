@@ -23,7 +23,7 @@ import {
 	isWorktreeNodeModulesWritePath,
 	isWorktreeOutOfBoundsWritePath,
 	normalizeToolInputPath,
-	remapRelativeStewardTmpPath,
+	remapRelativeOrdonTmpPath,
 	resolveWorktreeMainRoot,
 	rewriteWorktreeBashEnv,
 } from "./path-policy.ts";
@@ -33,7 +33,7 @@ import {
 	READONLY_ROLE_BASH_BLOCK_REASON,
 	READONLY_TASK_BASH_BLOCK_REASON,
 	READONLY_TASK_WRITE_BLOCK_REASON,
-	STEWARD_WORKTREE_PATH,
+	ORDON_WORKTREE_PATH,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 	WORKTREE_DEP_INSTALL_BLOCK_REASON,
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
@@ -50,13 +50,13 @@ import {
 
 /**
  * `tool_call` guard for isolation worktrees and dependency safety:
- * - `write` / `edit`: hard-block out-of-bounds writes to paths outside `.pi/steward/tmp/**` in read-only analysis tasks (`readOnlyTask: true`),
+ * - `write` / `edit`: hard-block out-of-bounds writes to paths outside `.pi/ordon/tmp/**` in read-only analysis tasks (`readOnlyTask: true`),
  *   targets landing in an isolation worktree's `node_modules/**`, out-of-bounds rewrites of the main repo root or other task worktrees from an isolation session,
  *   and direct rewrites of the root main directory by a `manager` who has not yet entered the department worktree in a git repo;
  * - `bash` / `powershell`：
  *   - hard-block whole-directory symlinks of `node_modules` / `.pnpm` in any member session (including `/tmp`-pointing whole-directory links, to prevent reverse rewrites of the main repo's `.pnpm`);
  *   - hard-block `git stash` (including spellings through git aliases: `git -c alias.x=stash x` or a configured `git config alias.q stash` + `git q`) and
- *     package-manager install/dependency-rewriting commands inside an isolation worktree (or when a command explicitly points at a steward worktree), resolving
+ *     package-manager install/dependency-rewriting commands inside an isolation worktree (or when a command explicitly points at a ordon worktree), resolving
  *     launchers such as `npx`/`pnpx`/`corepack`/`yarn dlx` to the binary they actually run.
  */
 export function checkWorktreeToolCall(
@@ -99,11 +99,11 @@ export function checkWorktreeToolCall(
 						? "filePath"
 						: undefined;
 		let rawPath = pathKey && args ? (args[pathKey] as string) : undefined;
-		// When running inside an isolated worktree (`cwd !== projectRoot`), remap relative `.pi/steward/tmp/...`
-		// writes onto `<projectRoot>/.pi/steward/tmp/...` so read-only members never hit a self-contradictory
+		// When running inside an isolated worktree (`cwd !== projectRoot`), remap relative `.pi/ordon/tmp/...`
+		// writes onto `<projectRoot>/.pi/ordon/tmp/...` so read-only members never hit a self-contradictory
 		// refusal and isolated writers never pollute the worktree checkout with a local `.pi/` directory.
 		if (rawPath && pathKey && args) {
-			const remapped = remapRelativeStewardTmpPath(rawPath, cwd, options.repoRoot);
+			const remapped = remapRelativeOrdonTmpPath(rawPath, cwd, options.repoRoot);
 			if (remapped) {
 				args[pathKey] = remapped;
 				rawPath = remapped;
@@ -181,7 +181,7 @@ export function checkWorktreeToolCall(
 	) {
 		return { block: true, reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON };
 	}
-	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
+	const targetsWorktree = isolated || (options.isolated !== false && ORDON_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
 	if (isolated) {
 		if (options.kernelWorktreeSandbox) {

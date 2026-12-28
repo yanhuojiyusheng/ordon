@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import {
 	createHandoverCountsViewReader,
 	createSessionUsageCache,
@@ -15,7 +15,7 @@ import { appendTaskHistory } from "../../src/workflow/task-history.js";
 const tempDirs: string[] = [];
 
 function makeTempProject(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-view-cache-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-view-cache-"));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -30,7 +30,7 @@ afterEach(() => {
 describe("view snapshot stat caches", () => {
 	it("createWorktreeBranchesViewReader caches across frames without git and invalidates on add/update/delete", () => {
 		const dir = makeTempProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const readBranches = createWorktreeBranchesViewReader(paths);
 
 		// Missing worktree-index returns stable empty Map reference without spawning git.
@@ -50,13 +50,13 @@ describe("view snapshot stat caches", () => {
 				base: "main",
 				baseCommit: sha,
 				createdAt: 1000,
-				branch: "steward/t-1",
+				branch: "ordon/t-1",
 			}),
 			"utf8",
 		);
 
 		const map1 = readBranches();
-		expect(map1.get("t-1")).toBe("steward/t-1");
+		expect(map1.get("t-1")).toBe("ordon/t-1");
 		const map2 = readBranches();
 		expect(map2).toBe(map1);
 
@@ -68,7 +68,7 @@ describe("view snapshot stat caches", () => {
 				base: "main",
 				baseCommit: sha,
 				createdAt: 1000,
-				branch: "steward/t-1-renamed",
+				branch: "ordon/t-1-renamed",
 			}),
 			"utf8",
 		);
@@ -76,7 +76,7 @@ describe("view snapshot stat caches", () => {
 		utimesSync(recFile, future, future);
 		const map3 = readBranches();
 		expect(map3).not.toBe(map2);
-		expect(map3.get("t-1")).toBe("steward/t-1-renamed");
+		expect(map3.get("t-1")).toBe("ordon/t-1-renamed");
 
 		// Snapshot worktrees keep an empty branch string (matching loadWorktreesDetailed).
 		writeFileSync(
@@ -102,7 +102,7 @@ describe("view snapshot stat caches", () => {
 
 	it("createTaskHistoryViewReader reuses cached reversed array until task-history.jsonl changes", () => {
 		const dir = makeTempProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const readHistory = createTaskHistoryViewReader(paths);
 
 		const h0 = readHistory();
@@ -154,7 +154,7 @@ describe("view snapshot stat caches", () => {
 
 	it("createHandoverCountsViewReader caches across frames and invalidates on handover writes or vacancy changes", () => {
 		const dir = makeTempProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const readCounts = createHandoverCountsViewReader(paths);
 		const staffed = [{ name: "eng", manager: "m1" }];
 		const vacant = [{ name: "eng", manager: "" }];

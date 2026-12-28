@@ -5,11 +5,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { acquireProjectLock, WORKTREE_LOCK_REGISTRY_FILE } from "../../src/project/lock.ts";
-import { STEWARD_LOCK_DIR, stewardPaths } from "../../src/project/paths.ts";
+import { ORDON_LOCK_DIR, ordonPaths } from "../../src/project/paths.ts";
 import { DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir, sweepStaleTempDirs } from "../../src/project/tmp-cleanup.ts";
 import type { RackPool } from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/worktree-fingerprint.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -31,7 +31,7 @@ describe("worktree-displaced-lock-leak", () => {
 
 	it("release: a confirmed retry on the ghost path releases the displaced checkout's shared lock closure", async () => {
 		const dir = freshRepo("wt-displaced-lock-leak");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 		saveTeam(paths, team);
@@ -105,7 +105,7 @@ describe("worktree-displaced-lock-leak", () => {
 
 describe("worktree-fingerprint-tmp-owner", () => {
 	/**
-	 * Regression guard for the `steward-git-hash-*` temp directory created by `hashGitOutputInto`
+	 * Regression guard for the `ordon-git-hash-*` temp directory created by `hashGitOutputInto`
 	 * (`src/workflow/worktree-fingerprint.ts`): it must carry the managed-temp ownership marker so a
 	 * crash/SIGKILL leftover is reclaimed by `sweepStaleTempDirs` after the idle window, while a
 	 * same-prefix directory without the marker is never deleted.
@@ -115,7 +115,7 @@ describe("worktree-fingerprint-tmp-owner", () => {
 		return freshTemplateRepo("git-hash-repo", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
-	it("sweepStaleTempDirs reclaims a marked steward-git-hash-* crash leftover but never an unmarked same-prefix dir", () => {
+	it("sweepStaleTempDirs reclaims a marked ordon-git-hash-* crash leftover but never an unmarked same-prefix dir", () => {
 		const base = mkdtempSync(join(tmpdir(), "git-hash-owner-suite-"));
 		try {
 			const now = Date.now();
@@ -123,7 +123,7 @@ describe("worktree-fingerprint-tmp-owner", () => {
 			const touch = (target: string) => utimesSync(target, oldSec, oldSec);
 
 			// Simulated crash residue: mkdtemp dir + git output + ownership marker, no process left to clean it.
-			const marked = join(base, "steward-git-hash-abc123");
+			const marked = join(base, "ordon-git-hash-abc123");
 			mkdirSync(marked);
 			writeFileSync(join(marked, "output"), "diff --git a/x b/x\n", "utf8");
 			markManagedTempDir(marked);
@@ -132,13 +132,13 @@ describe("worktree-fingerprint-tmp-owner", () => {
 			touch(marked);
 
 			// Same prefix but no marker: a foreign/user directory, never deleted.
-			const unowned = join(base, "steward-git-hash-foreign");
+			const unowned = join(base, "ordon-git-hash-foreign");
 			mkdirSync(unowned);
 			writeFileSync(join(unowned, "output"), "keep me\n", "utf8");
 			touch(join(unowned, "output"));
 			touch(unowned);
 
-			const fresh = join(base, "steward-git-hash-fresh");
+			const fresh = join(base, "ordon-git-hash-fresh");
 			mkdirSync(fresh);
 			writeFileSync(join(fresh, "output"), "in flight\n", "utf8");
 			markManagedTempDir(fresh);
@@ -155,7 +155,7 @@ describe("worktree-fingerprint-tmp-owner", () => {
 		}
 	});
 
-	it("computeWorktreeContentFingerprint stamps its steward-git-hash-* temp dir with the ownership marker and leaves no residue", () => {
+	it("computeWorktreeContentFingerprint stamps its ordon-git-hash-* temp dir with the ownership marker and leaves no residue", () => {
 		const repo = initRepo();
 		const isolatedTmp = mkdtempSync(join(tmpdir(), "git-hash-tmpdir-"));
 		const prevTmpdir = process.env.TMPDIR;
@@ -168,9 +168,9 @@ describe("worktree-fingerprint-tmp-owner", () => {
 			// Static guard: the ownership marker must be stamped right after mkdtempSync, otherwise a killed
 			// process leaves an unmarked directory that sweepStaleTempDirs deliberately refuses to reclaim.
 			const source = readFileSync(fileURLToPath(new URL("../../src/workflow/worktree-fingerprint.ts", import.meta.url)), "utf8");
-			const createIdx = source.indexOf('mkdtempSync(join(tmpdir(), "steward-git-hash-"))');
+			const createIdx = source.indexOf('mkdtempSync(join(tmpdir(), "ordon-git-hash-"))');
 			const markIdx = source.indexOf("markManagedTempDir(tempDir)");
-			expect(createIdx, "steward-git-hash-* temp dir creation must stay present").toBeGreaterThanOrEqual(0);
+			expect(createIdx, "ordon-git-hash-* temp dir creation must stay present").toBeGreaterThanOrEqual(0);
 			expect(markIdx, "the temp dir must be marked via markManagedTempDir(tempDir)").toBeGreaterThan(createIdx);
 		} finally {
 			if (prevTmpdir === undefined) delete process.env.TMPDIR;
@@ -183,7 +183,7 @@ describe("worktree-fingerprint-tmp-owner", () => {
 
 describe("worktree-incremental-dept-merge", () => {
 	function setupNestedDeptRuntime(dir: string) {
-		const raw = new StewardRuntime({ cwd: dir, sessionId: "sess-wt-inc", deliverToBoss: () => {} });
+		const raw = new OrdonRuntime({ cwd: dir, sessionId: "sess-wt-inc", deliverToBoss: () => {} });
 		const paths = raw.paths;
 		const nowIso = new Date().toISOString();
 		const sf = (name: string) => join(paths.root, "members", name, "session.jsonl");
@@ -230,7 +230,7 @@ describe("worktree-incremental-dept-merge", () => {
 				expect(bindWarn).toBeUndefined();
 				rt.tracker.begin("dev-lead", "t-dev-coord");
 
-				// 2) Land two commits on `steward/dept-dev`: c1 (verified, ready to promote) and c2 (newer WIP), plus uncommitted WIP in dept worktree.
+				// 2) Land two commits on `ordon/dept-dev`: c1 (verified, ready to promote) and c2 (newer WIP), plus uncommitted WIP in dept worktree.
 				writeFileSync(join(deptRec.path, "verified.txt"), "verified fix 567a9a80\n", "utf8");
 				wt.git(deptRec.path, ["add", "verified.txt"], false);
 				wt.git(deptRec.path, ["commit", "-m", "verified batch"], false);
@@ -423,7 +423,7 @@ describe("worktree-leftover-branch-guidance", () => {
 describe("worktree-prune-registry-lock", () => {
 	it("pruneStaleWorktreeLocks: skips the resident worktree-locks.sqlite registry instead of self-locking it, while still pruning stale task locks", () => {
 		const { dir } = freshProject("wt-prune-registry");
-		const paths = stewardPaths(realpathSync(dir));
+		const paths = ordonPaths(realpathSync(dir));
 		mkdirSync(paths.locks, { recursive: true });
 		const registry = join(paths.locks, WORKTREE_LOCK_REGISTRY_FILE);
 		writeFileSync(registry, "");
@@ -455,7 +455,7 @@ describe("worktree-prune-registry-lock", () => {
 describe("worktree-root-merge-lock", () => {
 	it("root-merge lock: a concurrent root merge is refused with a friendly busy message and succeeds after the holder releases", async () => {
 		const dir = freshRepo("wt-root-merge-lock");
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		let child: ChildProcess | undefined;
 		try {
 			const record = wt.createWorktree({ root: dir, taskId: "t-root-merge" });
@@ -465,11 +465,11 @@ describe("worktree-root-merge-lock", () => {
 			// into the same root main directory must serialize on the very same file, so a team-scoped path would let two teams merge at once.
 			const rootGitLock = wt.rootWorktreeGitLockFile(dir);
 			expect(rootGitLock, `the root mutex must use a stable fixed key in the project lock directory, actual ${rootGitLock}`).toBe(
-				join(dir, STEWARD_LOCK_DIR, "worktree-git-__root__.sqlite"),
+				join(dir, ORDON_LOCK_DIR, "worktree-git-__root__.sqlite"),
 			);
-			// Regression guard: the old team-scoped path stayed under `.pi/steward-locks/teams/<team>/`, invisible to another team's merge.
-			expect(rootGitLock.includes(`${join(STEWARD_LOCK_DIR, "teams")}`), `the root mutex must not be team-scoped: ${rootGitLock}`).toBe(false);
-			expect(dirname(rootGitLock), "the root mutex must sit directly in the project lock directory").toBe(join(dir, STEWARD_LOCK_DIR));
+			// Regression guard: the old team-scoped path stayed under `.pi/ordon-locks/teams/<team>/`, invisible to another team's merge.
+			expect(rootGitLock.includes(`${join(ORDON_LOCK_DIR, "teams")}`), `the root mutex must not be team-scoped: ${rootGitLock}`).toBe(false);
+			expect(dirname(rootGitLock), "the root mutex must sit directly in the project lock directory").toBe(join(dir, ORDON_LOCK_DIR));
 			const signal = join(dir, "root-git-signal");
 			const ack = join(dir, "root-git-ack");
 			const holder = spawnBusyLockProbe(rootGitLock, signal, ack);

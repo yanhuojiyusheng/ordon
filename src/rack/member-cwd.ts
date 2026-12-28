@@ -1,11 +1,11 @@
 /**
- * Member session cwd decoupling: move volatile worktree paths out of the top system prompt and carry them in the trailing `[STEWARD ACTIVE]` block instead.
+ * Member session cwd decoupling: move volatile worktree paths out of the top system prompt and carry them in the trailing `[ORDON ACTIVE]` block instead.
  *
  * Why `<cwd>` and absolute worktree paths must be pulled out of the system prompt:
  * - Pi puts `cwd` and `<project_instructions path=".../AGENTS.md">` near the top of the system prompt (around token 2,048);
- * - when a member switches isolation worktree (`.pi/steward/worktrees/<taskId>`) between tasks, a change in either path triggers a `role: "system"` patch,
+ * - when a member switches isolation worktree (`.pi/ordon/worktrees/<taskId>`) between tasks, a change in either path triggers a `role: "system"` patch,
  *   and on providers without mid-convo system message support that patch collapses back into `message[0]`, dropping the whole history cache to ~2,048 tokens at once;
- * - once `cwd` moves into the `[CWD]` section of `[STEWARD ACTIVE]` and joins the strictly consistent `scope`:
+ * - once `cwd` moves into the `[CWD]` section of `[ORDON ACTIVE]` and joins the strictly consistent `scope`:
  *   1) the system prompt stays 100% byte-identical across the main directory and all worktrees, so neither the system prompt nor the conversation prefix cache before the old anchor is ever invalidated;
  *   2) tools (read/write/edit/bash/grep/find/ls/codemode) still bind for real to the current worktree, with zero behavior change;
  *   3) as soon as the working directory changes, `cwd=` in `scope` changes immediately and `LiveContext` re-anchors the trailing status block within the same turn, so members get the new path right away.
@@ -41,34 +41,34 @@ export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	return rel.replace(/\\/g, "/");
 }
 
-/** Derive the main project root from the steward state directory (`.pi/steward[/teams/<name>]` or `.steward`). */
-export function projectRootFromStewardRoot(stewardRoot: string | undefined): string | undefined {
-	const raw = stewardRoot?.trim();
+/** Derive the main project root from the ordon state directory (`.pi/ordon[/teams/<name>]` or `.ordon`). */
+export function projectRootFromOrdonRoot(ordonRoot: string | undefined): string | undefined {
+	const raw = ordonRoot?.trim();
 	if (!raw) return undefined;
 	const normalized = resolve(raw).replace(/\\/g, "/");
-	const match = /^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/|$)/.exec(normalized);
+	const match = /^(.*?)\/(?:\.pi\/ordon|\.ordon)(?:\/|$)/.exec(normalized);
 	if (!match) return undefined;
 	return match[1] || "/";
 }
 
-/** Derive the team name from a steward state directory (`.pi/steward/teams/<name>` → `<name>`, flat `.pi/steward` → `"default"`). */
-export function teamNameFromStewardRoot(stewardRoot: string | undefined): string | undefined {
-	const raw = stewardRoot?.trim();
+/** Derive the team name from a ordon state directory (`.pi/ordon/teams/<name>` → `<name>`, flat `.pi/ordon` → `"default"`). */
+export function teamNameFromOrdonRoot(ordonRoot: string | undefined): string | undefined {
+	const raw = ordonRoot?.trim();
 	if (!raw) return undefined;
 	const normalized = resolve(raw).replace(/\\/g, "/");
-	const teamMatch = /\/(?:\.pi\/steward|\.steward)\/teams\/([^/]+)(?:\/|$)/.exec(normalized);
+	const teamMatch = /\/(?:\.pi\/ordon|\.ordon)\/teams\/([^/]+)(?:\/|$)/.exec(normalized);
 	if (teamMatch?.[1]) return teamMatch[1];
-	if (/\/(?:\.pi\/steward|\.steward)(?:\/|$)/.test(normalized)) return "default";
+	if (/\/(?:\.pi\/ordon|\.ordon)(?:\/|$)/.test(normalized)) return "default";
 	return undefined;
 }
 
-/** Derive the main project root from a worktree working directory (`<root>/.pi/steward/.../{worktrees/<id>,members/<dir>/worktrees/<id>,departments/<deptId>/worktree}`). */
+/** Derive the main project root from a worktree working directory (`<root>/.pi/ordon/.../{worktrees/<id>,members/<dir>/worktrees/<id>,departments/<deptId>/worktree}`). */
 export function inferWorktreeProjectRoot(cwd: string | undefined): string | undefined {
 	const raw = cwd?.trim();
 	if (!raw) return undefined;
 	const normalized = resolve(raw).replace(/\\/g, "/");
 	const match =
-		/^(.*?)\/(?:\.pi\/steward|\.steward)(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/|$)/.exec(
+		/^(.*?)\/(?:\.pi\/ordon|\.ordon)(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/|$)/.exec(
 			normalized,
 		);
 	if (!match) return undefined;
@@ -164,15 +164,15 @@ export const DEFAULT_PI_PREAMBLE_PREFIX = "You are a coding assistant running in
 
 /** Role-specific `<preamble>` identity at Token 0 for each role (removing the top-level conflict between the default "hands-on coding assistant" and management/read-only roles). */
 export const ROLE_PREAMBLES: Record<"boss" | "manager" | "worker" | "reviewer" | "explorer", string> = {
-	boss: "You are the team boss in pi-steward, a hierarchical multi-agent harness inside pi. Set goals and boundaries, delegate execution and verification through your direct team, and guard final delivery quality.",
+	boss: "You are the team boss in ordon, a hierarchical multi-agent harness inside pi. Set goals and boundaries, delegate execution and verification through your direct team, and guard final delivery quality.",
 	manager:
-		"You are a department manager in pi-steward, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and workspace, and deliver verified outcomes upstream.",
+		"You are a department manager in ordon, a hierarchical multi-agent harness inside pi. Decompose goals, orchestrate your department's staff and workspace, and deliver verified outcomes upstream.",
 	worker:
-		"You are an execution member in pi-steward, a hierarchical multi-agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify your work, and deliver verified results upstream.",
+		"You are an execution member in ordon, a hierarchical multi-agent harness inside pi. Inspect assigned entry files, make minimal clean changes within task boundaries, verify your work, and deliver verified results upstream.",
 	reviewer:
-		"You are an independent read-only context-aware evaluator in pi-steward. Inspect files and artifacts, run read-only verification checks, and deliver evidence-backed verdicts and findings without modifying project files.",
+		"You are an independent read-only context-aware evaluator in ordon. Inspect files and artifacts, run read-only verification checks, and deliver evidence-backed verdicts and findings without modifying project files.",
 	explorer:
-		"You are an independent fresh-eyes read-only investigator and acceptance verifier in pi-steward. Start from zero prior conclusions, inspect live files, state, and behavior, run targeted read-only probes, and deliver evidence-backed findings without modifying project files.",
+		"You are an independent fresh-eyes read-only investigator and acceptance verifier in ordon. Start from zero prior conclusions, inspect live files, state, and behavior, run targeted read-only probes, and deliver evidence-backed findings without modifying project files.",
 };
 
 /**
@@ -206,11 +206,11 @@ function normalizeDisplayCwd(cwd: string | undefined): string {
 }
 
 /**
- * Inject the member session's real current `cwd` into the `[CWD]` section of the trailing `[STEWARD ACTIVE]` status block,
+ * Inject the member session's real current `cwd` into the `[CWD]` section of the trailing `[ORDON ACTIVE]` status block,
  * and fold it into the strictly consistent `scope` — any working-directory change forces the next turn's `LiveContext.apply()` to re-anchor immediately.
  * Only the real top-level `[CWD]` section anchored directly after the header counts: a literal `[CWD]` line inside `[BOARD]` / `[NOTES]` payloads
  * must never short-circuit the real cwd injection. The operation is idempotent and updates the anchored section when the cwd changes.
- * If the current session has no Steward status block (`fresh === null`), return `null` and do not invent a block.
+ * If the current session has no Ordon status block (`fresh === null`), return `null` and do not invent a block.
  */
 export function attachMemberCwdBlock(fresh: FreshBlock | null, cwd: string | undefined): FreshBlock | null {
 	if (!fresh) return null;

@@ -222,7 +222,7 @@ export function mergeWorktree(
 		...(options.targetDir ? { targetDir: options.targetDir } : {}),
 		...(options.strategy ? { strategy: options.strategy } : {}),
 	});
-	// `resolveMergeTarget` already carries the pre-migration Chinese original: pass it through so the `/steward` command
+	// `resolveMergeTarget` already carries the pre-migration Chinese original: pass it through so the `/ordon` command
 	// path and manual triage do not degrade to English on this target-resolution failure.
 	if (!resolved.ok) return { ok: false, reason: resolved.reason, reasonZh: resolved.reasonZh };
 	const targetDir = resolved.plan.targetDir;
@@ -278,7 +278,7 @@ export function mergeWorktree(
 	// M13: every commit message written to git history (snapshot, squash, no-ff, custom) must be redacted
 	// before it reaches git, exactly like checkpointWorktreeCommit.
 	const customMsg = options.message ? redactCommandSecrets(options.message).trim() : undefined;
-	const snapshotMsg = customMsg || `steward: ${record.taskId}`;
+	const snapshotMsg = customMsg || `ordon: ${record.taskId}`;
 
 	if (incremental) {
 		// Non-destructive incremental merge reads strictly from the shared git object store (`record.root`) and never mutates `record.path`,
@@ -334,8 +334,8 @@ export function mergeWorktree(
 		if (history.stdout) {
 			return {
 				ok: false,
-				reason: "the selected department commits touch Steward state; merge refused. Clean those commits before merging.",
-				reasonZh: "待合入的部门提交含有 Steward 状态文件，已拒绝合并。请先处理这些提交后再合并。",
+				reason: "the selected department commits touch Ordon state; merge refused. Clean those commits before merging.",
+				reasonZh: "待合入的部门提交含有 Ordon 状态文件，已拒绝合并。请先处理这些提交后再合并。",
 			};
 		}
 	} else {
@@ -364,8 +364,8 @@ export function mergeWorktree(
 		if (history.stdout) {
 			return {
 				ok: false,
-				reason: "the branch contains commits that touch Steward state; the worktree was kept. Handle those commits before merging.",
-				reasonZh: "分支含有 Steward 状态的提交，已保留工作树。请处理这些提交后再合并。",
+				reason: "the branch contains commits that touch Ordon state; the worktree was kept. Handle those commits before merging.",
+				reasonZh: "分支含有 Ordon 状态的提交，已保留工作树。请处理这些提交后再合并。",
 			};
 		}
 		// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
@@ -408,18 +408,18 @@ export function mergeWorktree(
 	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;
 	const sourceCommitRes = git(record.root, ["rev-parse", "--verify", "--quiet", `${mergeRef}^{commit}`]);
 	const sourceCommitFull = sourceCommitRes.ok ? sourceCommitRes.stdout.trim() || undefined : undefined;
-	const defaultNoFfMsg = `steward: merge ${record.taskId}`;
+	const defaultNoFfMsg = `ordon: merge ${record.taskId}`;
 	const defaultSquashMsg =
 		record.kind === "department" && record.department
-			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
-			: `steward: ${record.taskId}`;
+			? `ordon(${record.department}): merge the "${record.department}" department result (${record.taskId})`
+			: `ordon: ${record.taskId}`;
 	const baseCommitMessage = redactCommandSecrets(customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg));
-	const trailerPattern = /(?:^|\n)Steward-Unit:\s*\S+/;
+	const trailerPattern = /(?:^|\n)Ordon-Unit:\s*\S+/;
 	// Tag non-department task/workflow merges landing on a nested department branch so each first-parent
 	// merge commit carries a durable unit identity (`wf-*`) for linear/selective Boss delivery.
 	const commitMessage =
 		isNestedTarget && !isDepartmentWorktree(record) && effectiveStrategy === "no-ff" && !trailerPattern.test(baseCommitMessage)
-			? `${baseCommitMessage}\n\nSteward-Unit: ${record.taskId}`
+			? `${baseCommitMessage}\n\nOrdon-Unit: ${record.taskId}`
 			: baseCommitMessage;
 	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
 	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
@@ -487,7 +487,7 @@ export function mergeWorktree(
 	if (effectiveStrategy === "squash") {
 		const squashed = git(targetDir, ["merge", "--squash", mergeRef]);
 		if (squashed.ok) {
-			// Look only at project paths: `.pi/steward/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
+			// Look only at project paths: `.pi/ordon/*` pre-staged in the main directory is excluded by dirtyProjectFiles,
 			// and judging "anything staged" over the whole index would drag state files the user never meant to commit into the squash commit.
 			const hasStaged = !git(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]).ok;
 			if (!hasStaged) {

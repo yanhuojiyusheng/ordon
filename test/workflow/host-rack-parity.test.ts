@@ -5,12 +5,12 @@
  * - a sitting department (`eng`) whose new manager inherits a predecessor's `ownerDepartment` workflow,
  * - a vacant child department (`frontend`) backstopped by `eng`'s manager (Option A),
  * - a sitting child department (`backend`) with a git-backed ready delivery unit plus nested/legacy
- *   Steward state files (`.steward/`, `pkg/.pi/steward/`) that must be excluded by canonical `PROJECT_PATHS`,
+ *   Ordon state files (`.ordon/`, `pkg/.pi/ordon/`) that must be excluded by canonical `PROJECT_PATHS`,
  * - a member pool (`eng-pool`) with a queued task and a pool-targeted workflow,
  * - archived workflows (inherited + vacant-child), and
  * - terminal/superseded workflow step rows in `tasks.json`.
  *
- * Verifies exact structural parity between `StewardRuntime.getWfText` (Host) and
+ * Verifies exact structural parity between `OrdonRuntime.getWfText` (Host) and
  * `readMemberTasksFromDisk` (Rack), and verifies Option A write-path ownership on
  * `updateWf` / `finishWf`.
  */
@@ -19,12 +19,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
@@ -174,7 +174,7 @@ function normalizeJsonForParity(snap: GetWfJsonSnapshot) {
 
 it("Host and Rack agree across inherited dept, vacant child dept, nested state exclusion, pool visibility, archived lookup, and step suppression", async () => {
 	const dir = freshGitRepo("host-rack-parity");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	const team = loadTeam(paths);
@@ -208,7 +208,7 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 	team.members.w1!.pool = "eng-pool";
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-host-rack-parity",
 		idleCoalesceMs: 0,
@@ -243,17 +243,17 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		mergeWorktree(realUnitWt, {
 			targetDir: beWt.path,
 			strategy: "no-ff",
-			message: "Backend feature\n\nSteward-Unit: wf-be0001",
+			message: "Backend feature\n\nOrdon-Unit: wf-be0001",
 		}).ok,
 	).toBe(true);
 
-	// Commit legacy `.steward/` and nested `pkg/.pi/steward/` files directly on `backend` branch:
+	// Commit legacy `.ordon/` and nested `pkg/.pi/ordon/` files directly on `backend` branch:
 	// canonical `PROJECT_PATHS` must exclude both on Host AND Rack so only `wf-be0001` appears as ready.
-	mkdirSync(join(beWt.path, ".steward"), { recursive: true });
-	mkdirSync(join(beWt.path, "pkg", ".pi", "steward"), { recursive: true });
-	writeFileSync(join(beWt.path, ".steward", "legacy.txt"), "noise\n", "utf8");
-	writeFileSync(join(beWt.path, "pkg", ".pi", "steward", "noise.json"), "{}\n", "utf8");
-	gitIn(beWt.path, "add", "-f", ".steward/legacy.txt", "pkg/.pi/steward/noise.json");
+	mkdirSync(join(beWt.path, ".ordon"), { recursive: true });
+	mkdirSync(join(beWt.path, "pkg", ".pi", "ordon"), { recursive: true });
+	writeFileSync(join(beWt.path, ".ordon", "legacy.txt"), "noise\n", "utf8");
+	writeFileSync(join(beWt.path, "pkg", ".pi", "ordon", "noise.json"), "{}\n", "utf8");
+	gitIn(beWt.path, "add", "-f", ".ordon/legacy.txt", "pkg/.pi/ordon/noise.json");
 	gitIn(beWt.path, "commit", "-m", "State noise only");
 	expect(engWt.path.length).toBeGreaterThan(0);
 
@@ -300,7 +300,7 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 		mergeWorktree(infraUnitWt, {
 			targetDir: infraWt.path,
 			strategy: "no-ff",
-			message: "Infra feature\n\nSteward-Unit: wf-inf001",
+			message: "Infra feature\n\nOrdon-Unit: wf-inf001",
 		}).ok,
 	).toBe(true);
 
@@ -620,7 +620,7 @@ it("Host and Rack agree across inherited dept, vacant child dept, nested state e
 
 it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, deliverables, archived workflows, and integration", () => {
 	const dir = freshGitRepo("host-rack-6surfaces");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	const team = loadTeam(paths);
@@ -632,7 +632,7 @@ it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, de
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-host-rack-6surfaces",
 		deliverToBoss: () => true,
@@ -922,7 +922,7 @@ it("maintains exact Host <-> Rack parity across changes, capabilities, wfIds, de
 
 it("Host and Rack agree on settlement diff for untracked files, binary files, and clean worktrees", () => {
 	const dir = freshGitRepo("host-rack-settlement-diff");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	const team = loadTeam(paths);
@@ -932,7 +932,7 @@ it("Host and Rack agree on settlement diff for untracked files, binary files, an
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-host-rack-settlement-diff",
 		deliverToBoss: () => true,
@@ -1061,7 +1061,7 @@ it("resolves get_wf integration previews against each worktree's real merge targ
 	gitIn(dir, "add", "shared.txt");
 	gitIn(dir, "commit", "-m", "shared fixture");
 
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1070,10 +1070,10 @@ it("resolves get_wf integration previews against each worktree's real merge targ
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
 	trackRuntime(rt);
 
-	// Department main branch steward/dept-eng; wf-eng-x / wf-eng-y are cut from it at the initial commit.
+	// Department main branch ordon/dept-eng; wf-eng-x / wf-eng-y are cut from it at the initial commit.
 	const engDeptInit = rt.ensureDepartmentWorktree("eng", { owner: "m1", assigner: "boss" });
 	expect(engDeptInit.ok).toBe(true);
 	const engDept = engDeptInit.ok ? engDeptInit.record! : undefined;
@@ -1272,7 +1272,7 @@ it("manager RPC worktree show integration and snapshot resolve each record's rea
 	gitIn(dir, "commit", "-m", "shared fixture");
 	const masterHead = gitIn(dir, "rev-parse", "HEAD");
 
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1282,7 +1282,7 @@ it("manager RPC worktree show integration and snapshot resolve each record's rea
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "[REDACTED]", deliverToBoss: () => true });
 	trackRuntime(rt);
 	const m1 = rt.reload().members.m1!;
 	const m1Gen = m1.generation ?? 1;

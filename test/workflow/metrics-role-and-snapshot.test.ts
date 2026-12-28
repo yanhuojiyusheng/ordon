@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { metricsRollupFile, readTaskMetrics, summarizeTaskMetrics } from "../../src/workflow/metrics.ts";
 import { acquireProjectLock, ProjectBusyError } from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ROLES } from "../../src/team/types.ts";
 
 const USAGE = { input: 1_000, output: 100, cacheRead: 500, cacheWrite: 25, total: 1_625 };
 
 /** Write one rollup sidecar row verbatim so a foreign `role` string reaches the reader exactly as it is on disk. */
-function writeRollup(paths: ReturnType<typeof stewardPaths>, role: string): void {
+function writeRollup(paths: ReturnType<typeof ordonPaths>, role: string): void {
 	const rollupPath = metricsRollupFile(paths);
 	mkdirSync(dirname(rollupPath), { recursive: true });
 	writeFileSync(
@@ -42,9 +42,9 @@ function writeRollup(paths: ReturnType<typeof stewardPaths>, role: string): void
 }
 
 it("metrics rollup: a foreign role string is normalized to the known role set instead of building a phantom byRole bucket", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-role-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-role-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		writeRollup(paths, "ghost");
 
 		const rows = readTaskMetrics(paths);
@@ -62,9 +62,9 @@ it("metrics rollup: a foreign role string is normalized to the known role set in
 });
 
 it("metrics detail: an unknown role in metrics.jsonl is normalized to worker, so detail and rollup agree", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-role-detail-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-role-detail-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(dirname(paths.metrics), { recursive: true });
 		writeFileSync(
 			paths.metrics,
@@ -94,9 +94,9 @@ it("metrics detail: an unknown role in metrics.jsonl is normalized to worker, so
 });
 
 it("metrics read: a busy compactor exposes only the last complete snapshot for this team", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-busy-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-busy-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		writeRollup(paths, "worker");
 		writeFileSync(paths.metrics, `${JSON.stringify({ version: 1, taskId: "t-detail", member: "w1", usage: USAGE })}\n`);
 		const first = readTaskMetrics(paths);
@@ -109,7 +109,7 @@ it("metrics read: a busy compactor exposes only the last complete snapshot for t
 			const snapshot = readTaskMetrics(paths);
 			expect(snapshot.map((row) => row.taskId)).toEqual(["t-phantom", "t-detail"]);
 			expect(snapshot[0]!.usage.total).toBe(1_625);
-			expect(() => readTaskMetrics(stewardPaths(dir))).toThrow(ProjectBusyError);
+			expect(() => readTaskMetrics(ordonPaths(dir))).toThrow(ProjectBusyError);
 		} finally {
 			release();
 		}

@@ -3,7 +3,7 @@ import { buildSampleTeam, deferred, rtOf, type TestRuntime } from "./_task-model
 import * as __load0 from "../../src/extension/plan-entry.ts";
 import * as __load1 from "../../src/project/lock.ts";
 import * as __load3 from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { notesFile } from "../../src/project/paths.ts";
@@ -13,13 +13,13 @@ import { join } from "node:path";
 
 it("task-model/r2-1-cross-foreground-cancel: a cross-front desk cancel of a running task should be rejected; if the row was removed elsewhere the original round's settlement must not overwrite the report or emit a receipt", async () => {
 	// A) Two persistent front desks (different sessionIds): with A running, B's cancel attempt must be rejected rather than falsely reported as success
-	const dir1 = mkdtempSync(join(tmpdir(), "steward-r2-1a-"));
+	const dir1 = mkdtempSync(join(tmpdir(), "ordon-r2-1a-"));
 	try {
 		buildSampleTeam(dir1);
 		const holdA = deferred<void>();
 		const enteredA = deferred<void>();
-		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir1, sessionId: "sess-r2-a", deliverToBoss: () => {} }));
-		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir1, sessionId: "sess-r2-b", deliverToBoss: () => {} }));
+		const rtA: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir1, sessionId: "sess-r2-a", deliverToBoss: () => {} }));
+		const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir1, sessionId: "sess-r2-b", deliverToBoss: () => {} }));
 		rtA.pool.runTask = async () => {
 			enteredA.resolve();
 			await holdA.promise;
@@ -41,16 +41,16 @@ it("task-model/r2-1-cross-foreground-cancel: a cross-front desk cancel of a runn
 	}
 
 	// B) Two one-shot front desks without sessionId: once B has cancelled early and written a failed report, A's completion must not overwrite the report as done nor send an extra receipt
-	const dir2 = mkdtempSync(join(tmpdir(), "steward-r2-1b-"));
+	const dir2 = mkdtempSync(join(tmpdir(), "ordon-r2-1b-"));
 	try {
 		buildSampleTeam(dir2);
 		const bossMsgsA: string[] = [];
 		const holdA = deferred<void>();
 		const enteredA = deferred<void>();
-		const rtA: TestRuntime = rtOf(new StewardRuntime({ cwd: dir2, deliverToBoss: (text: string) => {
+		const rtA: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir2, deliverToBoss: (text: string) => {
 				bossMsgsA.push(text);
 			} }));
-		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir2, deliverToBoss: () => {} }));
+		const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir2, deliverToBoss: () => {} }));
 		rtB.pool.say = async () => {};
 		rtB.pool.insert = async () => "";
 		rtA.pool.runTask = async () => {
@@ -82,14 +82,14 @@ it("task-model/r2-1-cross-foreground-cancel: a cross-front desk cancel of a runn
 it("task-model/r2-2-branch-switch-plan-immutability: after advancing a plan step and switching back to the old branch, the PlanEntry deep copy is immutable and rolls back accurately", async () => {
 	const { SessionManager } = await import("@earendil-works/pi-coding-agent");
 	const { writePlanEntry, readPlanEntry } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r2-2-"));
 	try {
 		buildSampleTeam(dir);
 		const sm = SessionManager.inMemory(dir);
 		const fakePi = { appendEntry: (customType: string, data?: unknown) => sm.appendCustomEntry(customType, data) };
 		const fakeCtx = { sessionManager: sm };
 
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const rootTask = await rt.createTask("boss", "branch rollback immutability check");
 		rt.updatePlan("boss", {
 			note: "phase one",
@@ -131,10 +131,10 @@ it("task-model/r2-2-branch-switch-plan-immutability: after advancing a plan step
 });
 
 it("task-model/r2-2-per-task-plan-isolation: a role with parallel tasks must pass taskId explicitly, and each task's plan stays isolated", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-2-multi-plan-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r2-2-multi-plan-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		rt.pool.runTask = () => new Promise(() => {});
 		const tA = await rt.createTask("m_fix", "fix module A");
 		const tB = await rt.createTask("m_fix", "fix module B");
@@ -174,10 +174,10 @@ it("task-model/r2-2-per-task-plan-isolation: a role with parallel tasks must pas
 
 it("task-model/r2-3-finish-task-lock-conflict: on a project-lock conflict closing must error without writing the acceptance report, and after restart it stays pending_review", async () => {
 	const { acquireProjectLock } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-3-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r2-3-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} }));
+		const rt1: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} }));
 		rt1.pool.runTask = async () => ({ status: "done", text: "first-round draft" });
 		const t1 = await rt1.createTask("w1", "fix task");
 		await rt1.settlePending(2000);
@@ -196,7 +196,7 @@ it("task-model/r2-3-finish-task-lock-conflict: on a project-lock conflict closin
 		await rt1.stopAndWait();
 
 		// Restart after the lock is released; closing still works normally
-		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} }));
+		const rt2: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r2-3", deliverToBoss: () => {} }));
 		rt2.pool.say = async () => {};
 		rt2.pool.insert = async () => "";
 		const fin = await rt2.finishTask("boss", t1.taskId, { outcome: "done", summary: "accepted after the lock was released" });
@@ -209,15 +209,15 @@ it("task-model/r2-3-finish-task-lock-conflict: on a project-lock conflict closin
 });
 
 it("task-model/r2-5-truncated-goal-get-task: when a new task's overlong goal is truncated before a draft exists, get_task() should return the full goal text", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r2-5-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		const tailMarker = "final key requirement: keep every compatible interface and emit a rollback script";
 		const longGoal = `${"background context and details.".repeat(30)}${tailMarker}`;
 		rt.setTask(longGoal);
 
-		const state = rt.stewardState()?.state ?? "";
+		const state = rt.ordonState()?.state ?? "";
 		expect(state.includes("full goal: get_wf()") && !state.includes(tailMarker), `the overlong goal should be truncated in [GOAL] with a get_wf() hint：\n${state}`).toBeTruthy();
 		const full = rt.getTaskText();
 		expect(full.includes("[GOAL]") && full.includes(tailMarker), `get_task() must return the full goal while no draft exists：\n${full}`).toBeTruthy();
@@ -230,10 +230,10 @@ it("task-model/r2-5-truncated-goal-get-task: when a new task's overlong goal is 
 });
 
 it("task-model/empty-body: empty or whitespace-only bodies must not create tasks or write notes, and non-empty bodies persist verbatim", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-empty-body-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-empty-body-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.start();

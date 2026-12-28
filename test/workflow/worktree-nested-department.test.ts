@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as __load3 from "../../src/rack/rack-protocol.ts";
 import * as __load4 from "../../src/rack/worktree-guard.ts";
 import * as __load5 from "../../src/tools/boss/worktree.ts";
@@ -24,7 +24,7 @@ import { join } from "node:path";
 import * as __load2 from "../../src/team/team.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { WorktreeEvent } from "../../src/workflow/runtime-types.ts";
 import { previewDepartmentLinearUnits } from "../../src/workflow/dept-delivery-units.ts";
 
@@ -125,7 +125,7 @@ it("nested-worktree coordination and manager tools: init/lazy creation of a depa
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-coord-nested");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -140,7 +140,7 @@ it("nested-worktree coordination and manager tools: init/lazy creation of a depa
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const replies: Reply[] = [];
 		internals(rt).delivery.replyToManager = async (actor, text) => {
 			replies.push({ actor: actor.name, text });
@@ -215,7 +215,7 @@ it("manager write permission and directory guard: owns write/edit, hard-blocks r
 	expect(ROLE_TOOLS.manager.includes("write") && ROLE_TOOLS.manager.includes("edit"), "a manager should own the write and edit tools").toBeTruthy();
 
 	const dir = freshRepo("wt-mgr-write-guard");
-	const { dir: nonGitDir } = freshProject("steward-nongit-mgr");
+	const { dir: nonGitDir } = freshProject("ordon-nongit-mgr");
 	try {
 		// 1) Without having switched into an isolated worktree, a manager writing a git repo-root file is blocked outright; writes to /tmp or outside a git repo pass
 		const blockedRoot = checkWorktreeToolCall(
@@ -240,14 +240,14 @@ it("manager write permission and directory guard: owns write/edit, hard-blocks r
 		expect(!okNonGit, "a non-git repo should let a manager edit directly").toBeTruthy();
 
 		// 2) After creating the research main branch and switching in, the manager is bound to the department worktree and may freely write inside it but still must not write the repo root; a boss merge releases the manager's occupancy automatically
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "m1", codename: "Lin", role: "manager", department: "研发部" }]);
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const dirOps: DirOp[] = [];
 		rt.pool.setMemberDir = async (member, targetDir) => {
 			dirOps.push({ op: "set", member, targetDir });
@@ -295,7 +295,7 @@ it("nested worktree subordinate dependencies: while the parent worktree is still
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-dependents-guard");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -305,7 +305,7 @@ it("nested worktree subordinate dependencies: while the parent worktree is still
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {
@@ -358,7 +358,7 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 	const { updateTasks } = __load6;
 	const dir = freshRepo("wt-settle-guard");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -368,7 +368,7 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const dirOps: DirOp[] = [];
 		rt.pool.setMemberDir = async (member, targetDir) => {
 			dirOps.push({ op: "set", member, targetDir });
@@ -438,7 +438,7 @@ it("nested worktree: dissolving a department that still has a main branch keeps 
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-dissolve-notice");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -450,7 +450,7 @@ it("nested worktree: dissolving a department that still has a main branch keeps 
 			{ name: "c", parent: "e", manager: "mc", members: ["mc", "wc"] },
 		];
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.rebindRole = async () => true;
 		rt.pool.say = async () => {};
 		rt.pool.setContext = async () => {};
@@ -474,7 +474,7 @@ it("nested worktree: dissolving a department that still has a main branch keeps 
 it("manager bash read-only sandbox: enabled inside a git repo when not resident in a department worktree, lifted when resident or outside a git repo", () => {
 	const { managerNeedsReadOnlyBash } = __load4;
 	const dir = freshRepo("wt-mgr-bash-sandbox");
-	const { dir: nonGitDir } = freshProject("steward-nongit-mgr-bash");
+	const { dir: nonGitDir } = freshProject("ordon-nongit-mgr-bash");
 	try {
 		expect(managerNeedsReadOnlyBash(dir), "a manager in the git root main directory should get the read-only bash sandbox").toBe(true);
 		mkdirSync(join(dir, "sub"), { recursive: true });
@@ -494,7 +494,7 @@ it("resident manager in the department worktree: auto-resident before dispatch s
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-mgr-home");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -504,7 +504,7 @@ it("resident manager in the department worktree: auto-resident before dispatch s
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const stubPool = (rt: StewardRuntime, dirOps: DirOp[]) => {
+		const stubPool = (rt: OrdonRuntime, dirOps: DirOp[]) => {
 			rt.pool.setMemberDir = async (member, targetDir) => {
 				dirOps.push({ op: "set", member, targetDir });
 			};
@@ -516,7 +516,7 @@ it("resident manager in the department worktree: auto-resident before dispatch s
 		};
 
 		const dirOps: DirOp[] = [];
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		stubPool(rt, dirOps);
 		let homePath = "";
 		try {
@@ -542,7 +542,7 @@ it("resident manager in the department worktree: auto-resident before dispatch s
 
 		// 3) Restart: a new front end's start() restores the manager's residence automatically
 		const restartOps: DirOp[] = [];
-		const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		stubPool(restarted, restartOps);
 		try {
 			restarted.start();
@@ -561,7 +561,7 @@ it("department worker single-writer task: always cut an isolated worktree from t
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-dept-solo-writer");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -572,7 +572,7 @@ it("department worker single-writer task: always cut an isolated worktree from t
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const runDirs: { member: string; targetDir: string | undefined }[] = [];
 		rt.pool.setMemberDir = async (member, targetDir) => {
 			runDirs.push({ member, targetDir });
@@ -619,7 +619,7 @@ it("dirty-directory warning on a department baseline isolation: checks the depar
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-dept-dirty-warning");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -628,7 +628,7 @@ it("dirty-directory warning on a department baseline isolation: checks the depar
 		]);
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		const verdict = { isolation: true, repo: dir, reason: "test" };
@@ -661,9 +661,9 @@ it("worktree show review base: after a sync catches up the parent, the diff cont
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-review-base");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			const deptWt = wt.createWorktree({ root: dir, taskId: wt.departmentWorktreeId("研发部"), kind: "department", department: "研发部" });
 			expect(wt.reviewBaseOf(deptWt), "without a sync the review base should equal the creation base").toBe(deptWt.baseCommit);
@@ -696,7 +696,7 @@ it("department main branch lost-and-recovered: a stale record with no unmerged c
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-dept-stale-recover");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -706,7 +706,7 @@ it("department main branch lost-and-recovered: a stale record with no unmerged c
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {
@@ -754,7 +754,7 @@ it("nested merge target locking: merging is refused while the target worktree is
 	const { ensureDirs } = __load2;
 	const dir = freshRepo("wt-merge-target-lock");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -764,7 +764,7 @@ it("nested merge target locking: merging is refused while the target worktree is
 		team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {
@@ -871,7 +871,7 @@ it("department auto-checkpoint inherits uncommitted dept-* changes cleanly into 
 	const { ensureDirs, hireMembers, loadTeam, saveTeam } = __load2;
 	const dir = freshRepo("wt-dept-auto-cp");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -882,7 +882,7 @@ it("department auto-checkpoint inherits uncommitted dept-* changes cleanly into 
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {

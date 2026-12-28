@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { Canvas, MessageAnimator, StewardViewComponent, ViewFeed, buildViewSnapshot, computeLayout, createPalette, helpOverlayGeometry, renderViewLines, routeMessage } from "../../src/tui/view/index.js";
+import { Canvas, MessageAnimator, OrdonViewComponent, ViewFeed, buildViewSnapshot, computeLayout, createPalette, helpOverlayGeometry, renderViewLines, routeMessage } from "../../src/tui/view/index.js";
 import * as __load0 from "../../src/tui/view/task-tree.js";
 import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
@@ -203,11 +203,11 @@ it("view/bottom-bar-help: invisible help under 28 columns does not swallow keys,
 	});
 	let closed = 0;
 	const tui = dev<TUI>({ terminal: { rows: 22, columns: 100 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		tui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -842,7 +842,7 @@ it("view/scroll-clip: viewport clipping with smooth scroll, partial-card visibil
 
 	// 3) Click hit protection: at scrollY=2 clicking a department title row must not hit the manager card that already scrolled up, while clicks inside the visible area must hit.
 	const fakeTui = dev<TUI>({ terminal: { rows: 36 }, requestRender() {} });
-	const bridge = dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+	const bridge = dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 		getSource: () => source,
 		getBossUsage: () => ({ cost: 0.3, tokens: 4000 }),
 		isInMode: () => true,
@@ -850,7 +850,7 @@ it("view/scroll-clip: viewport clipping with smooth scroll, partial-card visibil
 	});
 	feed.prefs.scrollY = 2;
 	feed.prefs.selectedId = undefined;
-	const comp = new StewardViewComponent(fakeTui, fakeTheme("dark"), feed, bridge, [], () => {});
+	const comp = new OrdonViewComponent(fakeTui, fakeTheme("dark"), feed, bridge, [], () => {});
 	comp.render(120);
 	const m1Card = dev<{ rect: { x: number; y: number } }>(panel(comp).lastLayout.cards.find((card) => card.id === "m1"));
 	expect(m1Card.rect.y === cardsTop - 2, "component layout should be partially visible at scrollY=2").toBeTruthy();
@@ -988,11 +988,11 @@ it("view/tasks-panel: after a live list shrink, Up/PageUp navigate from the visi
 		}));
 	let rows = rowsOf(3);
 	const source = dev<SnapshotSource>({ ...makeSnapshotSource(team), inFlightTasks: () => rows, taskHistory: () => [] });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} }),
 		fakeTheme("dark"),
 		new ViewFeed(),
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
 		[],
 		() => {},
 	);
@@ -1033,11 +1033,11 @@ it("view/tasks-panel: once the detail target is cleared live, navigation input i
 		{ taskId: "t-detail-b", assigner: "boss", assignerLabel: "boss", target: "m1", targetLabel: "Cheng", department: "Frontend", state: "active", text: "Task B body", createdAt: 10_001 },
 	];
 	const source = dev<SnapshotSource>({ ...makeSnapshotSource(team), inFlightTasks: () => rows, taskHistory: () => [] });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} }),
 		fakeTheme("dark"),
 		new ViewFeed(),
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({ getSource: () => source, isInMode: () => true, getBossUsage: () => ({ cost: 0, tokens: 0 }), getViewConfig: () => ({ motion: "off", ascii: false , language: "zh" }) }),
 		[],
 		() => {},
 	);

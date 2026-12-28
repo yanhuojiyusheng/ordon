@@ -8,11 +8,11 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withStateLock } from "../../../src/project/lock.ts";
-import { stewardPaths } from "../../../src/project/paths.ts";
+import { ordonPaths } from "../../../src/project/paths.ts";
 
 const cwd = process.argv[2];
 if (cwd === undefined) throw new Error("locked-writer.probe: missing argv <cwd>");
-const paths = stewardPaths(cwd);
+const paths = ordonPaths(cwd);
 const routesFile = join(paths.root, "receipt-routes.json");
 const deferredFile = join(paths.root, "deferred-followups.json");
 const sleep = (ms: number): void => {

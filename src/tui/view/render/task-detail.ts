@@ -5,7 +5,7 @@ import type { Canvas, CellStyle } from "../canvas.js";
 import { formatClock, formatDuration } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
 import type { TaskTreeRow } from "../task-tree.js";
-import { fill, labelPrefix, LIST_SEP, pickLang, type StewardLanguage, TXT, type ViewLabelKey } from "../text.js";
+import { fill, labelPrefix, LIST_SEP, pickLang, type OrdonLanguage, TXT, type ViewLabelKey } from "../text.js";
 import type { TaskDeliverableView, ViewTaskHistoryItem, ViewTaskItem } from "../types.js";
 import { drawPlanStepRow, historyOutcomeVisual, inFlightStateVisual, labelLineStyle, wrapLogLine } from "./shared.js";
 import type { DetailVisualRow, LabeledLine } from "./types.js";
@@ -22,7 +22,7 @@ export function drawTaskDetailContent(input: {
 	maxY: number;
 	innerW: number;
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	treeRow?: TaskTreeRow;
 	liveItem?: ViewTaskItem;

@@ -1,7 +1,7 @@
 import { symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
@@ -9,7 +9,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import type { BossCreateWfParams } from "../../src/tools/wf-schema.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { appendWorkflowHistory, mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import { type GetWfDefinitionSnapshot, type GetWfJsonSnapshot, WF_DEFINITION_REFUSED_PREFIX } from "../../src/workflow/wf-snapshot.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -42,7 +42,7 @@ describe("get-wf-definition", () => {
 
 	it("reads a live workflow definition that round-trips cleanly into create_wf({ preview: true }), and flags M13 redacted values explicitly", async () => {
 		const dir = freshGitRepo("wf-def-live");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -51,7 +51,7 @@ describe("get-wf-definition", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-wf-def-live",
 			idleCoalesceMs: 0,
@@ -148,7 +148,7 @@ describe("get-wf-definition", () => {
 
 	it("honestly marks archived workflow definitions incomplete with missingFields, enforces owner-only access, and requires wfId", async () => {
 		const dir = freshGitRepo("wf-def-archived-auth");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -158,7 +158,7 @@ describe("get-wf-definition", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-wf-def-archived",
 			idleCoalesceMs: 0,
@@ -305,7 +305,7 @@ describe("get-wf-definition", () => {
 
 describe("get-wf-deliverables", () => {
 	function setupTeam(dir: string) {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -314,14 +314,14 @@ describe("get-wf-deliverables", () => {
 			{ name: "w2", codename: "Bob", role: "worker", department: "eng" },
 		]);
 		saveTeam(paths, team);
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		trackRuntime(runtime);
 		return { runtime, paths };
 	}
 
 	function seedActiveStep(
 		dir: string,
-		runtime: StewardRuntime,
+		runtime: OrdonRuntime,
 		opts: { wfId: string; taskId: string; owner: string; ownerDepartment: string; member: string },
 	): void {
 		const member = runtime.reload().members[opts.member]!;
@@ -577,7 +577,7 @@ describe("get-wf-ready-task-queue", () => {
 
 	it("get_wf({ section: 'ready' | 'decisions' }) keeps the task-level queue alongside the workflow summary", async () => {
 		const dir = freshGitRepo("get-wf-ready-task-queue");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -586,7 +586,7 @@ describe("get-wf-ready-task-queue", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-get-wf-ready-task-queue",
 			idleCoalesceMs: 0,

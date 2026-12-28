@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import { type MemberUsage, ZERO_USAGE } from "../../src/team/types.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 function blockMetricsFile(filePath: string): void {
@@ -14,7 +14,7 @@ it("boss-root-metrics: failed append keeps pending and watermark so a later flus
 	const { dir, paths } = freshProject("boss-root-metric-append-failure");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-failure",
 		deliverToBoss: () => {},
@@ -60,7 +60,7 @@ it("boss-root-metrics: undefined Boss usage keeps pending, warns, and writes onc
 	let bossReady = false;
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-unavailable",
 		deliverToBoss: () => {},
@@ -101,7 +101,7 @@ it("boss-root-metrics: failed direct write keeps pending and flushes it before t
 	const { dir, paths } = freshProject("boss-root-metric-direct-failure");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-direct",
 		deliverToBoss: () => {},
@@ -147,7 +147,7 @@ it("boss-root-metrics: explicit no-delta clears pending without warning or dupli
 	const { dir, paths } = freshProject("boss-root-metric-no-delta");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-no-delta",
 		deliverToBoss: () => {},
@@ -180,7 +180,7 @@ it("boss-root-metrics: failed direct non-running write keeps pending and stop re
 	const { dir, paths } = freshProject("boss-root-metric-direct-nonrunning-failure");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-direct-nonrunning",
 		deliverToBoss: () => {},
@@ -216,7 +216,7 @@ it("boss-root-metrics: repeated direct failures keep the earlier pending metric 
 	const { dir, paths } = freshProject("boss-root-metric-direct-keep-earlier");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-direct-keep-earlier",
 		deliverToBoss: () => {},
@@ -255,7 +255,7 @@ it("boss-root-metrics: running branch keeps an earlier pending metric instead of
 	const { dir, paths } = freshProject("boss-root-metric-running-keep-earlier");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-running-keep-earlier",
 		deliverToBoss: () => {},
@@ -302,7 +302,7 @@ it("boss-root-metrics: failed pending flush in non-running state does not let th
 	let bossCost = 0;
 	let usageCalls = 0;
 	let failNextUsageCalls = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-metric-no-steal",
 		deliverToBoss: () => {},

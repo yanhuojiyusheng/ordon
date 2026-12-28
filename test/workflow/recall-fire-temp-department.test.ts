@@ -2,14 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { departmentBy, departmentOf } from "../../src/team/department.ts";
 import { dissolveDepartment, ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 it("firing a temporary-department member keeps departmentTemporary so whole-department recall rebuilds it as temporary", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-recall-fire-temp-dept-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-recall-fire-temp-dept-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -18,7 +18,7 @@ it("firing a temporary-department member keeps departmentTemporary so whole-depa
 	]);
 	saveTeam(paths, team);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const fired = await runtime.fire(["tmp_mgr", "tmp_w"]);
 		expect(fired.ok, fired.message).toBe(true);

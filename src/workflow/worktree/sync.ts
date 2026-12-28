@@ -86,7 +86,7 @@ export function syncWorktree(
 		if (dirty.files.length > 0) {
 			const cp = checkpointWorktreeCommit(
 				record.path,
-				options.checkpointMessage ?? `steward(${record.taskId}/pre-sync): checkpoint before sync`,
+				options.checkpointMessage ?? `ordon(${record.taskId}/pre-sync): checkpoint before sync`,
 			);
 			if (!cp.ok) {
 				return { ok: false, fromBranch, reason: cp.reason, reasonZh: cp.reasonZh };
@@ -133,7 +133,7 @@ export function syncWorktree(
 		"merge",
 		"--no-edit",
 		"-m",
-		`steward: sync ${record.taskId} from ${fromBranch}`,
+		`ordon: sync ${record.taskId} from ${fromBranch}`,
 		`refs/heads/${fromBranch}`,
 	]);
 	if (synced.ok) {

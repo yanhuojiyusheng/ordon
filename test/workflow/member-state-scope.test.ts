@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { type FreshBlock, LiveContext } from "../../src/extension/retention.ts";
 import { attachMemberCwdBlock } from "../../src/rack/member-cwd.ts";
 import { buildMemberState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 
@@ -13,13 +13,13 @@ describe("member-state-assigner-label-scope", () => {
 	/**
 	 * Regression: the rendered `from=<assignerLabel>` on the Current/Next task lines must be part of the strongly
 	 * consistent scope and of the per-task fingerprint, otherwise a manager hand-over (which rewrites ordinary members'
-	 * task `assignerLabel`) leaves the frozen `[STEWARD ACTIVE]` block showing the old `from=` forever.
+	 * task `assignerLabel`) leaves the frozen `[ORDON ACTIVE]` block showing the old `from=` forever.
 	 */
 
 	const msg = (id: number) => ({ role: "user", content: `M${id}` });
 
 	it("member state scope changes when only a task's assignerLabel changes (Current and Next slots)", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-member-assigner-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-member-assigner-")));
 		const { team } = buildSampleTeam(dir);
 		const member = team.members.w1!;
 		const base = { member, team, statuses: [] as never[] };
@@ -78,14 +78,14 @@ describe("member-state-worktree-branch-scope", () => {
 	/**
 	 * Regression: the rendered `worktree=<worktreeBranch>` on the Current task line must be part of the strongly
 	 * consistent scope (it was already in `taskScopeEntries` but missing from `renderedTaskSignature`), otherwise a
-	 * worktree re-attach that only changes `worktreeBranch` leaves the frozen `[STEWARD ACTIVE]` block showing the old
+	 * worktree re-attach that only changes `worktreeBranch` leaves the frozen `[ORDON ACTIVE]` block showing the old
 	 * `worktree=` forever.
 	 */
 
 	const msg = (id: number) => ({ role: "user", content: `M${id}` });
 
 	it("member state scope changes when only the Current task's worktreeBranch changes", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-member-worktree-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-member-worktree-")));
 		const { team } = buildSampleTeam(dir);
 		const member = team.members.w1!;
 		const base = { member, team, statuses: [] as never[] };
@@ -142,8 +142,8 @@ describe("member-context-scope", () => {
 	 * was always false and every pure task convergence turn looked like a hard scope change and re-anchored the whole block, losing the whole prefix cache.
 	 */
 	it("workflow/member-context-scope: memberContextOf forwards the pure-task convergence fingerprint, and task drain does not re-anchor", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-member-scope-"));
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-member-scope", deliverToBoss: () => {} }));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-member-scope-"));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-member-scope", deliverToBoss: () => {} }));
 		try {
 			buildSampleTeam(dir);
 			rt.pool.runTask = async () => ({ status: "done", text: "Conclusion: fix is complete" });
@@ -199,7 +199,7 @@ describe("member-context-scope", () => {
 	});
 
 	it("workflow/member-context-scope: visible project notes re-anchor immediately, cut-off-only edits stay lazy (no stale [NOTES])", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-member-notes-scope-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-member-notes-scope-"));
 		try {
 			const { team } = buildSampleTeam(dir);
 			const member = team.members.w1!;

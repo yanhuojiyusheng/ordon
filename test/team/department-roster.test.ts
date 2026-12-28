@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import {
-	StewardRuntime,
+	OrdonRuntime,
 	__load0,
 	__load1,
 	__load10,
@@ -47,7 +47,7 @@ import {
 	runTool,
 	runtimeModule,
 	saveTeam,
-	stewardPaths,
+	ordonPaths,
 	textOf,
 	tmpdir,
 	upOfLike,
@@ -73,8 +73,8 @@ afterEach(() => {
 
 // ---- Departments: who works at which post, and who reports to whom ----
 it("departments: only boss can create one, and creation requires a sitting manager", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "m1", codename: "Nel", role: "manager", department: "" }]);
@@ -104,9 +104,9 @@ it("departments: only boss can create one, and creation requires a sitting manag
 });
 
 it("departments: after creation/appointment is persisted by the runtime the role survives and identity is rebound to the session", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-deptrt-")));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-deptrt-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 // w1 is enrolled first as a worker: in practice this is the trigger for "the old role overwrites the new role back".
@@ -115,7 +115,7 @@ it("departments: after creation/appointment is persisted by the runtime the role
 		{ name: "w2", codename: "Bea", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const rebound: string[] = [];
 	inner(runtime).pool.rebindRole = async (name) => {
 		rebound.push(name);
@@ -149,8 +149,8 @@ it("departments: after creation/appointment is persisted by the runtime the role
 });
 
 it("departments: the manager index is rebuilt from the member table (a same-batch entry carrying a manager is not missed)", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-deptalign-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-deptalign-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 // Goes through plain `hireMembers()` (not applyHire): previously only the caller remembered to write dept.manager,
@@ -168,8 +168,8 @@ it("departments: the manager index is rebuilt from the member table (a same-batc
 });
 
 it("departments: multiple members entering a new department require a manager, while a single member may land first and be appointed later", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const many = checkDepartments(team, [
@@ -195,8 +195,8 @@ it("departments: multiple members entering a new department require a manager, w
 });
 
 it("departments: persisted across tasks, the legacy general department migrates to boss-direct", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 // Lay down an old roster: everyone hangs off general, and the department table also has a general.
 	const legacy = {
@@ -228,8 +228,8 @@ it("departments: persisted across tasks, the legacy general department migrates 
 });
 
 it("departments: reserved-direct keywords are rejected for new departments, while existing data with such a department still loads unchanged", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-reserved-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-reserved-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "m1", codename: "Nel", role: "manager", department: "" }]);
@@ -269,8 +269,8 @@ it("departments: reserved-direct keywords are rejected for new departments, whil
 });
 
 it("departments: legacy Chinese global/default aliases also migrate to boss-direct (Chinese compatibility is not lost to the English migration)", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-alias-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-alias-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const legacy = {
 		version: 1,
@@ -357,8 +357,8 @@ it("departments: a manager cannot fabricate a department by hiring into a new on
 });
 
 it("departments: after the manager leaves the department stays vacant, and the old manager is demoted back to worker on appointment", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -383,8 +383,8 @@ it("departments: after the manager leaves the department stays vacant, and the o
 });
 
 it("departments: the member prompt's first line states the department membership or boss-direct identity", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -407,8 +407,8 @@ it("departments: the member prompt's first line states the department membership
 });
 
 it("H3: rehiring the same name after a fire creates a newcomer — generation+1 and a fresh session file", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-gen-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-gen-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const first = must(
@@ -431,7 +431,7 @@ it("roster: after same-name rehire and repeated suspension only one live identit
 	const { dir, paths, team } = freshProject("roster-transitions");
 	hireMembers(team, paths, [{ name: "lin", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		expect((await runtime.fire(["lin"])).ok, "suspend the original member first").toBeTruthy();
 		const rehire = await hireApproved(runtime, [{ name: "lin" }]);
@@ -462,8 +462,8 @@ it("H3: events of an old generation do not reach the new member's panel state (v
 // This only counts as testing the filter if the events are fed to the handler registered by runtime.start();
 // previously the test re-implemented the predicate itself (accept = generation === member.generation),
 // so deleting the production code would not go red — a tautology, bounced back once in audit.
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-gen2-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-gen2-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "docs" }]);
@@ -475,7 +475,7 @@ it("H3: events of an old generation do not reach the new member's panel state (v
 	saveTeam(paths, team);
 	expect(second.generation, `precondition: the rehire should be generation 2, got ${second.generation}`).toBe(2);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
 // In production all events come in through RackPool.onMemberEvent's registry; here they are fed to the same handlers,
 // exercising the generation filter in src/workflow/runtime.ts (not a predicate rewritten in the test).
@@ -496,8 +496,8 @@ it("H3: events of an old generation do not reach the new member's panel state (v
 });
 
 it("M8: a worker joining a new department does not become its manager, and reports only point there once the manager is seated", () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-mgr-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-mgr-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 // Hiring only workers into a department that does not exist yet: the department is created "manager vacant", and workers do not stand in as acting leads
@@ -544,9 +544,9 @@ it("multi-level department tree: parent persistence, maxDepartmentDepth validati
 	expect(pickConfig({ maxDepartmentDepth: 3 }, "cfg.json").maxDepartmentDepth, "the config should allow overriding maxDepartmentDepth").toBe(3);
 	expect(pickConfig({ maxDepartmentDepth: 0 }, "cfg.json").maxDepartmentDepth, "an illegal maxDepartmentDepth should fall back to the default").toBe(2);
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-tree-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-tree-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -629,9 +629,9 @@ it("multi-level permissions and report routing: managers hard-block cross-level 
 	const { isSuperiorOf } = __load5;
 	const { readHandover } = __load6;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-authz-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-authz-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -679,7 +679,7 @@ it("multi-level permissions and report routing: managers hard-block cross-level 
 // 5) A level-2 manager's upward report routes to the level-1 manager (never straight to boss); if the level-1 manager is vacant it lands in the parent department's handover book
 		const bossMsgs: string[] = [];
 		const inserts: Array<{ name?: string; who?: string; text: string }> = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossMsgs.push(text);
@@ -721,11 +721,11 @@ it("multi-level permissions and report routing: managers hard-block cross-level 
 
 it("two-level visibility and reporting chain: boss and every manager see only two levels down, bottom staff see the full line of superiors while other departments stay hidden, get_task is trimmed in sync", async () => {
 	const deptMod = __load0;
-	const { bossVisibleMembers, buildMemberState, buildStewardState } = __load7;
+	const { bossVisibleMembers, buildMemberState, buildOrdonState } = __load7;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-vis-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-vis-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -755,7 +755,7 @@ it("two-level visibility and reporting chain: boss and every manager see only tw
 //    but not the third-level bottom employees (Ayan, He Ming, Shen Yan)!
 		const bossVis = bossVisibleMembers(team).allVisible.map((m) => m.name).sort();
 		expect(bossVis.join(","), `boss's visible list should hold only two levels (no level-3 bottom staff): ${bossVis.join(",")}`).toBe("direct1,l1a,l1b,l2a1,l2a2,l2b1,w_l1");
-		const bossState = buildStewardState({ team, statuses: [], task: "multi-level department acceptance" });
+		const bossState = buildOrdonState({ team, statuses: [], task: "multi-level department acceptance" });
 		const bossStateText = must(must(bossState, "state block missing").state, "state block missing");
 		expect(bossStateText.includes("Direct reports (assign first): Dash(worker)") &&
 				bossStateText.includes("Departments (assign first): Ming(manager)/eng · Ning(manager)/qa"), `boss [TEAM] should split boss-direct and level-1 departments by fractal: \n${bossStateText}`).toBeTruthy();
@@ -815,7 +815,7 @@ it("two-level visibility and reporting chain: boss and every manager see only tw
 		expect(!authorize(team, { from: "l2a1", action: "create_task", target: "direct1" }).ok, "a level-2 manager must not dispatch to boss-direct members across levels").toBeTruthy();
 
 // 5) get_task() overview is trimmed to two levels for boss too; an explicit taskId still reaches bottom tasks
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		inner(rt).pool.runTask = async () => new Promise(() => {});
 		inner(rt).pool.setContext = async () => {};
 		inner(rt).pool.insert = async () => "";
@@ -842,9 +842,9 @@ it("dept tool and organization changes: boss and managers create departments/mov
 		expect(!((ROLE_TOOLS as Record<string, readonly string[]>)[role] ?? []).includes("dept"), `${role} should not own the dept tool`).toBeTruthy();
 	}
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-tool-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-tool-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -857,7 +857,7 @@ it("dept tool and organization changes: boss and managers create departments/mov
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const rebound: string[] = [];
 		const dirtyMarked: string[] = [];
 		const said: Array<{ name: string; text: string; opts?: { spawn?: boolean } }> = [];
@@ -965,9 +965,9 @@ it("dept tool and organization changes: boss and managers create departments/mov
 });
 
 it("hire span reminder: at 7 direct reports it suggests building a department/sub-department, and does not misfire at the depth limit", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-hire-hint-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-hire-hint-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -979,7 +979,7 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -1029,10 +1029,10 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 	}
 });
 
-it("hire beyond 6 direct reports: as [from steward] the system delivers split-department reminders to boss and to managers below the depth limit", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-hire-span-prompt-")));
+it("hire beyond 6 direct reports: as [from ordon] the system delivers split-department reminders to boss and to managers below the depth limit", async () => {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-hire-span-prompt-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "d1", codename: "Al", role: "worker", department: "" },
@@ -1045,7 +1045,7 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 
 		const bossDeliveries: Array<{ text: string; delivery?: string }> = [];
 		const memberInserts: Array<{ target: string; text: string; streaming?: "steer" | "followUp" }> = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: (text, delivery) => {
@@ -1063,24 +1063,24 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 			return { disposition: "queued" };
 		};
 		try {
-// 1) Exactly 6 direct reports: under 6, no [from steward] system prompt is emitted.
+// 1) Exactly 6 direct reports: under 6, no [from ordon] system prompt is emitted.
 			rt.setBossState("running");
 			const h6 = await rt.hire([{ name: "d6", codename: "Fi", role: "worker", department: "" }]);
 			expect(h6.ok && bossDeliveries.length === 0 && inner(rt).steerBatcher.count("boss") === 0, `6 direct reports do not exceed 6, so no system split reminder should be injected: ${JSON.stringify(bossDeliveries)}`).toBeTruthy();
 
-// 2) 7th direct report (>6): while boss is running it enters steerBatcher, and turn_end flushes it as a [from steward] steer prompt.
+// 2) 7th direct report (>6): while boss is running it enters steerBatcher, and turn_end flushes it as a [from ordon] steer prompt.
 			const h7 = await rt.hire([{ name: "d7", codename: "Gi", role: "worker", department: "" }]);
 			expect(h7.ok && inner(rt).steerBatcher.count("boss") === 1, `7 direct reports should enter boss's steerBatcher for injection at turn_end: count=${inner(rt).steerBatcher.count("boss")}`).toBeTruthy();
 			expect(rt.flushSteers("boss"), "turn_end should flush the over-6-direct-reports system reminder").toBe(true);
 			expect(bossDeliveries.length === 1 &&
 				bossDeliveries[0]?.delivery === "steer" &&
-				bossDeliveries[0]?.text.startsWith("[from steward]\n") &&
+				bossDeliveries[0]?.text.startsWith("[from ordon]\n") &&
 				bossDeliveries[0]?.text.includes("more than 6 member(s)") &&
 				bossDeliveries[0]?.text.includes("Before dispatch") &&
 				bossDeliveries[0]?.text.includes("by function") &&
 				bossDeliveries[0]?.text.includes("Gi(d7, worker)"), `the boss system reminder content or delivery mode does not match: ${JSON.stringify(bossDeliveries[0])}`).toBeTruthy();
 
-// 3) Explicit notifyDirectSpan: false (simulating a manual /steward hire CLI) triggers no automatic system wake.
+// 3) Explicit notifyDirectSpan: false (simulating a manual /ordon hire CLI) triggers no automatic system wake.
 			bossDeliveries.length = 0;
 			rt.setBossState("idle");
 			const h8Silent = await rt.hire(
@@ -1090,7 +1090,7 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 			);
 			expect(h8Silent.ok && bossDeliveries.length === 0 && !inner(rt).steerBatcher.has("boss"), `notifyDirectSpan=false should not proactively deliver a system reminder: ${JSON.stringify(bossDeliveries)}`).toBeTruthy();
 
-// 4) Level-1 manager eng has more than 6 direct reports (7) -> a [from steward] steer is delivered to the manager itself to suggest splitting sub-departments.
+// 4) Level-1 manager eng has more than 6 direct reports (7) -> a [from ordon] steer is delivered to the manager itself to suggest splitting sub-departments.
 			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
 			memberInserts.length = 0;
 			const l1Hire = await rt.hire(
@@ -1098,15 +1098,15 @@ it("hire beyond 6 direct reports: as [from steward] the system delivers split-de
 				{ name: "d1", generation: 1, department: "eng" },
 			);
 			expect(l1Hire.ok, `a level-1 manager expanding should succeed: ${msgOf(l1Hire)}`).toBeTruthy();
-			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from steward]\n"));
+			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from ordon]\n"));
 			expect(rt.memberContextOf("d1")?.state).toContain("Before dispatch");
-			expect(rt.stewardState()?.state).not.toContain("Before dispatch");
+			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
 			expect(l1Prompt &&
 				l1Prompt.streaming === "steer" &&
 				l1Prompt.text.includes("more than 6 member(s)") &&
 				l1Prompt.text.includes("sub-department") &&
 				l1Prompt.text.includes("Before dispatch") &&
-				l1Prompt.text.includes("by function"), `a level-1 manager beyond 6 direct reports should receive the [from steward] sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
+				l1Prompt.text.includes("by function"), `a level-1 manager beyond 6 direct reports should receive the [from ordon] sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
 
 // 5) Level-2 manager cache (already at maxDepartmentDepth=2) with 7 direct reports triggers no sub-department reminder.
 			await rt.createDepartment("cache", "d2", { parent: "eng" });
@@ -1166,9 +1166,9 @@ it("sub-department manager escalating a report: bypassing to boss requires criti
 	expect(emitted.length === 1 && emitted[0]?.escalate === true && emitted[0]?.severity === "critical", "an escalate=true event should be emitted").toBeTruthy();
 
 // Runtime check: deliverReport sends a sub-department manager's emergency escalation straight to boss and copies the in-office parent manager; when the parent manager is vacant it does not copy itself
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-submgr-escalate-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-submgr-escalate-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1180,7 +1180,7 @@ it("sub-department manager escalating a report: bypassing to boss requires criti
 
 		const bossMsgs: Array<{ text: string; urgent?: string | boolean }> = [];
 		const inserts: Array<{ name?: string; who?: string; text: string }> = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: (text, urgent) => {
@@ -1231,9 +1231,9 @@ it("sub-department manager escalating a report: bypassing to boss requires criti
 it("swapping a dept lead: the office's tasks are atomically transferred to the new manager, the new manager cannot self-accept, and the demoted former manager stops receiving reports", async () => {
 	const { readTaskLedger } = __load12;
 	const { readHandover } = __load6;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-lead-transfer-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-lead-transfer-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1247,7 +1247,7 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 
 		const inserts: Array<{ name?: string; who?: string; text: string }> = [];
 		const bossMsgs: Array<{ text: string; mode?: string }> = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: (text, mode) => {

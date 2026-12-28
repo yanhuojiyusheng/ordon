@@ -35,7 +35,7 @@ function toolTurn(name: string, args: Record<string, unknown>): unknown[] {
 function scanSummary(members: Record<string, unknown>, sessions: Record<string, unknown[]>) {
 	const project = mkdtempSync(join(tmpdir(), "analyze-tokens-"));
 	try {
-		const teamDir = join(project, ".pi/steward/teams/t1");
+		const teamDir = join(project, ".pi/ordon/teams/t1");
 		mkdirSync(join(teamDir, "members"), { recursive: true });
 		writeFileSync(join(teamDir, "team.json"), JSON.stringify({ members }));
 		for (const [dir, entries] of Object.entries(sessions)) {
@@ -67,7 +67,7 @@ function scanEdges(members: Record<string, unknown>, sessions: Record<string, un
 function scan(members: Record<string, unknown>, dirs: string[]): Attributed[] {
 	const project = mkdtempSync(join(tmpdir(), "analyze-tokens-"));
 	try {
-		const teamDir = join(project, ".pi/steward/teams/t1");
+		const teamDir = join(project, ".pi/ordon/teams/t1");
 		mkdirSync(join(teamDir, "members"), { recursive: true });
 		writeFileSync(join(teamDir, "team.json"), JSON.stringify({ members }));
 		for (const dir of dirs) {
@@ -138,7 +138,7 @@ describe("analyze-tokens session attribution", () => {
 		// the member name (`2`) instead of the directory member `lin` (generation 2).
 		const project = mkdtempSync(join(tmpdir(), "analyze-tokens-"));
 		try {
-			const teamDir = join(project, ".pi/steward/teams/t1");
+			const teamDir = join(project, ".pi/ordon/teams/t1");
 			const legacyDir = join(teamDir, "sessions", "lin");
 			mkdirSync(legacyDir, { recursive: true });
 			writeFileSync(
@@ -231,10 +231,10 @@ describe("analyze-tokens offline trigger attribution", () => {
 			{ lead1: { codename: "Leah", role: "boss" } },
 			{
 				"Leah-lead1": [
-					...userTurn("[steward wait wake] awaited event arrived (delivering 1 receipts including buffered updates):\n\n[deliver v1 from w1] done"),
-					...userTurn("[steward WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight."),
-					...userTurn("[steward DEADLOCK WARNING] Circular wait detected (boss → w1 → boss); all parties are waiting."),
-					...userTurn("[steward] Task t-1 was settled by boss. No tasks remain; you may stay idle."),
+					...userTurn("[ordon wait wake] awaited event arrived (delivering 1 receipts including buffered updates):\n\n[deliver v1 from w1] done"),
+					...userTurn("[ordon WAIT OVER] The tasks or conversation partners you were waiting for are no longer in flight."),
+					...userTurn("[ordon DEADLOCK WARNING] Circular wait detected (boss → w1 → boss); all parties are waiting."),
+					...userTurn("[ordon] Task t-1 was settled by boss. No tasks remain; you may stay idle."),
 				],
 			},
 		);

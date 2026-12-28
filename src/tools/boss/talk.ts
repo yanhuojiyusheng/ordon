@@ -3,17 +3,17 @@ import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import { validateTalkText } from "../../rack/rack-protocol.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
-import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
+import type { OrdonErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossTalkParametersSchema, talkToolDocs } from "../org-tool-schemas.js";
 
 type TalkDetails =
 	| { status: "sent"; target: string; codename: string }
-	| { status: "blocked" | "error"; ok: false; code?: StewardErrorCode; related?: string[] };
+	| { status: "blocked" | "error"; ok: false; code?: OrdonErrorCode; related?: string[] };
 
 export function createTalkTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossTalkParametersSchema, TalkDetails> {
 	const docs = talkToolDocs("boss");
 	return {

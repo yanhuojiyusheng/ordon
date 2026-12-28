@@ -27,10 +27,10 @@ syncBuiltinESMExports();
 const module = new URL("../../../src/workflow/runtime.ts", import.meta.url).href;
 const lockModule = new URL("../../../src/project/lock.ts", import.meta.url).href;
 const approvalModule = new URL("../../../src/team/approval.ts", import.meta.url).href;
-const { StewardRuntime } = await import(module);
+const { OrdonRuntime } = await import(module);
 const { withStateLock } = await import(lockModule);
 const { saveApproval } = await import(approvalModule);
-const owner = new StewardRuntime({ cwd, deliverToBoss: () => {} });
+const owner = new OrdonRuntime({ cwd, deliverToBoss: () => {} });
 try {
 	if (action === "submit") {
 		withStateLock(owner.paths, () => {

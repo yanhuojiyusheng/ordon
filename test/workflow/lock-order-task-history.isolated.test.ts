@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 import { acquireProjectLock, ProjectBusyError } from "../../src/project/lock.ts";
 import { reportFile } from "../../src/project/paths.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -38,8 +38,8 @@ function setup(tag: string) {
 	return fixture;
 }
 
-function makeRuntime(fixture: ReturnType<typeof setup>, sessionId: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function makeRuntime(fixture: ReturnType<typeof setup>, sessionId: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: fixture.dir,
 		sessionId,
 		idleCoalesceMs: 0,

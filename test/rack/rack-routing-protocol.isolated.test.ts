@@ -4,15 +4,15 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import registerSteward from "../../src/extension/steward.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import registerOrdon from "../../src/extension/ordon.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import {
 	memberRpcTimeoutReply,
 } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { dispatchMemberRequest } from "../../src/tools/member/request.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 import { type FakeTimer, rackState, runtimeState } from "./_rack-internals.ts";
@@ -20,83 +20,83 @@ import { RACK_HANDSHAKE_MS, childOf, crashScope, flagHost, must, portOf, root, s
 
 const { RackProcess } = hostModule;
 
-it("rack-routing: PI_STEWARD_IN_RACK blocks recursive loading, and a corrupt protocol frame writes a crash log instead of being swallowed silently", async () => {
+it("rack-routing: PI_ORDON_IN_RACK blocks recursive loading, and a corrupt protocol frame writes a crash log instead of being swallowed silently", async () => {
 	const { rackSpawnEnv } = hostModule;
 
-	// 1) rackSpawnEnv injects PI_STEWARD_IN_RACK=1 automatically, and the extension entry point exits early on it instead of registering recursively
+	// 1) rackSpawnEnv injects PI_ORDON_IN_RACK=1 automatically, and the extension entry point exits early on it instead of registering recursively
 	const env = rackSpawnEnv(6, {});
-	expect(env.PI_STEWARD_IN_RACK, `rackSpawnEnv must inject PI_STEWARD_IN_RACK=1: ${JSON.stringify(env)}`).toBe("1");
-	const prev = process.env.PI_STEWARD_IN_RACK;
+	expect(env.PI_ORDON_IN_RACK, `rackSpawnEnv must inject PI_ORDON_IN_RACK=1: ${JSON.stringify(env)}`).toBe("1");
+	const prev = process.env.PI_ORDON_IN_RACK;
 	let registered = 0;
-	process.env.PI_STEWARD_IN_RACK = "1";
+	process.env.PI_ORDON_IN_RACK = "1";
 	try {
 		const api = {
 			registerCommand: () => { registered += 1; },
 			registerTool: () => { registered += 1; },
 			on: () => { registered += 1; },
-		} as unknown as Parameters<typeof registerSteward>[0];
-		registerSteward(api);
+		} as unknown as Parameters<typeof registerOrdon>[0];
+		registerOrdon(api);
 	} finally {
-		if (prev === undefined) delete process.env.PI_STEWARD_IN_RACK;
-		else process.env.PI_STEWARD_IN_RACK = prev;
+		if (prev === undefined) delete process.env.PI_ORDON_IN_RACK;
+		else process.env.PI_ORDON_IN_RACK = prev;
 	}
-	expect(registered, `with PI_STEWARD_IN_RACK=1 the extension must not register any command/tool/hook recursively: ${registered} actually`).toBe(0);
+	expect(registered, `with PI_ORDON_IN_RACK=1 the extension must not register any command/tool/hook recursively: ${registered} actually`).toBe(0);
 
-	// 1a) At rack startup PI_STEWARD_IN_RACK is turned into the flagHost.__piStewardInRack flag and then cleared from process.env at once,
+	// 1a) At rack startup PI_ORDON_IN_RACK is turned into the flagHost.__piOrdonInRack flag and then cleared from process.env at once,
 	//     which keeps blocking same-process recursive loading while preventing member bash children from inheriting a polluted variable
-	const prevFlag = flagHost.__piStewardInRack;
-	flagHost.__piStewardInRack = true;
-	delete process.env.PI_STEWARD_IN_RACK;
+	const prevFlag = flagHost.__piOrdonInRack;
+	flagHost.__piOrdonInRack = true;
+	delete process.env.PI_ORDON_IN_RACK;
 	try {
 		const api = {
 			registerCommand: () => { registered += 1; },
 			registerTool: () => { registered += 1; },
 			on: () => { registered += 1; },
-		} as unknown as Parameters<typeof registerSteward>[0];
-		registerSteward(api);
+		} as unknown as Parameters<typeof registerOrdon>[0];
+		registerOrdon(api);
 	} finally {
-		if (prevFlag === undefined) delete flagHost.__piStewardInRack;
-		else flagHost.__piStewardInRack = prevFlag;
-		if (prev !== undefined) process.env.PI_STEWARD_IN_RACK = prev;
+		if (prevFlag === undefined) delete flagHost.__piOrdonInRack;
+		else flagHost.__piOrdonInRack = prevFlag;
+		if (prev !== undefined) process.env.PI_ORDON_IN_RACK = prev;
 	}
-	expect(registered, `with __piStewardInRack=true (and process.env already cleaned) the extension must not register recursively either: ${registered} actually`).toBe(0);
+	expect(registered, `with __piOrdonInRack=true (and process.env already cleaned) the extension must not register recursively either: ${registered} actually`).toBe(0);
 
-	// 1b) When the outer process carries PI_STEWARD_IN_RACK=1 (a member running pnpm test inside a Rack),
+	// 1b) When the outer process carries PI_ORDON_IN_RACK=1 (a member running pnpm test inside a Rack),
 	//     Vitest's global setup clears it before any case runs, so the extension entry point cannot exit early and cause a false red.
-	expect(process.env.PI_STEWARD_IN_RACK, `the Vitest global setup must clear the inherited PI_STEWARD_IN_RACK before any case runs: ${process.env.PI_STEWARD_IN_RACK}`).toBe(undefined);
-	const probeDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-in-rack-probe-")));
+	expect(process.env.PI_ORDON_IN_RACK, `the Vitest global setup must clear the inherited PI_ORDON_IN_RACK before any case runs: ${process.env.PI_ORDON_IN_RACK}`).toBe(undefined);
+	const probeDir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-in-rack-probe-")));
 	const probeScript = join(probeDir, "in-rack-probe.ts");
 	const setupUrl = pathToFileURL(join(root, "test/helpers/setup.ts")).href;
-	const stewardUrl = pathToFileURL(join(root, "src/extension/steward.ts")).href;
+	const ordonUrl = pathToFileURL(join(root, "src/extension/ordon.ts")).href;
 	writeFileSync(
 		probeScript,
 		[
 			`import ${JSON.stringify(setupUrl)};`,
-			`import registerSteward from ${JSON.stringify(stewardUrl)};`,
+			`import registerOrdon from ${JSON.stringify(ordonUrl)};`,
 			"let registered = 0;",
 			"const api = {",
 			"\tregisterCommand: () => { registered += 1; },",
 			"\tregisterTool: () => { registered += 1; },",
 			"\ton: () => { registered += 1; },",
 			"};",
-			"registerSteward(api);",
-			"process.stdout.write(JSON.stringify({ registered, inRack: process.env.PI_STEWARD_IN_RACK ?? null }));",
+			"registerOrdon(api);",
+			"process.stdout.write(JSON.stringify({ registered, inRack: process.env.PI_ORDON_IN_RACK ?? null }));",
 		].join("\n"),
 	);
-	const polluted = await spawnProbe(probeScript, { env: { PI_STEWARD_IN_RACK: "1" } }).done;
+	const polluted = await spawnProbe(probeScript, { env: { PI_ORDON_IN_RACK: "1" } }).done;
 	expect(polluted.code, `the probe under a polluted environment must exit cleanly: ${polluted.stderr}`).toBe(0);
 	const probeReport = JSON.parse(polluted.stdout || "{}");
-	expect(probeReport.inRack, `setup must clear the inherited PI_STEWARD_IN_RACK: ${polluted.stdout}`).toBe(null);
-	expect(probeReport.registered, `with PI_STEWARD_IN_RACK=1 the extension must still register as usual (otherwise a whole run turns falsely red): ${polluted.stdout}`).toBeGreaterThan(0);
+	expect(probeReport.inRack, `setup must clear the inherited PI_ORDON_IN_RACK: ${polluted.stdout}`).toBe(null);
+	expect(probeReport.registered, `with PI_ORDON_IN_RACK=1 the extension must still register as usual (otherwise a whole run turns falsely red): ${polluted.stdout}`).toBeGreaterThan(0);
 
 	// 2) On a corrupt protocol frame RackProcess must write a rack-protocol-corrupt crash log instead of swallowing it silently
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-corrupt-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-corrupt-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-corrupt", dir);
 	try {
 		const hello = await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
-		expect(hello.envClean, `a real rack child must clear PI_STEWARD_IN_RACK from process.env right after starting: ${JSON.stringify(hello)}`).toBe(true);
+		expect(hello.envClean, `a real rack child must clear PI_ORDON_IN_RACK from process.env right after starting: ${JSON.stringify(hello)}`).toBe(true);
 		rackState(rack).handleLine("not-valid-json-from-rogue-extension");
 		const entries = scope.entries("rack-protocol-corrupt");
 		expect(entries.length === 1 && readFileSync(scope.file, "utf8").includes("not-valid-json"), `a corrupt frame must be recorded in the crash log: ${JSON.stringify(entries)}`).toBeTruthy();
@@ -108,10 +108,10 @@ it("rack-routing: PI_STEWARD_IN_RACK blocks recursive loading, and a corrupt pro
 });
 
 it("P1 regression: cross-session rework from another process triggers the ownershipOfRow refusal, and deliverReport steers an urgent blocker into a running manager", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-g3-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-g3-"));
 	trackTempDir(dir);
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "m1", codename: "Alex", role: "manager", department: "core" },
@@ -119,7 +119,7 @@ it("P1 regression: cross-session rework from another process triggers the owners
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-old", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-old", deliverToBoss: () => {} });
 		const calls: Array<{ who: string; text: string; streaming?: string }> = [];
 		try {
 			const refused = runtimeState(rt).tasks.ownershipOfRow(
@@ -164,7 +164,7 @@ it("P1 regression: cross-session rework from another process triggers the owners
 });
 
 it("rack-routing: RackProcess handles member_rpc frames both ways and writes member_rpc_reply back through stdin", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-mrpc-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-mrpc-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-mrpc", dir);
 	try {
@@ -205,7 +205,7 @@ it("rack-routing: when an in-flight member refuses release-dir, the concrete rea
 	// Defect site: the rack used to stuff rejection reasons into `data.error` while the host only read `frame.error`,
 	// so "the member still has an in-flight task" collapsed into `rack error` and the reset hint plus the report lost the reason entirely.
 	const { RackPool } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-release-busy-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-release-busy-"));
 	trackTempDir(dir);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
@@ -262,7 +262,7 @@ it("rack-routing: when an in-flight member refuses release-dir, the concrete rea
 });
 
 it("rack-routing: a failed stdin write drops the pending entry immediately and clears the timer, and a normal reply or a failure settles exactly once", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-write-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-write-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-write", dir);
 	// dispatch only reads child.stdin and isUp only reads exitCode/signalCode: a fake child controls the write outcome precisely,
@@ -403,7 +403,7 @@ it("rack-routing: a throwing abort must reset busy first, so a member reconnecti
 	// Defect site: `abortMember` only set `entry.busy = false` after the await, so when abort itself threw (broken pipe,
 	// session already released) the reset was skipped and deliveries to that member after a reconnect queued forever as "still has an in-flight task".
 	const { RackPool } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-abort-broken-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-abort-broken-"));
 	trackTempDir(dir);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
@@ -417,7 +417,7 @@ it("rack-routing: a throwing abort must reset busy first, so a member reconnecti
 	const workdir = join(dir, "wt-1");
 	mkdirSync(workdir, { recursive: true });
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const savedAbortHook = process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
+	const savedAbortHook = process.env.PI_ORDON_DEBUG_ABORT_BROKEN;
 	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });
 	try {
 		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -433,7 +433,7 @@ it("rack-routing: a throwing abort must reset busy first, so a member reconnecti
 		}));
 		process.env.PI_CODING_AGENT_DIR = agentDir;
 		// Inject an abort failure: it must happen before ensureMember (children inherit the spawn-time environment).
-		process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = "1";
+		process.env.PI_ORDON_DEBUG_ABORT_BROKEN = "1";
 		pool.bindSession("w1", join(dir, "sessions", "w1.jsonl"));
 		pool.bindRole("w1", "worker", undefined, { codename: "Ari", model: "stub/hang", thinkingLevel: "low" });
 		await pool.setMemberDir("w1", workdir);
@@ -456,8 +456,8 @@ it("rack-routing: a throwing abort must reset busy first, so a member reconnecti
 		// Remove the abort fault hook before wrapping up: otherwise the abort in finally throws too and the child never gets to exit.
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
-		if (savedAbortHook === undefined) delete process.env.PI_STEWARD_DEBUG_ABORT_BROKEN;
-		else process.env.PI_STEWARD_DEBUG_ABORT_BROKEN = savedAbortHook;
+		if (savedAbortHook === undefined) delete process.env.PI_ORDON_DEBUG_ABORT_BROKEN;
+		else process.env.PI_ORDON_DEBUG_ABORT_BROKEN = savedAbortHook;
 		// Close the hanging stub HTTP connection first so the child session aborts immediately instead of waiting on a 15s shutdown timeout.
 		server.closeAllConnections();
 		await pool.abort("w1").catch(() => undefined);
@@ -473,14 +473,14 @@ it("rack-routing: with a busy member's remaining round >60s the handover is not 
 	// Defect site: `receiveHandover` awaited `waitForIdle()` before persisting and only then acked, while the host only allows 60s; with a busy member holding >60s
 	// the handover was misjudged as timed out, the message then persisted as usual, and the handover book re-delivered thinking it never arrived.
 	const { RackPool } = hostModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-handover-budget-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-handover-budget-"));
 	trackTempDir(dir);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir);
 	const sessionFile = join(dir, "sessions", "w1.jsonl");
 	const markerCount = (deliveryId: string): number => {
 		if (!existsSync(sessionFile)) return 0;
-		return (readFileSync(sessionFile, "utf8").match(new RegExp(`\\[steward-handover ${deliveryId}\\]`, "g")) ?? []).length;
+		return (readFileSync(sessionFile, "utf8").match(new RegExp(`\\[ordon-handover ${deliveryId}\\]`, "g")) ?? []).length;
 	};
 	// Model stub: gated by default with no reply, the turn ends only after `release()`, and the virtual clock treats it as "a slow round with >60s left".
 	let holding = true;
@@ -608,7 +608,7 @@ it("rack-routing: with a busy member's remaining round >60s the handover is not 
 const silentEntry = "process.stdin.setEncoding('utf8');\nprocess.stdin.on('data', (chunk) => { if (chunk.includes('shutdown')) process.exit(0); });\nprocess.stdin.resume();\n";
 
 async function silentRack(label: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${label}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-${label}-`));
 	trackTempDir(dir);
 	const driver = join(dir, "entry-stub.mjs");
 	writeFileSync(driver, silentEntry);
@@ -661,7 +661,7 @@ it("rack-routing: a sendPrompt delivery timeout receipt names the entry and stat
 });
 
 it("rack-routing: an ordinary prompt keeps the result budget, insert keeps the short budget, and the handover gives its write-through a separate long budget", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-budget-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-prompt-budget-"));
 	trackTempDir(dir);
 	const { RackPool } = hostModule;
 	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
@@ -742,7 +742,7 @@ it("rack-routing: an ordinary prompt still gets the whole turn result after 90 v
 });
 
 it("rack-routing: an explorer prompt queued behind distillation survives the 60s ack cap (virtual clock)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-explorer-prompt-ack-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-explorer-prompt-ack-"));
 	trackTempDir(dir);
 	const { RackPool } = hostModule;
 	const pool = new RackPool({ cwd: dir, rackSize: 2, sessionsDir: join(dir, "sessions") });

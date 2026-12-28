@@ -1,13 +1,13 @@
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
 import { freshRepo, internals } from "./_worktree-fixture.ts";
 
 /**
  * #38 (reviewer round 5, observation P2 "lost reasonZh"): `worktree.ts:1638` and `runtime.ts:3080` used to forward only
- * `resolveMergeTarget`'s English `reason`, so the `/steward` command path and manual triage silently degraded to English.
+ * `resolveMergeTarget`'s English `reason`, so the `/ordon` command path and manual triage silently degraded to English.
  * These cases pin the bilingual halves on the failure seams: target resolution, the runtime merge wrapper, the runtime
  * sync wrapper, and the batch-cleanup wrapper (`discardAllWorktrees`, which used to drop `messageZh`/`failedZh` too).
  */
@@ -17,14 +17,14 @@ const record = (dir: string): WorktreeRecord =>
 		taskId: "t-bilingual",
 		root: dir,
 		path: join(dir, "isolated"),
-		branch: "steward/t-bilingual",
+		branch: "ordon/t-bilingual",
 		base: "main",
 		// A parentPath that canonicalizes to the same root would look like a root target; this nested directory is what
 		// makes `resolveMergeTarget` reject the explicit squash.
 		parentPath: join(dir, "dept-eng"),
 	}) as WorktreeRecord;
 
-const runtime = (dir: string): StewardRuntime => new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+const runtime = (dir: string): OrdonRuntime => new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 
 /** Narrow seam: the coordinator methods the runtime wrappers call, so a stub can prove what the wrapper forwards. */
 it("resolveMergeTarget's Chinese original survives the worktree.ts merge precheck (was dropped at worktree.ts:1638)", () => {

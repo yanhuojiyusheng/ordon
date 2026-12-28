@@ -53,7 +53,7 @@ export interface DeliveryTreeProvenance {
 }
 
 export interface ResolveDeliveryTreeProvenanceInput {
-	stewardRoot: string;
+	ordonRoot: string;
 	/** Exact 40-char Git tree SHA or `"git:<treeSha>"` digest of the content being inspected/merged. */
 	resultTree?: string;
 	baseRevision?: string;
@@ -74,9 +74,9 @@ function extractGitTreeSha(raw: string | undefined): string | undefined {
 	return /^[0-9a-f]{7,64}$/i.test(stripped) ? stripped.toLowerCase() : undefined;
 }
 
-/** Non-blocking, strip-types-safe read of all persisted verification ledgers under `<stewardRoot>/verification/`. */
-export function readAllDiskVerifications(stewardRoot: string): WorktreeVerificationLedger[] {
-	const dir = join(stewardRoot, VERIFICATION_DIR_NAME);
+/** Non-blocking, strip-types-safe read of all persisted verification ledgers under `<ordonRoot>/verification/`. */
+export function readAllDiskVerifications(ordonRoot: string): WorktreeVerificationLedger[] {
+	const dir = join(ordonRoot, VERIFICATION_DIR_NAME);
 	if (!existsSync(dir)) return [];
 	let files: string[];
 	try {
@@ -188,7 +188,7 @@ export function resolveDeliveryTreeProvenance(
 		};
 	}
 
-	const ledgers = input.ledgers ?? readAllDiskVerifications(input.stewardRoot);
+	const ledgers = input.ledgers ?? readAllDiskVerifications(input.ordonRoot);
 	const currentByKey = new Map<string, TreeVerificationRef>();
 	const priorByTree = new Map<string, { latestAt: number; ids: Set<string> }>();
 

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.js";
+import { OrdonViewComponent, ViewFeed } from "../../src/tui/view/index.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
@@ -13,19 +13,19 @@ interface CompPeek {
 		cards: { id: string; rect: { x: number; y: number; w: number; h: number } }[];
 	} | undefined;
 }
-type MouseEvent = Parameters<StewardViewComponent["handleMouse"]>[0];
+type MouseEvent = Parameters<OrdonViewComponent["handleMouse"]>[0];
 
-function mountView(): { comp: StewardViewComponent; feed: ViewFeed; inner: CompPeek } {
+function mountView(): { comp: OrdonViewComponent; feed: ViewFeed; inner: CompPeek } {
 	const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(1, 2), {
 		statuses: new Map([["w1_1", { name: "w1_1", state: "running", lastEventAt: 60_000 }]]),
 	});
 	const feed = new ViewFeed();
 	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
-		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+		dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 			getSource: () => source,
 			isInMode: () => true,
 			getBossUsage: () => ({ cost: 0, tokens: 0 }),

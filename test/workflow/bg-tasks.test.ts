@@ -2,10 +2,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
-import { draftToolGate } from "../../src/extension/steward.ts";
+import { draftToolGate } from "../../src/extension/ordon.ts";
 import { countDiskRunningBgTasks, readDiskRunningBgTaskIds } from "../../src/rack/member-tasks.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
-import { pauseStateFile, reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
@@ -19,7 +19,7 @@ import {
 	extractBgFailureItems,
 	validateBgTaskCommand,
 } from "../../src/workflow/bg-tasks.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { findReusableVerificationPass } from "../../src/workflow/verification.ts";
 import { readTaskVerification } from "../../src/workflow/verification-store.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
@@ -32,7 +32,7 @@ function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(tag, {
 		branch: "master",
 		files: {
-			".gitignore": ".steward-tmp-owner.json\n",
+			".gitignore": ".ordon-tmp-owner.json\n",
 			"app.ts": "export const v = 1;\n",
 		},
 		userEmail: "test@example.com",
@@ -153,7 +153,7 @@ it("bg_task helpers: non-zero exit without parsed failure markers never reports 
 it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift after new commits, enforces concurrency cap, and supports cancel", async () => {
 	const dir = freshGitRepo("bg-boss-e2e");
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-boss",
 		idleCoalesceMs: 0,
@@ -271,7 +271,7 @@ it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift a
 it("concurrent merge tainting: merging a worktree into root succeeds and taints the running root bg_task honestly", async () => {
 	const dir = freshGitRepo("bg-merge-taint");
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-taint",
 		idleCoalesceMs: 0,
@@ -334,7 +334,7 @@ it("markDirectoryMutated taints bg_task running in a subdirectory without matchi
 	const siblingDir = join(dir, "sub-sibling");
 	mkdirSync(nestedDir, { recursive: true });
 	mkdirSync(siblingDir, { recursive: true });
-	const manager = new BgTaskManager(stewardPaths(dir), () => {});
+	const manager = new BgTaskManager(ordonPaths(dir), () => {});
 	try {
 		const nested = manager.start({
 			owner: "boss",
@@ -363,7 +363,7 @@ it("markDirectoryMutated taints bg_task running in a subdirectory without matchi
 it("task-bound bg_task records verification only when the worktree content fingerprint is unchanged", async () => {
 	const dir = freshGitRepo("bg-verify-drift");
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-verify-drift",
 		idleCoalesceMs: 0,
@@ -435,7 +435,7 @@ it("task-bound bg_task records verification only when the worktree content finge
 it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", async () => {
 	const dir = freshGitRepo("bg-manager-rpc");
 	const inserted: Array<{ member: string; text: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-mgr",
 		idleCoalesceMs: 0,
@@ -534,7 +534,7 @@ it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", a
 
 it("manager bg_task taskId scope follows the normal department hierarchy in both directions", async () => {
 	const dir = freshGitRepo("bg-mgr-scope");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-mgr-scope",
 		idleCoalesceMs: 0,
@@ -588,7 +588,7 @@ it("manager bg_task taskId scope follows the normal department hierarchy in both
 
 it("non-boss bg_task blocks cross-worktree writes while manager worktree and boss root commands stay allowed", async () => {
 	const dir = freshGitRepo("bg-mgr-cross-wt");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-mgr-cross-wt",
 		idleCoalesceMs: 0,
@@ -677,7 +677,7 @@ it("non-boss bg_task blocks cross-worktree writes while manager worktree and bos
 
 it("independent BgTaskManager instances sharing a team directory reserve distinct ids, logs, and persisted records", async () => {
 	const dir = freshGitRepo("bg-log-collision");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const completions: string[] = [];
 	const m1 = new BgTaskManager(paths, (event) => completions.push(`${event.task.id}:${event.task.owner}`));
 	const m2 = new BgTaskManager(paths, (event) => completions.push(`${event.task.id}:${event.task.owner}`));
@@ -728,7 +728,7 @@ it("independent BgTaskManager instances sharing a team directory reserve distinc
 
 it("bg_task settles and releases the log fd when an escaped descendant keeps stdio open after shell exit", async () => {
 	const dir = freshGitRepo("bg-escape-normal");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const completed: string[] = [];
 	const manager = new BgTaskManager(paths, (event) => completed.push(event.task.id));
 	const pidFile = join(dir, "escaped.pid");
@@ -756,7 +756,7 @@ it("bg_task settles and releases the log fd when an escaped descendant keeps std
 
 it("bg_task timeout settles and releases the log fd despite an escaped descendant holding stdio open", async () => {
 	const dir = freshGitRepo("bg-escape-timeout");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const receipts: string[] = [];
 	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
 	const pidFile = join(dir, "escaped.pid");
@@ -789,7 +789,7 @@ it("bg_task timeout settles and releases the log fd despite an escaped descendan
 
 it("bg_task cancel settles and releases the log fd despite an escaped descendant holding stdio open", async () => {
 	const dir = freshGitRepo("bg-escape-cancel");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const receipts: string[] = [];
 	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
 	const pidFile = join(dir, "escaped.pid");
@@ -853,7 +853,7 @@ it("extractBgFailureItems collects deduplicated failing titles across runners, c
 
 it("manager bg_task blocks writes under an active readOnly task while read-only commands still pass", async () => {
 	const dir = freshGitRepo("bg-readonly-task");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-readonly-task",
 		idleCoalesceMs: 0,
@@ -926,7 +926,7 @@ it("manager bg_task blocks writes under an active readOnly task while read-only 
 
 it("manager bg_task blocks writes in a delivered pending_review worktree while read-only commands still pass", async () => {
 	const dir = freshGitRepo("bg-frozen-wt");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-frozen-wt",
 		idleCoalesceMs: 0,
@@ -989,7 +989,7 @@ it("manager bg_task blocks writes in a delivered pending_review worktree while r
 
 it("failed bg_task completion receipt and status list all failing test titles even when earlier failures scroll past tail output", async () => {
 	const dir = freshGitRepo("bg-failure-titles");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const receipts: string[] = [];
 	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
 
@@ -1041,9 +1041,9 @@ it("failed bg_task completion receipt and status list all failing test titles ev
 it("persists interrupted bg_task terminal records across runtime restart, delivers one-time [INTERRUPTED] notice, advances seq, and redacts secrets", async () => {
 	const dir = freshGitRepo("bg-restart-persist");
 	const startCommit = gitIn(dir, "rev-parse", "--short=8", "HEAD");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const boss1: string[] = [];
-	const rt1 = new StewardRuntime({
+	const rt1 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-restart-1",
 		idleCoalesceMs: 0,
@@ -1076,7 +1076,7 @@ it("persists interrupted bg_task terminal records across runtime restart, delive
 
 	// Start new runtime on the same project directory.
 	const boss2: string[] = [];
-	const rt2 = new StewardRuntime({
+	const rt2 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-restart-2",
 		idleCoalesceMs: 0,
@@ -1121,7 +1121,7 @@ it("persists interrupted bg_task terminal records across runtime restart, delive
 
 	// 4) Third restart does NOT re-emit [INTERRUPTED] for already-notified bg-1, yet keeps both records queryable.
 	const boss3: string[] = [];
-	const rt3 = new StewardRuntime({
+	const rt3 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-restart-3",
 		idleCoalesceMs: 0,
@@ -1140,8 +1140,8 @@ it("persists interrupted bg_task terminal records across runtime restart, delive
 
 it("acks a boss interrupted notice immediately even when notifyCoalesceMs is enabled", async () => {
 	const dir = freshGitRepo("bg-interrupt-coalesce");
-	const paths = stewardPaths(dir);
-	const rt1 = new StewardRuntime({
+	const paths = ordonPaths(dir);
+	const rt1 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-coalesce-1",
 		idleCoalesceMs: 0,
@@ -1157,7 +1157,7 @@ it("acks a boss interrupted notice immediately even when notifyCoalesceMs is ena
 	rt1.stop();
 
 	const boss2: string[] = [];
-	const rt2 = new StewardRuntime({
+	const rt2 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-coalesce-2",
 		idleCoalesceMs: 0,
@@ -1179,8 +1179,8 @@ it("acks a boss interrupted notice immediately even when notifyCoalesceMs is ena
 
 it("acks a rerouted member interrupted notice immediately and does not re-emit it on the next restart", async () => {
 	const dir = freshGitRepo("bg-interrupt-rerouted-coalesce");
-	const paths = stewardPaths(dir);
-	const rt1 = new StewardRuntime({
+	const paths = ordonPaths(dir);
+	const rt1 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-rerouted-1",
 		idleCoalesceMs: 0,
@@ -1203,7 +1203,7 @@ it("acks a rerouted member interrupted notice immediately and does not re-emit i
 	writeFileSync(paths.team, JSON.stringify(teamRaw, null, 2), "utf8");
 
 	const boss2: string[] = [];
-	const rt2 = new StewardRuntime({
+	const rt2 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-rerouted-2",
 		idleCoalesceMs: 0,
@@ -1225,7 +1225,7 @@ it("acks a rerouted member interrupted notice immediately and does not re-emit i
 	rt2.stop();
 
 	const boss3: string[] = [];
-	const rt3 = new StewardRuntime({
+	const rt3 = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-rerouted-3",
 		idleCoalesceMs: 0,
@@ -1244,8 +1244,8 @@ it("acks a rerouted member interrupted notice immediately and does not re-emit i
 it("keeps interruptedPending until delivery succeeds and routes removed manager notices to the acting superior", async () => {
 	// Part A: refused boss delivery retains `interruptedPending` until a later restart delivers it.
 	const dirA = freshGitRepo("bg-interrupt-retry");
-	const pathsA = stewardPaths(dirA);
-	const rtA1 = new StewardRuntime({
+	const pathsA = ordonPaths(dirA);
+	const rtA1 = new OrdonRuntime({
 		cwd: dirA,
 		sessionId: "sess-bg-retry-1",
 		idleCoalesceMs: 0,
@@ -1260,7 +1260,7 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 	await new Promise((r) => setTimeout(r, 80));
 	rtA1.stop();
 
-	const rtA2 = new StewardRuntime({
+	const rtA2 = new OrdonRuntime({
 		cwd: dirA,
 		sessionId: "sess-bg-retry-2",
 		idleCoalesceMs: 0,
@@ -1275,7 +1275,7 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 	rtA2.stop();
 
 	const deliveredA3: string[] = [];
-	const rtA3 = new StewardRuntime({
+	const rtA3 = new OrdonRuntime({
 		cwd: dirA,
 		sessionId: "sess-bg-retry-3",
 		idleCoalesceMs: 0,
@@ -1295,9 +1295,9 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 
 	// Part B: removed child-department manager's interrupted notice routes to the acting superior (never dropped or leaked).
 	const dirB = freshGitRepo("bg-interrupt-removed-mgr");
-	const pathsB = stewardPaths(dirB);
+	const pathsB = ordonPaths(dirB);
 	const bossB: string[] = [];
-	const rtB1 = new StewardRuntime({
+	const rtB1 = new OrdonRuntime({
 		cwd: dirB,
 		sessionId: "sess-bg-rem-1",
 		idleCoalesceMs: 0,
@@ -1338,7 +1338,7 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 	writeFileSync(pathsB.team, JSON.stringify(teamRaw, null, 2), "utf8");
 
 	const routed: Array<{ member: string; text: string }> = [];
-	const rtB2 = new StewardRuntime({
+	const rtB2 = new OrdonRuntime({
 		cwd: dirB,
 		sessionId: "sess-bg-rem-2",
 		idleCoalesceMs: 0,
@@ -1368,7 +1368,7 @@ it("keeps interruptedPending until delivery succeeds and routes removed manager 
 
 it("backfills summary table, failure list, and redacted tail from log on restart without matching header lines", () => {
 	const dir = freshGitRepo("bg-tail-backfill");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const logDir = join(paths.logs, "bg-tasks");
 	mkdirSync(logDir, { recursive: true });
@@ -1464,7 +1464,7 @@ it("backfills summary table, failure list, and redacted tail from log on restart
 
 it("tolerates finite but out-of-range startedAt when stripping bg log framing", () => {
 	const dir = freshGitRepo("bg-invalid-started");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const logDir = join(paths.logs, "bg-tasks");
 	mkdirSync(logDir, { recursive: true });
@@ -1519,7 +1519,7 @@ it("tolerates finite but out-of-range startedAt when stripping bg log framing", 
 it("reconciles stale running bg_task when runnerPid is alive but Linux startTicks indicate PID reuse", async () => {
 	if (process.platform !== "linux") return;
 	const dir = freshGitRepo("bg-pid-reuse");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
 	try {
@@ -1563,7 +1563,7 @@ it("reconciles stale running bg_task when runnerPid is alive but Linux startTick
 
 it("skips a demoted former manager still listed on dept.manager and routes interrupted bg_task notice to acting superior", async () => {
 	const dir = freshGitRepo("bg-demoted-mgr");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = {
 		version: 1 as const,
@@ -1612,7 +1612,7 @@ it("skips a demoted former manager still listed on dept.manager and routes inter
 	);
 
 	const routed: Array<{ member: string; text: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-demoted",
 		idleCoalesceMs: 0,
@@ -1635,7 +1635,7 @@ it("skips a demoted former manager still listed on dept.manager and routes inter
 
 it("status log fallback reports the actual tail line count instead of the requested limit", () => {
 	const dir = freshGitRepo("bg-tail-fallback-count");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const manager = new BgTaskManager(paths, () => {});
 	const started = manager.start({ owner: "boss", command: "node -e 'setTimeout(() => {}, 5000)'", dir, dirLabel: "." });
@@ -1658,7 +1658,7 @@ it("status log fallback reports the actual tail line count instead of the reques
 
 it("status log fallback strips bg log framing so silent logs and tail=1 never report header/footer metadata as output", () => {
 	const dir = freshGitRepo("bg-tail-fallback-framing");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const manager = new BgTaskManager(paths, () => {});
 	const started = manager.start({ owner: "boss", command: "node -e 'setTimeout(() => {}, 5000)'", dir, dirLabel: "." });
@@ -1673,7 +1673,7 @@ it("status log fallback strips bg log framing so silent logs and tail=1 never re
 			"",
 		];
 
-		// Silent task: only Steward framing in the log -> no tail block at all.
+		// Silent task: only Ordon framing in the log -> no tail block at all.
 		writeFileSync(started.task!.logFile, header.join("\n"), "utf8");
 		const silent = manager.status("boss", id);
 		expect(silent.ok).toBe(true);
@@ -1703,7 +1703,7 @@ it("status log fallback strips bg log framing so silent logs and tail=1 never re
 
 it("unsettled department manager bg_task passes through read-only bwrap sandbox without conflicting static-allowlist rejection", async (ctx) => {
 	const dir = freshGitRepo("bg-mgr-unsettled-bwrap");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-mgr-unsettled-bwrap",
 		idleCoalesceMs: 0,
@@ -1738,7 +1738,7 @@ it("unsettled department manager bg_task passes through read-only bwrap sandbox 
 
 it("readDiskRunningBgTaskIds and countDiskRunningBgTasks read live running bg_tasks directly from bg-tasks.json", () => {
 	const dir = freshGitRepo("bg-disk-reader");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 
 	// Missing file degrades cleanly.
@@ -1777,7 +1777,7 @@ it("readDiskRunningBgTaskIds and countDiskRunningBgTasks read live running bg_ta
 
 it("createBgTaskTool only emits PAUSED / EMPTY_TEAM_BOOTSTRAP error codes when those guards actually refused the call", async () => {
 	const dir = freshGitRepo("bg-tool-error-codes");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bg-tool-codes",
 		idleCoalesceMs: 0,
@@ -1845,7 +1845,7 @@ it("createBgTaskTool only emits PAUSED / EMPTY_TEAM_BOOTSTRAP error codes when t
 
 it("notesHost and bgTaskExecHost read live team and pause state after host.reload() refreshes disk state", async () => {
 	const dir = freshGitRepo("bridge-live-getters");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-bridge-getters",
 		idleCoalesceMs: 0,

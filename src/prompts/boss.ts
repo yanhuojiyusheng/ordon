@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { agentFile, projectStewardRoot, type StewardPaths } from "../project/paths.js";
+import { agentFile, projectOrdonRoot, type OrdonPaths } from "../project/paths.js";
 import { readRegularFileSync } from "../workflow/safe-read-file.js";
 import { applyDirectSpanThreshold, composeOrgPrompt } from "./template.js";
 
@@ -11,7 +11,7 @@ export const BOSS_PROMPT = composeOrgPrompt("./boss.md", {
 	singleShortcutScope: '"boss" root or standalone 1-hop calls',
 });
 
-/** Addendum template written by `/steward init` to the active team's `.pi/steward/teams/<name>/agents/boss.md` (the project-level `.pi/steward/agents/boss.md` is the boss-only fallback). */
+/** Addendum template written by `/ordon init` to the active team's `.pi/ordon/teams/<name>/agents/boss.md` (the project-level `.pi/ordon/agents/boss.md` is the boss-only fallback). */
 export const BOSS_CUSTOM_TEMPLATE = [
 	"# Boss Project Addendum (optional)",
 	"",
@@ -26,23 +26,23 @@ function readCustomPromptFile(filePath: string): string | undefined {
 	return content.trim() || undefined;
 }
 
-function readBossCustomPrompt(paths?: StewardPaths): string | undefined {
+function readBossCustomPrompt(paths?: OrdonPaths): string | undefined {
 	if (!paths) return undefined;
 	const teamCustom = readCustomPromptFile(agentFile(paths, "boss"));
 	if (teamCustom) return teamCustom;
 	if (paths.projectRoot) {
-		return readCustomPromptFile(join(projectStewardRoot(paths.projectRoot), "agents", "boss.md"));
+		return readCustomPromptFile(join(projectOrdonRoot(paths.projectRoot), "agents", "boss.md"));
 	}
 	return undefined;
 }
 
 /**
  * Compose the boss's final system prompt: the built-in control prompt (with the configured direct-report span
- * threshold applied) is always kept; when the active team's `.pi/steward/teams/<name>/agents/boss.md` exists
- * (falling back to the project-level `.pi/steward/agents/boss.md`), its addendum is appended.
+ * threshold applied) is always kept; when the active team's `.pi/ordon/teams/<name>/agents/boss.md` exists
+ * (falling back to the project-level `.pi/ordon/agents/boss.md`), its addendum is appended.
  */
 export function buildBossPrompt(
-	paths?: StewardPaths,
+	paths?: OrdonPaths,
 	options?: { directSpanRemindThreshold?: number },
 ): string {
 	const base =

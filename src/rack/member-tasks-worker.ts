@@ -19,7 +19,7 @@ import {
 } from "./member-tasks.ts";
 
 export interface MemberTasksWorkerRequest {
-	stewardRoot: string;
+	ordonRoot: string;
 	memberName: string;
 	role: string;
 	taskId?: string;
@@ -61,11 +61,11 @@ export function runMemberTasksRequest(request: MemberTasksWorkerRequest): Member
 				windows[`${provider}/${modelId}`] ?? windows[modelId]
 		: undefined;
 	if ("prevChangesBaseline" in request) {
-		setDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName, request.prevChangesBaseline);
+		setDiskMemberWfChangesBaseline(request.ordonRoot, request.memberName, request.prevChangesBaseline);
 	}
-	const epochBefore = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName);
+	const epochBefore = getDiskMemberWfChangesEpoch(request.ordonRoot, request.memberName);
 	const text = readMemberTasksFromDisk(
-		request.stewardRoot,
+		request.ordonRoot,
 		request.memberName,
 		request.role,
 		request.taskId,
@@ -81,9 +81,9 @@ export function runMemberTasksRequest(request: MemberTasksWorkerRequest): Member
 		request.detail,
 		request.maxChars,
 	);
-	const baselineUpdated = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName) !== epochBefore;
+	const baselineUpdated = getDiskMemberWfChangesEpoch(request.ordonRoot, request.memberName) !== epochBefore;
 	const nextChangesBaseline = baselineUpdated
-		? getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName)
+		? getDiskMemberWfChangesBaseline(request.ordonRoot, request.memberName)
 		: undefined;
 	return {
 		text,

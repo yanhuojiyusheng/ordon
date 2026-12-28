@@ -21,16 +21,16 @@ describe("worktree-guard-dangling-symlink", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-wt-dangling-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-wt-dangling-"));
 		cleanupDirs.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { branch: "master", files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const wt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), {
+		const wt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), {
 			recursive: true,
 		});
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-own", wt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", wt], { cwd: repo, stdio: "pipe" });
 		mkdirSync(join(wt, "src"), { recursive: true });
 		return { root, repo, wt };
 	}
@@ -63,7 +63,7 @@ describe("worktree-guard-dangling-symlink", () => {
 			expect(scopeVerdict?.reason).toContain("unscoped.ts");
 
 			// Dangling link under the read-only task scratch directory pointing back at main-repo sources.
-			const tmpDir = join(wt, ".pi", "steward", "tmp", "a", "b");
+			const tmpDir = join(wt, ".pi", "ordon", "tmp", "a", "b");
 			mkdirSync(tmpDir, { recursive: true });
 			const roLink = join(tmpDir, "link");
 			symlinkSync(`${"../".repeat(12)}src/newfile.ts`, roLink);
@@ -197,21 +197,21 @@ describe("worktree-guard-hardlink-passthrough", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-wt-hardlink-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-wt-hardlink-"));
 		cleanupDirs.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { branch: "master", files: { "src/a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		const siblingWt = join(repo, ".pi", "steward", "teams", "default", "members", "w2", "worktrees", "t-sib");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), {
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		const siblingWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w2", "worktrees", "t-sib");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), {
 			recursive: true,
 		});
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w2", "worktrees"), {
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w2", "worktrees"), {
 			recursive: true,
 		});
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-sib", siblingWt], { cwd: repo, stdio: "pipe" });
 		return { root, repo, ownWt, siblingWt };
 	}
 
@@ -327,16 +327,16 @@ describe("worktree-guard-literal-tmpdir", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-wt-tmpdir-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-wt-tmpdir-"));
 		cleanupDirs.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { branch: "master", files: { "src/a.ts": "export const a = 1;\n", "README.md": "base\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const wt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), {
+		const wt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), {
 			recursive: true,
 		});
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-own", wt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", wt], { cwd: repo, stdio: "pipe" });
 		return { root, repo, wt };
 	}
 
@@ -409,7 +409,7 @@ describe("worktree-guard-literal-tmpdir", () => {
 		it("keeps real /tmp scratch writes available for a frozen worktree", () => {
 			const { repo, wt } = createWorktreeFixture();
 			expect(
-				checkWorktreeToolCall({ toolName: "write", input: { path: "/tmp/steward-scratch.txt" } }, wt, {
+				checkWorktreeToolCall({ toolName: "write", input: { path: "/tmp/ordon-scratch.txt" } }, wt, {
 					isolated: true,
 					repoRoot: repo,
 					role: "worker",
@@ -433,7 +433,7 @@ describe("worktree-guard-node-modules-write", () => {
 
 	describe("worktree-guard: node_modules write path canonicalization", () => {
 		it("blocks writes through a worktree symlink alias pointing at node_modules", () => {
-			const root = mkdtempSync(join(tmpdir(), "steward-wt-node-modules-"));
+			const root = mkdtempSync(join(tmpdir(), "ordon-wt-node-modules-"));
 			cleanupDirs.push(root);
 			const worktree = join(root, "worktree");
 			mkdirSync(join(worktree, "node_modules"), { recursive: true });
@@ -452,7 +452,7 @@ describe("worktree-guard-node-modules-write", () => {
 		});
 
 		it("still blocks alias and direct writes when a package inside node_modules is itself a symlink elsewhere", () => {
-			const root = mkdtempSync(join(tmpdir(), "steward-wt-node-modules-pkg-"));
+			const root = mkdtempSync(join(tmpdir(), "ordon-wt-node-modules-pkg-"));
 			cleanupDirs.push(root);
 			const worktree = join(root, "worktree");
 			const sharedPackage = join(root, "shared-pkg");
@@ -482,16 +482,16 @@ describe("worktree-guard-path-normalization", () => {
 	});
 
 	function createWorktreeFixture() {
-		const root = mkdtempSync(join(tmpdir(), "steward-wt-pathnorm-"));
+		const root = mkdtempSync(join(tmpdir(), "ordon-wt-pathnorm-"));
 		cleanupDirs.push(root);
 		const repo = join(root, "repo");
 		copyTemplateRepoInto(repo, { branch: "master", files: { "README.md": "base\n", "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 
-		const ownWt = join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees", "t-own");
-		mkdirSync(join(repo, ".pi", "steward", "teams", "default", "members", "w1", "worktrees"), {
+		const ownWt = join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees", "t-own");
+		mkdirSync(join(repo, ".pi", "ordon", "teams", "default", "members", "w1", "worktrees"), {
 			recursive: true,
 		});
-		execFileSync("git", ["worktree", "add", "-b", "steward/t-own", ownWt], { cwd: repo, stdio: "pipe" });
+		execFileSync("git", ["worktree", "add", "-b", "ordon/t-own", ownWt], { cwd: repo, stdio: "pipe" });
 		return { root, repo, ownWt };
 	}
 
@@ -502,7 +502,7 @@ describe("worktree-guard-path-normalization", () => {
 			for (const rawPath of [
 				`@${join(repo, "README.md")}`,
 				`@${join(repo, "a.ts")}`,
-				`@${repo}/.pi/steward/teams/default/members/w1/worktrees/t-own/../t-own/../../../../../../README.md`,
+				`@${repo}/.pi/ordon/teams/default/members/w1/worktrees/t-own/../t-own/../../../../../../README.md`,
 			]) {
 				const verdict = checkWorktreeToolCall({ toolName: "write", input: { path: rawPath } }, ownWt, opts);
 				expect(verdict?.reason, rawPath).toBe(WORKTREE_OUTSIDE_WRITE_BLOCK_REASON);
@@ -603,46 +603,46 @@ describe("worktree-guard-root-artifact-paths", () => {
 	});
 
 	function createFixture() {
-		const base = mkdtempSync(join(tmpdir(), "steward-root-allowlist-"));
+		const base = mkdtempSync(join(tmpdir(), "ordon-root-allowlist-"));
 		cleanupDirs.push(base);
 		const repo = join(base, "repo");
-		const worktree = join(repo, ".pi", "steward", "teams", "default", "members", "w", "worktrees", "t-root-allow");
+		const worktree = join(repo, ".pi", "ordon", "teams", "default", "members", "w", "worktrees", "t-root-allow");
 		mkdirSync(join(repo, "src", "x"), { recursive: true });
-		mkdirSync(join(repo, ".pi", "steward", "tmp"), { recursive: true });
-		mkdirSync(join(repo, ".pi", "steward", "patches"), { recursive: true });
+		mkdirSync(join(repo, ".pi", "ordon", "tmp"), { recursive: true });
+		mkdirSync(join(repo, ".pi", "ordon", "patches"), { recursive: true });
 		mkdirSync(worktree, { recursive: true });
 		return { repo, worktree };
 	}
 
-	describe("worktree-guard: steward tmp/patches allowlist is anchored to the repo root", () => {
+	describe("worktree-guard: ordon tmp/patches allowlist is anchored to the repo root", () => {
 		it("keeps legitimate root/team tmp and patches paths allowed", () => {
 			const { repo, worktree } = createFixture();
 			const allowed = [
-				join(repo, ".pi/steward/tmp/note.md"),
-				join(repo, ".pi/steward/teams/fix/tmp/note.md"),
-				join(repo, ".pi/steward/patches/fix.patch"),
-				join(repo, ".pi/steward/teams/fix/patches/fix.patch"),
-				join(repo, ".steward/tmp/note.md"),
-				join(repo, ".steward/patches/fix.patch"),
+				join(repo, ".pi/ordon/tmp/note.md"),
+				join(repo, ".pi/ordon/teams/fix/tmp/note.md"),
+				join(repo, ".pi/ordon/patches/fix.patch"),
+				join(repo, ".pi/ordon/teams/fix/patches/fix.patch"),
+				join(repo, ".ordon/tmp/note.md"),
+				join(repo, ".ordon/patches/fix.patch"),
 			];
 			for (const path of allowed) {
 				expect(isWorktreeOutOfBoundsWritePath(path, worktree, true, repo), `out-of-bounds should allow ${path}`).toBe(false);
 				expect(isManagerRootRepoWritePath(path, repo, repo), `manager guard should allow ${path}`).toBe(false);
 			}
 			// Existing monorepo sub-package contract: manager guard still accepts the sub-package's own state directory.
-			expect(isManagerRootRepoWritePath(join(repo, "pkg/.pi/steward/tmp/run.log"), repo, repo)).toBe(false);
-			expect(isReadOnlyTaskAllowedWritePath(join(repo, ".pi/steward/tmp/note.md"), repo, repo)).toBe(true);
-			expect(isReadOnlyTaskAllowedWritePath(join(repo, ".pi/steward/teams/fix/tmp/note.md"), repo, repo)).toBe(true);
-			expect(findWriteScopeViolationPath(join(worktree, ".pi/steward/tmp/note.md"), worktree, ["README.md"], repo)).toBeUndefined();
+			expect(isManagerRootRepoWritePath(join(repo, "pkg/.pi/ordon/tmp/run.log"), repo, repo)).toBe(false);
+			expect(isReadOnlyTaskAllowedWritePath(join(repo, ".pi/ordon/tmp/note.md"), repo, repo)).toBe(true);
+			expect(isReadOnlyTaskAllowedWritePath(join(repo, ".pi/ordon/teams/fix/tmp/note.md"), repo, repo)).toBe(true);
+			expect(findWriteScopeViolationPath(join(worktree, ".pi/ordon/tmp/note.md"), worktree, ["README.md"], repo)).toBeUndefined();
 		});
 
 		it("rejects nested source-tree look-alikes for temp and patch archives", () => {
 			const { repo, worktree } = createFixture();
 			const fakePaths = [
-				join(repo, "src/x/.pi/steward/tmp/note.md"),
-				join(repo, "src/x/.pi/steward/teams/fix/tmp/note.md"),
-				join(repo, "src/x/.pi/steward/patches/fix.patch"),
-				join(repo, "src/x/.steward/tmp/note.md"),
+				join(repo, "src/x/.pi/ordon/tmp/note.md"),
+				join(repo, "src/x/.pi/ordon/teams/fix/tmp/note.md"),
+				join(repo, "src/x/.pi/ordon/patches/fix.patch"),
+				join(repo, "src/x/.ordon/tmp/note.md"),
 			];
 			for (const path of fakePaths) {
 				expect(isWorktreeOutOfBoundsWritePath(path, worktree, true, repo), `out-of-bounds must reject ${path}`).toBe(true);
@@ -652,11 +652,11 @@ describe("worktree-guard-root-artifact-paths", () => {
 					`isolated write must block ${path}`,
 				).toEqual({ block: true, reason: WORKTREE_OUTSIDE_WRITE_BLOCK_REASON });
 			}
-			expect(findWriteScopeViolationPath("src/x/.pi/steward/tmp/note.md", repo, ["README.md"], repo)).toBe(
-				"src/x/.pi/steward/tmp/note.md",
+			expect(findWriteScopeViolationPath("src/x/.pi/ordon/tmp/note.md", repo, ["README.md"], repo)).toBe(
+				"src/x/.pi/ordon/tmp/note.md",
 			);
-			expect(findWriteScopeViolationPath(join(worktree, "src/x/.pi/steward/tmp/note.md"), worktree, ["README.md"], repo)).toBe(
-				"src/x/.pi/steward/tmp/note.md",
+			expect(findWriteScopeViolationPath(join(worktree, "src/x/.pi/ordon/tmp/note.md"), worktree, ["README.md"], repo)).toBe(
+				"src/x/.pi/ordon/tmp/note.md",
 			);
 		});
 	});

@@ -2,7 +2,7 @@
  * Per-member and per-role model and thinking-level resolution (pure-function module, shared by the foreground and rack).
  */
 
-import { pickLang, type StewardLanguage } from "../i18n/index.ts";
+import { pickLang, type OrdonLanguage } from "../i18n/index.ts";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -67,7 +67,7 @@ export function resolveConfiguredModel<T extends ModelLike>(
 	models: readonly T[],
 	hasAuth: (provider: string) => boolean,
 	/** UI language: human-visible fallback warning text; defaults to en when not passed (English when the language cannot be obtained). */
-	lang?: StewardLanguage,
+	lang?: OrdonLanguage,
 ): ResolvedModelResult<T> {
 	const trimmed = spec?.trim();
 	if (!trimmed) {

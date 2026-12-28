@@ -1,6 +1,6 @@
 import { reviveDepartment, TeamError } from "./team.ts";
-import type { StewardPaths } from "../project/paths.js";
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonPaths } from "../project/paths.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 import { actingSuperiorOfDepartmentLike, activeManagerOfDepartmentLike } from "./dept-tree.ts";
 import { poolsInScope } from "./pool.ts";
 import { DEFAULT_CONFIG, RESERVED_TARGET_KEYWORDS, type Department, type Member, type PoolRole, type Role, type Team } from "./types.ts";
@@ -73,7 +73,7 @@ export function isDirect(member: Pick<Member, "department">): boolean {
 }
 
 /** Human-facing placement description (shared by the prompt's first line, the panel and the status line). `lang` defaults to `zh`, so existing callers' output is unchanged. */
-export function departmentLabel(member: Pick<Member, "department">, lang: StewardLanguage = "zh"): string {
+export function departmentLabel(member: Pick<Member, "department">, lang: OrdonLanguage = "zh"): string {
 	const dept = departmentOf(member);
 	if (lang !== "zh") return dept ? `Member of "${dept}"` : "Boss direct";
 	return dept ? `「${dept}」部门` : "boss 直属";
@@ -634,7 +634,7 @@ function clearTemporaryDepartmentReleaseHolds(team: Team, dept: Department): voi
  */
 export function createDepartment(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	input: { name: string; manager: string; parent?: string; maxDepth?: number; temporary?: boolean },
 ): Department {
 	const name = assertDepartmentName(input.name);
@@ -707,7 +707,7 @@ export function createDepartment(
  */
 export function appointManager(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	department: string,
 	manager: string,
 ): { dept: Department; previous?: string } {

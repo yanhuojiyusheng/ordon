@@ -1,5 +1,5 @@
 /**
- * `/steward settings` (alias `setting`) interactive config panel plus CLI read/write helpers.
+ * `/ordon settings` (alias `setting`) interactive config panel plus CLI read/write helpers.
  *
  * Thin backward-compatible facade re-exporting modular submodules under `./settings/`.
  */
@@ -12,11 +12,11 @@ export {
 	ROLE_LABELS,
 	scopeShortLabel,
 } from "./settings/format.js";
-export { openStewardSettingsDialog, StewardSettingsComponent } from "./settings/panel.js";
+export { openOrdonSettingsDialog, OrdonSettingsComponent } from "./settings/panel.js";
 export type {
 	AvailableModelOption,
 	AvailableSkillOption,
 	SettingsApplyResult,
 	SettingsThemeLike,
-	StewardSettingsBridge,
+	OrdonSettingsBridge,
 } from "./settings/types.js";

@@ -7,7 +7,7 @@ import * as injectModule from "../../src/workflow/inject.ts";
 
 const { MEMBER_TASK_MAX_CHARS } = injectModule;
 import * as __load1 from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load0 from "../../src/workflow/task-journal.ts";
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import { join } from "node:path";
 it("task-model/r1-ghost-zero-side-effects: a rejected dispatch must add no files on disk and emit no assign event", async () => {
 	const { readTasks } = __load0;
 	const { makeTaskId } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-diskdiff-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-diskdiff-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const { readdirSync: readDir, statSync } = await import("node:fs");
@@ -38,7 +38,7 @@ it("task-model/r1-ghost-zero-side-effects: a rejected dispatch must add no files
 		};
 
 		const viz: VizEvent[] = [];
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff", deliverToBoss: () => {}, onViz: (event) => viz.push(event) }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff", deliverToBoss: () => {}, onViz: (event) => viz.push(event) }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => {
@@ -56,7 +56,7 @@ it("task-model/r1-ghost-zero-side-effects: a rejected dispatch must add no files
 			"utf8",
 		);
 
-		const rtB: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff-b", deliverToBoss: () => {}, onViz: (event) => viz.push(event) }));
+		const rtB: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskdiff-b", deliverToBoss: () => {}, onViz: (event) => viz.push(event) }));
 		rtB.pool.insert = async () => "";
 		rtB.pool.say = async () => {};
 		rtB.pool.runTask = async () => ({ status: "done", text: "ok" });
@@ -73,7 +73,7 @@ it("task-model/r1-ghost-zero-side-effects: a rejected dispatch must add no files
 		const added = Object.keys(after).filter((key) => !(key in before));
 		const removed = Object.keys(before).filter((key) => !(key in after));
 		const changed = Object.keys(after).filter((key) => key in before && before[key] !== after[key]);
-		expect(added.length, `a rejected dispatch must add no files under the steward dir: ${JSON.stringify(added)}`).toBe(0);
+		expect(added.length, `a rejected dispatch must add no files under the ordon dir: ${JSON.stringify(added)}`).toBe(0);
 		expect(removed.length, `a rejected dispatch must not delete existing files: ${JSON.stringify(removed)}`).toBe(0);
 		expect(changed.length, `a rejected dispatch must not modify existing files: ${JSON.stringify(changed)}`).toBe(0);
 		expect(!existsSync(join(paths.root, "tasks", `${refusedId}.md`)), `a rejected dispatch must not leave a body file: tasks/${refusedId}.md`).toBeTruthy();
@@ -88,10 +88,10 @@ it("task-model/r1-ghost-zero-side-effects: a rejected dispatch must add no files
 
 it("task-model/r1-ghost-ledger-disk-fails: when the ledger truly cannot be persisted (rename fails) insert must reject, never return a success shape", async () => {
 	const { readTasks } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-diskfail-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-diskfail-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskfail", deliverToBoss: () => {}, onViz: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r1-ghost-diskfail", deliverToBoss: () => {}, onViz: () => {} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		const entered: string[] = [];
@@ -132,7 +132,7 @@ it("task-model/r1-ghost-ledger-disk-fails: when the ledger truly cannot be persi
 
 it("task-model/r1-ghost-busy-context-reject: when context delivery to a busy non-writing member fails, the dispatch must reject with zero ledger/snapshot/body/assign residue and an unchanged queue tail", async () => {
 	const { readTasks } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-ctxreject-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-ctxreject-"));
 	const hold = deferred<void>();
 	const entered = deferred<void>();
 	try {
@@ -142,7 +142,7 @@ it("task-model/r1-ghost-busy-context-reject: when context delivery to a busy non
 		const ids = (rows: LedgerTask[]) => rows.map((row) => row.taskId).sort();
 		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
 		const viz: VizEvent[] = [];
-		const rt: TestRuntime = rtOf(new StewardRuntime({
+		const rt: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-r1-ghost-ctxreject",
 			deliverToBoss: () => {},
@@ -217,7 +217,7 @@ it("task-model/r1-ghost-busy-context-reject: when context delivery to a busy non
 
 it("task-model/r1-ghost-busy-queue-throw: in the busy non-writing branch, when the queue tail ends during context delivery, a synchronous fallback-queueing throw must reject with the original error and zero residue", async () => {
 	const { readTasks } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-busythrow-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-busythrow-"));
 	const hold = deferred<void>();
 	const entered = deferred<void>();
 	try {
@@ -227,7 +227,7 @@ it("task-model/r1-ghost-busy-queue-throw: in the busy non-writing branch, when t
 		const ids = (rows: LedgerTask[]) => rows.map((row) => row.taskId).sort();
 		const tasksDirOf = () => (existsSync(join(paths.root, "tasks")) ? readdirSync(join(paths.root, "tasks")) : []);
 		const viz: VizEvent[] = [];
-		const rt: TestRuntime = rtOf(new StewardRuntime({
+		const rt: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-r1-ghost-busythrow",
 			deliverToBoss: () => {},
@@ -313,13 +313,13 @@ it("task-model/r1-ghost-busy-queue-throw: in the busy non-writing branch, when t
 });
 
 it("task-model/r1-ghost-busy-success-assign: in the busy non-writing branch a real successful delivery ledgers the task, adds it to the concurrency set, and emits an assign event", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-busyok-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-busyok-"));
 	const hold = deferred<void>();
 	const entered = deferred<void>();
 	try {
 		buildSampleTeam(dir);
 		const viz: VizEvent[] = [];
-		const rt: TestRuntime = rtOf(new StewardRuntime({
+		const rt: TestRuntime = rtOf(new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-r1-ghost-busyok",
 			deliverToBoss: () => {},
@@ -351,12 +351,12 @@ it("task-model/r1-ghost-busy-success-assign: in the busy non-writing branch a re
 });
 
 it("task-model/r1-ghost-busy-keep-settled: a failed rollback in the busy branch must not erase records legitimately settled elsewhere", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-r1-ghost-keepsettled-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-r1-ghost-keepsettled-"));
 	const hold = deferred<void>();
 	const entered = deferred<void>();
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r1-ghost-keepsettled", deliverToBoss: () => {}, onViz: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-r1-ghost-keepsettled", deliverToBoss: () => {}, onViz: () => {} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => {
@@ -424,7 +424,7 @@ function injectLedgerWriteFailure(paths: { tasks: string }) {
 }
 
 it("task-model/resume-ledger-fails: when the write truly fails, resume must not execute or drop snapshots and the count must honestly be 0; after the fault clears retries succeed and each task runs once", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-resume-ledger-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-resume-ledger-"));
 		const hold = deferred<void>();
 		try {
 			const { paths } = buildSampleTeam(dir);
@@ -437,7 +437,7 @@ it("task-model/resume-ledger-fails: when the write truly fails, resume must not 
 			};
 
 			let runs = 0;
-			const first: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-resume-ledger", deliverToBoss: () => {} }));
+			const first: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-resume-ledger", deliverToBoss: () => {} }));
 			first.pool.insert = async () => "";
 			first.pool.say = async () => {};
 			first.pool.runTask = async () => {
@@ -460,7 +460,7 @@ it("task-model/resume-ledger-fails: when the write truly fails, resume must not 
 
 			const warnings: string[] = [];
 			const receipts: string[] = [];
-			const second: TestRuntime = rtOf(new StewardRuntime({
+			const second: TestRuntime = rtOf(new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-resume-ledger",
 				deliverToBoss: (text: string) => {
@@ -519,12 +519,12 @@ it("task-model/resume-ledger-fails: when the write truly fails, resume must not 
 	});
 
 it("task-model/resume-partial-ledger-fails: when some task writes fail the count and warnings honestly reflect each task, and the failed one can still be retried", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-resume-partial-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-resume-partial-"));
 		const hold = deferred<void>();
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const diskTasks = (): LedgerTask[] => (existsSync(paths.tasks) ? (JSON.parse(readFileSync(paths.tasks, "utf8")).tasks ?? []) : []);
-			const first: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-resume-partial", deliverToBoss: () => {} }));
+			const first: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-resume-partial", deliverToBoss: () => {} }));
 			first.pool.insert = async () => "";
 			first.pool.say = async () => {};
 			first.pool.runTask = async () => {
@@ -543,7 +543,7 @@ it("task-model/resume-partial-ledger-fails: when some task writes fail the count
 
 			const warnings: string[] = [];
 			const ran: string[] = [];
-			const second: TestRuntime = rtOf(new StewardRuntime({
+			const second: TestRuntime = rtOf(new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-resume-partial",
 				deliverToBoss: () => {},
@@ -594,7 +594,7 @@ it("task-model/resume-partial-ledger-fails: when some task writes fail the count
 
 it("task-model/execute-task-ledger-fails: an executeTask ledger write failure must reject honestly with zero residue, and the same taskId can be retried once the fault is removed", async () => {
 		const { reportFile } = __load2;
-		const dir = mkdtempSync(join(tmpdir(), "steward-execute-ledger-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-execute-ledger-"));
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const ledgerIds = () =>
@@ -608,7 +608,7 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 
 			const ran: string[] = [];
 			const receipts: string[] = [];
-			const rt: TestRuntime = rtOf(new StewardRuntime({
+			const rt: TestRuntime = rtOf(new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-execute-ledger",
 				deliverToBoss: (text: string) => {
@@ -656,12 +656,12 @@ it("task-model/execute-task-ledger-fails: an executeTask ledger write failure mu
 		}
 	});
 it("task-model/settle-keeps-foreign-pending: settling withdraws only its own registration, never the same-id snapshot waiting for resume", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-settle-foreign-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-settle-foreign-"));
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const { ZERO_USAGE } = __load3;
 			const { reportFile } = __load2;
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-settle-foreign", deliverToBoss: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-settle-foreign", deliverToBoss: () => {} }));
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
 			rt.start();

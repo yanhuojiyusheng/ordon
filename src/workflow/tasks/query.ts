@@ -86,7 +86,7 @@ export function summarizeTaskProfileMetrics(
  * Render objective per-member profiles (familiar modules, completions, first-pass acceptance, rework counts, recent work).
  * - `includeAll: false` (default, Boss `get_task`): enforces direct-chain boundaries (direct reports + level-1 managers +
  *   vacant-dept staff) and attaches aggregated `dept modules` onto sitting managers without exposing subordinate names.
- * - `includeAll: true` (human CLI `/steward profile`): shows every on-duty member across all departments.
+ * - `includeAll: true` (human CLI `/ordon profile`): shows every on-duty member across all departments.
  */
 export function getMemberProfilesTextForHost(
 	host: RuntimeHost,

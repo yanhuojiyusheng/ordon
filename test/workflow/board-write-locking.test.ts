@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { boardFile, departmentBoardFile } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createBoardTool } from "../../src/tools/boss/board.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 /**
@@ -43,8 +43,8 @@ console.log("WROTE");
 	return out.trim() === "WROTE" ? "WROTE" : "LOCKED";
 }
 
-function makeRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function makeRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-board-lock-${Date.now().toString(36)}`,
 		deliverToBoss: () => true,

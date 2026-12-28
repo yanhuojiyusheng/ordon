@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { createWaitTool } from "../../src/tools/wait.ts";
 import { formatStalledCard } from "../../src/workflow/delivery/wait-barriers.ts";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { redactStatus, StatusTracker } from "../../src/workflow/status.ts";
 import { writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import {
@@ -26,9 +26,9 @@ afterEach(() => {
 });
 
 it("StatusTracker tracks working, reasoning, awaiting_model, retrying, and compacting phases purely from runtime events and redacts disk output", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-live-phase-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-live-phase-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
 
@@ -111,9 +111,9 @@ it("wait tool & wait-barrier support stalled event and idleTimeoutMs resolution"
 });
 
 it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] distinguish active work, retries, and true stalls", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-wait-anomaly-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wait-anomaly-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -124,7 +124,7 @@ it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] d
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onChange: () => {},
@@ -258,9 +258,9 @@ it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] d
 });
 
 it("acting-vacant wait ownership covers manager-backed and boss-backed delegated tasks across arm, stall, and progress", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-acting-vacant-wait-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-acting-vacant-wait-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -270,7 +270,7 @@ it("acting-vacant wait ownership covers manager-backed and boss-backed delegated
 		{ name: "om", codename: "Other", role: "manager", department: "ops" },
 	]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
 	try {
 		const now = Date.now();
 		const record = (
@@ -370,9 +370,9 @@ it("acting-vacant wait ownership covers manager-backed and boss-backed delegated
 });
 
 it("stall inspection treats a workflow inherited by a replacement manager as its own wait target", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-inherited-wf-stall-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-inherited-wf-stall-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "m2", codename: "Milo", role: "manager", department: "eng" }]);
@@ -406,7 +406,7 @@ it("stall inspection treats a workflow inherited by a replacement manager as its
 		};
 		markDirty();
 	});
-	const rt = new StewardRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true, onChange: () => {}, onWarning: () => {} });
 	const wakes: Array<{ name: string; text: string }> = [];
 	try {
 		rt.pool.insert = async (name, text) => {

@@ -7,7 +7,7 @@
 import { existsSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -22,7 +22,7 @@ import {
 
 function makeRuntime(dir: string, sessionId: string) {
 	return runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: () => {},

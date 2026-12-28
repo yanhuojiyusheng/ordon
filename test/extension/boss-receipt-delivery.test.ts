@@ -1,7 +1,7 @@
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
-import * as __load7 from "../../src/extension/steward.ts";
+import * as __load7 from "../../src/extension/ordon.ts";
 import * as __load6 from "../../src/project/config.ts";
 import * as __load8 from "../../src/project/paths.ts";
 import * as __load4 from "../../src/tools/boss/create-wf.ts";
@@ -16,7 +16,7 @@ import { BossDeliveryRecord, MemberMessage, SentEntry, TOOL_CTX, eventOfKind, fi
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { bossBufferFile, memberDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferFile, memberDir, reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
@@ -79,8 +79,8 @@ it("M11: a rejected delegation only replies \"submitted\"; management requests c
 });
 
 it("M11: a rejected delegation's conclusion never uses the legacy delegated wording", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m11-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m11-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireStaff(team, paths, [
 		{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
@@ -88,7 +88,7 @@ it("M11: a rejected delegation's conclusion never uses the legacy delegated word
 	]);
 	saveTeam(paths, team);
 	const toManager: MemberMessage[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		requestHireApproval: async () => true,
 		deliverToBoss: () => {},
@@ -111,18 +111,18 @@ it("M11: a rejected delegation's conclusion never uses the legacy delegated word
 it("M11: notes really ride along with the next task (not just persisted)", async () => {
 	const { withNotes } = runtimeModule;
 	const withNote = withNotes("this area bit us before: update the README but leave the first two lines alone", "fix the typos");
-	expect(withNote.startsWith("<steward-notes>"), "notes must be wrapped in a tag section").toBeTruthy();
+	expect(withNote.startsWith("<ordon-notes>"), "notes must be wrapped in a tag section").toBeTruthy();
 	expect(withNote.includes("leave the first two lines alone") && withNote.endsWith("fix the typos"), `notes and task were composed wrong: ${withNote}`).toBeTruthy();
 	expect(withNotes(undefined, "fix the typos"), "no empty tag when there are no notes").toBe("fix the typos");
 	expect(withNotes("   ", "fix the typos"), "blank notes should not add a tag either").toBe("fix the typos");
 });
 
-it("structured delegation: formatTaskBrief composes a compact key-value contract (no steward-map); boss/manager params align and pass through", async () => {
+it("structured delegation: formatTaskBrief composes a compact key-value contract (no ordon-map); boss/manager params align and pass through", async () => {
 	const { formatTaskBrief } = __load2;
 	const { buildSharedFact } = __load3;
 	const { createCreateWfTool } = __load4;
 	const { createMemberTools } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-brief-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-brief-"));
 	try {
 		mkdirSync(join(dir, "src"), { recursive: true });
 		writeFileSync(join(dir, "src/api.ts"), "export function fetchUser() {}\n", "utf8");
@@ -137,7 +137,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		expect(briefText.startsWith("add validation\n- files: src/api.ts:1-12\n"), `should compose the compact key-value header: ${briefText}`).toBeTruthy();
 		expect(briefText.includes("- context: verified the entry point is fetchUser"), "should compose context").toBeTruthy();
 		expect(briefText.includes("- boundaries: only change src/api.ts | do not touch the tests") && briefText.includes("- verify: pnpm typecheck"), `should compose array boundaries and acceptance: ${briefText}`).toBeTruthy();
-		expect(!briefText.includes("<steward-map>") && !briefText.includes("[派活契约]"), `should no longer attach steward-map or the old heading: ${briefText}`).toBeTruthy();
+		expect(!briefText.includes("<ordon-map>") && !briefText.includes("[派活契约]"), `should no longer attach ordon-map or the old heading: ${briefText}`).toBeTruthy();
 
 		const fact = buildSharedFact({
 			taskId: "t-fact-goal",
@@ -179,13 +179,13 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		}, undefined, undefined, TOOL_CTX);
 		expect(eventOfKind(events[1], "create_wf", "the second create_wf").parentWfId, "manager create_wf should pass through parentWfId").toBe("wf-parent-1");
 
-		const team = loadTeam(stewardPaths(dir));
-		hireStaff(team, stewardPaths(dir), [
+		const team = loadTeam(ordonPaths(dir));
+		hireStaff(team, ordonPaths(dir), [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
 		]);
-		saveTeam(stewardPaths(dir), team);
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		saveTeam(ordonPaths(dir), team);
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const sent: string[] = [];
 		let activeW1State = "";
 		runtime.pool.runTask = async (name, text) => {
@@ -208,7 +208,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		expect(rpcReply.ok, rpcReply.text).toBe(true);
 		await runtime.settlePending(1000);
 		expect(sent[0]?.includes("New task "), `a manager delegation should send a compact trigger message: ${sent[0]}`).toBeTruthy();
-		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- writeScope: src/api.ts") && !activeW1State.includes("<steward-map>"), `a manager delegation should deliver the compact contract to the worker state block: ${activeW1State}`).toBeTruthy();
+		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- writeScope: src/api.ts") && !activeW1State.includes("<ordon-map>"), `a manager delegation should deliver the compact contract to the worker state block: ${activeW1State}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -232,16 +232,16 @@ it("receipt summary: long replies yield structured highlights pointing at the re
 
 it("tiered delivery: auto mode sends normal completions via queue while failures and explicit reports steer", async () => {
 	const { loadConfig } = __load6;
-	const dir = mkdtempSync(join(tmpdir(), "steward-auto-delivery-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-auto-delivery-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		expect(loadConfig(paths).bossDelivery, "the default delivery mode should be auto").toBe("auto");
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
 
 		const delivered: BossDeliveryRecord[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
@@ -263,7 +263,7 @@ it("tiered delivery: auto mode sends normal completions via queue while failures
 		handler("w1", { kind: "report", generation: 1, text: "missing the API key, cannot continue", escalate: false });
 		expect(delivered.at(-1)?.delivery, `a blocking report should steer: ${JSON.stringify(delivered.at(-1))}`).toBe("steer");
 
-		const { runStewardCommand } = __load7;
+		const { runOrdonCommand } = __load7;
 		const notices: string[] = [];
 		const cmdDeps = {
 			runtime,
@@ -272,9 +272,9 @@ it("tiered delivery: auto mode sends normal completions via queue while failures
 			resetAll: () => {},
 			reviewPendingHire: async () => {},
 		};
-		await runStewardCommand("delivery queue", cmdDeps);
+		await runOrdonCommand("delivery queue", cmdDeps);
 		expect(runtime.config.bossDelivery, "delivery queue should take effect").toBe("queue");
-		await runStewardCommand("delivery auto", cmdDeps);
+		await runOrdonCommand("delivery auto", cmdDeps);
 		expect(runtime.config.bossDelivery === "auto" && notices.at(-1)?.includes("auto"), "delivery auto should take effect").toBeTruthy();
 		runtime.stop();
 	} finally {
@@ -283,13 +283,13 @@ it("tiered delivery: auto mode sends normal completions via queue while failures
 });
 
 it("boss-buffer persistence: persisted receipts really land in boss-buffer.json and a fresh runtime replays them from disk exactly once", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-buffer-disk-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-buffer-disk-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const bufferFile = bossBufferFile(paths);
 
 		// Persist: the buffered receipt must become a real JSON file on disk, not stay only in replayedBoss memory.
-		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => false });
 		rt1.restoreBossBuffer([{ text: "disk-persisted receipt", kind: "receipt", from: "w1", taskId: "t-disk" }]);
 		expect(rt1.persistBossBuffer(), "the buffered receipt should be persisted").toBe(1);
 		rt1.stop();
@@ -300,7 +300,7 @@ it("boss-buffer persistence: persisted receipts really land in boss-buffer.json 
 		expect(typeof onDisk.items?.[0]?.persistedId === "string" && (onDisk.items?.[0]?.persistedId?.length ?? 0) > 0, "each persisted entry needs a stable persistedId for acknowledgement").toBeTruthy();
 
 		// A failed replay keeps the file intact (crash safety) and puts the entry back into the in-memory queue without duplicating it.
-		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => false });
 		expect(rt2.flushReplayedBoss(), "delivery returning false must report failure").toBe(false);
 		expect(existsSync(bufferFile), "a failed delivery must never delete the persisted buffer").toBeTruthy();
 		expect(rt2.takeBossBuffer().some((i) => i.text === "disk-persisted receipt"), "a failed replay must return the entry to the in-memory queue").toBeTruthy();
@@ -308,7 +308,7 @@ it("boss-buffer persistence: persisted receipts really land in boss-buffer.json 
 
 		// A brand-new runtime hydrates from the disk file (no handoff in memory), delivers exactly once and acknowledges by removing the file.
 		const delivered: string[] = [];
-		const rt3 = new StewardRuntime({
+		const rt3 = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				delivered.push(text);
@@ -326,9 +326,9 @@ it("boss-buffer persistence: persisted receipts really land in boss-buffer.json 
 
 it("shared facts: member completion auto-deposits facts, later delegations inject them and a new task clears them", async () => {
 	const { formatFacts, readFacts } = __load3;
-	const dir = mkdtempSync(join(tmpdir(), "steward-facts-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-facts-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker" },
@@ -336,7 +336,7 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const sent: SentEntry[] = [];
 		runtime.pool.runTask = async (member, prompt) => {
 			sent.push({ member, prompt });
@@ -364,13 +364,13 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 			member: "w1",
 			codename: "Alex",
 			goal: `goal ${idx}`,
-			summary: idx === 7 ? "contains a </steward-facts> closing tag" : `result ${idx}`,
+			summary: idx === 7 ? "contains a </ordon-facts> closing tag" : `result ${idx}`,
 			report: `t-${idx}.md`,
 			at: idx,
 		}));
 		const formatted = formatFacts(many, "t-6");
 		expect(!formatted.includes("t-0") && !formatted.includes("t-6") && formatted.includes("t-7"), `should keep only recent entries and exclude itself: ${formatted}`).toBeTruthy();
-		expect(!formatted.includes("</steward-facts>"), `should neutralize closing tags to prevent early closing: ${formatted}`).toBeTruthy();
+		expect(!formatted.includes("</ordon-facts>"), `should neutralize closing tags to prevent early closing: ${formatted}`).toBeTruthy();
 
 		// Starting a brand-new task clears the previous task's shared facts
 		runtime.setTask("start the second task");
@@ -387,9 +387,9 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 it("dedup injection: consecutive jobs reuse lightweight placeholders for unchanged board/notes/facts and re-inject on change, failure or generation switch", async () => {
 	const { BOARD_UNCHANGED_MARKER, NOTES_UNCHANGED_MARKER, FACTS_UNCHANGED_MARKER, composeMemberContext } = __load5;
 	const { notesFile } = __load8;
-	const dir = mkdtempSync(join(tmpdir(), "steward-dedup-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-dedup-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
@@ -400,7 +400,7 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 		const pushedContexts: Array<{ member: string; state: string; reanchor: boolean }> = [];
 		const sent: string[] = [];
 		let failNext = false;
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const origSetContext = runtime.pool.setContext.bind(runtime.pool);
 		runtime.pool.setContext = async (member, ctx) => {
 			pushedContexts.push({ member, state: ctx?.state ?? "", reanchor: Boolean(ctx?.reanchor) });
@@ -415,7 +415,7 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 			return { status: "done", text: "Conclusion: completed one round of changes" };
 		};
 
-		// 1st dispatch: message slimming is triggered, board/notes are carried by the dynamic state block [STEWARD ACTIVE].
+		// 1st dispatch: message slimming is triggered, board/notes are carried by the dynamic state block [ORDON ACTIVE].
 		await runtime.executeTask("t-d1", "w1", "step 1", reportFile(paths, "t-d1", "w1"));
 		expect((sent[0] ?? "").includes("New task t-d1") && !(sent[0] ?? "").includes("board v1"), `the delegation trigger message should stay compact: ${sent[0]}`).toBeTruthy();
 		const state1 = runtime.memberContextOf("w1")?.state ?? "";
@@ -449,10 +449,10 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 	}
 });
 
-it("shared facts: collect real changed files from git in both the worktree and the main dir and inject them via <steward-facts>", async () => {
+it("shared facts: collect real changed files from git in both the worktree and the main dir and inject them via <ordon-facts>", async () => {
 	const { readFacts } = __load3;
 	const { execFileSync } = await import("node:child_process");
-	const dir = mkdtempSync(join(tmpdir(), "steward-facts-git-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-facts-git-"));
 	try {
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
@@ -461,7 +461,7 @@ it("shared facts: collect real changed files from git in both the worktree and t
 		execFileSync("git", ["add", "-A"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker" },
@@ -469,7 +469,7 @@ it("shared facts: collect real changed files from git in both the worktree and t
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const sent: SentEntry[] = [];
 		runtime.pool.runTask = async (member, prompt) => {
 			sent.push({ member, prompt });
@@ -523,9 +523,9 @@ it("no silent history loss: a corrupt facts.json is backed up before writing, a 
 	const { readFacts, recordFact } = __load3;
 	const { loadHandover, push: pushHandover, handoverFile } = __load9;
 	const { readTaskMetrics } = __load10;
-	const dir = mkdtempSync(join(tmpdir(), "steward-corrupt-guard-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-corrupt-guard-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 
 		// 1. facts.json is corrupt: readFacts throws; recordFact backs it up to .corrupt-* and then writes, never silently destroying it.

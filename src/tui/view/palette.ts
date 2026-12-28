@@ -4,7 +4,7 @@ import {
 	type TerminalColorMode,
 } from "@earendil-works/pi-tui";
 import type { CellStyle } from "./canvas.js";
-import { type StewardLanguage, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, pickLang, TXT } from "./text.js";
 import type { ViewMessageKind } from "./types.js";
 
 /** Minimal color interface compatible with the pi Theme, shared by production and unit tests. */
@@ -87,7 +87,7 @@ export interface ViewPalette {
 	roleStyle(role: string): CellStyle;
 	stateVisual(state: string): StateVisual;
 	messageVisual(kind: ViewMessageKind, ok?: boolean): MessageVisual;
-	/** Dedicated system colors (for `⚙ steward` and system messages). */
+	/** Dedicated system colors (for `⚙ ordon` and system messages). */
 	systemStyle(extra?: Omit<CellStyle, "fg">): CellStyle;
 	/** Soft light-green style for model thinking blocks in the detail transcript. */
 	thinkingStyle(extra?: Omit<CellStyle, "fg">): CellStyle;
@@ -133,7 +133,7 @@ export function createPalette(
 	theme: ViewThemeLike | undefined,
 	ascii = false,
 	/** UI language: decides texts such as member state labels (defaults to en; zh reuses the legacy Chinese wording verbatim). */
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): ViewPalette {
 	const appearance: "dark" | "light" = theme?.appearance === "light" ? "light" : "dark";
 	const mode: TerminalColorMode = theme?.getColorMode?.() ?? "truecolor";

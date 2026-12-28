@@ -1,5 +1,5 @@
 import { replaceFileAtomic } from "../project/atomic-file.js";
-import { agentFile, type StewardPaths } from "../project/paths.js";
+import { agentFile, type OrdonPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
 import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf } from "../team/department.js";
@@ -9,7 +9,7 @@ import { readRegularFileSync } from "../workflow/safe-read-file.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
-/** Reserved file names under the active team's `.pi/steward/teams/<name>/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
+/** Reserved file names under the active team's `.pi/ordon/teams/<name>/agents/<name>.md` owned by roles/boss, so the member addendum layer cannot cross-read roles. */
 const RESERVED_ROLE_PROMPT_NAMES = new Set<string>(ROLES);
 
 /** Built-in prompts for each role (responsibility boundary, collaboration conventions and working style in one). */
@@ -39,8 +39,8 @@ export function upOf(team: Team, member: Member): string {
 	return "boss";
 }
 
-/** Read the active team's `.pi/steward/teams/<name>/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
-export function readAgentPersona(paths: StewardPaths | undefined, name: string): string | undefined {
+/** Read the active team's `.pi/ordon/teams/<name>/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
+export function readAgentPersona(paths: OrdonPaths | undefined, name: string): string | undefined {
 	if (!paths) return undefined;
 	// Non-blocking read: a FIFO/special file at the persona path reads as no addendum instead of hanging prompt assembly.
 	try {
@@ -52,8 +52,8 @@ export function readAgentPersona(paths: StewardPaths | undefined, name: string):
 	}
 }
 
-/** Persist the member-specific addendum to the active team's `.pi/steward/teams/<name>/agents/<name>.md` (refuses to overwrite boss or built-in role reserved files). */
-export function writeMemberPersona(paths: StewardPaths, name: string, persona: string): string {
+/** Persist the member-specific addendum to the active team's `.pi/ordon/teams/<name>/agents/<name>.md` (refuses to overwrite boss or built-in role reserved files). */
+export function writeMemberPersona(paths: OrdonPaths, name: string, persona: string): string {
 	if (RESERVED_ROLE_PROMPT_NAMES.has(name.trim().toLowerCase())) {
 		throw new Error(`Refused to write a reserved role prompt file: ${name}`);
 	}
@@ -69,12 +69,12 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 /**
  * Compose the member system prompt (appended after the host system prompt, never overriding):
  * 1. built-in role prompt: shared member discipline + the full prompt of the matching role (cannot be overridden by files);
- * 2. optional project addendum: when the active team's `.pi/steward/teams/<name>/agents/<role>.md` or `.pi/steward/teams/<name>/agents/<name>.md` exists, append on demand (a same-name file loads once).
+ * 2. optional project addendum: when the active team's `.pi/ordon/teams/<name>/agents/<role>.md` or `.pi/ordon/teams/<name>/agents/<name>.md` exists, append on demand (a same-name file loads once).
  */
 export function rolePrompt(
 	team: Team,
 	member: Member,
-	paths?: StewardPaths,
+	paths?: OrdonPaths,
 	options?: { directSpanRemindThreshold?: number },
 ): string {
 	const dept = departmentOf(member);

@@ -2,13 +2,13 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createHireTool } from "../../src/tools/boss/hire.ts";
 import type { VizEvent } from "../../src/tui/view/types.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
@@ -25,7 +25,7 @@ describe("temp-pool-archive", () => {
 	 */
 
 	const tmpDirs: string[] = [];
-	const runtimes: StewardRuntime[] = [];
+	const runtimes: OrdonRuntime[] = [];
 
 	afterEach(async () => {
 		for (const rt of runtimes.splice(0)) {
@@ -43,14 +43,14 @@ describe("temp-pool-archive", () => {
 	function initDir(prefix: string): string {
 		const dir = mkdtempSync(join(tmpdir(), prefix));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		saveTeam(paths, loadTeam(paths));
 		return dir;
 	}
 
-	function newRuntime(dir: string, onViz?: (event: VizEvent) => void): StewardRuntime {
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {}, ...(onViz ? { onViz } : {}) });
+	function newRuntime(dir: string, onViz?: (event: VizEvent) => void): OrdonRuntime {
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {}, ...(onViz ? { onViz } : {}) });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -61,8 +61,8 @@ describe("temp-pool-archive", () => {
 	}
 
 	it("temporary pool auto-dissolution archives released members without a recall entry", async () => {
-		const dir = initDir("steward-temp-pool-archive-sweep-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-temp-pool-archive-sweep-");
+		const paths = ordonPaths(dir);
 		const vizEvents: VizEvent[] = [];
 		const rt = newRuntime(dir, (ev) => vizEvents.push(ev));
 
@@ -106,13 +106,13 @@ describe("temp-pool-archive", () => {
 		);
 		expect(autoFire, "temporary pool auto-dissolution must emit a roster_event(fired)").toBeDefined();
 		expect(autoFire!.actor, "temporary pool auto-dissolution must attribute to system, not boss").toBe("system");
-		expect(autoFire!.actorLabel).toBe("⚙ steward");
+		expect(autoFire!.actorLabel).toBe("⚙ ordon");
 		expect(autoFire!.note).toBe('temporary pool "burst" auto-dissolved');
 	});
 
 	it("temporary pool dissolve with releaseMembers archives released members without a recall entry", async () => {
-		const dir = initDir("steward-temp-pool-archive-dissolve-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-temp-pool-archive-dissolve-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "tw2", codename: "TW2", role: "worker", department: "", temporary: true }]);
 		saveTeam(paths, team);
@@ -155,8 +155,8 @@ describe("temp-pool-archive", () => {
 	});
 
 	it("standalone temporary member and temporary department auto-releases attribute roster_event to system", async () => {
-		const dir = initDir("steward-temp-system-viz-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-temp-system-viz-");
+		const paths = ordonPaths(dir);
 		const vizEvents: VizEvent[] = [];
 		const rt = newRuntime(dir, (ev) => vizEvents.push(ev));
 
@@ -191,7 +191,7 @@ describe("temp-pool-archive", () => {
 		);
 		expect(soloFire, "standalone temporary auto-release must emit roster_event(fired)").toBeDefined();
 		expect(soloFire!.actor).toBe("system");
-		expect(soloFire!.actorLabel).toBe("⚙ steward");
+		expect(soloFire!.actorLabel).toBe("⚙ ordon");
 		expect(soloFire!.note).toBe("temporary auto-release");
 
 		const deptTask = await rt.createTask("tm_lead", "One-off squad mission", "boss", undefined, { readOnly: true });
@@ -205,7 +205,7 @@ describe("temp-pool-archive", () => {
 		);
 		expect(deptFire, "temporary department auto-dissolve must emit roster_event(fired)").toBeDefined();
 		expect(deptFire!.actor).toBe("system");
-		expect(deptFire!.actorLabel).toBe("⚙ steward");
+		expect(deptFire!.actorLabel).toBe("⚙ ordon");
 		expect(deptFire!.names).toEqual(expect.arrayContaining(["tm_lead", "tw_dept"]));
 		expect(deptFire!.note).toBe('temporary department "strike" auto-dissolved');
 		expect(loadTeam(paths).members.tw_solo).toBeUndefined();
@@ -213,8 +213,8 @@ describe("temp-pool-archive", () => {
 	});
 
 	it("ordinary fire keeps recall semantics (no archive entry, recallable within the window)", async () => {
-		const dir = initDir("steward-temp-pool-archive-fire-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-temp-pool-archive-fire-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w3", codename: "W3", role: "worker", department: "" }]);
 		saveTeam(paths, team);
@@ -236,11 +236,11 @@ describe("temp-pool-archive", () => {
 
 describe("temp-pool-deferred-sweep", () => {
 	function freshGitRepo(tag: string): string {
-		return freshTemplateRepo(`temp-${tag}`, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(`temp-${tag}`, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
-	function makeRuntime(dir: string): StewardRuntime {
-		const rt = new StewardRuntime({
+	function makeRuntime(dir: string): OrdonRuntime {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-temp-${Date.now().toString(36)}`,
 			idleCoalesceMs: 0,
@@ -371,7 +371,7 @@ describe("temp-pool-readonly-autoclose", () => {
 	 */
 
 	const dirs: string[] = [];
-	const runtimes: StewardRuntime[] = [];
+	const runtimes: OrdonRuntime[] = [];
 
 	afterEach(async () => {
 		for (const rt of runtimes.splice(0)) {
@@ -381,7 +381,7 @@ describe("temp-pool-readonly-autoclose", () => {
 	});
 
 	function initGitRepo(prefix: string): string {
-		const dir = freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
+		const dir = freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
 		dirs.push(dir);
 		return dir;
 	}
@@ -397,17 +397,17 @@ describe("temp-pool-readonly-autoclose", () => {
 
 	interface PoolHarness {
 		dir: string;
-		rt: StewardRuntime;
-		paths: ReturnType<typeof stewardPaths>;
+		rt: OrdonRuntime;
+		paths: ReturnType<typeof ordonPaths>;
 		running: Set<string>;
 		releaseTurn: (member: string) => void;
 	}
 
 	async function makePoolHarness(tag: string, role: "explorer" | "reviewer"): Promise<PoolHarness> {
-		const dir = initGitRepo(`steward-temp-pool-${tag}-`);
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo(`ordon-temp-pool-${tag}-`);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -641,7 +641,7 @@ describe("recovery-temp-pool-release", () => {
 			},
 		]);
 
-		const rt = new StewardRuntime({ cwd: fixture.dir, sessionId: SESSION_ID, deliverToBoss: () => {}, onWarning: () => {} });
+		const rt = new OrdonRuntime({ cwd: fixture.dir, sessionId: SESSION_ID, deliverToBoss: () => {}, onWarning: () => {} });
 		stubPool(rt);
 		try {
 			rt.start();
@@ -670,8 +670,8 @@ describe("recovery-temp-pool-release", () => {
 	});
 
 	it("exposes orthogonal role/topology/lifecycle/context dimensions and temporary-pool release blockers across pool list, create, hire, and get_wf", async () => {
-		const dir = freshTemplateRepo("steward-pool-observability-");
-		const rt = new StewardRuntime({
+		const dir = freshTemplateRepo("ordon-pool-observability-");
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,

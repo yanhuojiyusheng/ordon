@@ -1,20 +1,20 @@
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorComponent, EditorTheme, TUI } from "@earendil-works/pi-tui";
 import { matchesKey } from "@earendil-works/pi-tui";
-import { messageFrom, type StewardRuntime } from "../workflow/runtime.js";
+import { messageFrom, type OrdonRuntime } from "../workflow/runtime.js";
 import { formatBossFaultLabel } from "../workflow/boss-fault.js";
 import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
 import { redactCommandSecrets } from "../workflow/report.js";
-import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { summarizeTuiError } from "./fault.js";
 import { sanitizeCellText } from "./view/canvas.js";
 
 type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => EditorComponent;
 
-const PANEL_KEY = "steward-panel";
+const PANEL_KEY = "ordon-panel";
 /** The degraded status row needs at least this many columns for the reason: any narrower and only half a `TeamError: …` shows, which is worse than showing nothing. */
 const MIN_REASON_COLS = 16;
 /** The boss plan box occupies at most 9 rows (title + the `plan` tool's 8-step limit); the status row takes another row. */
@@ -26,10 +26,10 @@ const NARROW_COLUMNS = 60;
  * Where the UI copy's language comes from: the real runtime always has `config` (`DEFAULT_CONFIG.language` defaults
  * to `en`).
  *
- * Read fresh every frame, never cached: after `/steward settings` changes the language, `runtime.config` refreshes in
+ * Read fresh every frame, never cached: after `/ordon settings` changes the language, `runtime.config` refreshes in
  * place and the next frame picks it up.
  */
-function langOf(runtime: Pick<StewardRuntime, "config">): StewardLanguage {
+function langOf(runtime: Pick<OrdonRuntime, "config">): OrdonLanguage {
 	return runtime.config.language;
 }
 
@@ -37,17 +37,17 @@ function langOf(runtime: Pick<StewardRuntime, "config">): StewardLanguage {
  * Constant copy for the panel / prompt rows (the `zh` side is byte-identical to before the migration).
  *
  * Same convention as `roleLabel`/`departmentLabel`: the optional `lang` argument defaults to `zh` to keep the old
- * behavior, while the real assembly point (`StewardUI`) passes `config.language` explicitly every frame.
+ * behavior, while the real assembly point (`OrdonUI`) passes `config.language` explicitly every frame.
  */
 const TEXT = {
-	/** Prompt shown when steward mode is entered from a non-interactive session. */
-	needTui: { en: "steward UI requires interactive mode (remove -p)", zh: "steward 界面需要交互模式（去掉 -p）" },
+	/** Prompt shown when ordon mode is entered from a non-interactive session. */
+	needTui: { en: "ordon UI requires interactive mode (remove -p)", zh: "ordon 界面需要交互模式（去掉 -p）" },
 	escExit: { en: "esc exit", zh: "esc 退出" },
 	escInterrupt: { en: "esc interrupt", zh: "esc 中断" },
 	teamReadFailed: { en: "team data read failed", zh: "团队数据读取失败" },
 	talkingToLabel: { en: "talking to ", zh: "对话对象 " },
 	reasonPrefix: { en: " · reason: ", zh: " · 原因: " },
-	switchBackBoss: { en: "/steward switch boss back to boss", zh: "/steward switch boss 回到 boss" },
+	switchBackBoss: { en: "/ordon switch boss back to boss", zh: "/ordon switch boss 回到 boss" },
 	bossPlan: { en: "boss plan", zh: "boss 计划" },
 	bossDirect: { en: "Boss direct", zh: "boss 直属" },
 	thinking: { en: "… thinking (no output yet)", zh: "… 正在思考（还没有输出）" },
@@ -103,7 +103,7 @@ export type EscapeOutcome = "exit" | "cleared" | "let-host-handle";
  * 1. **boss is working** (sending / receiving / queued) → hand it to the host to interrupt this round;
  *    at that point the user wants "stop this answer", not "close the whole team UI".
  * 2. The input box has text → clear it without leaving the mode (hands are still on the keyboard, most likely retyping).
- * 3. Everything else (truly idle, empty input) → leave steward mode.
+ * 3. Everything else (truly idle, empty input) → leave ordon mode.
  */
 export function decideEscape(input: { busy: boolean; text: string }): EscapeOutcome {
 	if (input.busy) return "let-host-handle";
@@ -127,7 +127,7 @@ function stateStyle(state: string): { icon: string; color: string } {
 		case "idle":
 			return { icon: "○", color: "success" };
 		case "stopped":
-			// The user stopped it deliberately with `/steward stop` (not a crash, not a stall).
+			// The user stopped it deliberately with `/ordon stop` (not a crash, not a stall).
 			// Without this case it falls into default and renders `?`, which looks like a broken member.
 			return { icon: "■", color: "muted" };
 		default:
@@ -136,31 +136,31 @@ function stateStyle(state: string): { icon: string; color: string } {
 }
 
 /**
- * UI layer of steward mode.
+ * UI layer of ordon mode.
  *
  * The foreground session is boss itself, so "entering the mode" only changes chrome and prompt injection: one status
  * row above the editor, the plan box above it when boss has an execution plan, and the focused member's live log when
  * a member is focused. Pi's own footer is always kept; leaving the mode removes the panel and restores the editor.
  */
-export class StewardUI {
+export class OrdonUI {
 	private active = false;
 	private tui: TUI | undefined;
 	private previousEditor: EditorFactory | undefined;
 	/** The current editor (its border color changes when focus moves). */
-	private editor: StewardEditor | undefined;
+	private editor: OrdonEditor | undefined;
 	/** Time of the last manual redraw (for throttling). */
 	private lastRenderAt = 0;
 	/** The queued redraw (only one is scheduled at a time). */
 	private renderTimer: ReturnType<typeof setTimeout> | undefined;
 
 	private readonly pi: ExtensionAPI;
-	private readonly runtime: StewardRuntime;
+	private readonly runtime: OrdonRuntime;
 	private readonly getCtx: () => ExtensionContext | undefined;
 	private readonly onModeChange?: (inMode: boolean) => void;
 
 	constructor(
 		pi: ExtensionAPI,
-		runtime: StewardRuntime,
+		runtime: OrdonRuntime,
 		getCtx: () => ExtensionContext | undefined,
 		onModeChange?: (inMode: boolean) => void,
 	) {
@@ -174,7 +174,7 @@ export class StewardUI {
 		return this.active;
 	}
 
-	/** Enter steward mode. When `task` is non-empty it is also sent to boss as the first instruction. */
+	/** Enter ordon mode. When `task` is non-empty it is also sent to boss as the first instruction. */
 	enter(task?: string): void {
 		if (!this.active) {
 			if (!this.apply()) return;
@@ -197,7 +197,7 @@ export class StewardUI {
 			return true;
 		}
 		const editor = this.editor as
-			| (StewardEditor & { getText?: () => string; setText?: (text: string) => void })
+			| (OrdonEditor & { getText?: () => string; setText?: (text: string) => void })
 			| undefined;
 		// Read it only when available: across versions `getText` may be missing (treat it as empty input, same as before).
 		const text = typeof editor?.getText === "function" ? (editor.getText() ?? "") : "";
@@ -275,7 +275,7 @@ export class StewardUI {
 		if (failures.length > 0) throw failures[0];
 	}
 
-	/** Re-attach the panel (after exiting: `/steward attach`, or `--set-mode`). */
+	/** Re-attach the panel (after exiting: `/ordon attach`, or `--set-mode`). */
 	attach(): void {
 		if (!this.active) {
 			if (!this.apply()) return;
@@ -323,7 +323,7 @@ export class StewardUI {
 		const themeOf = () => ctx.ui.theme;
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			this.tui = tui;
-			this.editor = new StewardEditor(tui, theme, keybindings, {
+			this.editor = new OrdonEditor(tui, theme, keybindings, {
 				escape,
 				themeOf,
 				prompt: () => focusPrompt(this.runtime, langOf(this.runtime)),
@@ -336,7 +336,7 @@ export class StewardUI {
 			PANEL_KEY,
 			(tui, theme) => {
 				this.tui = tui;
-				return new StewardPanel(
+				return new OrdonPanel(
 					this.runtime,
 					theme,
 					() => {
@@ -355,7 +355,7 @@ export class StewardUI {
 }
 
 /**
- * Input-box prompt while a member is focused: states who you are talking to plus the `/steward switch boss` hint.
+ * Input-box prompt while a member is focused: states who you are talking to plus the `/ordon switch boss` hint.
  *
  * It is called on every rendered frame, and `runtime.lines()` throws TeamError on a corrupt `team.json` — once such an
  * exception escapes into pi-tui's timed render chain the host exits. So this function guards itself: on a read failure
@@ -363,33 +363,33 @@ export class StewardUI {
  * the next render returns to the normal copy.
  */
 export function focusPrompt(
-	runtime: Pick<StewardRuntime, "focus" | "lines">,
-	lang: StewardLanguage = "en",
+	runtime: Pick<OrdonRuntime, "focus" | "lines">,
+	lang: OrdonLanguage = "en",
 ): string | undefined {
 	const focus = runtime.focus;
 	if (!focus) return undefined;
 	// The hint is spliced into terminal text inside the editor, so every dynamic field (the codename from team.json, and the focus name the
-	// user typed after `/steward switch`) is stripped of C0/C1 control characters and ANSI escapes first: a forged `team.json` could otherwise
+	// user typed after `/ordon switch`) is stripped of C0/C1 control characters and ANSI escapes first: a forged `team.json` could otherwise
 	// clear the screen or rewrite the window title from here. Only whole lines get clipped; this text is a single line by construction.
 	try {
 		const row = runtime.lines().find((r) => r.name === focus);
 		const who = sanitizeCellText(row ? row.codename : focus);
 		return pickLang(lang, {
-			en: `▸ Talking to ${who} · /steward switch boss back to boss`,
-			zh: `▸ 正在和 ${who} 说话 · /steward switch boss 回到 boss`,
+			en: `▸ Talking to ${who} · /ordon switch boss back to boss`,
+			zh: `▸ 正在和 ${who} 说话 · /ordon switch boss 回到 boss`,
 		});
 	} catch {
 		// The read failed, but "who you are talking to" and how to switch back to boss are still printed: broken data must not trap the user inside a member view.
 		const who = sanitizeCellText(focus);
 		return pickLang(lang, {
-			en: `▸ Talking to ${who} · team data read failed · /steward switch boss back to boss`,
-			zh: `▸ 正在和 ${who} 说话 · 团队数据读取失败 · /steward switch boss 回到 boss`,
+			en: `▸ Talking to ${who} · team data read failed · /ordon switch boss back to boss`,
+			zh: `▸ 正在和 ${who} 说话 · 团队数据读取失败 · /ordon switch boss 回到 boss`,
 		});
 	}
 }
 
 /** Editor box with a colored thick border and a banner. */
-export class StewardEditor extends CustomEditor {
+export class OrdonEditor extends CustomEditor {
 	private readonly escape: () => boolean;
 	private readonly themeStyle: EditorTheme;
 	/** Host-provided key bindings: esc must follow the user's `app.interrupt` config instead of a hardcoded key. */
@@ -412,7 +412,7 @@ export class StewardEditor extends CustomEditor {
 		this.escape = options.escape;
 		this.prompt = options.prompt;
 		this.tuiTheme = options.themeOf;
-		// Switch the border to the theme accent color so the user can tell at a glance they are still in steward mode.
+		// Switch the border to the theme accent color so the user can tell at a glance they are still in ordon mode.
 		this.borderColor = (text: string) => {
 			try {
 				return options.themeOf().fg(this.focusColor ?? "accent", text);
@@ -468,7 +468,7 @@ export class StewardEditor extends CustomEditor {
 		// With the autocomplete popup open, esc means "close the popup" and must go to the host as-is:
 		// the host's `custom-editor.js:83-95` only calls onEscape when `!isShowingAutocomplete()`,
 		// so asking the shell first would bypass that guard — wiping the input the user is completing,
-		// or dropping steward mode outright.
+		// or dropping ordon mode outright.
 		// Trade-off (a deliberate fork, not an oversight): with an overlay open, esc only closes the popup and does not interrupt the round.
 		// `decideEscape()`'s `busy → let-host-handle` rule means "interrupt only when there is no overlay to close";
 		// with an overlay open the first esc closes it and the second one interrupts.
@@ -533,25 +533,25 @@ export class StewardEditor extends CustomEditor {
  *
  * - Target is boss: when boss has an execution plan, draw the plan box above the status row (title + three-state
  *   steps); otherwise only the status row remains.
- * - Target is a member (`/steward switch`): draw that member's focus header, step tree and a fixed 8-row live log above
+ * - Target is a member (`/ordon switch`): draw that member's focus header, step tree and a fixed 8-row live log above
  *   the status row.
  *
- * The member roster is no longer a permanent panel section; the full roster lives in `/steward status` or
- * `/steward view`.
+ * The member roster is no longer a permanent panel section; the full roster lives in `/ordon status` or
+ * `/ordon view`.
  */
-export class StewardPanel implements Component {
-	private readonly runtime: StewardRuntime;
+export class OrdonPanel implements Component {
+	private readonly runtime: OrdonRuntime;
 	private readonly theme: Theme;
 	/** Whether boss is working: decides whether the right side of the status row says "esc interrupt" or "esc exit". */
 	private readonly bossBusy: () => boolean;
 	/** UI language: read every frame so a hot switch takes effect immediately (the language is never cached globally). */
-	private readonly lang: () => StewardLanguage;
+	private readonly lang: () => OrdonLanguage;
 
 	constructor(
-		runtime: StewardRuntime,
+		runtime: OrdonRuntime,
 		theme: Theme,
 		bossBusy: () => boolean = () => false,
-		lang: () => StewardLanguage = () => "en",
+		lang: () => OrdonLanguage = () => "en",
 	) {
 		this.runtime = runtime;
 		this.theme = theme;
@@ -638,19 +638,19 @@ export class StewardPanel implements Component {
 						["dim", " · "],
 						["warning", pickLang(lang, { en: "team paused", zh: "已自动暂停" })],
 						["dim", " · "],
-						["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+						["text", pickLang(lang, { en: "run /ordon resume to continue", zh: "运行 /ordon resume 继续" })],
 					],
 					[
 						gutter,
 						["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 中断（${label}）` }), true],
 						["dim", " · "],
-						["text", "/steward resume"],
+						["text", "/ordon resume"],
 					],
 					[
 						gutter,
 						["error", `⚠ boss: ${label}`, true],
 						["dim", " · "],
-						["text", "/steward resume"],
+						["text", "/ordon resume"],
 					],
 					[gutter, ["error", `⚠ boss: ${label}`, true]],
 				]);
@@ -660,13 +660,13 @@ export class StewardPanel implements Component {
 					gutter,
 					["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 异常中断（${label}）` }), true],
 					["dim", " · "],
-					["text", pickLang(lang, { en: "send a message or run /steward resume", zh: "发消息或运行 /steward resume 继续" })],
+					["text", pickLang(lang, { en: "send a message or run /ordon resume", zh: "发消息或运行 /ordon resume 继续" })],
 				],
 				[
 					gutter,
 					["error", pickLang(lang, { en: `⚠ boss interrupted (${label})`, zh: `⚠ boss 中断（${label}）` }), true],
 					["dim", " · "],
-					["text", "/steward resume"],
+					["text", "/ordon resume"],
 				],
 				[gutter, ["error", `⚠ boss: ${label}`, true]],
 			]);
@@ -683,7 +683,7 @@ export class StewardPanel implements Component {
 							gutter,
 							["warning", pickLang(lang, { en: `⏸ team paused (${reasonClipped})`, zh: `⏸ 团队已暂停（${reasonClipped}）` }), true],
 							["dim", " · "],
-							["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+							["text", pickLang(lang, { en: "run /ordon resume to continue", zh: "运行 /ordon resume 继续" })],
 						] as Seg[],
 					]
 				: []),
@@ -691,13 +691,13 @@ export class StewardPanel implements Component {
 				gutter,
 				["warning", pickLang(lang, { en: "⏸ team paused", zh: "⏸ 团队已暂停" }), true],
 				["dim", " · "],
-				["text", pickLang(lang, { en: "run /steward resume to continue", zh: "运行 /steward resume 继续" })],
+				["text", pickLang(lang, { en: "run /ordon resume to continue", zh: "运行 /ordon resume 继续" })],
 			],
 			[
 				gutter,
 				["warning", pickLang(lang, { en: "⏸ paused", zh: "⏸ 已暂停" }), true],
 				["dim", " · "],
-				["text", "/steward resume"],
+				["text", "/ordon resume"],
 			],
 			[gutter, ["warning", pickLang(lang, { en: "⏸ paused", zh: "⏸ 已暂停" }), true]],
 		]);
@@ -723,7 +723,7 @@ export class StewardPanel implements Component {
 		// and when the width runs out they shrink in a fixed order: decorations → conversation note → reason.
 		const deco: Seg[] = [
 			["borderMuted", GUTTER.plain],
-			["accent", "steward", true],
+			["accent", "ordon", true],
 			["dim", " · "],
 		];
 		const core: Seg[] = [["warning", pickLang(lang, TEXT.teamReadFailed), true]];
@@ -736,7 +736,7 @@ export class StewardPanel implements Component {
 			["borderMuted", " ─"],
 		];
 		// The drop order is fixed (decorations → conversation note → reason) and the always-kept parts (switch-back guidance + esc) are never dropped:
-		// decorations (the rule, the steward brand, separators) only affect looks; the conversation note (who you are talking to) duplicates the target identity;
+		// decorations (the rule, the ordon brand, separators) only affect looks; the conversation note (who you are talking to) duplicates the target identity;
 		// the reason goes last, and a truncated `TeamError: in…` neither helps debugging nor leaves room for guidance, so it is simply omitted when too narrow.
 		const heads: Seg[][] = [
 			[...deco, ...core, ...whoPart],
@@ -766,7 +766,7 @@ export class StewardPanel implements Component {
 		// One tier narrower (20–43 columns): the always-kept parts as a whole (44 columns) do not fit, but the shortest command alone does fit while a member is focused.
 		// Without this tier this range would show only the "team data read failed" note with no way out — the user knows the data is broken
 		// yet cannot see how to get back to boss. The boss focus does not get this tier (the existing error row stays as-is).
-		if (who) candidates.push({ segs: [["borderMuted", "/steward switch boss"]], tailStart: 0 });
+		if (who) candidates.push({ segs: [["borderMuted", "/ordon switch boss"]], tailStart: 0 });
 		for (const { segs, tailStart } of candidates) {
 			const at = tailStart;
 			// When only the tail remains (the always-kept parts already take most of the row) add no fill: a leading `────` looks worse than blank space.
@@ -782,7 +782,7 @@ export class StewardPanel implements Component {
 		return this.line([...deco, ...core], width);
 	}
 
-	/** The bottom row: steward status row with target, plan progress, member count, running count, active bg count, task name, alert count and the esc hint. */
+	/** The bottom row: ordon status row with target, plan progress, member count, running count, active bg count, task name, alert count and the esc hint. */
 	private statusBar(
 		rows: PanelRow[],
 		focused: PanelRow | undefined,
@@ -813,7 +813,7 @@ export class StewardPanel implements Component {
 				: [];
 		const head: Seg[] = [
 			["borderMuted", boxed ? GUTTER.joint : GUTTER.plain],
-			["accent", "steward", true],
+			["accent", "ordon", true],
 			...teamSegs,
 			["dim", " · "],
 			["muted", pickLang(lang, TEXT.talkingToLabel)],

@@ -3,12 +3,12 @@ import type { WorktreeLandingRecord } from "../worktree-git-state.js";
 
 /**
  * Full matching rule for state directories: keep `literal` at the top level (semantics unchanged) and add one **file-level** glob
- * covering same-named directories at any depth (e.g. `pkg/.pi/steward/`, `pkg/a/.steward/` under a sub-directory cwd).
+ * covering same-named directories at any depth (e.g. `pkg/.pi/ordon/`, `pkg/a/.ordon/` under a sub-directory cwd).
  *
  * The rule must be **file-level** (the glob ends with a `**` filename segment); a directory-level pattern does not
- * catch tracked files and `git status` still leaks `M pkg/a/.pi/steward/team.json` (measured).
+ * catch tracked files and `git status` still leaks `M pkg/a/.pi/ordon/team.json` (measured).
  */
-// For positive matching: the historical guard "does the branch contain Steward state commits" also checks nested paths (mergeWorktree).
+// For positive matching: the historical guard "does the branch contain Ordon state commits" also checks nested paths (mergeWorktree).
 export const STATE_PATHSPECS = [
 	...STATE_PATHS.map((path) => `:(top,literal)${path}`),
 	...STATE_PATHS.map((path) => `:(top,glob)**/${path}/**`),
@@ -72,7 +72,7 @@ export interface WorktreeRecord {
 	taskId: string;
 	/** Git repository root (every git command runs here). */
 	root: string;
-	/** Steward state anchor root (equal to root in a single repo; equal to cwd when started in a monorepo sub-directory, used to align locks and state directories). */
+	/** Ordon state anchor root (equal to root in a single repo; equal to cwd when started in a monorepo sub-directory, used to align locks and state directories). */
 	stateRoot?: string;
 	/** The isolated checkout. */
 	path: string;
@@ -126,7 +126,7 @@ export interface WorktreeValidity {
 /**
  * Error thrown to callers: `message` is English, `messageZh` keeps the pre-migration Chinese original.
  *
- * The model side serializes only `message`; the `/steward` command path and manual triage can read `messageZh` to recover the Chinese wording.
+ * The model side serializes only `message`; the `/ordon` command path and manual triage can read `messageZh` to recover the Chinese wording.
  */
 export class WorktreeError extends Error {
 	readonly messageZh: string;
@@ -247,13 +247,13 @@ export interface WorktreeDeliveryInspection {
 export interface OrphanBranchPruneOptions {
 	/** Also reclaim orphan branches of named teams whose team directory no longer exists (default true). */
 	includeDeletedTeams?: boolean;
-	/** Scan all steward team branch prefixes (`steward/*` and `steward-team/*`), default false. */
+	/** Scan all ordon team branch prefixes (`ordon/*` and `ordon-team/*`), default false. */
 	allTeams?: boolean;
 	/** Also identify and clean orphan branches whose non-empty net changes are proven by `git cherry` to be squashed into HEAD (default false, strictly conservative). */
 	includeSquashed?: boolean;
 	/** Preview the classification only, delete no branch (default false). */
 	dryRun?: boolean;
-	/** Force-delete all inactive orphan branches (only for `/steward team clear --force` / `team delete --force`). */
+	/** Force-delete all inactive orphan branches (only for `/ordon team clear --force` / `team delete --force`). */
 	force?: boolean;
 }
 

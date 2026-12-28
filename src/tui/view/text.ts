@@ -1,19 +1,19 @@
 /**
- * Bilingual (en/zh) text tables and structured label keys of the `/steward view` layer.
+ * Bilingual (en/zh) text tables and structured label keys of the `/ordon view` layer.
  *
  * - Only `{en, zh}` literals and pure functions (no runtime dependencies); zh reuses the legacy Chinese wording verbatim, en is the new default.
  * - `UI_LABEL` holds stable keys for "line-leading labels": rendering colors by labelKey instead of
  *   literal prefix checks such as `startsWith("task brief:")`, so en and zh share one decision token.
  * - `fill(lang, text, vars)` supports `{name}` placeholders, so en and zh can reorder clauses without branching at call sites.
  */
-import { pickLang, type BilingualText, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type BilingualText, type OrdonLanguage } from "../../i18n/index.js";
 
-export type { BilingualText, StewardLanguage } from "../../i18n/index.js";
+export type { BilingualText, OrdonLanguage } from "../../i18n/index.js";
 export { pickLang };
 
 /** Template fill: `fill(lang, TXT.x, { n: 3 })`; a missing placeholder renders as an empty string. */
 export function fill(
-	lang: StewardLanguage | undefined,
+	lang: OrdonLanguage | undefined,
 	text: BilingualText,
 	vars: Record<string, string | number>,
 ): string {
@@ -43,7 +43,7 @@ export const UI_LABEL = {
 export type ViewLabelKey = keyof typeof UI_LABEL;
 
 /** Line-leading label texts: en and zh share one source, used by both line assembly and coloring. */
-export function labelPrefix(lang: StewardLanguage | undefined, key: ViewLabelKey): string {
+export function labelPrefix(lang: OrdonLanguage | undefined, key: ViewLabelKey): string {
 	return pickLang(lang, UI_LABEL[key]);
 }
 
@@ -75,7 +75,7 @@ export const TXT = {
 		tasksIdle: { en: " In-flight {n} ", zh: " 在途 {n} " },
 	},
 	boss: {
-		notInMode: { en: "Not in steward mode", zh: "未在 steward 模式" },
+		notInMode: { en: "Not in ordon mode", zh: "未在 ordon 模式" },
 		thinking: { en: "{icon} thinking{dur}", zh: "{icon} 思考中{dur}" },
 		waiting: { en: "{icon} waiting {dur}", zh: "{icon} 等待 {dur}" },
 		waitingReceipt: { en: "{icon} waiting for receipt", zh: "{icon} 等待回执" },
@@ -246,8 +246,8 @@ export const TXT = {
 			zh: "当前没有活跃的执行计划 · Boss 或成员对 ≥ 3 步任务调用 plan 后在此实时展示步骤树",
 		},
 		emptyHistory: {
-			en: "No closed or stopped tasks yet · closed/stopped tasks are archived by goal tree (.pi/steward/logs/task-history.jsonl)",
-			zh: "暂无已结单或停止的历史任务 · 结单/停止后会自动按大目标树归档 (.pi/steward/logs/task-history.jsonl)",
+			en: "No closed or stopped tasks yet · closed/stopped tasks are archived by goal tree (.pi/ordon/logs/task-history.jsonl)",
+			zh: "暂无已结单或停止的历史任务 · 结单/停止后会自动按大目标树归档 (.pi/ordon/logs/task-history.jsonl)",
 		},
 		liveTag: { en: "[In-flight] ", zh: "[在途] " },
 		closedTag: { en: "[Closed] ", zh: "[已结] " },
@@ -290,7 +290,7 @@ export const TXT = {
 			zh: "该归档记录早于拓扑归档 · 仅显示节点",
 		},
 		empty: {
-			en: "No workflows yet · create_wf pipelines (live .pi/steward/teams/<name>/workflows.json + archived logs/workflow-history.jsonl) show up here as graphs",
+			en: "No workflows yet · create_wf pipelines (live .pi/ordon/teams/<name>/workflows.json + archived logs/workflow-history.jsonl) show up here as graphs",
 			zh: "暂无工作流 · create_wf 创建的流水线（在途 workflows.json + 归档 logs/workflow-history.jsonl）会在此以图形展示",
 		},
 		labelGoal: { en: "goal", zh: "目标" },
@@ -389,7 +389,7 @@ export const TXT = {
 		wfNormalView: { en: "normal view", zh: "普通视图" },
 	},
 	help: {
-		title: { en: " /steward view shortcuts ", zh: " /steward view 快捷键 " },
+		title: { en: " /ordon view shortcuts ", zh: " /ordon view 快捷键 " },
 		anyKey: { en: " any key to close ", zh: " 任意键关闭 " },
 		overflow: { en: "… {n} more rows don't fit", zh: "… 还有 {n} 行放不下" },
 		close: { en: "Close the view (detail / task pane go back one level)", zh: "关闭视图（详情 / 任务面板中返回上一层）" },
@@ -419,8 +419,8 @@ export const TXT = {
 		legendRouteAscii: { en: "route preview / afterglow", zh: "淡点线：即将经过的路线 / 抵达后的余晖" },
 	},
 	screen: {
-		notReady: { en: "steward runtime is not initialized yet · press Esc to close", zh: "steward 运行时尚未初始化 · 按 Esc 关闭" },
-		readFailed: { en: "steward view failed to read team data · press Esc to close", zh: "steward 视图读取团队数据失败 · 按 Esc 关闭" },
+		notReady: { en: "ordon runtime is not initialized yet · press Esc to close", zh: "ordon 运行时尚未初始化 · 按 Esc 关闭" },
+		readFailed: { en: "ordon view failed to read team data · press Esc to close", zh: "ordon 视图读取团队数据失败 · 按 Esc 关闭" },
 		reason: { en: "Reason: {reason}", zh: "原因: {reason}" },
 	},
 	snapshot: {

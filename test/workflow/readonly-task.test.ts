@@ -15,46 +15,46 @@ import {
 } from "../../src/rack/worktree-guard.js";
 import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
 import { isReadOnlyCommand, sandboxAvailable } from "../../src/workflow/readonly.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo, TOOL_CTX } from "./_worktree-fixture.js";
 
-it("read-only analysis task tool guard: only .pi/steward/tmp/** is allowed, while repo source, team ledgers and symlink escapes are hard-blocked with a clear message", () => {
+it("read-only analysis task tool guard: only .pi/ordon/tmp/** is allowed, while repo source, team ledgers and symlink escapes are hard-blocked with a clear message", () => {
 	const dir = freshRepo("readonly-task-guard");
 	try {
-		const tmpDir = join(dir, ".pi", "steward", "tmp");
+		const tmpDir = join(dir, ".pi", "ordon", "tmp");
 		mkdirSync(tmpDir, { recursive: true });
 		mkdirSync(join(dir, "src"), { recursive: true });
 		writeFileSync(join(dir, "src", "app.ts"), "export const x = 1;\n");
 
-		expect(isReadOnlyTaskAllowedWritePath(".pi/steward/tmp/design.md", dir, dir)).toBe(true);
+		expect(isReadOnlyTaskAllowedWritePath(".pi/ordon/tmp/design.md", dir, dir)).toBe(true);
 		expect(isReadOnlyTaskAllowedWritePath(join(tmpDir, "sub", "plan.md"), dir, dir)).toBe(true);
 		expect(isReadOnlyTaskAllowedWritePath("src/app.ts", dir, dir)).toBe(false);
-		expect(isReadOnlyTaskAllowedWritePath(".pi/steward/teams/default/board.md", dir, dir)).toBe(false);
+		expect(isReadOnlyTaskAllowedWritePath(".pi/ordon/teams/default/board.md", dir, dir)).toBe(false);
 		expect(isReadOnlyTaskAllowedWritePath("/tmp/outside.txt", dir, dir)).toBe(false);
 
-		// Allow a design draft to land in .pi/steward/tmp/
+		// Allow a design draft to land in .pi/ordon/tmp/
 		expect(
 			checkWorktreeToolCall(
-				{ toolName: "write", input: { path: ".pi/steward/tmp/design.md", content: "# plan" } },
+				{ toolName: "write", input: { path: ".pi/ordon/tmp/design.md", content: "# plan" } },
 				dir,
 				{ repoRoot: dir, role: "worker", readOnlyTask: true },
 			),
 		).toBeUndefined();
 
-		// Inside an isolated worktree (cwd !== repoRoot), relative `.pi/steward/tmp/*` auto-remaps onto `<repoRoot>/.pi/steward/tmp/*`.
-		const wtDir = join(dir, ".pi", "steward", "teams", "default", "worktrees", "wf-ro-tmp");
+		// Inside an isolated worktree (cwd !== repoRoot), relative `.pi/ordon/tmp/*` auto-remaps onto `<repoRoot>/.pi/ordon/tmp/*`.
+		const wtDir = join(dir, ".pi", "ordon", "teams", "default", "worktrees", "wf-ro-tmp");
 		mkdirSync(wtDir, { recursive: true });
-		const wtWriteRec = { toolName: "write", input: { path: ".pi/steward/tmp/r1-notes.md", content: "# notes" } };
+		const wtWriteRec = { toolName: "write", input: { path: ".pi/ordon/tmp/r1-notes.md", content: "# notes" } };
 		expect(
 			checkWorktreeToolCall(wtWriteRec, wtDir, { isolated: true, repoRoot: dir, role: "reviewer", readOnlyTask: true }),
 		).toBeUndefined();
-		expect(wtWriteRec.input.path).toBe(join(realpathSync(dir), ".pi", "steward", "tmp", "r1-notes.md"));
+		expect(wtWriteRec.input.path).toBe(join(realpathSync(dir), ".pi", "ordon", "tmp", "r1-notes.md"));
 
-		// Path traversal via `.pi/steward/tmp/../src/app.ts` inside an isolated worktree must remain blocked.
-		const wtTraversal = { toolName: "write", input: { path: ".pi/steward/tmp/../../src/app.ts", content: "bad" } };
+		// Path traversal via `.pi/ordon/tmp/../src/app.ts` inside an isolated worktree must remain blocked.
+		const wtTraversal = { toolName: "write", input: { path: ".pi/ordon/tmp/../../src/app.ts", content: "bad" } };
 		expect(
 			checkWorktreeToolCall(wtTraversal, wtDir, { isolated: true, repoRoot: dir, role: "reviewer", readOnlyTask: true })?.block,
 		).toBe(true);
@@ -77,7 +77,7 @@ it("read-only analysis task tool guard: only .pi/steward/tmp/** is allowed, whil
 		expect(editBlocked?.block).toBe(true);
 		expect(editBlocked?.reason).toContain("read-only analysis ticket");
 
-		// Symlink escape: .pi/steward/tmp/escape.ts -> src/app.ts must be hard-blocked after realpath resolution
+		// Symlink escape: .pi/ordon/tmp/escape.ts -> src/app.ts must be hard-blocked after realpath resolution
 		if (process.platform !== "win32") {
 			const linkPath = join(tmpDir, "escape.ts");
 			symlinkSync(join(dir, "src", "app.ts"), linkPath);
@@ -111,7 +111,7 @@ it("read-only analysis task tool guard: only .pi/steward/tmp/** is allowed, whil
 
 it("a sub-department manager dispatching a readOnly: true analysis task: no lazy department/task worktree, real parallelism across workers, the read-only guard toggles dynamically, and sharing with isolate is rejected", async () => {
 	const dir = freshRepo("dept-readonly-task");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
 			{ name: "ning", codename: "Nina", role: "manager", department: "Big Domain Squad" },
@@ -176,8 +176,8 @@ it("a sub-department manager dispatching a readOnly: true analysis task: no lazy
 		expect(started.sort()).toEqual(["w1", "w2"]);
 		// Zero worktrees, zero temporary branch creation
 		expect(runtime.worktreeList()).toEqual([]);
-		const stewardBranches = git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/steward/"]).stdout.trim();
-		expect(stewardBranches).toBe("");
+		const ordonBranches = git(dir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ordon/"]).stdout.trim();
+		expect(ordonBranches).toBe("");
 		// The ledger persisted readOnly: true and the prompt carries the read-only notice
 		const ledger = readTaskLedger(runtime.paths);
 		expect(ledger.get(t1.taskId)?.readOnly).toBe(true);
@@ -204,7 +204,7 @@ it("a sub-department manager dispatching a readOnly: true analysis task: no lazy
 
 it("when the department already has a main-branch worktree, readOnly: true reuses the department directory read-only without a child worktree and releases the shared binding afterwards", async () => {
 	const dir = freshRepo("dept-existing-wt-readonly");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		await hireApproved(runtime, [
 			{ name: "ning", codename: "Nina", role: "manager", department: "Big Domain Squad" },
@@ -275,7 +275,7 @@ it("shell guard for read-only analysis tasks: judge the raw command before injec
 	);
 	expect(blocked.input?.command).toBe("echo bad > src/app.ts");
 
-	// Non-isolated directory + a command outside the steward worktrees: no injection, no rewrite
+	// Non-isolated directory + a command outside the ordon worktrees: no injection, no rewrite
 	const plain = { toolName: "bash", input: { command: "rg readOnly src/" } };
 	expect(guardReadOnlyTaskBashCall(plain, "/repo", { isolated: false, sandboxAvailable: () => false })).toBeUndefined();
 	expect(plain.input?.command).toBe("rg readOnly src/");
@@ -379,7 +379,7 @@ it("degraded allowlist (no bwrap) blocks tsc and package-script options that sti
 });
 
 it("with bwrap the read-only task command runs in the kernel read-only sandbox and the sandbox command still carries the pnpm env prefix", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-readonly-sandbox-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-readonly-sandbox-"));
 	try {
 		// When no usable bwrap exists on this machine (or the container forbids user namespaces), the degraded path is covered by the previous case
 		if (!sandboxAvailable(dir)) return;
@@ -424,16 +424,16 @@ it("role-level read-only bash guard falls back to static allowlist when bwrap is
 			const pwshMutate = { toolName: "powershell", input: { command: "rm -rf src" } };
 			expect(guardReadOnlyRoleBashCall(pwshMutate, "/repo", { role, ...mode.opts })?.reason).toBe(expectedReason);
 
-			// Read-only commands pass, and targeting a steward worktree injects pnpm env AFTER allowlist check.
+			// Read-only commands pass, and targeting a ordon worktree injects pnpm env AFTER allowlist check.
 			const worktreeInspect = {
 				toolName: "bash",
-				input: { command: "git -C /repo/.pi/steward/teams/default/worktrees/t-1 diff" },
+				input: { command: "git -C /repo/.pi/ordon/teams/default/worktrees/t-1 diff" },
 			};
 			expect(
 				guardReadOnlyRoleBashCall(worktreeInspect, "/repo", { role, ...mode.opts }),
 				`${role} (${mode.label}) must allow read-only worktree inspection`,
 			).toBeUndefined();
-			expect(worktreeInspect.input.command).toBe(`${prefix}git -C /repo/.pi/steward/teams/default/worktrees/t-1 diff`);
+			expect(worktreeInspect.input.command).toBe(`${prefix}git -C /repo/.pi/ordon/teams/default/worktrees/t-1 diff`);
 
 			const plainRead = { toolName: "bash", input: { command: "pnpm typecheck" } };
 			expect(guardReadOnlyRoleBashCall(plainRead, "/repo", { role, ...mode.opts })).toBeUndefined();
@@ -442,7 +442,7 @@ it("role-level read-only bash guard falls back to static allowlist when bwrap is
 	}
 
 	// When bwrap IS available and enabled, reviewer/explorer commands still take the kernel sandbox path.
-	const dir = mkdtempSync(join(tmpdir(), "steward-role-sandbox-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-role-sandbox-"));
 	try {
 		if (!sandboxAvailable(dir)) return;
 		const rec = { toolName: "bash", input: { command: "python3 -c 'print(42)'" } };
@@ -459,7 +459,7 @@ it("guard block reasons stay project-agnostic (no repo-specific pnpm scripts) an
 		["WORKTREE_DEP_INSTALL_BLOCK_REASON", WORKTREE_DEP_INSTALL_BLOCK_REASON],
 		["READONLY_ROLE_BASH_BLOCK_REASON", READONLY_ROLE_BASH_BLOCK_REASON],
 	] as const) {
-		expect(reason, `${label} must not hardcode pi-steward's own pnpm scripts`).not.toMatch(
+		expect(reason, `${label} must not hardcode ordon's own pnpm scripts`).not.toMatch(
 			/pnpm\s+(?:check|unit|typecheck|lint)\b/i,
 		);
 	}

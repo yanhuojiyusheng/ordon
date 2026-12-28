@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { validateNewPoolName } from "../../src/team/pool.ts";
 import {
 	addRecall,
@@ -18,11 +18,11 @@ import {
 } from "../../src/team/team.ts";
 import type { MemberPool } from "../../src/team/types.ts";
 import { createPoolTool } from "../../src/tools/boss/pool.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -40,7 +40,7 @@ afterEach(async () => {
 function freshTeam(prefix: string) {
 	const dir = mkdtempSync(join(tmpdir(), prefix));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
 }
@@ -62,7 +62,7 @@ function seedPool(team: ReturnType<typeof loadTeam>, name: string, member: strin
 }
 
 function initGitRepo(prefix: string): string {
-	const dir = freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	const dir = freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	tmpDirs.push(dir);
 	return dir;
 }
@@ -111,13 +111,13 @@ it("namespace: pool creation rejects a name colliding with an existing member id
 
 it("namespace: distinct member and pool names still hire and pool normally", async () => {
 	const dir = initGitRepo("pool-ns-legal-");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -162,7 +162,7 @@ it("namespace: recalling a member whose id or codename is now a pool name is ref
 
 it("namespace: a legacy roster holding both a member and a same-named pool fails closed on a bare dispatch target", async () => {
 	const dir = initGitRepo("pool-ns-legacy-");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -182,7 +182,7 @@ it("namespace: a legacy roster holding both a member and a same-named pool fails
 	};
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";

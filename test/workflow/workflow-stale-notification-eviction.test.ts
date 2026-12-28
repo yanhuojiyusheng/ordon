@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
 	isNotificationStillValid,
@@ -13,13 +13,13 @@ import {
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { freshRepo, trackRuntime } from "./_worktree-fixture.ts";
 
 function setupRuntime(dir: string) {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -30,7 +30,7 @@ function setupRuntime(dir: string) {
 	]);
 	saveTeam(paths, team);
 	const delivered: Array<{ text: string; mode?: string }> = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text, mode) => {
 			delivered.push({ text, mode });
@@ -43,7 +43,7 @@ function setupRuntime(dir: string) {
 
 function seedRunningWriteStep(
 	dir: string,
-	runtime: StewardRuntime,
+	runtime: OrdonRuntime,
 	opts: { wfId: string; taskId: string; member?: string; readOnly?: boolean },
 ): void {
 	const memberName = opts.member ?? "w1";
@@ -353,7 +353,7 @@ describe("workflow stale notification eviction", () => {
 		mkdirSync(paths.root, { recursive: true });
 		pushHandover(paths, "eng", {
 			kind: "receipt",
-			from: "steward",
+			from: "ordon",
 			to: "m1",
 			taskId: "wf-already-archived",
 			text: "[WF DONE] wf-already-archived",

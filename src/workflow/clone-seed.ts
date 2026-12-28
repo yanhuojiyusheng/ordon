@@ -6,15 +6,15 @@
  * runtime dependency and no relative `.js` value import may be introduced.
  *
  * Scrubbing red lines:
- * - strip every `role === "user"` message, `thinking` block, all injection blocks (`steward-context` /
- *   `steward-staffing` / `steward-plan` / `steward-receipt` / `steward-handover` / `steward-wait` /
+ * - strip every `role === "user"` message, `thinking` block, all injection blocks (`ordon-context` /
+ *   `ordon-staffing` / `ordon-plan` / `ordon-receipt` / `ordon-handover` / `ordon-wait` /
  *   `<system-reminder>` / `bili [ACP]`) as well as non-read-only/management/external tool history (`hire`/`fire`/`dept`/`talk`/
  *   `report`/`bash`/`write`/`edit`/`bili`/`mcp__*` etc.);
  * - extract strictly successful read-only tool results (`read`/`grep`/`find`/`ls`, deduped by target, with old reads superseded
  *   by later writes invalidated) plus the most recent 1–2 refined assistant conclusions of the source session (and, for
- *   chained clones, the existing `steward-clone-seed` and native `compaction` summaries);
+ *   chained clones, the existing `ordon-clone-seed` and native `compaction` summaries);
  * - when the estimate is ≤ 50k tokens, write straight into the new member's session JSONL; above 50k, first write the 50k
- *   fallback seed with a `steward-clone-pending` marker, which `rack.ts` replaces on first start with a native Pi compaction run
+ *   fallback seed with a `ordon-clone-pending` marker, which `rack.ts` replaces on first start with a native Pi compaction run
  *   on the new member's own model.
  */
 
@@ -31,11 +31,11 @@ import {
 import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.ts";
 
 /** Message type of the inherited-knowledge seed written into a new member's JSONL. */
-export const CLONE_SEED_TYPE = "steward-clone-seed";
+export const CLONE_SEED_TYPE = "ordon-clone-seed";
 /** Empty reset marker appended at the end of the original JSONL as a fresh root branch when a role switch has no extracted knowledge to inherit (keeping all old billing entries). */
-export const ROLE_RESET_TYPE = "steward-role-reset";
+export const ROLE_RESET_TYPE = "ordon-role-reset";
 /** Pending-compaction marker attached after the seed when tokens exceed the threshold (`rack.ts` clears it after the first spawn consumes it). */
-export const CLONE_PENDING_COMPACT_TYPE = "steward-clone-pending";
+export const CLONE_PENDING_COMPACT_TYPE = "ordon-clone-pending";
 /** Default token ceiling for direct in-line inheritance without model compaction (aligned with Pi's `chars / 4` accounting; overridable via config.cloneInlineTokenLimit). */
 export const CLONE_INLINE_TOKEN_LIMIT = 50_000;
 /** Input token cap for oversized history (such as long bili sessions) before triggering Pi compaction (cut newest-first). */
@@ -127,14 +127,14 @@ function shortEntryId(): string {
 }
 
 /**
- * Strip residual Steward injection blocks, `<system-reminder>` and `bili [ACP]` marker lines from the text.
- * The injection header is only recognized at a line start: a body that merely mentions `[STEWARD ACTIVE` inline must survive.
+ * Strip residual Ordon injection blocks, `<system-reminder>` and `bili [ACP]` marker lines from the text.
+ * The injection header is only recognized at a line start: a body that merely mentions `[ORDON ACTIVE` inline must survive.
  */
 export function scrubInjectedText(raw: string): string {
 	let text = raw;
-	text = text.replace(/^\[STEWARD ACTIVE[^\]]*\][\s\S]*?\[\/STEWARD ACTIVE\]/gim, "");
-	text = text.replace(/^\[STEWARD ACTIVE[^\]]*\][\s\S]*$/gim, "");
-	text = text.replace(/<steward-(?:active|context)\b[^>]*>[\s\S]*?<\/steward-(?:active|context)>/gi, "");
+	text = text.replace(/^\[ORDON ACTIVE[^\]]*\][\s\S]*?\[\/ORDON ACTIVE\]/gim, "");
+	text = text.replace(/^\[ORDON ACTIVE[^\]]*\][\s\S]*$/gim, "");
+	text = text.replace(/<ordon-(?:active|context)\b[^>]*>[\s\S]*?<\/ordon-(?:active|context)>/gi, "");
 	text = text.replace(/<system-reminder\b[^>]*>[\s\S]*?<\/system-reminder>/gi, "");
 	text = text.replace(/^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\][^\n]*$/gmu, "");
 	text = text.replace(/\n{3,}/g, "\n\n").trim();
@@ -409,12 +409,12 @@ function stripExistingSeedHeader(raw: string): string {
 		const line = lines[start]!.trim();
 		if (
 			line === "" ||
-			line.startsWith("[steward 继承认知快照") ||
-			line.startsWith("[steward 角色切换认知快照") ||
+			line.startsWith("[ordon 继承认知快照") ||
+			line.startsWith("[ordon 角色切换认知快照") ||
 			line.startsWith("说明：") ||
 			line.startsWith("【独立审查要求】") ||
-			line.startsWith("[steward inherited-context snapshot") ||
-			line.startsWith("[steward role-switch snapshot") ||
+			line.startsWith("[ordon inherited-context snapshot") ||
+			line.startsWith("[ordon role-switch snapshot") ||
 			line.startsWith("Note:") ||
 			line.startsWith("[Independent review requirement]") ||
 			line.startsWith("Focus:")
@@ -432,7 +432,7 @@ function buildSeedHeader(meta: CloneSeedMeta, compacted: boolean): string {
 	const lines: string[] = [];
 	if (meta.mode === "role_switch") {
 		lines.push(
-			`[steward role-switch snapshot · ${meta.targetCodename}(${meta.targetName}): ${meta.sourceRole} → ${meta.targetRole}]`,
+			`[ordon role-switch snapshot · ${meta.targetCodename}(${meta.targetName}): ${meta.sourceRole} → ${meta.targetRole}]`,
 			`Note: The following is ${modeNote} extracted only from the history session before your role switch, provided as reference to avoid re-reading; all old-role conversation, thinking, system-injected blocks and non-read-only/management tool history have been cleared. Work strictly per your new role (${meta.targetRole}) responsibilities and the latest dynamic state block; always trust the actual files in the current workspace.`,
 		);
 	} else {
@@ -441,7 +441,7 @@ function buildSeedHeader(meta: CloneSeedMeta, compacted: boolean): string {
 			: `${meta.sourceCodename}(${meta.sourceName}, ${meta.sourceRole})`;
 		const targetTag = `${meta.targetCodename}(${meta.targetName}, ${meta.targetRole})`;
 		lines.push(
-			`[steward inherited-context snapshot · source: ${sourceTag} → new member: ${targetTag}]`,
+			`[ordon inherited-context snapshot · source: ${sourceTag} → new member: ${targetTag}]`,
 			`Note: The following is ${modeNote} extracted only from the source session, provided as reference to avoid re-reading; all user messages, thinking, system-injected blocks and non-read-only/management tool history have been removed. You do not inherit the source member's identity, permissions, old tasks or unmerged changes; always trust the actual files in the current workspace.`,
 		);
 	}
@@ -639,7 +639,7 @@ export function extractCloneKnowledge(
 		}
 
 		if (entry.type === "custom") {
-			// Ignore all custom runtime entries such as steward-plan and bili-private entries.
+			// Ignore all custom runtime entries such as ordon-plan and bili-private entries.
 			continue;
 		}
 

@@ -6,7 +6,7 @@ import { readDiskTaskLedger } from "../../src/rack/member-tasks.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { formatTaskBrief } from "../../src/workflow/brief.ts";
 import { handoverFile, readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTasks, updateTasks } from "../../src/workflow/task-journal.ts";
 import { readLegacyAssigned, readTaskLedger, readTaskLedgerState, redactTaskText, TaskLedgerCorruptError, type UnifiedTaskRecord, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -86,7 +86,7 @@ describe("task-ledger-assigner-department-normalization", () => {
 			}),
 		);
 		const inserts: { name: string; text: string }[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			runtime.pool.say = async () => {};
 			runtime.pool.setContext = async () => {};
@@ -151,7 +151,7 @@ describe("task-ledger-assigner-department-normalization", () => {
 			}),
 		);
 		const inserts: { name: string; text: string }[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			runtime.pool.say = async () => {};
 			runtime.pool.setContext = async () => {};
@@ -560,7 +560,7 @@ describe("task-ledger-name-normalization", () => {
 			}),
 		);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		stubPool(runtime);
 		try {
 			expect(
@@ -647,7 +647,7 @@ describe("task-ledger-redaction", () => {
 		const fixture = freshProject("ledger-redaction");
 		buildTeam(fixture);
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId: "sess-ledger-redaction",
 				deliverToBoss: () => {},

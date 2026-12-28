@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { loadApproval } from "../../src/team/approval.ts";
 import { authorize } from "../../src/team/authz.ts";
 import { departmentBy } from "../../src/team/department.ts";
@@ -13,7 +13,7 @@ import { acknowledgeHandover, backlog, handoverFile, push as pushHandover, readH
 import { profileKey, profileStorageOf } from "../../src/workflow/member-profile.ts";
 import { approveHireForHost, type HiringHooks } from "../../src/workflow/roster/hiring.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals } from "./_ledger-fixture.ts";
@@ -65,7 +65,7 @@ describe("approval-department-normalization", () => {
 			)}\n`,
 			"utf8",
 		);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {}, onWarning: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {}, onWarning: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => {};
 		rt.pool.setContext = async () => {};
@@ -109,7 +109,7 @@ describe("manager-receipt-department-normalization", () => {
 		saveTeam(paths, team);
 
 		const inserts: { name: string; text: string }[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => {},
 		});
@@ -152,7 +152,7 @@ describe("manager-receipt-department-normalization", () => {
 			expect(stored, "canonical read must return both pause-stored receipts").toHaveLength(2);
 			expect(stored.map((item) => item.text).join("\n")).toContain("receipt: first paused reply");
 			expect(stored.map((item) => item.text).join("\n")).toContain("receipt: second paused reply");
-			expect(stored.every((item) => item.kind === "receipt" && item.from === "steward" && item.to === "m1")).toBe(true);
+			expect(stored.every((item) => item.kind === "receipt" && item.from === "ordon" && item.to === "m1")).toBe(true);
 
 			// Explicit remove by canonical key: acknowledge one receipt, then remove a task-tagged stale entry by task id.
 			const second = stored.find((item) => item.text.includes("receipt: second paused reply"))!;
@@ -186,12 +186,12 @@ describe("manager-receipt-department-normalization", () => {
 
 describe("member-profile-department-normalization", () => {
 	function freshGitRepo(tag: string): string {
-		return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "README.md": "# fixture\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
+		return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "README.md": "# fixture\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 	}
 
 	function setupRuntime(tag: string) {
 		const dir = freshGitRepo(tag);
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-${tag}`,
 			idleCoalesceMs: 0,
@@ -282,9 +282,9 @@ describe("member-wire-department-normalization", () => {
 	type ReportToolView = { name?: string; description?: string; promptSnippet?: string };
 
 	it("workflow/member-wire-department-normalization: legacy whitespace department binds trimmed department/parentDepartment and keeps nested manager report docs", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-wire-dept-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-wire-dept-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			const team = loadTeam(paths);
 			hireMembers(team, paths, [
@@ -302,7 +302,7 @@ describe("member-wire-department-normalization", () => {
 			writeDepartmentBoard(paths, "Core", "Global core board");
 			writeDepartmentBoard(paths, "Research", "Research team board");
 
-			const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+			const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 			const bound: BoundIdentity[] = [];
 			const contexts: Array<{ name: string; context: unknown }> = [];
 			const pool = rt.pool as unknown as PoolHooks;
@@ -341,7 +341,7 @@ describe("member-wire-department-normalization", () => {
 				expect(reportTool?.promptSnippet).toBe('Report mid-task progress or blockers to the "Core" manager or assigner.');
 
 				const context = rt.memberContextOf("m2", false);
-				expect(context?.state).toContain("[STEWARD ACTIVE role=manager dept=Research tasks=0]");
+				expect(context?.state).toContain("[ORDON ACTIVE role=manager dept=Research tasks=0]");
 				expect(context?.state).toContain("This department board (Research):");
 				expect(context?.state).toContain("Research team board");
 				expect(context?.state).toContain('Superior board (superior "Core" board):');
@@ -365,7 +365,7 @@ describe("worktree-record-department-normalization", () => {
 
 	it("worktree-record-department-normalization: legacy padded department loads canonical, authorizes, and new records persist canonical", async () => {
 		const dir = freshRepo("wt-record-dept-norm");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -404,7 +404,7 @@ describe("worktree-record-department-normalization", () => {
 		const legacy = JSON.parse(readFileSync(deptIndex, "utf8")) as Record<string, unknown>;
 		writeFileSync(deptIndex, JSON.stringify({ ...legacy, department: " Research " }, null, 2), "utf8");
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 		try {

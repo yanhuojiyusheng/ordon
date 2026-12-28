@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
 import { roleLabel } from "../../src/rack/rack-protocol.js";
-import type { StewardLanguage } from "../../src/i18n/index.js";
+import type { OrdonLanguage } from "../../src/i18n/index.js";
 
-const LANGUAGES: StewardLanguage[] = ["zh", "en"];
+const LANGUAGES: OrdonLanguage[] = ["zh", "en"];
 
 it("roleLabel: a missing lang and zh keep the old Chinese/lower-case literals", () => {
 	expect(roleLabel("manager")).toBe("主管");

@@ -40,7 +40,7 @@ process.on("exit", () => writeFileSync(process.env.STRIP_TYPES_COUNT_FILE, Strin
 
 describe("check-strip-types direct-run guard", () => {
 	it("loads the whole warm-up list when the script is started through a symlinked path", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-strip-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-strip-"));
 		tempDirs.push(dir);
 		const link = join(dir, "linked-repo");
 		symlinkSync(root, link, "dir");

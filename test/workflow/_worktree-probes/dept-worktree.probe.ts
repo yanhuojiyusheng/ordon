@@ -2,10 +2,10 @@
  * Lazy department main-branch probe: boots a runtime, calls `ensureDepartmentWorktree` and writes the result to stdout.
  * Used to verify concurrency / loser scenarios such as "two foregrounds ensure at once, both ok" and "idempotent even when the index is lost".
  */
-import { StewardRuntime } from "../../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../../src/workflow/runtime.ts";
 
 const [cwd, department] = process.argv.slice(2) as [string, string];
-const runtime = new StewardRuntime({ cwd, deliverToBoss: () => {}, onChange: () => {} });
+const runtime = new OrdonRuntime({ cwd, deliverToBoss: () => {}, onChange: () => {} });
 runtime.pool.setMemberDir = async () => {};
 runtime.pool.releaseMemberDir = async () => ({ confirmed: true });
 try {

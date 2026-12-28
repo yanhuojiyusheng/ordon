@@ -56,7 +56,7 @@ async function bootGatedPool(
 		respond?: (request: StubRequest, index: number, response: ServerResponse) => Promise<void> | void;
 	},
 ) {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	if (options?.waitTimeoutMs !== undefined) {

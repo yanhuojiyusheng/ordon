@@ -1,19 +1,19 @@
 
 import { rmSync, } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import type { MemberActiveTaskRef } from "../../src/tools/member/plan.ts";
 import { validateDeliverable } from "../../src/workflow/deliverable.ts";
 import { edgeMatchesOutcome, nodeRequiresExplicitVerdict } from "../../src/workflow/graph-model.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -29,7 +29,7 @@ afterEach(async () => {
 });
 
 function initGitRepo(prefix: string): string {
-	const dir = freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
+	const dir = freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
 	tmpDirs.push(dir);
 	return dir;
 }
@@ -115,8 +115,8 @@ describe("strict structured verdict contract on conditional/gate workflow nodes"
 	});
 
 	it("host submission refuses missing verdict on conditional workflow node, and engine fails closed if invoked without explicitVerdict", async () => {
-		const dir = initGitRepo("steward-verdict-strict-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-verdict-strict-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -126,7 +126,7 @@ describe("strict structured verdict contract on conditional/gate workflow nodes"
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

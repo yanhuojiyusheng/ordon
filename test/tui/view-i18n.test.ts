@@ -107,7 +107,7 @@ it("view/i18n: the help overlay follows the language (en by default)", () => {
 	const en = render(undefined, { showHelp: true }).join("\n");
 	expect(en.includes("shortcuts") && en.includes("Close the view"), "default en help overlay should be English").toBeTruthy();
 	const zh = render("zh", { showHelp: true }).join("\n");
-	expect(zh.includes("/steward view 快捷键") && zh.includes("关闭视图"), "zh help overlay keeps the legacy Chinese verbatim").toBeTruthy();
+	expect(zh.includes("/ordon view 快捷键") && zh.includes("关闭视图"), "zh help overlay keeps the legacy Chinese verbatim").toBeTruthy();
 });
 
 it("view/i18n: the four former Chinese-prefix colorings work in en/zh (structured labelKey)", () => {
@@ -250,7 +250,7 @@ const BOSS_IDLE_LINE = "│                                ╭─ 👑 BOSS ─�
 const RUNNING_CARD = "│ │ ○ idle 0s                            │   │ ● running 00:01                      │   │ ○ idle 0s                            │ │";
 const STOPPED_CARD = "│ │ ○ idle 0s                            │   │ ■ stopped                            │   │ ○ idle 0s                            │ │";
 const FIXED_CLOCK = `${String(new Date(12_000).getHours()).padStart(2, "0")}:${String(new Date(12_000).getMinutes()).padStart(2, "0")}`;
-const DRAFT_IDLE_HEADER = `╭─ pi-steward · demo-proj ─ 重构登录模块 (idle)  In-flight 1 ─────────────────────────────────────────────── $0.45 · 12k ─ ${FIXED_CLOCK} ╮`;
+const DRAFT_IDLE_HEADER = `╭─ ordon · demo-proj ─ 重构登录模块 (idle)  In-flight 1 ──────────────────────────────────────────────────── $0.45 · 12k ─ ${FIXED_CLOCK} ╮`;
 const SUBTASK_IN_PROGRESS = "│ │ Subtasks (1): 子任务(部长1/running)                                                                                        │ │";
 
 /** State words pinned per key (full-line equality), so one mutated key cannot be masked by another same-word key. */

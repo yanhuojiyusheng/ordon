@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.js";
 
 const tmpDirs: string[] = [];
@@ -38,7 +38,7 @@ function killRecordedProcess(pidFile: string): void {
 }
 
 it("settles with timeout when an escaped child keeps stdio pipes open after process-group kill", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-accept-timeout-escape-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-timeout-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
 	const command = `${escapedSleepCommand(pidFile)} & sleep 20`;
@@ -47,7 +47,7 @@ it("settles with timeout when an escaped child keeps stdio pipes open after proc
 	try {
 		const startedAt = Date.now();
 		const result = await runner.runChecks({
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			taskId: "t-timeout-escape",
 			version: 1,
 			owner: "boss",
@@ -72,7 +72,7 @@ it("settles with timeout when an escaped child keeps stdio pipes open after proc
 });
 
 it("settles after exit when an escaped child keeps stdio pipes open without a timeout", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-accept-exit-escape-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-exit-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
 	const command = `${escapedSleepCommand(pidFile)} &`;
@@ -81,7 +81,7 @@ it("settles after exit when an escaped child keeps stdio pipes open without a ti
 	try {
 		const startedAt = Date.now();
 		const result = await runner.runChecks({
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			taskId: "t-exit-escape",
 			version: 1,
 			owner: "boss",
@@ -105,7 +105,7 @@ it("settles after exit when an escaped child keeps stdio pipes open without a ti
 });
 
 it("settles as aborted when cancelled while an escaped child keeps stdio pipes open", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-accept-cancel-escape-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-cancel-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
 	const command = `${escapedSleepCommand(pidFile)} & sleep 20`;
@@ -114,7 +114,7 @@ it("settles as aborted when cancelled while an escaped child keeps stdio pipes o
 	try {
 		const startedAt = Date.now();
 		const pending = runner.runChecks({
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			taskId: "t-cancel-escape",
 			version: 1,
 			owner: "boss",
@@ -137,23 +137,23 @@ it("settles as aborted when cancelled while an escaped child keeps stdio pipes o
 });
 
 it("AcceptanceRunner injects node_modules/.bin PATH and pnpm_config_verify_deps_before_run=false for isolated worktrees", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-accept-env-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-env-"));
 	tmpDirs.push(dir);
-	const wt = join(dir, ".pi", "steward", "teams", "default", "worktrees", "wf-env-test");
+	const wt = join(dir, ".pi", "ordon", "teams", "default", "worktrees", "wf-env-test");
 	const binDir = join(wt, "node_modules", ".bin");
 	mkdirSync(binDir, { recursive: true });
-	const fakeBin = join(binDir, "steward-local-gate-tool");
+	const fakeBin = join(binDir, "ordon-local-gate-tool");
 	writeFileSync(fakeBin, "#!/usr/bin/env bash\necho \"LOCAL_OK:$pnpm_config_verify_deps_before_run\"\n", "utf8");
 	chmodSync(fakeBin, 0o755);
 
 	const runner = new AcceptanceRunner();
 	const res = await runner.runChecks({
-		paths: stewardPaths(dir),
+		paths: ordonPaths(dir),
 		taskId: "wf-env-test",
 		version: 1,
 		owner: "boss",
 		cwd: wt,
-		checks: ["steward-local-gate-tool"],
+		checks: ["ordon-local-gate-tool"],
 		timeoutMs: 5000,
 	});
 	expect(res.ok, res.firstFailure?.errorSnippet).toBe(true);

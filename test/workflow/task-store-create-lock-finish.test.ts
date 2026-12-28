@@ -8,9 +8,9 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { ProjectBusyError } from "../../src/project/lock.ts";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	readTaskLedger,
 	TaskLedgerUnpersistedError,
@@ -44,7 +44,7 @@ it("task-ledger-persist/A1-normal: create task succeeds without contention, disk
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-ok",
 			deliverToBoss: () => {},
@@ -91,7 +91,7 @@ it("task-ledger-persist/A2-normal: next call succeeds naturally after lock relea
 	]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-ok-retry",
 			deliverToBoss: () => {},
@@ -201,7 +201,7 @@ it("task-ledger-persist/B1-lock busy create: createTask throws a retryable error
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-create-busy",
 			deliverToBoss: () => {},
@@ -280,7 +280,7 @@ it("task-ledger-persist/C1-lock busy finish: finishTask does not falsely report 
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-finish-busy",
 			deliverToBoss: () => {},
@@ -394,7 +394,7 @@ it("task-ledger-persist/C2-Another frontend rejects during finish wait period an
 		},
 	]);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-finish-reactivated",
 			deliverToBoss: () => {},
@@ -483,7 +483,7 @@ it("task-ledger-persist/D2-Lock busy receipt: deliverReport persists without thr
 	const taskId = "t-20261203120000-report-busy";
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-report-busy",
 			deliverToBoss: () => {},
@@ -585,7 +585,7 @@ it("task-ledger-persist/D3-Lock busy roster: fire explicitly fails (does not fal
 	]);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-roster-busy",
 			deliverToBoss: () => {},
@@ -611,7 +611,7 @@ it("task-ledger-persist/D3-Lock busy roster: fire explicitly fails (does not fal
 			`fire must explicitly fail when lock is busy: ${JSON.stringify(blocked)}`,
 		).toBeTruthy();
 		expect(
-			blocked.message.includes("Another Steward process"),
+			blocked.message.includes("Another Ordon process"),
 			`The failure message must point out lock busy: ${blocked.message}`,
 		).toBeTruthy();
 		expect(
@@ -677,7 +677,7 @@ it('task-ledger-persist/E1-Read corruption: after ledger becomes bad JSON fail-c
 	).toBe(keep.lastReportText);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-corrupt",
 			deliverToBoss: () => {},
@@ -745,7 +745,7 @@ it('task-ledger-persist/E1-Read corruption: after ledger becomes bad JSON fail-c
 			`Creating a task with a corrupt ledger must throw a read failure: ${error?.name}: ${error?.message}`,
 		).toBeTruthy();
 		// Straight to the store: a strict bad read must throw `TaskLedgerUnpersistedError("read")` — recognizable and retryable.
-		const directStore = new TaskStore(stewardPaths(fixture.dir), {
+		const directStore = new TaskStore(ordonPaths(fixture.dir), {
 			retry: NO_RETRY,
 		});
 		const readError = failureOfSync(() => {
@@ -790,7 +790,7 @@ it("task-ledger-persist/E2-Write corruption: on write failure non-strict does no
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-writefail",
 			deliverToBoss: () => {},
@@ -907,7 +907,7 @@ it("task-ledger-persist/G1-Lock-busy settle: formal report not written, alert no
 	const warnings: string[] = [];
 	const delivered: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-busy",
 			deliverToBoss: (text) => {

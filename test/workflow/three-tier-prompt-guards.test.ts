@@ -6,7 +6,7 @@ import { expect, it } from "vitest";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
 import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
 import { bossCreateWfParametersSchema, createWfToolDocs, memberCreateWfParametersSchema, wfNodeInputSchema } from "../../src/tools/wf-schema.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { departmentBy, moveInto, moveMemberToDirect } from "../../src/team/department.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
@@ -18,7 +18,7 @@ import {
 	TAIL_LONG_TASK_MS,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	PLAN_REMINDER_SKIP_TOOLS,
 	PLAN_REMINDER_TURN_INTERVAL,
@@ -27,12 +27,12 @@ import {
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 it("Layer 1 roster rules: allows multiple standing explorers per department or boss direct tier across hire and dept moves", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-explorer-scale-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-explorer-scale-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 
 	// 1) Same batch hiring 2 standing explorers directly under boss succeeds
@@ -61,7 +61,7 @@ it("Layer 1 roster rules: allows multiple standing explorers per department or b
 
 it("Layer 1 hard guard: refuses dispatching a reviewer to an active unfrozen worktree before deliver, and allows once delivered", async () => {
 	const dir = freshGitRepo("unfrozen-review-guard");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-unfrozen-review",
 		idleCoalesceMs: 0,
@@ -121,8 +121,8 @@ it("Layer 1 hard guard: refuses dispatching a reviewer to an active unfrozen wor
 });
 
 it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for delivered worktrees, respects direct-chain isolation, round-trips stripCapacityFooter, and keeps prompts under tightened budgets", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-layer2-hint-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-layer2-hint-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Ada", role: "worker", department: "" },
@@ -255,8 +255,8 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 });
 
 it("Layer 2 objective dashboard: emits factual [READY]/[Capacity] with zero [Next] workflow coaching, plus one-shot missing-plan reminders", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-layer2-next-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-layer2-next-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Ada", role: "worker", department: "" },

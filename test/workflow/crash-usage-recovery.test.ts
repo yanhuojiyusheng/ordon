@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { expect, it } from "vitest";
 import { loadTeam, saveTeam } from "../../src/team/team.js";
 import { appendTaskMetric, readTaskMetrics } from "../../src/workflow/metrics.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "../../src/workflow/task-usage.js";
 import { appendTokenTrace, type TokenTraceRecord } from "../../src/workflow/token-trace.js";
@@ -96,7 +96,7 @@ it("aggregatePreCrashTraceUsage: accumulates active time per sessionId / turnInd
 it("after an ungraceful crash restart, unsettled usage is backfilled from token-trace, increments are added when the resumed task finishes, and downtime windows are excluded", async () => {
 	const { dir, paths } = freshProject("crash-usage-recovery-e2e");
 	try {
-		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		await hireApproved(rt1, [{ name: "yan", codename: "Alex", role: "worker" }]);
 		rt1.stop();
 
@@ -168,8 +168,8 @@ it("after an ungraceful crash restart, unsettled usage is backfilled from token-
 			}),
 		);
 
-		// 4) Simulate a restart: a brand-new StewardRuntime cold start (no pause.json)
-		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		// 4) Simulate a restart: a brand-new OrdonRuntime cold start (no pause.json)
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			// After the restart simulate incremental usage (the new session ran another 531_184 tok / $0.0146)
 			const resumedAt = Date.now();
@@ -255,7 +255,7 @@ it("the suspended backfill bucket does not grab usage from other new tasks, and 
 it("double-count prevention: a reworked task restart backfills only new rounds after the last metrics.jsonl write, and a done task already on disk with no new trace is not charged twice", async () => {
 	const { dir, paths } = freshProject("crash-usage-no-double-count");
 	try {
-		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		await hireApproved(rt1, [{ name: "lu", codename: "Lou", role: "worker" }]);
 		rt1.stop();
 
@@ -350,7 +350,7 @@ it("double-count prevention: a reworked task restart backfills only new rounds a
 			]),
 		);
 
-		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			const tracker = (rt2 as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
 			// doneTaskId already has metrics.jsonl and no new trace => create no bucket, and finish_task writes no duplicate metrics

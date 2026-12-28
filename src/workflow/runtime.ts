@@ -13,7 +13,7 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { type NotPromise, withStateLock } from "../project/lock.js";
-import { DEFAULT_TEAM, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { DEFAULT_TEAM, pauseStateFile, memberDeliverableFile, reportFile, ORDON_LOCK_DIR, ordonPaths, taskBodyHint, type OrdonPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -82,7 +82,7 @@ import {
 	type MemberCost,
 	type MemberStatus,
 	type MemberUsage,
-	type StewardConfig,
+	type OrdonConfig,
 	type Team,
 	type ThinkingLevel,
 } from "../team/types.js";
@@ -114,7 +114,7 @@ import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
-import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
+import { buildMemberState, type MemberTaskEntry, type OrdonState } from "./inject.js";
 import type { CostReportRow, TaskMetricRecord } from "./metrics.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
@@ -170,7 +170,7 @@ import {
 	type ResumeResult,
 	type RuntimeHost,
 	type SendTalkResult,
-	type StewardRuntimeOptions,
+	type OrdonRuntimeOptions,
 	type TalkResult,
 	type UpdatePlanResult,
 	type UpdateTaskResult,
@@ -211,7 +211,7 @@ export type {
 	ReloadWaitingMember,
 	ResumeResult,
 	SendTalkResult,
-	StewardRuntimeOptions,
+	OrdonRuntimeOptions,
 	TalkResult,
 	UpdatePlanResult,
 	UpdateTaskResult,
@@ -326,7 +326,7 @@ export function memberRpcShapeKey(member: string, generation: number, request: M
 }
 
 /**
- *  * Steward's runtime orchestrator: ties config, roster, the rack pool, state tracking and the domain controllers together.
+ *  * Ordon's runtime orchestrator: ties config, roster, the rack pool, state tracking and the domain controllers together.
  *
  *
  *  * - `roster` ([runtime-roster.ts](runtime-roster.ts)): headcount, approvals, recall, departments and handover
@@ -339,16 +339,16 @@ export function memberRpcShapeKey(member: string, generation: number, request: M
  *  * - `boards` ([workflow-board.ts](workflow-board.ts)): root/department/workflow boards and handover notes
  */
 /** Empty roster placeholder for recovery mode: no members, no departments, nothing the recovery commands could accidentally write back. */
-function recoveryRoster(paths: StewardPaths): Team {
+function recoveryRoster(paths: OrdonPaths): Team {
 	return { version: 1, createdAt: new Date().toISOString(), root: paths.projectRoot, departments: [], members: {} };
 }
 
-export class StewardRuntime {
-	readonly paths: StewardPaths;
+export class OrdonRuntime {
+	readonly paths: OrdonPaths;
 	/** /** The project root this runtime is bound to: switching directories requires a rebuild, otherwise writes land in the previous project's team. */
 	readonly instanceId = randomUUID();
 	readonly cwd: string;
-	readonly config: StewardConfig;
+	readonly config: OrdonConfig;
 	/** /** Record of a global-config read failure; computed once at startup and never inside the turn loop. */
 	readonly configNotice: GlobalConfigNotice | undefined;
 	readonly pool: RackPool;
@@ -410,7 +410,7 @@ export class StewardRuntime {
 	/** /** Current conversation target: undefined = boss (default), a member name = talk to that person directly. */
 	private target: string | undefined;
 
-	private readonly options: StewardRuntimeOptions;
+	private readonly options: OrdonRuntimeOptions;
 	private readonly usage: UsageAccountant;
 	private readonly boards: WorkflowBoardService;
 	private readonly waitInspector: WaitStallInspector;
@@ -424,10 +424,10 @@ export class StewardRuntime {
 	/** Terminal `bg-*` ids already inspected (`bg_task status`) or cancelled by their owner (evicts stale queued completion wakes). */
 	private readonly acknowledgedBgTasks = new Set<string>();
 
-	constructor(options: StewardRuntimeOptions) {
+	constructor(options: OrdonRuntimeOptions) {
 		this.options = options;
 		this.cwd = options.cwd;
-		this.paths = stewardPaths(options.cwd, options.teamName);
+		this.paths = ordonPaths(options.cwd, options.teamName);
 		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
 		this.acceptanceRunner = new AcceptanceRunner({ config: this.config.gateQueue });
@@ -458,7 +458,7 @@ export class StewardRuntime {
 			cwd: options.cwd,
 			rackSize: this.config.rackSize,
 			sessionsDir: this.paths.members,
-			stewardRoot: this.paths.root,
+			ordonRoot: this.paths.root,
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
@@ -485,7 +485,7 @@ export class StewardRuntime {
 						summary: `stuck-alert delivery failed (${status.name}): ${(error as Error).message}`,
 						error,
 					});
-					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] stuck-alert delivery failed (${status.name}):`, (error as Error).message);
+					if (process.env.PI_ORDON_DEBUG) console.error(`[ordon] stuck-alert delivery failed (${status.name}):`, (error as Error).message);
 				}
 			},
 			(name, totalActiveMs) => {
@@ -616,7 +616,7 @@ export class StewardRuntime {
 			},
 			deliverMemberStallNotice: (target, payload, department, receiptsDone) => {
 				rt.delivery.deliverMemberDirect(target, payload, {
-					from: "steward",
+					from: "ordon",
 					department,
 					...(receiptsDone ? { receiptsDone } : {}),
 				});
@@ -1152,7 +1152,7 @@ export class StewardRuntime {
 						summary: `usage persist failed (${member}): ${(error as Error)?.message ?? String(error)}`,
 						error,
 					});
-					if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] usage dropped (${member}):`, (error as Error)?.message);
+					if (process.env.PI_ORDON_DEBUG) console.error(`[ordon] usage dropped (${member}):`, (error as Error)?.message);
 				}
 				return;
 			}
@@ -1248,7 +1248,7 @@ export class StewardRuntime {
 
 			if (directTasks.length > 0 && member) {
 				const outcome = this.delivery.deliverReceipt(owner, formatNotice(directTasks), {
-					from: "steward",
+					from: "ordon",
 					department: member.department,
 					generation: member.generation,
 					deferrable: true,
@@ -1273,7 +1273,7 @@ export class StewardRuntime {
 						const acting = actingSuperiorOfDepartment(team, dept) ?? activeManagerOfDepartment(team, dept);
 						if (acting && acting !== "boss" && team.members[acting]) {
 							const outcome = this.delivery.deliverReceipt(acting, text, {
-								from: "steward",
+								from: "ordon",
 								department: dept,
 								deferrable: true,
 							});
@@ -1304,7 +1304,7 @@ export class StewardRuntime {
 
 	private scheduleTempCleanup(): void {
 		this.clearTempCleanupTimers();
-		if (process.env.PI_STEWARD_DISABLE_TMP_CLEANUP === "1") return;
+		if (process.env.PI_ORDON_DISABLE_TMP_CLEANUP === "1") return;
 		const runSweep = (): void => {
 			if (this.stopped || this.closing) return;
 			try {
@@ -1318,8 +1318,8 @@ export class StewardRuntime {
 				// // A background sweep never interferes with normal work.
 			}
 			try {
-				const swept = sweepProjectTmpDir(this.paths.tmp, { lockRoot: join(this.paths.projectRoot, STEWARD_LOCK_DIR) });
-				if (swept.removed.some((p) => basename(p).startsWith("steward-integration-"))) {
+				const swept = sweepProjectTmpDir(this.paths.tmp, { lockRoot: join(this.paths.projectRoot, ORDON_LOCK_DIR) });
+				if (swept.removed.some((p) => basename(p).startsWith("ordon-integration-"))) {
 					try {
 						execFileSync("git", ["worktree", "prune"], {
 							cwd: this.cwd,
@@ -1414,7 +1414,7 @@ export class StewardRuntime {
 		this.releaseTaskSession = undefined;
 	}
 
-	/** /** Close the gate, cancel tasks and wait until every rack process has really exited (used by `/steward clear`, report M2). */
+	/** /** Close the gate, cancel tasks and wait until every rack process has really exited (used by `/ordon clear`, report M2). */
 	async stopAndWait(): Promise<void> {
 		this.stopScheduling();
 		try {
@@ -1470,7 +1470,7 @@ export class StewardRuntime {
 		return this.pause.pauseWork(reason, options);
 	}
 
-	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
+	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[ORDON ACTIVE]` block); idle members stay idle. */
 	resumeWork(): Promise<ResumeResult> {
 		return this.pause.resumeWork();
 	}
@@ -1520,7 +1520,7 @@ export class StewardRuntime {
 		patch: ConfigPatch,
 		options?: { scope?: ConfigScope; globalConfigPath?: string },
 	): {
-		config: StewardConfig;
+		config: OrdonConfig;
 		path: string;
 		scope: ConfigScope;
 		dirtyMembers: number;
@@ -2254,11 +2254,11 @@ export class StewardRuntime {
 					);
 					if (!cleanThroughout) {
 						notifiedReceipt = statusUnknown
-							? `${notifiedReceipt}\n[steward] Recorded as working-directory verification only: snapshot working tree cleanliness could not be confirmed (not attributed to Git tree ${meta.treeSha.slice(0, 8)}).`
-							: `${notifiedReceipt}\n[steward] Recorded as working-directory verification only: snapshot working tree had uncommitted changes (not attributed to clean Git tree ${meta.treeSha.slice(0, 8)}).`;
+							? `${notifiedReceipt}\n[ordon] Recorded as working-directory verification only: snapshot working tree cleanliness could not be confirmed (not attributed to Git tree ${meta.treeSha.slice(0, 8)}).`
+							: `${notifiedReceipt}\n[ordon] Recorded as working-directory verification only: snapshot working tree had uncommitted changes (not attributed to clean Git tree ${meta.treeSha.slice(0, 8)}).`;
 					}
 				} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches || !treeMatches)) {
-					notifiedReceipt = `${notifiedReceipt}\n[steward] Verification not recorded: snapshot content changed while ${task.id} was running.`;
+					notifiedReceipt = `${notifiedReceipt}\n[ordon] Verification not recorded: snapshot content changed while ${task.id} was running.`;
 					incrementOpsCounters(this.paths, { verificationsExpired: 1 });
 				}
 			}
@@ -2299,7 +2299,7 @@ export class StewardRuntime {
 				});
 			} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches)) {
 				// The worktree content changed mid-run: never record a PASS/FAIL for content the command did not execute.
-				notifiedReceipt = `${receiptText}\n[steward] Verification not recorded: worktree content changed while ${task.id} was running.`;
+				notifiedReceipt = `${receiptText}\n[ordon] Verification not recorded: worktree content changed while ${task.id} was running.`;
 				incrementOpsCounters(this.paths, { verificationsExpired: 1 });
 			}
 		}
@@ -2343,7 +2343,7 @@ export class StewardRuntime {
 			});
 			this.deliverReceipt(task.owner, notifiedReceipt, {
 				taskId: task.id,
-				from: "steward",
+				from: "ordon",
 				department: task.ownerDepartment,
 				generation: task.ownerGeneration,
 				urgent: bgFailed,
@@ -2466,7 +2466,7 @@ export class StewardRuntime {
 
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
 		if (this.stopped || this.closing) {
-			return { ok: false, text: "steward is shut down" };
+			return { ok: false, text: "ordon is shut down" };
 		}
 		const sender = this.reload().members[member];
 		if (!sender || (request.generation !== undefined && request.generation !== (sender.generation ?? 1))) {
@@ -3066,7 +3066,7 @@ export class StewardRuntime {
 		return this.tasks.resetMemberProfiles(target);
 	}
 
-	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----
+	// // ---- Member dynamic `[ORDON ACTIVE]` status blocks and rack lifecycle ----
 
 	setBossState(state: string, options?: { skipTailWake?: boolean }): void {
 		if (state === "running") {
@@ -3573,7 +3573,7 @@ export class StewardRuntime {
 	}
 
 	/**
-	 *  * The unified safe entry for merge / drop (shared by boss tools, `/steward worktree` and manager tools):
+	 *  * The unified safe entry for merge / drop (shared by boss tools, `/ordon worktree` and manager tools):
 	 *  * run a read-only pre-check first, then release resident managers only for department main-branch worktrees, and rebind automatically on failure.
 	 */
 	async settleWorktree(
@@ -4055,7 +4055,7 @@ export class StewardRuntime {
 				? `${deptRecord.taskId}@${snapshotVerification.expectedSourceCommit.slice(0, 8)}`
 				: deptRecord.taskId;
 		const provenance = resolveDeliveryTreeProvenance({
-			stewardRoot: this.paths.root,
+			ordonRoot: this.paths.root,
 			resultTree: snapshotVerification.expectedFinalTreeSha,
 			baseRevision: `${deptRecord.base}@${snapshotVerification.expectedBaseCommit.slice(0, 8)}`,
 			sourceRevision,
@@ -4110,7 +4110,7 @@ export class StewardRuntime {
 
 	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {
 		if (record?.kind === "department" && record.department) {
-			return `steward(${record.department}): merge the "${record.department}" department result (${taskId})`;
+			return `ordon(${record.department}): merge the "${record.department}" department result (${taskId})`;
 		}
 		this.tasks.reloadAssignedTasks();
 		const live = this.assignedTasks.get(taskId);
@@ -4119,7 +4119,7 @@ export class StewardRuntime {
 			if (title) {
 				return /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(title)
 					? `${title} (${taskId})`
-					: `steward: ${title} (${taskId})`;
+					: `ordon: ${title} (${taskId})`;
 			}
 		}
 		try {
@@ -4130,7 +4130,7 @@ export class StewardRuntime {
 				if (title) {
 					return /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(title)
 						? `${title} (${taskId})`
-						: `steward: ${title} (${taskId})`;
+						: `ordon: ${title} (${taskId})`;
 				}
 			}
 		} catch {
@@ -4328,8 +4328,8 @@ export class StewardRuntime {
 	}
 
 	private assertOpen(target: string): void {
-		if (this.closing) throw new Error("steward is clearing (/steward clear in progress) and no longer accepts new tasks");
-		if (this.stopped) throw new Error("steward is shut down and no longer accepts new tasks");
+		if (this.closing) throw new Error("ordon is clearing (/ordon clear in progress) and no longer accepts new tasks");
+		if (this.stopped) throw new Error("ordon is shut down and no longer accepts new tasks");
 		if (this.stoppingMembers.has(target)) throw new Error(`${target} is being stopped and no longer accepts new tasks`);
 	}
 
@@ -4525,8 +4525,8 @@ export class StewardRuntime {
 		if (byCodename.length > 1) {
 			const names = byCodename.map((member) => member.name).join(", ");
 			return {
-				message: `Codename "${want}" is used by ${byCodename.length} member(s) (${names}); please use the internal name, e.g. /steward ${command} ${byCodename[0]?.name}`,
-				messageZh: `代号「${want}」被 ${byCodename.length} 名成员使用（${names}）；请改用内部名，例如 /steward ${command} ${byCodename[0]?.name}`,
+				message: `Codename "${want}" is used by ${byCodename.length} member(s) (${names}); please use the internal name, e.g. /ordon ${command} ${byCodename[0]?.name}`,
+				messageZh: `代号「${want}」被 ${byCodename.length} 名成员使用（${names}）；请改用内部名，例如 /ordon ${command} ${byCodename[0]?.name}`,
 			};
 		}
 		const [member] = byCodename;
@@ -4635,7 +4635,7 @@ export class StewardRuntime {
 		return bossTask?.plan ? { taskId: bossTask.taskId, plan: bossTask.plan } : undefined;
 	}
 
-	stewardState(): StewardState | undefined {
+	ordonState(): OrdonState | undefined {
 		this.tasks.reloadAssignedTasks();
 		const tasksReadFault = this.taskStore.readFault !== undefined;
 		const ledgerLoadedOnce = this.taskStore.hasLoadedLedger;
@@ -4841,12 +4841,12 @@ export class StewardRuntime {
 		return readAllTaskVerifications(this.paths);
 	}
 
-	/** Return durable team-level operational event counters (read-only, for `/steward cost`). */
+	/** Return durable team-level operational event counters (read-only, for `/ordon cost`). */
 	opsCounters(): TeamOpsCounters {
 		return readOpsCounters(this.paths);
 	}
 
-	/** Return durable per-member profiles (read-only, for `/steward cost` objective execution facts). */
+	/** Return durable per-member profiles (read-only, for `/ordon cost` objective execution facts). */
 	memberProfiles(): Record<string, import("./member-profile.js").MemberProfileRecord> {
 		try {
 			return readMemberProfiles(this.paths.root).profiles;
@@ -4855,13 +4855,13 @@ export class StewardRuntime {
 		}
 	}
 
-	/** Return all live v3 workflows from `workflows.json` (read-only, for `/steward cost` orchestration diagnostics). */
+	/** Return all live v3 workflows from `workflows.json` (read-only, for `/ordon cost` orchestration diagnostics). */
 	liveWorkflows(): import("./graph-model.js").GraphWorkflowRecord[] {
 		const read = readWorkflowLedgerDegraded(this.paths);
 		return Object.values(read.ledger.workflows);
 	}
 
-	/** Return archived v3 workflows from `workflow-history.jsonl` (read-only, for `/steward cost` orchestration diagnostics). */
+	/** Return archived v3 workflows from `workflow-history.jsonl` (read-only, for `/ordon cost` orchestration diagnostics). */
 	workflowHistory(): import("./graph-model.js").GraphWorkflowHistoryRecord[] {
 		try {
 			return readWorkflowHistory(this.paths);
@@ -4870,7 +4870,7 @@ export class StewardRuntime {
 		}
 	}
 
-	/** Return live host GateQueue running/queued state entries for `/steward view`. */
+	/** Return live host GateQueue running/queued state entries for `/ordon view`. */
 	gateStates(): Map<string, import("./gate-queue.js").GateQueueEntryInfo> {
 		return this.acceptanceRunner.gateStates();
 	}

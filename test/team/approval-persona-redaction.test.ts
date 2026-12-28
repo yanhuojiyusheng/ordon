@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { agentFile, stewardPaths } from "../../src/project/paths.ts";
+import { agentFile, ordonPaths } from "../../src/project/paths.ts";
 import { writeMemberPersona } from "../../src/prompts/roles.ts";
 import { loadApproval, saveApproval, type HireRequest } from "../../src/team/approval.ts";
 import { ensureDirs } from "../../src/team/team.ts";
@@ -11,9 +11,9 @@ const SECRET_TOKEN = "ghp_1234567890abcdef";
 const SECRET_PASSWORD = "hunter2-secret";
 
 it("saveApproval redacts credentials in request text before writing approval.json", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-redact-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-redact-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const request: HireRequest = {
 			version: 1,
@@ -60,9 +60,9 @@ it("saveApproval redacts credentials in request text before writing approval.jso
 });
 
 it("writeMemberPersona redacts credentials before writing agents/<name>.md", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-persona-redact-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-persona-redact-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeMemberPersona(paths, "alice", `Use GITHUB_TOKEN=${SECRET_TOKEN} when deploying.\nKeep ordinary text unchanged.`);
 

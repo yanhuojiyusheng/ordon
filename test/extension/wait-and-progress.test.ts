@@ -1,4 +1,4 @@
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
 import * as __load5 from "../../src/rack/rack-protocol.ts";
 import * as __load3 from "../../src/tools/member/report.ts";
@@ -6,11 +6,11 @@ import * as __load0 from "../../src/tools/wait.ts";
 import * as __load1 from "../../src/workflow/handover.ts";
 import * as __load4 from "../../src/workflow/report.ts";
 import * as __load2 from "../../src/workflow/wait-barrier.ts";
-import * as __load6 from "../../src/extension/steward.ts";
+import * as __load6 from "../../src/extension/ordon.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 import { BossDeliveryRecord, MemberMessage, TOOL_CTX, deferred, eventOfKind, hireStaff, internals, isWellFormed, mustGet, mustIndex, toolDetails } from "./_receipt-fixture.ts";
@@ -22,9 +22,9 @@ import type { TaskOutcome } from "../../src/rack/host.ts";
 
 it("aggregate wait: boss mode=all merges several parallel regular receipts and wakes exactly once when all finish", async () => {
 	const { createWaitTool } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-boss-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-barrier-boss-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker" },
@@ -34,7 +34,7 @@ it("aggregate wait: boss mode=all merges several parallel regular receipts and w
 
 		const delivered: BossDeliveryRecord[] = [];
 		const gates = new Map();
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
@@ -83,9 +83,9 @@ it("aggregate wait: boss mode=all merges several parallel regular receipts and w
 });
 
 it("aggregate wait: failure alerts and timeouts flush buffered receipts immediately without losing messages", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-urgent-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-barrier-urgent-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker" },
@@ -96,7 +96,7 @@ it("aggregate wait: failure alerts and timeouts flush buffered receipts immediat
 		const delivered: BossDeliveryRecord[] = [];
 		const gates = new Map();
 		let w2Outcome: TaskOutcome = { status: "failed", text: "", error: "test failed" };
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				delivered.push({ text, delivery });
@@ -155,9 +155,9 @@ it("aggregate wait: failure alerts and timeouts flush buffered receipts immediat
 
 it("aggregate wait: a manager aggregates report receipts through wait_barrier and buffers move to the department handover book when it departs", async () => {
 	const { readHandover } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-mgr-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-barrier-mgr-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -168,7 +168,7 @@ it("aggregate wait: a manager aggregates report receipts through wait_barrier an
 
 		const toManager: MemberMessage[] = [];
 		const gates = new Map();
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (member, _text, _timeoutMs, _signal, _maxDurationMs, _streaming): Promise<TaskOutcome> => {
 			await gates.get(member).promise;
 			return { status: "done", text: `${member} submitted` };
@@ -238,9 +238,9 @@ it("pipeline wait and stage progress: wait defaults to mode=any with no implicit
 	const bRes = await reportTool.execute("r2", { text: "blocked on missing credentials", kind: "blocker" }, undefined, undefined, TOOL_CTX);
 	expect(bRes.details?.status === "submitted" && bRes.details.reportKind === "blocker" && eventOfKind(emitted[1], "report", "blocker event").reportKind === "blocker", "an explicit blocker should pass reportKind=blocker through").toBeTruthy();
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-progress-report-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-progress-report-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -251,7 +251,7 @@ it("pipeline wait and stage progress: wait defaults to mode=any with no implicit
 
 		const toBoss: BossDeliveryRecord[] = [];
 		const toManager: MemberMessage[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text, delivery) => {
 				toBoss.push({ text, delivery });
@@ -281,9 +281,9 @@ it("pipeline wait and stage progress: wait defaults to mode=any with no implicit
 });
 
 it("wait timeout snapshot: formatActiveProgress and a manager's wait_timeout carry live progress of in-flight tasks", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-wait-progress-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wait-progress-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -294,7 +294,7 @@ it("wait timeout snapshot: formatActiveProgress and a manager's wait_timeout car
 
 		const toManager: MemberMessage[] = [];
 		const gates = new Map();
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (member, _text, _timeoutMs, _signal, _maxDurationMs, _streaming): Promise<TaskOutcome> => {
 			await gates.get(member).promise;
 			return { status: "done", text: `${member} completed` };
@@ -353,9 +353,9 @@ it("wait timeout snapshot: formatActiveProgress and a manager's wait_timeout car
 
 it("wait gating: with no dispatched in-flight task or pending reply, boss, manager and ordinary members may not wait", async () => {
 	const { checkMemberWait } = __load5;
-	const dir = mkdtempSync(join(tmpdir(), "steward-wait-guard-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wait-guard-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Zhou", role: "manager", department: "fix" },
@@ -363,7 +363,7 @@ it("wait gating: with no dispatched in-flight task or pending reply, boss, manag
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const gate = deferred();
 		runtime.pool.runTask = async () => {
 			await gate.promise;
@@ -457,9 +457,9 @@ it("mode=all target: tasks passed by a non-manager are ignored so nobody is woke
 	expect(JSON.stringify(waitBarrierTasks("manager", ["t-1", "t-2"])), "a manager's tasks should pass through unchanged").toBe(JSON.stringify(["t-1", "t-2"]));
 	expect(waitBarrierTasks("manager", []), "a manager without tasks should not send that field").toBe(undefined);
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-tasks-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-barrier-tasks-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -468,7 +468,7 @@ it("mode=all target: tasks passed by a non-manager are ignored so nobody is woke
 		]);
 		saveTeam(paths, team);
 		const gates = new Map();
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (member, _text, _timeoutMs, _signal, _maxDurationMs, _streaming): Promise<TaskOutcome> => {
 			await gates.get(member)?.promise;
 			return { status: "done", text: `${member} submitted` };
@@ -503,12 +503,12 @@ it("armed.skipped receipts go to managers only: an empty mode=all aggregation fr
 	for (const role of ["worker", "reviewer", undefined]) {
 		expect(waitSkippedNotice(role), `non-managers (${role ?? "missing role"}) should not receive a skipped receipt`).toBe(false);
 	}
-	// Boss's skipped path leaves through the extension's own exit (steward.ts returns { skipped: true } directly) and never the member-event branch.
+	// Boss's skipped path leaves through the extension's own exit (ordon.ts returns { skipped: true } directly) and never the member-event branch.
 	expect(waitSkippedNotice("boss"), "the boss is not in the member-event branch and must not get a followUp inserted here").toBe(false);
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-skipped-notice-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-skipped-notice-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -516,7 +516,7 @@ it("armed.skipped receipts go to managers only: an empty mode=all aggregation fr
 		]);
 		saveTeam(paths, team);
 		const inserted: MemberMessage[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (member) => ({ status: "done", text: `${member} submitted` });
 		runtime.pool.insert = async (name, text) => {
 			inserted.push({ name, text });
@@ -536,7 +536,7 @@ it("armed.skipped receipts go to managers only: an empty mode=all aggregation fr
 		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all" });
 		await runtime.settlePending(200);
 		expect(inserted.length === 1 && inserted[0]?.name === "m1", `the manager should receive one skipped receipt: ${JSON.stringify(inserted)}`).toBeTruthy();
-		expect(inserted[0]?.text, `the manager skipped text must stay verbatim: ${inserted[0]?.text}`).toBe("[from steward]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
+		expect(inserted[0]?.text, `the manager skipped text must stay verbatim: ${inserted[0]?.text}`).toBe("[from ordon]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -553,9 +553,9 @@ it("mode=all explicit tasks filter by ownership: mixing in someone else's in-fli
 	expect(waitBarrierOwnedBy("boss", {}), "a boss historical ledger entry without an assigner still counts as its own").toBe(true);
 	expect(waitBarrierOwnedBy("boss", { assigner: "m1" }), "the boss should not own a manager's tasks").toBe(false);
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-barrier-ownership-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-barrier-ownership-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -566,7 +566,7 @@ it("mode=all explicit tasks filter by ownership: mixing in someone else's in-fli
 		saveTeam(paths, team);
 		const inserted: MemberMessage[] = [];
 		const gates = new Map();
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (member, _text, _timeoutMs, _signal, _maxDurationMs, _streaming): Promise<TaskOutcome> => {
 			await gates.get(member)?.promise;
 			return { status: "done", text: `${member} submitted` };
@@ -609,7 +609,7 @@ it("mode=all explicit tasks filter by ownership: mixing in someone else's in-fli
 		emit("m1", { kind: "wait_barrier", generation: 1, mode: "all", tasks: [r3.taskId] });
 		await waitFor(() => inserted.length >= 1);
 		expect(inserted.length === 1 &&
-				inserted[0]?.text === "[from steward]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.", `the manager skipped text must stay verbatim: ${JSON.stringify(inserted)}`).toBeTruthy();
+				inserted[0]?.text === "[from ordon]\nThe tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.", `the manager skipped text must stay verbatim: ${JSON.stringify(inserted)}`).toBeTruthy();
 
 		// 5) Non-managers still wait silently (this change must not regress the R-28 semantics).
 		emit("w3", { kind: "wait_barrier", generation: 1, mode: "all" });
@@ -625,9 +625,9 @@ it("mode=all explicit tasks filter by ownership: mixing in someone else's in-fli
 });
 
 it("checkBossWait explicit tasks match armWaitBarrier: with cross-department runs, someone else's in-flight task is neither released nor answered with a wrong-text receipt", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wait-ownership-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-wait-ownership-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m2", codename: "Adam", role: "manager", department: "ops" },
@@ -637,7 +637,7 @@ it("checkBossWait explicit tasks match armWaitBarrier: with cross-department run
 		saveTeam(paths, team);
 		const bossInbox: string[] = [];
 		const gates = new Map();
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossInbox.push(text);
@@ -694,17 +694,17 @@ it("checkBossWait explicit tasks match armWaitBarrier: with cross-department run
 });
 
 it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight and a released barrier batch suppresses the duplicate stall wake", async () => {
-	const { default: registerSteward } = __load6;
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wait-timers-"));
-	const origStart = StewardRuntime.prototype.start;
-	const captured: StewardRuntime[] = [];
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { default: registerOrdon } = __load6;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-wait-timers-"));
+	const origStart = OrdonRuntime.prototype.start;
+	const captured: OrdonRuntime[] = [];
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
+	const savedWaitSec = process.env.PI_ORDON_WAIT_SECONDS;
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
@@ -736,7 +736,7 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 			setActiveTools: () => {},
 			appendEntry: () => {},
 		};
-		registerSteward(pi as unknown as ExtensionAPI);
+		registerOrdon(pi as unknown as ExtensionAPI);
 		const ctx = {
 			cwd: dir,
 			hasUI: false,
@@ -754,14 +754,14 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
 		};
 		const waitTool = mustGet(tools, "wait", "boss wait tool");
-		const armBossWait = async (params: Record<string, unknown>, beforeSettle?: (rt: StewardRuntime) => void) => {
+		const armBossWait = async (params: Record<string, unknown>, beforeSettle?: (rt: OrdonRuntime) => void) => {
 			await emit("turn_start", {});
 			// Simulate a talk sent in this turn so wait() has a live source to watch.
 			await emit("tool_execution_end", { toolName: "talk", isError: false });
 			const result = await waitTool.execute("w1", params, undefined, undefined, ctx);
 			expect(result.terminate, "wait must end the current turn").toBe(true);
 			const rt = captured.at(-1);
-			if (!rt) throw new Error("wait execution should boot the steward runtime");
+			if (!rt) throw new Error("wait execution should boot the ordon runtime");
 			// Keep one member running so the wait graph has a live edge instead of tripping the orphan-wait guard.
 			rt.tracker.begin("w1", "t-1");
 			beforeSettle?.(rt);
@@ -770,10 +770,10 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 		};
 		const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 		try {
-			process.env.PI_STEWARD_WAIT_SECONDS = "60";
+			process.env.PI_ORDON_WAIT_SECONDS = "60";
 			const stallText =
 				"[STALLED] Member Alex (w1) may be stuck (task t-1) · 1m without activity\n\nLast operation:\n  model request started";
-			const stubStall = (rt: StewardRuntime) => {
+			const stubStall = (rt: OrdonRuntime) => {
 				rt.findIdleStalledTargets = () => ({
 					targets: [
 						{
@@ -795,7 +795,7 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 			const rt1 = await armBossWait({ idleTimeoutMs: 1_000 }, stubStall);
 			await delay(650);
 			expect(
-				sent.length === 1 && sent[0]?.message.customType === "steward-wait" && String(sent[0]?.message.content).includes(stallText),
+				sent.length === 1 && sent[0]?.message.customType === "ordon-wait" && String(sent[0]?.message.content).includes(stallText),
 				`the stall timer should send one stall wake card: ${JSON.stringify(sent)}`,
 			).toBeTruthy();
 			expect(rt1.bossState, `the stall wake must mark boss running before Pi preflight, actual ${rt1.bossState}`).toBe("running");
@@ -832,11 +832,11 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 			// 3) Fallback timeout wake also marks boss running before sending.
 			sent.length = 0;
 			userMsgs.length = 0;
-			process.env.PI_STEWARD_WAIT_SECONDS = "0.05";
+			process.env.PI_ORDON_WAIT_SECONDS = "0.05";
 			const rt3 = await armBossWait({});
 			await delay(150);
 			expect(
-				sent.length === 1 && sent[0]?.message.customType === "steward-wait" && String(sent[0]?.message.content).includes("Wait timeout"),
+				sent.length === 1 && sent[0]?.message.customType === "ordon-wait" && String(sent[0]?.message.content).includes("Wait timeout"),
 				`the timeout timer should send one timeout wake card: ${JSON.stringify(sent)}`,
 			).toBeTruthy();
 			expect(rt3.bossState, `the timeout wake must mark boss running before Pi preflight, actual ${rt3.bossState}`).toBe("running");
@@ -844,9 +844,9 @@ it("boss wait timers: timeout/stall wakes mark boss running before Pi preflight 
 			await emit("session_shutdown", { reason: "exit" });
 		}
 	} finally {
-		StewardRuntime.prototype.start = origStart;
-		if (savedWaitSec === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
-		else process.env.PI_STEWARD_WAIT_SECONDS = savedWaitSec;
+		OrdonRuntime.prototype.start = origStart;
+		if (savedWaitSec === undefined) delete process.env.PI_ORDON_WAIT_SECONDS;
+		else process.env.PI_ORDON_WAIT_SECONDS = savedWaitSec;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -855,7 +855,7 @@ it("bare wait() refuses when Boss or Manager owns awaiting_settlement or blocked
 	const { checkMemberWait } = __load5;
 	const dir = freshTemplateRepo("wait-unhandled-wf");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
@@ -866,7 +866,7 @@ it("bare wait() refuses when Boss or Manager owns awaiting_settlement or blocked
 		]);
 		saveTeam(paths, team);
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const gate2 = deferred();
 		runtime.pool.runTask = async (member) => {
 			if (member === "w2") {

@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.ts";
+import { ordonPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type OrdonPaths } from "../project/paths.ts";
 import { type NotPromise, withPathLock, withStateLock } from "../project/lock.ts";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.ts";
 import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
@@ -58,13 +58,13 @@ function inspectBoardPath(file: string): BoardPathState {
 /**
  * Create directories, idempotently. Returns degraded warnings (an empty array = all good).
  *
- * Only a failure to create `paths.root` throws: that is where the whole steward's state lives, and refusing to start is right.
+ * Only a failure to create `paths.root` throws: that is where the whole ordon's state lives, and refusing to start is right.
  * Initialization failures of the other directories (agents / status / reports / notes / sessions / archive) and of the shared blackboard
  * **only degrade**: they used to `mkdirSync` all seven bare, so `paths.status` being occupied by a regular file made
- * the `StewardRuntime` constructor throw EEXIST and the whole steward fail to start (B6). Now such a single failure
+ * the `OrdonRuntime` constructor throw EEXIST and the whole ordon fail to start (B6). Now such a single failure
  * returns one human sentence, which the caller injects into the assignment body so the user sees "which feature is broken".
  */
-export function ensureDirs(paths: StewardPaths): string[] {
+export function ensureDirs(paths: OrdonPaths): string[] {
 	const warnings: string[] = [];
 	// The status directory is fatal: throw when it cannot be created.
 	mkdirSync(paths.root, { recursive: true });
@@ -364,7 +364,7 @@ function checkRecall(value: unknown, warnings?: string[]): RecallEntry | undefin
  * Handling is split into two stages instead of one blanket rule:
  * - **the whole file is unparseable** (outer value is not an object, `members`/`departments` have the wrong shape) → throw `TeamError`, unchanged;
  * - **one entry is bad while the rest are fine** → skip that entry, push the cause into `warnings`, and the roster stays usable.
- *   A blanket throw would let one slipped entry lock the whole steward out (not even `/steward status` would run).
+ *   A blanket throw would let one slipped entry lock the whole ordon out (not even `/ordon status` would run).
  */
 function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	if (!isRecord(raw)) throw new TeamError("team.json must be an object", path);
@@ -545,21 +545,21 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 	return team;
 }
 
-/** The roster-read slice of `StewardPaths` (`loadTeam` / `normalizeSessionFiles` read nothing else). */
-export type RosterReadPaths = Pick<StewardPaths, "projectRoot" | "teamName" | "root" | "team" | "members">;
+/** The roster-read slice of `OrdonPaths` (`loadTeam` / `normalizeSessionFiles` read nothing else). */
+export type RosterReadPaths = Pick<OrdonPaths, "projectRoot" | "teamName" | "root" | "team" | "members">;
 
 /**
  * Read the roster; returns an empty team when the file does not exist.
  *
  * `team.root` is always written as the project root (B4): it used to use `dirname(paths.root)`, and since `paths.root`
- * is the state directory (`<project root>/.pi/steward` or the old `.steward`), going one level up only yields
+ * is the state directory (`<project root>/.pi/ordon` or the old `.ordon`), going one level up only yields
  * `<project root>/.pi`. Now it comes from `paths.projectRoot` and is **written without validation**: old data
  * with `team.root = <project root>/.pi` on disk still loads (members are not lost), and the next `saveTeam`
  * rewrites it to the project root automatically. Why write it back instead of only fixing empty teams: nobody in the repo ever read this field,
  * yet it really is "which project this roster belongs to", and a wrong value left behind only ambushes future readers.
  */
 export function loadTeam(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	warnings?: string[],
 	options: { adoptLegacySessions?: boolean } = {},
 ): Team {
@@ -583,7 +583,7 @@ function readTeam(
 	const read = readRegularFileDetailedSync(paths.team);
 	if (!read.ok && read.reason === "missing") {
 		const empty = emptyTeam(paths.projectRoot);
-		// A `/steward team clear` removes `team.json` but leaves a project-level version stamp: the empty roster continues
+		// A `/ordon team clear` removes `team.json` but leaves a project-level version stamp: the empty roster continues
 		// from that watermark, so a session still holding the pre-wipe snapshot is *older* and `saveTeam()` merging it loses
 		// to the empty roster instead of writing the wiped members back (t-20261211064047).
 		empty.revision = rosterStampRevision(paths.projectRoot, paths.teamName);
@@ -614,7 +614,7 @@ function readTeam(
 	if (Object.keys(team.members).length === 0 && (team.departments?.length ?? 0) === 0) {
 		team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName));
 	}
-	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.steward`,
+	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.ordon`,
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
 	// Migrate the legacy fallback department ("general" and its localized aliases) on every read so every path that re-reads
@@ -636,7 +636,7 @@ function readTeam(
  */
 export function normalizeSessionFiles(
 	team: Team,
-	paths: Pick<StewardPaths, "root" | "members">,
+	paths: Pick<OrdonPaths, "root" | "members">,
 	warnings?: string[],
 	options: { adoptLegacySessions?: boolean } = {},
 ): void {
@@ -683,7 +683,7 @@ export function normalizeSessionFiles(
  */
 export function normalizeMemberSessionFile(
 	team: Team,
-	paths: Pick<StewardPaths, "root" | "members">,
+	paths: Pick<OrdonPaths, "root" | "members">,
 	member: Member,
 	options: { contested?: boolean; warnings?: string[]; adoptLegacySessions?: boolean } = {},
 ): string {
@@ -782,13 +782,13 @@ function migrateLegacySession(member: string, source: string, destination: strin
 /** Report one per-member cleanup/path failure: to the caller's warning sink, or to stderr when no sink was supplied (a swallowed warning hides a broken teammate). */
 function notifyWarning(warnings: string[] | undefined, message: string): void {
 	if (warnings) warnings.push(message);
-	else console.warn(`[pi-steward] ${message}`);
+	else console.warn(`[ordon] ${message}`);
 }
 
 /** Atomically write the merged roster. A whole hire batch may require committing on top of the current version. */
-// After a `/steward team clear`, the on-disk roster is missing but its version stamp survives: `loadTeam` reports that
+// After a `/ordon team clear`, the on-disk roster is missing but its version stamp survives: `loadTeam` reports that
 // watermark, so a snapshot taken before the wipe merges as the *older* side and can never resurrect the wiped members.
-export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurrent?: boolean } = {}): void {
+export function saveTeam(paths: OrdonPaths, team: Team, options: { requireCurrent?: boolean } = {}): void {
 	withStateLock(paths, () => {
 		const disk = loadTeam(paths);
 		if (options.requireCurrent && (disk.revision ?? 0) !== (team.revision ?? 0)) {
@@ -807,7 +807,7 @@ export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurr
  * the caller must call it inside `withStateLock(paths, ...)`. **Do not rely on `heldStateLocks` reentrancy**
  * (it silently stops working with an out-of-process lock). revision is incremented here so other processes/readers can see the file changed.
  */
-export function saveTeamNow(paths: StewardPaths, team: Team): void {
+export function saveTeamNow(paths: OrdonPaths, team: Team): void {
 	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName)) + 1;
 	alignDepartments(team);
 	alignPools(team);
@@ -841,7 +841,7 @@ function mergeBossSessions(
 /** The role and on-duty state of known identities are decided by the newest version; an old snapshot may contribute independently added members. */
 export function mergeTeam(memory: Team, disk: Team | undefined, options: { supersede?: boolean } = {}): Team {
 	const revision = Math.max(memory.revision ?? 0, disk?.revision ?? 0) + 1;
-	// `supersede`: the caller's snapshot predates a `/steward team clear` (its revision is below the project-level version
+	// `supersede`: the caller's snapshot predates a `/ordon team clear` (its revision is below the project-level version
 	// stamp), so nothing of it may survive — including the union merge below that normally keeps independently added members.
 	const stale = disk !== undefined && (options.supersede === true || (memory.revision ?? 0) < (disk.revision ?? 0));
 	const current = stale ? disk : memory;
@@ -952,7 +952,7 @@ export function findMember(team: Team, name: string): Member | undefined {
  */
 export function hireMember(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	input: {
 		name: string;
 		codename?: string;
@@ -1114,7 +1114,7 @@ export function hireMember(
  * and the old session in the rack is still there (`spawnSession` sees the same name and returns `resumed: true`).
  * The generation is "how many times this name has been used now", and foreground/rack/session all partition by it.
  */
-export function fireMember(team: Team, paths: StewardPaths, name: string, warnings?: string[]): Member {
+export function fireMember(team: Team, paths: OrdonPaths, name: string, warnings?: string[]): Member {
 	assertSafeName(name, "member name");
 	const member = team.members[name];
 	if (!member) throw new TeamError(`unknown member: ${name}`, paths.team);
@@ -1167,7 +1167,7 @@ export function isUserOriginReserved(label: string): boolean {
 
 export function validateHireMembers(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	inputs: ReadonlyArray<{
 		name: string;
 		codename?: string;
@@ -1271,7 +1271,7 @@ export function validateHireMembers(
 
 export function hireMembers(
 	team: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	inputs: Array<{
 		name: string;
 		codename?: string;
@@ -1312,7 +1312,7 @@ export function findCodename(team: Team, codename: string): string | undefined {
 }
 
 /** Fire a batch atomically: duplicate names are folded first, then every target is validated before any mutation so a bad name cannot leave a half-fired roster. */
-export function fireMembers(team: Team, paths: StewardPaths, names: string[], warnings?: string[]): Member[] {
+export function fireMembers(team: Team, paths: OrdonPaths, names: string[], warnings?: string[]): Member[] {
 	const unique = [...new Set(names)];
 	for (const name of unique) {
 		assertSafeName(name, "member name");
@@ -1485,7 +1485,7 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 /**
  * Expiry sweep: leave records past the recall deadline leave for real (history only).
  *
- * Call sites: on start + every /steward status + before a recall. Returns the names formally archived,
+ * Call sites: on start + every /ordon status + before a recall. Returns the names formally archived,
  * so the upper layer can write "who has really left" into receipts and panels.
  */
 export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
@@ -1564,13 +1564,13 @@ export function revivePool(team: Team, name: string): void {
 }
 
 /** Write a member state file (`members/<dir>/status.json`). */
-export function setStatus(paths: StewardPaths, status: MemberStatus, generation = 1, recordedSessionFile?: string): void {
+export function setStatus(paths: OrdonPaths, status: MemberStatus, generation = 1, recordedSessionFile?: string): void {
 	assertSafeName(status.name, "member name");
 	writeJsonAtomic(statusFile(paths, status.name, generation, recordedSessionFile), status);
 }
 
 /** Read a member state; undefined when it does not exist. */
-export function getStatus(paths: StewardPaths, name: string, generation = 1, recordedSessionFile?: string): MemberStatus | undefined {
+export function getStatus(paths: OrdonPaths, name: string, generation = 1, recordedSessionFile?: string): MemberStatus | undefined {
 	let path: string;
 	try {
 		path = statusFile(paths, assertSafeName(name, "member name"), generation, recordedSessionFile);
@@ -1590,7 +1590,7 @@ export function getStatus(paths: StewardPaths, name: string, generation = 1, rec
 }
 
 /** Read all existing state files. */
-export function listStatus(paths: StewardPaths): MemberStatus[] {
+export function listStatus(paths: OrdonPaths): MemberStatus[] {
 	const team = loadTeam(paths);
 	return Object.values(team.members)
 		.map((member) => getStatus(paths, member.name, member.generation ?? 1, member.sessionFile))
@@ -1687,8 +1687,8 @@ export function assertCodename(value: string | undefined, fallback: string): str
 }
 
 /** Loaded directly by root (convenience function). */
-export function teamAt(root: string): { paths: StewardPaths; team: Team } {
-	const paths = stewardPaths(root);
+export function teamAt(root: string): { paths: OrdonPaths; team: Team } {
+	const paths = ordonPaths(root);
 	return { paths, team: loadTeam(paths) };
 }
 
@@ -1747,17 +1747,17 @@ function renderBoardRead(result: BoardReadResult): string {
 export const BOARD_LOCK_FILE = "boards.sqlite";
 
 /** Run a synchronous board read-modify-write transaction under the cross-process board lock (re-entrant for nested board writes). */
-export function withBoardLock<T>(paths: Pick<StewardPaths, "locks">, run: () => T & NotPromise<T>): T {
+export function withBoardLock<T>(paths: Pick<OrdonPaths, "locks">, run: () => T & NotPromise<T>): T {
 	return withPathLock<unknown>(paths, BOARD_LOCK_FILE, () => run()) as T;
 }
 
 /** Read the shared blackboard; an empty string when it is missing or the path is taken by a FIFO/dangling symlink. */
-export function readBoard(paths: StewardPaths): string {
+export function readBoard(paths: OrdonPaths): string {
 	return renderBoardRead(readTextIfRegularFile(boardFile(paths)));
 }
 
 /** Write the shared blackboard (used by boss). */
-export function writeBoard(paths: StewardPaths, content: string): string {
+export function writeBoard(paths: OrdonPaths, content: string): string {
 	const file = boardFile(paths);
 	// Same-directory temporary file + rename: the injected block reads the blackboard every turn, and a truncating write would hand readers half a file.
 	// Boards are a persisted state file: every write goes through M13 redaction so credentials never hit disk.
@@ -1768,19 +1768,19 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 }
 
 /** Read a department board (with structured anomaly warnings, so dissolve snapshots/recall can tell real content from an unreadable warning). */
-export function readDepartmentBoardResult(paths: Pick<StewardPaths, "boards">, department: string): BoardReadResult {
+export function readDepartmentBoardResult(paths: Pick<OrdonPaths, "boards">, department: string): BoardReadResult {
 	const name = department.trim();
 	if (!name) return { text: "" };
 	return readTextIfRegularFile(departmentBoardFile(paths, name));
 }
 
 /** Read a department board; an empty string when it is missing, the department name is empty, or the path is taken by a FIFO/dangling symlink. */
-export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): string {
+export function readDepartmentBoard(paths: Pick<OrdonPaths, "boards">, department: string): string {
 	return renderBoardRead(readDepartmentBoardResult(paths, department));
 }
 
 /** Atomically write a department board (used by that department's manager). */
-export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards" | "locks">, department: string, content: string): string {
+export function writeDepartmentBoard(paths: Pick<OrdonPaths, "boards" | "locks">, department: string, content: string): string {
 	const file = departmentBoardFile(paths, department);
 	withBoardLock(paths, () => {
 		writeTextAtomic(file, redactCommandSecrets(content));
@@ -1789,7 +1789,7 @@ export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards" | "locks
 }
 
 /** Remove a department board file (called when a department is dissolved; silently ignored when it does not exist). */
-export function removeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string): void {
+export function removeDepartmentBoard(paths: Pick<OrdonPaths, "boards">, department: string): void {
 	const name = department.trim();
 	if (!name) return;
 	try {

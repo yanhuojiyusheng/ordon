@@ -1,6 +1,6 @@
 /**
  * The read-only static allowlist may run package scripts (`pnpm test`, `pnpm run check`, ...). A read-only task can
- * write `.pi/steward/tmp/**` (that is its one writable scratch area), so a package-manager directory option
+ * write `.pi/ordon/tmp/**` (that is its one writable scratch area), so a package-manager directory option
  * (`-C`/`--dir` to that scratch) must not be able to run a planted `package.json` script — that would be arbitrary
  * command execution in the degraded (no-bwrap) mode.
  */
@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 function createRepoFixture() {
-	const root = mkdtempSync(join(tmpdir(), "steward-readonly-pkgdir-"));
+	const root = mkdtempSync(join(tmpdir(), "ordon-readonly-pkgdir-"));
 	cleanupDirs.push(root);
 	const repo = join(root, "repo");
 	mkdirSync(join(repo, "packages", "a"), { recursive: true });
@@ -31,33 +31,33 @@ function createRepoFixture() {
 describe("readonly allowlist: package-manager directory options cannot leave the project tree", () => {
 	it("blocks directory options pointing at writable scratch, /tmp, ~ or env-expanded paths", () => {
 		const blocked = [
-			"pnpm -C .pi/steward/tmp/x run check",
-			"pnpm -C .pi/steward/./tmp/x run check",
-			"pnpm -C .pi//steward/tmp/x run check",
-			"pnpm -C .pi/steward//tmp/x run check",
-			"pnpm --dir=.pi/steward/./tmp/x run check",
-			"pnpm -C /opt/repo/.pi/steward/./tmp/x run check",
-			"pnpm --dir=.pi/steward/tmp/x run check",
-			"pnpm --dir .pi/steward/tmp/x run check",
-			"pnpm --prefix=.pi/steward/tmp/x run check",
-			"pnpm --cwd .pi/steward/tmp/x run check",
-			"npm --prefix .pi/steward/tmp/x run check",
-			"yarn --cwd .pi/steward/tmp/x check",
+			"pnpm -C .pi/ordon/tmp/x run check",
+			"pnpm -C .pi/ordon/./tmp/x run check",
+			"pnpm -C .pi//ordon/tmp/x run check",
+			"pnpm -C .pi/ordon//tmp/x run check",
+			"pnpm --dir=.pi/ordon/./tmp/x run check",
+			"pnpm -C /opt/repo/.pi/ordon/./tmp/x run check",
+			"pnpm --dir=.pi/ordon/tmp/x run check",
+			"pnpm --dir .pi/ordon/tmp/x run check",
+			"pnpm --prefix=.pi/ordon/tmp/x run check",
+			"pnpm --cwd .pi/ordon/tmp/x run check",
+			"npm --prefix .pi/ordon/tmp/x run check",
+			"yarn --cwd .pi/ordon/tmp/x check",
 			"pnpm -C /tmp/x run check",
 			"pnpm -C /var/tmp/x run check",
 			"pnpm -C ~/x run check",
 			"pnpm -C $TMPDIR/x run check",
 			'pnpm -C "$TMPDIR/x" run check',
 			"pnpm -C ${TMPDIR}/x run check",
-			"pnpm -C .steward/teams/t1/tmp/x run check",
-			"pnpm --filter ./.pi/steward/tmp/x test",
-			"pnpm --filter=.pi/steward/tmp/x test",
-			'pnpm --filter "{.pi/steward/tmp/pwn}" test',
+			"pnpm -C .ordon/teams/t1/tmp/x run check",
+			"pnpm --filter ./.pi/ordon/tmp/x test",
+			"pnpm --filter=.pi/ordon/tmp/x test",
+			'pnpm --filter "{.pi/ordon/tmp/pwn}" test',
 			'pnpm --filter "{/tmp/pwn}" test',
 			'pnpm -F "...{/tmp/pwn}" test',
 			'pnpm --filter "{../outside}" test',
-			"pnpm --workspace=.pi/steward/tmp/x test",
-			"pnpm -C .pi/steward/tmp/x install",
+			"pnpm --workspace=.pi/ordon/tmp/x test",
+			"pnpm -C .pi/ordon/tmp/x install",
 		];
 		for (const command of blocked) {
 			expect(isReadOnlyCommand(command), command).toBe(false);
@@ -70,15 +70,15 @@ describe("readonly allowlist: package-manager directory options cannot leave the
 		expect(isReadOnlyCommand("pnpm --dir packages/a test", repo)).toBe(true);
 		expect(isReadOnlyCommand("pnpm --filter packages/a test", repo)).toBe(true);
 		expect(isReadOnlyCommand('pnpm --filter "{packages/a}..." test', repo)).toBe(true);
-		expect(isReadOnlyCommand('pnpm --filter "{.pi/steward/tmp/pwn}" test', repo)).toBe(false);
+		expect(isReadOnlyCommand('pnpm --filter "{.pi/ordon/tmp/pwn}" test', repo)).toBe(false);
 		expect(isReadOnlyCommand('pnpm --filter "{/tmp/pwn}" test', repo)).toBe(false);
 		expect(isReadOnlyCommand('pnpm -F "...{/tmp/pwn}" test', repo)).toBe(false);
 		expect(isReadOnlyCommand("pnpm --filter @scope/pkg test", repo)).toBe(true);
-		expect(isReadOnlyCommand("pnpm -C .pi/steward/tmp/x run check", repo)).toBe(false);
-		expect(isReadOnlyCommand("pnpm -C .pi/steward/./tmp/x run check", repo)).toBe(false);
-		expect(isReadOnlyCommand("pnpm -C .pi//steward//tmp/x run check", repo)).toBe(false);
-		expect(isReadOnlyCommand(`pnpm -C ${repo}/.pi/steward/./tmp/x run check`, repo)).toBe(false);
-		expect(isReadOnlyCommand("pnpm --dir=.pi/steward/./tmp/x run check", repo)).toBe(false);
+		expect(isReadOnlyCommand("pnpm -C .pi/ordon/tmp/x run check", repo)).toBe(false);
+		expect(isReadOnlyCommand("pnpm -C .pi/ordon/./tmp/x run check", repo)).toBe(false);
+		expect(isReadOnlyCommand("pnpm -C .pi//ordon//tmp/x run check", repo)).toBe(false);
+		expect(isReadOnlyCommand(`pnpm -C ${repo}/.pi/ordon/./tmp/x run check`, repo)).toBe(false);
+		expect(isReadOnlyCommand("pnpm --dir=.pi/ordon/./tmp/x run check", repo)).toBe(false);
 		expect(isReadOnlyCommand(`pnpm -C ${outside} run check`, repo)).toBe(false);
 		expect(isReadOnlyCommand(`pnpm --dir=${outside} run check`, repo)).toBe(false);
 		expect(isReadOnlyCommand("pnpm -C ../outside run check", repo)).toBe(false);
@@ -93,10 +93,10 @@ describe("readonly allowlist: package-manager directory options cannot leave the
 		const { repo } = createRepoFixture();
 		const opts = { isolated: false, sandboxAvailable: () => false };
 		for (const command of [
-			"pnpm -C .pi/steward/./tmp/x run check",
-			"pnpm -C .pi//steward/tmp/x run check",
-			"pnpm --dir=.pi/steward/./tmp/x run check",
-			`pnpm -C ${repo}/.pi/steward/./tmp/x run check`,
+			"pnpm -C .pi/ordon/./tmp/x run check",
+			"pnpm -C .pi//ordon/tmp/x run check",
+			"pnpm --dir=.pi/ordon/./tmp/x run check",
+			`pnpm -C ${repo}/.pi/ordon/./tmp/x run check`,
 		]) {
 			expect(
 				guardReadOnlyTaskBashCall({ toolName: "bash", input: { command } }, repo, opts)?.reason,
@@ -109,7 +109,7 @@ describe("readonly allowlist: package-manager directory options cannot leave the
 		// The delivered-frozen bash branch must judge the command with the same cwd-aware allowlist.
 		expect(
 			checkWorktreeToolCall(
-				{ toolName: "bash", input: { command: "pnpm -C .pi/steward/./tmp/x run check" } },
+				{ toolName: "bash", input: { command: "pnpm -C .pi/ordon/./tmp/x run check" } },
 				repo,
 				{ isolated: false, repoRoot: repo, role: "worker", deliveredFrozen: true },
 			),

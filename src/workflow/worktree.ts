@@ -150,7 +150,7 @@ export {
 
 export {
 	pruneMergedOrphanBranches,
-	pruneOrphanStewardBranches,
+	pruneOrphanOrdonBranches,
 	pruneStaleWorktreeArtifacts,
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,

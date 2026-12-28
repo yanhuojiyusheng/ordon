@@ -1,6 +1,6 @@
 # src/tui/cost
 
-Read-only full-screen cost and team-efficiency analysis window for `/steward cost`: it reuses `view/canvas.ts` and `view/palette.ts` to show team token ranking, wall-clock parallelism, subordinate utilization swimlanes, bottlenecks, member details, goal-tree rollups, diagnostics (cache/compaction/tools/comms) and per-turn detail flows across 6 tabs, and falls back to a plain-text report in non-interactive environments or when `--plain` is passed.
+Read-only full-screen cost and team-efficiency analysis window for `/ordon cost`: it reuses `view/canvas.ts` and `view/palette.ts` to show team token ranking, wall-clock parallelism, subordinate utilization swimlanes, bottlenecks, member details, goal-tree rollups, diagnostics (cache/compaction/tools/comms) and per-turn detail flows across 6 tabs, and falls back to a plain-text report in non-interactive environments or when `--plain` is passed.
 
 ## Responsibilities and entry points
 

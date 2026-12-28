@@ -1,1 +1,1 @@
-export { default, parseStewardCommand, runStewardCommand, type StewardCommandDeps } from "./extension/steward.js";
+export { default, parseOrdonCommand, runOrdonCommand, type OrdonCommandDeps } from "./extension/ordon.js";

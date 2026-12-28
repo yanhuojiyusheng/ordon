@@ -7,10 +7,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { withStateLock } from "../../project/lock.js";
-import { bossBufferFile, bossBufferOwnerFile, type StewardPaths } from "../../project/paths.js";
+import { bossBufferFile, bossBufferOwnerFile, type OrdonPaths } from "../../project/paths.js";
 import { writeJsonAtomic } from "../../team/team.js";
 import type { FollowUpBatcher, FollowUpPruneResult, QueuedFollowUp, SteerBatcher } from "../followup-batch.js";
-import { messageFrom, type StewardRuntimeOptions } from "../runtime-types.js";
+import { messageFrom, type OrdonRuntimeOptions } from "../runtime-types.js";
 import { readRegularFileSync } from "../safe-read-file.js";
 import type { NotificationGuard, WaitBarrierManager, WaitEventType } from "../wait-barrier.js";
 
@@ -25,7 +25,7 @@ const BOSS_OWNER_BUFFER_RE = /^boss-buffer\.owner-.+\.json$/;
  * - when the lock is busy or the filesystem throws, skip conservatively: normal foreground operation is unaffected.
  */
 export function sweepStaleBossOwnerBuffers(
-	paths: Pick<StewardPaths, "root" | "locks">,
+	paths: Pick<OrdonPaths, "root" | "locks">,
 	options: { keepSessionId?: string; maxAgeMs?: number; now?: number } = {},
 ): string[] {
 	if (!existsSync(paths.root)) return [];
@@ -102,8 +102,8 @@ export interface BossAnnounceOptions {
 }
 
 export interface BossDeliveryBufferHost {
-	readonly paths: StewardPaths;
-	readonly options: Pick<StewardRuntimeOptions, "sessionId" | "deliverToBoss">;
+	readonly paths: OrdonPaths;
+	readonly options: Pick<OrdonRuntimeOptions, "sessionId" | "deliverToBoss">;
 	readonly waitBarriers: WaitBarrierManager;
 	readonly followUpBatcher: FollowUpBatcher;
 	readonly steerBatcher: SteerBatcher;

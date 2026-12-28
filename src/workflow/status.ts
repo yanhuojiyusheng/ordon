@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto";
 import { replaceControlCharacters, sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, type OrdonPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText, redactCommandSecrets } from "./report.js";
-import type { StewardLanguage } from "../i18n/index.js";
-import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
+import type { OrdonLanguage } from "../i18n/index.js";
+import type { MemberState, MemberStatus, OrdonConfig } from "../team/types.js";
 
 /**
  * Dual-clock status tracking.
@@ -32,7 +32,7 @@ const FOCUS_LINE_MAX = 2_000;
  * If the panel showed only the tool name, a user switching over would see `running · bash` and learn nothing -
  * what they really want to know is what it is actually running.
  */
-export function describeTool(tool: string, args: unknown, lang: StewardLanguage = "zh"): string {
+export function describeTool(tool: string, args: unknown, lang: OrdonLanguage = "zh"): string {
 	const listSep = lang === "zh" ? "、" : ", ";
 	const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
 	const pick = (...keys: string[]): string | undefined => {
@@ -349,7 +349,7 @@ export const TOOL_DETAIL_MAX = 60;
  * Tool name used for persisting/injection (report M13).
  *
  * Why the "human-readable display" and the "persisted field" are separated:
- * arguments pointed out in a report would be written verbatim into `.pi/steward/status/*.json`,
+ * arguments pointed out in a report would be written verbatim into `.pi/ordon/status/*.json`,
  * and also carried to the model by the injected block - a single `bash: export TOKEN=...` would quietly put the secret
  * into a plaintext file and take one more trip through the model context. Therefore:
  * - persist/inject: keep only the tool name (`bash`, `edit` ...);
@@ -609,7 +609,7 @@ function readFileTailUtf8(path: string, maxBytes: number): string {
 
 /**
  * Restores the most recent output lines and the single-line preview from the tail of the member's session file
- * (`.pi/steward/sessions/<name>.jsonl`, or `sessions/<name>/<generation>.jsonl` when the name and generation share a shape) into memory for display only.
+ * (`.pi/ordon/sessions/<name>.jsonl`, or `sessions/<name>/<generation>.jsonl` when the name and generation share a shape) into memory for display only.
  *
  * Strictly follows M13: never modifies the on-disk `status/<name>.json`, and tool calls restore only the tool name (`▸ <tool>`), never historic arguments.
  */
@@ -824,8 +824,8 @@ export class StatusTracker {
  /* Number of events since the injected block last consumed one (the injection layer uses it to decide whether to re-anchor). */
 	private revision = 0;
 
-	private readonly paths: StewardPaths;
-	private readonly config: StewardConfig;
+	private readonly paths: OrdonPaths;
+	private readonly config: OrdonConfig;
 	private readonly onChange: () => void;
 	private readonly onStuck: (status: MemberStatus) => void;
 	private readonly onActiveMs?: (name: string, totalActiveMs: number) => void;
@@ -835,8 +835,8 @@ export class StatusTracker {
 	private readonly warned = new Set<string>();
 
 	constructor(
-		paths: StewardPaths,
-		config: StewardConfig,
+		paths: OrdonPaths,
+		config: OrdonConfig,
 		onChange: () => void,
 		onStuck: (status: MemberStatus) => void,
 		onActiveMs?: (name: string, totalActiveMs: number) => void,
@@ -1370,7 +1370,7 @@ export class StatusTracker {
 				summary: `status persist failed (${status.name}): ${(error as Error)?.message ?? String(error)}`,
 				error,
 			});
-			if (process.env.PI_STEWARD_DEBUG) console.error(`[steward] status persist failed (${status.name}):`, (error as Error)?.message);
+			if (process.env.PI_ORDON_DEBUG) console.error(`[ordon] status persist failed (${status.name}):`, (error as Error)?.message);
 		}
 	}
 

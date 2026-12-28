@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mergeRawConfigs, patchConfigFile, pickConfig } from "../../src/project/config.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.ts";
 import {
 	computeCpuDeltaRatio,
@@ -287,9 +287,9 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 	});
 
 	it("AcceptanceRunner enforces FIFO queuing under high load, preserves wait() visibility while queued, and cancels queued gates without spawning", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-gate-queue-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-gate-queue-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			const orderLog = join(dir, "order.log");
 			const cancelledMarker = join(dir, "should-not-exist.txt");
 
@@ -353,7 +353,7 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 		}
 	});
 
-	it("StewardConfig parses, merges, and patches gateQueue settings with bounds validation", () => {
+	it("OrdonConfig parses, merges, and patches gateQueue settings with bounds validation", () => {
 		const merged = mergeRawConfigs(
 			{ gateQueue: { maxConcurrency: 2, maxCpuRatio: 0.7, warmupMs: 1500 } },
 			{ gateQueue: { maxCpuRatio: 0.88, minFreeMemRatio: 0.12, pollMs: 1000, warmupMs: null } },
@@ -366,7 +366,7 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 			pollMs: 1000,
 		});
 
-		const dir = mkdtempSync(join(tmpdir(), "steward-gate-cfg-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-gate-cfg-"));
 		try {
 			const cfgPath = join(dir, "config.json");
 			patchConfigFile(cfgPath, {

@@ -8,7 +8,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import {
 	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
 	readMemberTasksFromDisk,
@@ -17,7 +17,7 @@ import { writeJsonAtomic } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TASK_LEDGER_UNREADABLE_PREFIX } from "../../src/workflow/runtime-tasks.ts";
 import * as journal from "../../src/workflow/task-journal.ts";
 import {
@@ -54,7 +54,7 @@ it("task-ledger-persist/D16-Legacy pending-review residual rows from old code: d
 	const fixture = freshGitProject("ledger-residue-heal");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-residue-heal",
 			deliverToBoss: () => {},
@@ -207,7 +207,7 @@ it("task-ledger-persist/E14-0 byte ledger: startup warning + both sides get_task
 	const before = ledgerBytes(fixture.paths);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-zero-byte",
 			deliverToBoss: () => {},
@@ -228,7 +228,7 @@ it("task-ledger-persist/E14-0 byte ledger: startup warning + both sides get_task
 			sameBytes(ledgerBytes(fixture.paths), before),
 			"0-byte ledger must remain byte-for-byte unchanged (must not be rewritten by an empty in-memory ledger)",
 		).toBeTruthy();
-		const boss = createGetWfTool(() => rt as unknown as StewardRuntime);
+		const boss = createGetWfTool(() => rt as unknown as OrdonRuntime);
 		const bossRes = await boss.execute(
 			"zero-boss",
 			{ wfId: "t-missing" },
@@ -273,7 +273,7 @@ it("task-ledger-persist/E14-0 byte ledger: startup warning + both sides get_task
 			`Member side must return recognizable unreadable text: ${firstText(memberRes.content)}`,
 		).toBeTruthy();
 		// Straight to the store: after a bad read it must not return the "empty ledger succeeded" snapshot semantics.
-		const directStore = new TaskStore(stewardPaths(fixture.dir), {
+		const directStore = new TaskStore(ordonPaths(fixture.dir), {
 			retry: NO_RETRY,
 		});
 		directStore.load();
@@ -305,7 +305,7 @@ it("task-ledger-persist/E16-Corrupted ledger interrupt recovery: resumeTasks onl
 		const before = ledgerBytes(fixture.paths);
 		const warnings: string[] = [];
 		const rt = runtimeInternals(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: fixture.dir,
 				sessionId: "sess-resume-corrupt",
 				deliverToBoss: () => {},
@@ -356,7 +356,7 @@ it("task-ledger-persist/E17-update_task rejection during close: long-to-short do
 	const fixture = freshProject("update-closing");
 	buildTeam(fixture);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			deliverToBoss: () => {},
 			onChange: () => {},
@@ -456,7 +456,7 @@ it("task-ledger-persist/E15-Missing field record: reading ledger explicitly erro
 	).toBeTruthy();
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-missing-field",
 			deliverToBoss: () => {},
@@ -513,7 +513,7 @@ it("task-ledger-persist/K1-Settle afterWrite encounters closing: do not record d
 		},
 	]);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-settle-closing",
 			deliverToBoss: () => {},
@@ -739,7 +739,7 @@ it("task-ledger-persist/F5-Legal compatibility: v1 old snapshot and old assigned
 	const legacyBytes = readFileSync(legacy.paths.assignedTasks);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: legacy.dir,
 			sessionId: "sess-legacy-assigned",
 			deliverToBoss: () => {},
@@ -752,7 +752,7 @@ it("task-ledger-persist/F5-Legal compatibility: v1 old snapshot and old assigned
 			!warnings.some((message) => message.includes("Task ledger is corrupt")),
 			`Old package is valid, must not report corruption: ${JSON.stringify(warnings)}`,
 		).toBeTruthy();
-		const boss = createGetWfTool(() => rt as unknown as StewardRuntime);
+		const boss = createGetWfTool(() => rt as unknown as OrdonRuntime);
 		const bossRes = await boss.execute(
 			"legacy-boss",
 			{ wfId: "t-legacy-pkg" },
@@ -790,7 +790,7 @@ it("ledger read accepts the boolean encodings an external writer leaves for deli
 	const seededRow: UnifiedTaskRecord = {
 		taskId: "t-enc-true", target: "w1", assigner: "boss", assignerLabel: "boss", text: "goal",
 		state: "pending_review", createdAt: Date.now(), generation: 1,
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		deliverableVersion: 1, deliverablePath: join(paths.members, "w1", "deliverables", "t-enc-true.v1.md"),
 	};
 	writeTaskLedger(paths, new Map<string, UnifiedTaskRecord>([["t-enc-true", seededRow]]));

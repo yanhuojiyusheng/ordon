@@ -1,5 +1,5 @@
 /**
- * Fail-closed checks for the `/steward` subcommand registry extraction helper: the helper must reject a
+ * Fail-closed checks for the `/ordon` subcommand registry extraction helper: the helper must reject a
  * missing/renamed declaration, a registry that shrank below `MIN_SUBCOMMANDS`, and duplicate entries instead
  * of letting downstream gates pass vacuously.
  */
@@ -8,14 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { MIN_SUBCOMMANDS, readStewardSubcommands } from "../helpers/steward-subcommands.js";
+import { MIN_SUBCOMMANDS, readOrdonSubcommands } from "../helpers/ordon-subcommands.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
 function fixtureWithSource(source: string): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-subcommands-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-subcommands-"));
 	mkdirSync(join(dir, "extension"), { recursive: true });
-	writeFileSync(join(dir, "extension", "steward.ts"), source);
+	writeFileSync(join(dir, "extension", "ordon.ts"), source);
 	return dir;
 }
 
@@ -24,7 +24,7 @@ function subcommandsOf(count: number): string[] {
 }
 
 it("MIN_SUBCOMMANDS pins the current registry size and the real source satisfies it", () => {
-	const entries = readStewardSubcommands(join(root, "src"));
+	const entries = readOrdonSubcommands(join(root, "src"));
 	expect(MIN_SUBCOMMANDS, "MIN_SUBCOMMANDS must match the registered subcommand count").toBe(entries.length);
 	expect(new Set(entries).size, "the real registry must not contain duplicate entries").toBe(entries.length);
 });
@@ -32,7 +32,7 @@ it("MIN_SUBCOMMANDS pins the current registry size and the real source satisfies
 it("a shrunken registry fails closed instead of letting the gates pass vacuously", () => {
 	const shrunken = fixtureWithSource(`const SUBCOMMANDS = new Set([${subcommandsOf(MIN_SUBCOMMANDS - 1).join(", ")}]);`);
 	try {
-		expect(() => readStewardSubcommands(shrunken), "one entry below MIN_SUBCOMMANDS must throw").toThrow(
+		expect(() => readOrdonSubcommands(shrunken), "one entry below MIN_SUBCOMMANDS must throw").toThrow(
 			/registry must not silently shrink/,
 		);
 	} finally {
@@ -46,10 +46,10 @@ it("a missing declaration or a duplicated entry fails closed", () => {
 		`const SUBCOMMANDS = new Set([${[...subcommandsOf(MIN_SUBCOMMANDS - 1), "\"cmd0\""].join(", ")}]);`,
 	);
 	try {
-		expect(() => readStewardSubcommands(missing), "a renamed/missing declaration must throw").toThrow(
+		expect(() => readOrdonSubcommands(missing), "a renamed/missing declaration must throw").toThrow(
 			/cannot extract/,
 		);
-		expect(() => readStewardSubcommands(duplicated), "a duplicated entry must throw").toThrow(/duplicate entry/);
+		expect(() => readOrdonSubcommands(duplicated), "a duplicated entry must throw").toThrow(/duplicate entry/);
 	} finally {
 		rmSync(missing, { recursive: true, force: true });
 		rmSync(duplicated, { recursive: true, force: true });

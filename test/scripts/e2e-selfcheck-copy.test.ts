@@ -88,7 +88,7 @@ describe("e2e-tui.py selfcheck production copy", () => {
 	it("catches cost view title drift that breaks the runtime matcher", () => {
 		const dir = makeBareRepo({
 			"src/tui/cost/render.ts": (source) =>
-				source.replace('" Steward Cost & Efficiency "', '" Steward Spending "'),
+				source.replace('" Ordon Cost & Efficiency "', '" Ordon Spending "'),
 		});
 		const result = runSelfcheck(dir);
 		expect(result.status).not.toBe(0);
@@ -114,8 +114,8 @@ describe("e2e-tui.py selfcheck production copy", () => {
 
 	it("no longer ships the stale hand-written cost/view fixtures", () => {
 		const script = readFileSync(scriptPath, "utf8");
-		expect(script).not.toContain("Steward Cost & Token Analysis");
-		expect(script).not.toContain("Steward \u6210\u672c\u4e0e Token \u8ffd\u8e2a\u5206\u6790");
+		expect(script).not.toContain("Ordon Cost & Token Analysis");
+		expect(script).not.toContain("Ordon \u6210\u672c\u4e0e Token \u8ffd\u8e2a\u5206\u6790");
 		expect(script).not.toContain(
 			'en_view = "● boss · thinking… · esc interrupt"',
 		);

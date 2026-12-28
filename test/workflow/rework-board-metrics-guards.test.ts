@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { bossActiveWorktreeEditGuard } from "../../src/extension/steward.ts";
+import { bossActiveWorktreeEditGuard } from "../../src/extension/ordon.ts";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { type MemberUsage, ZERO_USAGE } from "../../src/team/types.ts";
 import { createBoardTool } from "../../src/tools/boss/board.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { hasActiveGitMergeConflict } from "../../src/workflow/worktree.ts";
 import { copyTemplateRepoInto, freshProject, trackRuntime } from "../helpers/fixture.ts";
 
@@ -27,7 +27,7 @@ function runGit(cwd: string, args: string[]): string {
 }
 
 it("boss-worktree-guard: blocks direct root repo edits while active worktrees exist, with tmp and active-conflict exemptions", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wt-guard-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-wt-guard-"));
 	try {
 		copyTemplateRepoInto(dir, {
 			branch: "master",
@@ -37,11 +37,11 @@ it("boss-worktree-guard: blocks direct root repo edits while active worktrees ex
 			commitMessage: "init",
 		});
 
-		const active = [{ taskId: "t-1", branch: "steward/t-1" }];
+		const active = [{ taskId: "t-1", branch: "ordon/t-1" }];
 		const editApp = { toolName: "edit", input: { path: "app.ts" } };
-		const writeTmp = { toolName: "write", input: { path: ".pi/steward/tmp/scratch.txt" } };
+		const writeTmp = { toolName: "write", input: { path: ".pi/ordon/tmp/scratch.txt" } };
 
-		// 1) Active worktree + normal clean repo -> block root source edits, allow .pi/steward/tmp/.
+		// 1) Active worktree + normal clean repo -> block root source edits, allow .pi/ordon/tmp/.
 		expect(hasActiveGitMergeConflict(dir)).toBe(false);
 		const blocked = bossActiveWorktreeEditGuard(editApp, {
 			cwd: dir,
@@ -49,7 +49,7 @@ it("boss-worktree-guard: blocks direct root repo edits while active worktrees ex
 			hasRootConflict: () => hasActiveGitMergeConflict(dir),
 		});
 		expect(blocked?.block).toBe(true);
-		expect(blocked?.reason).toContain("t-1 (steward/t-1)");
+		expect(blocked?.reason).toContain("t-1 (ordon/t-1)");
 		expect(
 			bossActiveWorktreeEditGuard(writeTmp, {
 				cwd: dir,
@@ -107,10 +107,10 @@ it("boss-worktree-guard: blocks direct root repo edits while active worktrees ex
 
 it("boss-board-prehire: root board write succeeds before first hire even while blockedFromEditing() is active", async () => {
 	const { dir } = freshProject("board-prehire");
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-board-prehire", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-board-prehire", deliverToBoss: () => {} });
 	trackRuntime(rt);
 	await rt.createTask("boss", "Audit and harden project", "boss", "user");
-	// Empty roster + root task => repository edits are blocked, yet writing Steward's own root board must succeed.
+	// Empty roster + root task => repository edits are blocked, yet writing Ordon's own root board must succeed.
 	expect(rt.blockedFromEditing()).toBeTruthy();
 
 	const tool = createBoardTool(() => rt);
@@ -139,7 +139,7 @@ it("boss-root-metrics: finish_task mid-turn defers billing until flushPendingBos
 	const { dir, paths } = freshProject("boss-root-deferred-metrics");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-deferred",
 		deliverToBoss: () => {},

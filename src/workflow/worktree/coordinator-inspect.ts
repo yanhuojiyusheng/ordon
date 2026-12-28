@@ -192,7 +192,7 @@ export function inspectWorktree(
 							? `snapshot HEAD tree (${liveSnapTree.slice(0, 12)}) differs from captured tree (${meta.treeSha.slice(0, 12)})`
 							: undefined;
 			provenance = resolveDeliveryTreeProvenance({
-				stewardRoot: state.paths.root,
+				ordonRoot: state.paths.root,
 				resultTree: meta?.treeSha,
 				baseRevision: baseRev,
 				sourceRevision: inputsText,
@@ -255,7 +255,7 @@ export function inspectWorktree(
 			const baseRev = record.baseCommit ? `${record.base}@${record.baseCommit.slice(0, 8)}` : record.base;
 			const sourceRev = liveHead ? `${record.taskId}@${liveHead.slice(0, 8)}` : record.taskId;
 			provenance = resolveDeliveryTreeProvenance({
-				stewardRoot: state.paths.root,
+				ordonRoot: state.paths.root,
 				resultTree: liveTree,
 				baseRevision: baseRev,
 				sourceRevision: sourceRev,
@@ -286,7 +286,7 @@ export function inspectWorktree(
 }
 
 function attachPreviewTreeProvenance(
-	stewardRoot: string,
+	ordonRoot: string,
 	preview: IntegrationPreviewResult,
 	extraSubjectIds: readonly string[],
 ): IntegrationPreviewResult {
@@ -303,7 +303,7 @@ function attachPreviewTreeProvenance(
 		...(preview.resolvedInputs?.map((i) => i.id) ?? []),
 	];
 	const provenance = resolveDeliveryTreeProvenance({
-		stewardRoot,
+		ordonRoot,
 		resultTree: preview.finalTreeSha,
 		baseRevision: baseRev,
 		sourceRevision: sourceRev,

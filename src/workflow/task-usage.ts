@@ -896,7 +896,7 @@ export class TaskUsageTracker {
 		return this.consumeTask(member, generation, taskId, current, now);
 	}
 
- /* Settles the watermark and detaches the bucket when a task is cancelled / stopped via `/steward stop` / cleaned up on leave, so surviving tasks do not inherit its share. */
+ /* Settles the watermark and detaches the bucket when a task is cancelled / stopped via `/ordon stop` / cleaned up on leave, so surviving tasks do not inherit its share. */
 	cancelTask(member: string, generation: number, taskId: string, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.findStateForTask(member, generation, taskId);
 		if (!state) return;

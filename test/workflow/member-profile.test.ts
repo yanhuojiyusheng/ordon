@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { runStewardCommand } from "../../src/extension/steward.ts";
+import { runOrdonCommand } from "../../src/extension/ordon.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { fireMembers, hireMembers, saveTeam } from "../../src/team/team.ts";
@@ -20,17 +20,17 @@ import {
 	recordMemberTaskCompletion,
 	resetMemberProfiles,
 } from "../../src/workflow/member-profile.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistoryAll } from "../../src/workflow/task-history.ts";
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "src/team/approval.ts": "export const a = 1;\n", "src/project/paths.ts": "export const p = 1;\n", "src/workflow/engine.ts": "export const w = 1;\n", "src/tui/panel.ts": "export const u = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "src/team/approval.ts": "export const a = 1;\n", "src/project/paths.ts": "export const p = 1;\n", "src/workflow/engine.ts": "export const w = 1;\n", "src/tui/panel.ts": "export const u = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {
 	const dir = freshGitRepo(tag);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		idleCoalesceMs: 0,
@@ -54,7 +54,7 @@ function contentText(result: { content: Array<{ type: string; text?: string }> }
 }
 
 describe("member profile module extraction", () => {
-	it("normalizes source, test, package, doc, and config paths while ignoring steward state and node_modules", () => {
+	it("normalizes source, test, package, doc, and config paths while ignoring ordon state and node_modules", () => {
 		expect(extractModuleFromPath("src/team/approval.ts")).toBe("team");
 		expect(extractModuleFromPath("./src/team/approval.ts:10-42")).toBe("team");
 		expect(extractModuleFromPath("test/workflow/write-scope.test.ts")).toBe("workflow");
@@ -64,7 +64,7 @@ describe("member profile module extraction", () => {
 		expect(extractModuleFromPath("docs/DESIGN.md")).toBe("docs");
 		expect(extractModuleFromPath("README.md")).toBe("docs");
 		expect(extractModuleFromPath("package.json")).toBe("config");
-		expect(extractModuleFromPath(".pi/steward/tmp/notes.md")).toBeUndefined();
+		expect(extractModuleFromPath(".pi/ordon/tmp/notes.md")).toBeUndefined();
 		expect(extractModuleFromPath("node_modules/pkg/index.js")).toBeUndefined();
 
 		expect(
@@ -73,7 +73,7 @@ describe("member profile module extraction", () => {
 				"src/team/authz.ts",
 				"test/team/approval.test.ts",
 				"src/project/paths.ts",
-				".pi/steward/tmp/scratch.md",
+				".pi/ordon/tmp/scratch.md",
 			]),
 		).toEqual(["team", "project"]);
 	});
@@ -294,7 +294,7 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(contentText(otherRes)).toContain("Direct-chain boundary");
 	});
 
-	it("backfills once from task-history.jsonl on cold start and lets CLI /steward profile reset without deleting task-history.jsonl", async () => {
+	it("backfills once from task-history.jsonl on cold start and lets CLI /ordon profile reset without deleting task-history.jsonl", async () => {
 		const { rt } = setupRuntime("profile-cli-reset");
 		hireMembers(rt.team, rt.paths, [
 			{ name: "bai", codename: "Bai", role: "worker", department: "" },
@@ -355,21 +355,21 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		const cliDeps = {
 			runtime: rt,
 			ctx: cliCtx,
-			enterSteward: () => {},
-			leaveSteward: () => {},
+			enterOrdon: () => {},
+			leaveOrdon: () => {},
 			sendToBoss: () => {},
 		};
 
-		// 1) `/steward profile` backfills both members from history.
-		await runStewardCommand("profile", cliDeps as never);
+		// 1) `/ordon profile` backfills both members from history.
+		await runOrdonCommand("profile", cliDeps as never);
 		const initialOut = notifications.at(-1)?.text ?? "";
 		expect(initialOut).toContain("bai (Bai)");
 		expect(initialOut).toContain("modules: team (1)");
 		expect(initialOut).toContain("yan (Yan)");
 		expect(initialOut).toContain("done: 1 · first-pass: 0 · reworks: 2");
 
-		// 2) `/steward profile reset bai` clears ONLY bai and writes member-profiles.json so history never resurrects bai.
-		await runStewardCommand("profile reset bai", cliDeps as never);
+		// 2) `/ordon profile reset bai` clears ONLY bai and writes member-profiles.json so history never resurrects bai.
+		await runOrdonCommand("profile reset bai", cliDeps as never);
 		expect(existsSync(rt.paths.memberProfiles)).toBe(true);
 		const afterOneReset = readMemberProfiles(profileStorageOf(rt.paths).profilesPath, profileStorageOf(rt.paths).historyPaths);
 		expect(afterOneReset.profiles[profileKey("bai", 1)]).toBeUndefined();
@@ -377,8 +377,8 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		// task-history.jsonl remains completely intact!
 		expect(readTaskHistoryAll(rt.paths).length).toBe(2);
 
-		// 3) `/steward profile reset all` clears everyone while preserving task-history.jsonl.
-		await runStewardCommand("profile reset all", cliDeps as never);
+		// 3) `/ordon profile reset all` clears everyone while preserving task-history.jsonl.
+		await runOrdonCommand("profile reset all", cliDeps as never);
 		const afterAllReset = readMemberProfiles(profileStorageOf(rt.paths).profilesPath, profileStorageOf(rt.paths).historyPaths);
 		expect(Object.keys(afterAllReset.profiles)).toEqual([]);
 		expect(readTaskHistoryAll(rt.paths).length).toBe(2);
@@ -397,7 +397,7 @@ describe("member profile store integrity", () => {
 	};
 
 	it("fails closed on corrupt profile JSON and preserves the original file for both record and reset", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-profile-corrupt-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-profile-corrupt-")));
 		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
 		const broken = '{ "version": 1, "profiles": ';
 		writeFileSync(storage.profilesPath, broken, "utf8");
@@ -412,7 +412,7 @@ describe("member profile store integrity", () => {
 	});
 
 	it("fails closed on a future-version profile store instead of overwriting it with v1", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-profile-future-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-profile-future-")));
 		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
 		const future = `${JSON.stringify({ version: 2, profiles: { "bai#1": { name: "bai", generation: 1, doneCount: 7 } } }, null, 2)}\n`;
 		writeFileSync(storage.profilesPath, future, "utf8");
@@ -450,11 +450,11 @@ describe("member profile store integrity", () => {
 		const cliDeps = {
 			runtime: rt,
 			ctx: { hasUI: true, ui: { notify: (text: string, level: string) => notifications.push({ text, level }) } },
-			enterSteward: () => {},
-			leaveSteward: () => {},
+			enterOrdon: () => {},
+			leaveOrdon: () => {},
 			sendToBoss: () => {},
 		};
-		await expect(runStewardCommand("profile reset all", cliDeps as never)).resolves.toBeUndefined();
+		await expect(runOrdonCommand("profile reset all", cliDeps as never)).resolves.toBeUndefined();
 		expect(notifications.at(-1)?.level).toBe("warning");
 		expect(notifications.at(-1)?.text).toContain("Cannot reset member profiles (corrupt store)");
 		expect(readFileSync(rt.paths.memberProfiles, "utf8")).toBe(corrupt);

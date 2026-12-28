@@ -4,37 +4,37 @@ import { spawnProbe } from "../helpers/child-probe.ts";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferOwnerFile, ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam, hireMembers } from "../../src/team/team.ts";
 import { FOLLOWUP_STEER_THRESHOLD } from "../../src/workflow/followup-batch.ts";
 import { handoverFile, loadHandover } from "../../src/workflow/handover.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { deliverableFileHash } from "../../src/workflow/deliverable.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { WaitBarrierManager } from "../../src/workflow/wait-barrier.ts";
 
 /** The barrier manager / status tracker / delivery controller are private on the runtime; the test only drives them, never relaxing production visibility. */
-const barriers = (runtime: StewardRuntime): WaitBarrierManager =>
+const barriers = (runtime: OrdonRuntime): WaitBarrierManager =>
 	(runtime as unknown as { waitBarriers: WaitBarrierManager }).waitBarriers;
 
 /** Put the manager into `running` so its receipts land in the in-memory follow-up batch instead of an immediate insert. */
-const markRunning = (runtime: StewardRuntime, name: string): void => {
+const markRunning = (runtime: OrdonRuntime, name: string): void => {
 	(runtime as unknown as { tracker: { begin(name: string): unknown } }).tracker.begin(name);
 };
 
-const handoverWaitBarrier = (runtime: StewardRuntime, owner: string, department: string): void => {
+const handoverWaitBarrier = (runtime: OrdonRuntime, owner: string, department: string): void => {
 	(runtime as unknown as { delivery: { handoverWaitBarrier(o: string, d?: string): void } }).delivery.handoverWaitBarrier(owner, department);
 };
 
-const followUpCount = (runtime: StewardRuntime, owner: string): number =>
+const followUpCount = (runtime: OrdonRuntime, owner: string): number =>
 	(runtime as unknown as { followUpBatcher: { count(name: string): number } }).followUpBatcher.count(owner);
 
-const steerCount = (runtime: StewardRuntime, owner: string): number =>
+const steerCount = (runtime: OrdonRuntime, owner: string): number =>
 	(runtime as unknown as { steerBatcher: { count(name: string): number } }).steerBatcher.count(owner);
 
 const seedTask = (
-	paths: ReturnType<typeof stewardPaths>,
+	paths: ReturnType<typeof ordonPaths>,
 	row: Partial<UnifiedTaskRecord> & { taskId: string; target: string; assigner: string },
 ): UnifiedTaskRecord => {
 	const record: UnifiedTaskRecord = {
@@ -44,7 +44,7 @@ const seedTask = (
 		state: "active",
 		createdAt: Date.now(),
 		generation: 1,
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		...row,
 	} as UnifiedTaskRecord;
 	const ledger = readTaskLedger(paths);
@@ -55,16 +55,16 @@ const seedTask = (
 
 type Harness = {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	make: (sessionId: string, options?: { idleCoalesceMs?: number }) => StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	make: (sessionId: string, options?: { idleCoalesceMs?: number }) => OrdonRuntime;
 	inserts: { name: string; text: string }[];
 	bossMsgs: string[];
 	dispose: () => void;
 };
 
 const harness = (tag: string): Harness => {
-	const dir = mkdtempSync(join(tmpdir(), `steward-barrier-marker-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-barrier-marker-${tag}-`));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -76,8 +76,8 @@ const harness = (tag: string): Harness => {
 	saveTeam(paths, team);
 	const inserts: { name: string; text: string }[] = [];
 	const bossMsgs: string[] = [];
-	const make = (sessionId: string, options?: { idleCoalesceMs?: number }): StewardRuntime => {
-		const rt = new StewardRuntime({
+	const make = (sessionId: string, options?: { idleCoalesceMs?: number }): OrdonRuntime => {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: (text: string) => {
@@ -98,7 +98,7 @@ const harness = (tag: string): Harness => {
 };
 
 const seedPendingReceipt = (
-	paths: ReturnType<typeof stewardPaths>,
+	paths: ReturnType<typeof ordonPaths>,
 	taskId: string,
 	deliverablePath: string,
 	extra: Partial<UnifiedTaskRecord> = {},
@@ -116,11 +116,11 @@ const seedPendingReceipt = (
 const deliverPayload = (taskId: string, body: string, expectedVersion = 1) =>
 	({ kind: "deliver" as const, generation: 1, taskId, fields: { summary: body }, body, expectedVersion });
 
-const pendingMarker = (paths: ReturnType<typeof stewardPaths>, taskId: string) =>
+const pendingMarker = (paths: ReturnType<typeof ordonPaths>, taskId: string) =>
 	readTaskLedger(paths).get(taskId)?.deliverableReceiptPending;
 
 /** Mark a committed-but-unrouted receipt exactly like the deliver path does at commit time (mid-run state, so no startup sweep is involved). */
-const markPending = (runtime: StewardRuntime, taskId: string, version: number, deliverablePath?: string): void => {
+const markPending = (runtime: OrdonRuntime, taskId: string, version: number, deliverablePath?: string): void => {
 	(
 		runtime as unknown as {
 			tasks: {
@@ -147,14 +147,14 @@ type DeliveryInternals = {
 	): void;
 };
 
-const deliveryOf = (runtime: StewardRuntime): DeliveryInternals =>
+const deliveryOf = (runtime: OrdonRuntime): DeliveryInternals =>
 	(runtime as unknown as { delivery: DeliveryInternals }).delivery;
 
-const steerBatchOf = (runtime: StewardRuntime) =>
+const steerBatchOf = (runtime: OrdonRuntime) =>
 	(runtime as unknown as { steerBatcher: { enqueue(owner: string, item: Record<string, unknown>): unknown } }).steerBatcher;
 
 const queueHandoverFor = (
-	runtime: StewardRuntime,
+	runtime: OrdonRuntime,
 	department: string,
 	item: { kind: "receipt" | "report"; from: string; to: string; taskId?: string; receiptVersion?: number; text: string },
 ): boolean =>
@@ -291,7 +291,7 @@ it("member barrier flush: dropping a stale receipt from a manager's report flush
 			expect(second.ok, second.text).toBe(true);
 			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
 			const sent = f.inserts[0]!.text;
-			expect(sent, "the batch header survives the stale drop").toContain("[steward batch receipt] all 2 awaited tasks completed");
+			expect(sent, "the batch header survives the stale drop").toContain("[ordon batch receipt] all 2 awaited tasks completed");
 			expect(sent, "the merged count survives the stale drop").toContain("merged 2 receipts");
 			expect(sent, "the surviving body is delivered").toContain("B live body");
 			expect(sent, "the stale body is filtered out").not.toContain("A stale body");
@@ -323,7 +323,7 @@ it("member barrier flush: dropping a stale receipt from routeReceipt keeps the e
 			});
 			rt.deliverReceipt("m1", "FRESH body", {
 				taskId: a,
-				from: "steward",
+				from: "ordon",
 				department: "docs",
 				urgent: true,
 				settlesTask: true,
@@ -332,7 +332,7 @@ it("member barrier flush: dropping a stale receipt from routeReceipt keeps the e
 			await new Promise((resolve) => setTimeout(resolve, 0));
 			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
 			const sent = f.inserts[0]!.text;
-			expect(sent, "the early-wake header survives the stale drop").toContain("[steward batch receipt · early wake]");
+			expect(sent, "the early-wake header survives the stale drop").toContain("[ordon batch receipt · early wake]");
 			expect(sent, "the still-in-flight list survives the stale drop").toContain(`still in flight: ${b}`);
 			expect(sent, "the surviving body is delivered").toContain("FRESH body");
 			expect(sent, "the stale body is filtered out").not.toContain("STALE body");
@@ -372,7 +372,7 @@ it("member barrier flush: deliverSuperiorFollowUp keeps the wait-wake header aft
 			await new Promise((resolve) => setTimeout(resolve, 0));
 			expect(f.inserts.length, `the flush routes one batch: ${JSON.stringify(f.inserts)}`).toBe(1);
 			const sent = f.inserts[0]!.text;
-			expect(sent, "the wait-wake header survives the stale drop").toContain("[steward wait wake]");
+			expect(sent, "the wait-wake header survives the stale drop").toContain("[ordon wait wake]");
 			expect(sent, "the surviving body is delivered").toContain("TALK body");
 			expect(sent, "the stale body is filtered out").not.toContain("STALE body");
 		} finally {
@@ -654,7 +654,7 @@ it("barrier receipt: a released aggregate never clears a newer pending marker by
 				{
 					owner: "boss",
 					text: `[deliver v1 from Alex] (task ${a}) (submitted for acceptance)\nA is done`,
-					collected: [{ from: "steward", taskId: a, text: "A is done", receiptVersion: 1 }],
+					collected: [{ from: "ordon", taskId: a, text: "A is done", receiptVersion: 1 }],
 				},
 				a,
 			);
@@ -665,7 +665,7 @@ it("barrier receipt: a released aggregate never clears a newer pending marker by
 				{
 					owner: "boss",
 					text: `[deliver v2 from Alex] (task ${a}) (submitted for acceptance)\nA is done again`,
-					collected: [{ from: "steward", taskId: a, text: "A is done again", receiptVersion: 2 }],
+					collected: [{ from: "ordon", taskId: a, text: "A is done again", receiptVersion: 2 }],
 				},
 				a,
 			);
@@ -723,7 +723,7 @@ it("barrier receipt: a handover copy settles its marker only after the ack, so n
 	try {
 		const a = seedTask(f.paths, { taskId: "t-as-a", target: "w1", assigner: "m1" }).taskId;
 		const rt = f.make("sess-as-1");
-		let rt2: StewardRuntime | undefined;
+		let rt2: OrdonRuntime | undefined;
 		try {
 			markPending(rt, a, 1);
 			// A book entry whose settle was lost (crash right after the durable write) still carries its version.
@@ -775,7 +775,7 @@ it("barrier receipt: a crash that lost the in-memory boss copy recovers the noti
 		const a = seedTask(f.paths, { taskId: "t-cr-a", target: "w1", assigner: "boss" }).taskId;
 		const b = seedTask(f.paths, { taskId: "t-cr-b", target: "w2", assigner: "boss" }).taskId;
 		const rt = f.make("sess-cr-1");
-		let rt2: StewardRuntime | undefined;
+		let rt2: OrdonRuntime | undefined;
 		try {
 			barriers(rt).arm("boss", [a, b]);
 			const first = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-cr-1" });
@@ -811,20 +811,20 @@ it("barrier receipt: a real SIGKILL in the parked window restarts into a notice 
 	// The ⑥ case above stops the runtime orderly, which is *not* the window the reviewer measured: a real SIGKILL leaves the ledger marker set with the
 	// notice only in dead memory, and recovery used to announce a path pointer — the boss had to open the file to learn what had been submitted (0 real
 	// bodies). The probe below delivers into a boss barrier, then kills itself, so the restarted runtime can only recover from the committed file.
-	const dir = mkdtempSync(join(tmpdir(), "steward-crash-body-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-crash-body-"));
 	const probe = spawnProbe(fileURLToPath(new URL("./_ledger-probes/receipt-crash.probe.ts", import.meta.url)), {
-		env: { STEWARD_PROBE_DIR: dir },
+		env: { ORDON_PROBE_DIR: dir },
 	});
 	const bossMsgs: string[] = [];
-	let rt: StewardRuntime | undefined;
+	let rt: OrdonRuntime | undefined;
 	try {
 		const result = await probe.done;
 		expect(result.signal, `the probe must die by SIGKILL, not exit politely: ${probe.stderr()}`).toBe("SIGKILL");
 		expect(probe.stdout(), `the probe parked its receipt: ${probe.stdout()}`).toContain("marker=true");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const taskId = "t-crash-kill";
 		expect(readTaskLedger(paths).get(taskId)?.deliverableReceiptPending, "a real kill leaves the marker set").toBe(true);
-		rt = new StewardRuntime({
+		rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-after-crash",
 			deliverToBoss: (text: string) => {
@@ -1742,7 +1742,7 @@ type AnnounceInternals = {
 	announceToBoss(text: string, urgent: boolean, opts?: Record<string, unknown>): boolean;
 };
 
-const announceOf = (runtime: StewardRuntime): AnnounceInternals =>
+const announceOf = (runtime: OrdonRuntime): AnnounceInternals =>
 	(runtime as unknown as { delivery: AnnounceInternals }).delivery;
 
 const announcedDone = (taskId: string, version: number): Record<string, unknown> => ({
@@ -1752,7 +1752,7 @@ const announcedDone = (taskId: string, version: number): Record<string, unknown>
 	deferrable: true,
 });
 
-const batchOf = (runtime: StewardRuntime, owner: string, kind: "queue" | "steer") => {
+const batchOf = (runtime: OrdonRuntime, owner: string, kind: "queue" | "steer") => {
 	const internals = runtime as unknown as {
 		followUpBatcher: { items(name: string): readonly Record<string, unknown>[] };
 		steerBatcher: { items(name: string): readonly Record<string, unknown>[] };
@@ -2087,7 +2087,7 @@ it("BUG-03 site 3: transferred follow-up drain keeps receiptVersion, receiptsDon
 });
 
 // ---------------------------------------------------------------- BUG-03 site 4: a transferred settle must release through the shared barrier path
-const drainTransferredOf = (runtime: StewardRuntime) =>
+const drainTransferredOf = (runtime: OrdonRuntime) =>
 	(
 		runtime as unknown as {
 			roster: {

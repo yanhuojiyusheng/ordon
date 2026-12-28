@@ -1,5 +1,5 @@
 /**
- * Fail-closed extraction of the `/steward` subcommand registry from `src/extension/steward.ts`.
+ * Fail-closed extraction of the `/ordon` subcommand registry from `src/extension/ordon.ts`.
  *
  * The old gates regex-scraped a code block: when the pattern stopped matching, the extracted block was empty and
  * `[...empty]` produced zero entries, so every downstream assertion vacuously passed (`missing = []`). This helper:
@@ -17,9 +17,9 @@ import ts from "typescript";
 /** The current registry size (31 at HEAD): extraction must never silently shrink it. */
 export const MIN_SUBCOMMANDS = 31;
 
-/** Read `src/extension/steward.ts` and return the literal entries of `const SUBCOMMANDS = new Set([...])`. */
-export function readStewardSubcommands(srcDir: string): string[] {
-	const file = join(srcDir, "extension", "steward.ts");
+/** Read `src/extension/ordon.ts` and return the literal entries of `const SUBCOMMANDS = new Set([...])`. */
+export function readOrdonSubcommands(srcDir: string): string[] {
+	const file = join(srcDir, "extension", "ordon.ts");
 	const source = readFileSync(file, "utf8");
 	const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 
@@ -49,7 +49,7 @@ export function readStewardSubcommands(srcDir: string): string[] {
 	visit(sf);
 
 	if (entries === undefined) {
-		throw new Error("cannot extract `const SUBCOMMANDS = new Set([...])` from src/extension/steward.ts: the gate must fail closed instead of passing with an empty list");
+		throw new Error("cannot extract `const SUBCOMMANDS = new Set([...])` from src/extension/ordon.ts: the gate must fail closed instead of passing with an empty list");
 	}
 	const list = entries;
 	if (list.length < MIN_SUBCOMMANDS) {

@@ -3,7 +3,7 @@ import { redactCommandSecrets } from "../../../workflow/report.js";
 import type { CellStyle } from "../canvas.js";
 import { formatClock } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
-import { fill, pickLang, type StewardLanguage, TXT } from "../text.js";
+import { fill, pickLang, type OrdonLanguage, TXT } from "../text.js";
 import type { MemberView, TranscriptEntry, ViewSnapshot } from "../types.js";
 import { DETAIL_EXPANDED_BLOCK_MAX_LINES, wrapLogLine, wrapLogLineDetailed } from "./shared.js";
 import type { DetailVisualRow } from "./types.js";
@@ -42,7 +42,7 @@ interface CachedTranscriptRows {
 	transcript: readonly TranscriptEntry[];
 	expanded: boolean;
 	innerW: number;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	ascii: boolean;
 	palette: ViewPalette;
 	hasMore: boolean;
@@ -62,7 +62,7 @@ export function buildDetailVisualRows(input: {
 	expanded: boolean;
 	innerW: number;
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 }): DetailVisualRow[] {
 	const { isBoss, snapshot, member, transcript, expanded, innerW, palette, lang } = input;
 	const hasMore = Boolean(input.hasMore);

@@ -423,7 +423,7 @@ function recoverClosedTaskPendingMerge(
 		if (host.closing) {
 			return {
 				ok: false,
-				message: `Steward is shutting down; landed-merge history recovery for closed task ${cleanId} was not persisted (pending marker kept).`,
+				message: `Ordon is shutting down; landed-merge history recovery for closed task ${cleanId} was not persisted (pending marker kept).`,
 			};
 		}
 		let appended = false;
@@ -498,7 +498,7 @@ async function finishTaskLocked(
 				const actorGenVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
 				if (!actorGenVerdict.ok) return { ok: false, message: actorGenVerdict.reason ?? "finish_wf refused" };
 				if (host.closing) {
-					return { ok: false, message: `Steward is shutting down; dismissed findings for ${cleanId} were not persisted.` };
+					return { ok: false, message: `Ordon is shutting down; dismissed findings for ${cleanId} were not persisted.` };
 				}
 				const patched = recordHistoryDismissedFindings(host.paths, cleanId, normalizedDismissed);
 				if (!patched) {
@@ -544,7 +544,7 @@ async function finishTaskLocked(
 	if (host.closing) {
 		return {
 			ok: false,
-			message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
+			message: `Settlement skipped: ordon is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
 		};
 	}
 
@@ -719,7 +719,7 @@ async function finishTaskLocked(
 		if (foreignRunning) {
 			return {
 				ok: false,
-				message: `Cannot cancel task ${cleanId}: it is running in another live front-end session and cannot be aborted across processes; cancel it from that session or use /steward stop.`,
+				message: `Cannot cancel task ${cleanId}: it is running in another live front-end session and cannot be aborted across processes; cancel it from that session or use /ordon stop.`,
 			};
 		}
 	}
@@ -812,7 +812,7 @@ async function finishTaskLocked(
 		if (host.closing) {
 			return {
 				ok: false,
-				message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
+				message: `Settlement skipped: ordon is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
 			};
 		}
 		const preMergeUnreportedConcurrent = Boolean(
@@ -1143,7 +1143,7 @@ async function finishTaskLocked(
 	if (host.closing) {
 		rollbackPhase1Abort();
 		return postMergeFailure(
-			`Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
+			`Settlement skipped: ordon is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
 		);
 	}
 	try {
@@ -1792,7 +1792,7 @@ async function finishTaskLocked(
 			from: "boss",
 			fromLabel: "boss",
 			to: "system",
-			toLabel: "steward",
+			toLabel: "ordon",
 			messageKind: "finish",
 			ok: outcome === "done",
 			taskId: cleanId,
@@ -1847,7 +1847,7 @@ async function finishTaskLocked(
 		const runningFinishedTask = memberTracker?.taskId === cleanId;
 		const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");
 		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
-		const notice = `[steward] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
+		const notice = `[ordon] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
 		if (host.team.members[target] && !host.stoppingMembers.has(target)) {
 			const shouldWake =
 				outcome === "cancelled" &&

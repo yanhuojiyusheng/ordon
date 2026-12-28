@@ -11,7 +11,7 @@ import {
 	splitNul,
 	verifyLinkedWorktreeGitIntegrity,
 } from "../worktree-git-state.js";
-import { canonicalDir, isAnyStewardManagedBranch, isProtectedTrunkBranch, listedPathMayExist } from "./paths.js";
+import { canonicalDir, isAnyOrdonManagedBranch, isProtectedTrunkBranch, listedPathMayExist } from "./paths.js";
 import {
 	DEPENDENCY_PATHSPECS,
 	IGNORED_DELIVERY_LIMIT,
@@ -259,7 +259,7 @@ export function shouldIsolateTask(input: {
  * and pushes the user toward manual branch surgery. For isolated task worktrees (`kind !== "department"`), member-created local
  * replay/candidate branches (e.g. `ret/...`, `replay-...`, `candidate/...`, `b-chain`) are accepted safely while still hard-blocking
  * detached HEADs, department-worktree branch drift, protected trunk/baseline branches (`record.base`, `main`, `master`, root HEAD),
- * and any other Steward-managed temporary or department branch (`steward/*`, `steward-team/*`).
+ * and any other Ordon-managed temporary or department branch (`ordon/*`, `ordon-team/*`).
  */
 export function resolveWorktreeBranchIdentity(
 	record: Pick<WorktreeRecord, "path" | "root" | "branch" | "base" | "kind">,
@@ -303,7 +303,7 @@ export function resolveWorktreeBranchIdentity(
 		actualBranch === record.base ||
 		actualBranch === rootBranch ||
 		isProtectedTrunkBranch(actualBranch) ||
-		isAnyStewardManagedBranch(actualBranch)
+		isAnyOrdonManagedBranch(actualBranch)
 	) {
 		return {
 			ok: false,
@@ -408,7 +408,7 @@ export function headTreeOf(dir: string): string | undefined {
 	return sha || undefined;
 }
 
-/** Inspect whether a git worktree directory has uncommitted/untracked project files (excluding `.pi/steward*`). */
+/** Inspect whether a git worktree directory has uncommitted/untracked project files (excluding `.pi/ordon*`). */
 export function inspectWorkingTreeDirtiness(dir: string): { ok: boolean; count: number; files: string[] } {
 	if (!dir || !existsSync(dir)) return { ok: false, count: 0, files: [] };
 	const dirty = dirtyProjectFiles(dir);
@@ -460,8 +460,8 @@ export function findUnresolvedMergeConflicts(worktreePath: string): {
 }
 
 /**
- * Create a local checkpoint commit on a pipeline-owned shared worktree (`steward/<wfId>`),
- * staging only `PROJECT_PATHS` (never `.pi/steward/` state directories).
+ * Create a local checkpoint commit on a pipeline-owned shared worktree (`ordon/<wfId>`),
+ * staging only `PROJECT_PATHS` (never `.pi/ordon/` state directories).
  *
  * Also completes an in-progress sync merge (`MERGE_HEAD`) once the worker has resolved all
  * conflict markers in the working tree (workers cannot run `git add`/`git commit` directly).
@@ -510,11 +510,11 @@ export function checkpointWorktreeCommit(
 				reasonZh: `完成合并时 git add 失败：${added.stderr}`,
 			};
 		}
-		// Never commit Steward state directories into the merge commit even if something pre-staged them.
+		// Never commit Ordon state directories into the merge commit even if something pre-staged them.
 		git(worktreePath, ["reset", "-q", "HEAD", "--", ...STATE_PATHSPECS]);
 		const committed = git(worktreePath, ["commit", "--no-edit"]);
 		if (!committed.ok) {
-			const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "steward: complete sync merge";
+			const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "ordon: complete sync merge";
 			const retry = git(worktreePath, ["commit", "-m", cleanMsg]);
 			if (!retry.ok) {
 				return {
@@ -545,7 +545,7 @@ export function checkpointWorktreeCommit(
 			reasonZh: `git add 失败：${added.stderr}`,
 		};
 	}
-	const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "steward: checkpoint";
+	const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "ordon: checkpoint";
 	const committed = git(worktreePath, ["commit", "--only", "-m", cleanMsg, "--", ...PROJECT_PATHS]);
 	if (!committed.ok) {
 		return {
@@ -569,8 +569,8 @@ export type CommitWorktreeChangesResult =
 	  }
 	| { ok: false; reason: string; reasonZh: string };
 
-const FORBIDDEN_COMMIT_PREFIXES = [".pi/steward", ".pi/steward-locks", ".git"];
-const FORBIDDEN_COMMIT_BASENAMES = new Set([".steward-tmp-owner.json"]);
+const FORBIDDEN_COMMIT_PREFIXES = [".pi/ordon", ".pi/ordon-locks", ".git"];
+const FORBIDDEN_COMMIT_BASENAMES = new Set([".ordon-tmp-owner.json"]);
 
 function normalizeCommitFilePaths(
 	worktreePath: string,
@@ -612,8 +612,8 @@ function normalizeCommitFilePaths(
 		if (isForbidden) {
 			return {
 				ok: false,
-				reason: `refusing to commit internal Steward/Git state path "${rel}".`,
-				reasonZh: `拒绝提交 Steward/Git 内部状态路径「${rel}」。`,
+				reason: `refusing to commit internal Ordon/Git state path "${rel}".`,
+				reasonZh: `拒绝提交 Ordon/Git 内部状态路径「${rel}」。`,
 			};
 		}
 		if (!seen.has(rel)) {
@@ -665,7 +665,7 @@ function fullDirtyProjectFiles(
 }
 
 /**
- * Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`),
+ * Create an explicit host-proxied commit inside a Ordon-managed worktree (`wf-*`, `dept-*`, or `scratch-*`),
  * allowing sandboxed workers and managers to make clean atomic commits on their own branch without ever opening
  * shared `.git/objects` or `.git/refs` inside Linux `bwrap`.
  */

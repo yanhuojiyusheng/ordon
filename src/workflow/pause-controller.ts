@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
-import { pauseStateFile, type StewardPaths } from "../project/paths.js";
+import { pauseStateFile, type OrdonPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { MemberUsage, Team } from "../team/types.js";
@@ -29,7 +29,7 @@ import {
 	type ReloadTask,
 	type ReloadWaitState,
 	type ResumeResult,
-	type StewardRuntimeOptions,
+	type OrdonRuntimeOptions,
 } from "./runtime-types.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { NOTE_STOPPED, type StatusTracker } from "./status.js";
@@ -58,8 +58,8 @@ export function fileStatKey(path: string): string {
 export type PausePersistResult = { ok: true; abandoned?: boolean } | { ok: false; error: string };
 
 export interface PauseControllerHost {
-	readonly paths: StewardPaths;
-	readonly options: Pick<StewardRuntimeOptions, "sessionId" | "onChange" | "onWarning">;
+	readonly paths: OrdonPaths;
+	readonly options: Pick<OrdonRuntimeOptions, "sessionId" | "onChange" | "onWarning">;
 	readonly team: Team;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
@@ -104,7 +104,7 @@ export class PauseController {
 	/** Whether the team has paused work (pause saves the current state; resume only wakes the members that were working and re-anchors their status blocks, idle members stay idle). */
 	paused = false;
 	pausedReason: string | undefined;
-	/** Whether boss itself was paused along with the team (so `/steward resume` wakes boss too). */
+	/** Whether boss itself was paused along with the team (so `/ordon resume` wakes boss too). */
 	bossPaused = false;
 	/** Latest foreground boss abnormal interruption (persisted in `pause.json` when auto-paused, cleared on resume or next boss turn). */
 	bossFault: BossFault | undefined;
@@ -159,7 +159,7 @@ export class PauseController {
 		this.retryMembers.clear();
 	}
 
-	/** Clear pause snapshots after `/steward stop all` while preserving the team-wide paused flag and persisting the update. */
+	/** Clear pause snapshots after `/ordon stop all` while preserving the team-wide paused flag and persisting the update. */
 	clearSnapshotsForStopAll(): PausePersistResult {
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
@@ -230,8 +230,8 @@ export class PauseController {
 				ok: false,
 				pausedTasks: 0,
 				pausedMembers: [],
-				message: "steward is shut down or shutting down; cannot pause.",
-				messageZh: "steward 已关闭或正在清理，无法暂停。",
+				message: "ordon is shut down or shutting down; cannot pause.",
+				messageZh: "ordon 已关闭或正在清理，无法暂停。",
 			};
 		}
 		const pauseBoss = options?.pauseBoss === true;
@@ -272,8 +272,8 @@ export class PauseController {
 				pausedTasks: this.pausedTasks.length,
 				pausedMembers: members,
 				...(this.bossPaused ? { bossPaused: true } : {}),
-				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /steward resume) to continue.`,
-				messageZh: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /steward resume。`,
+				message: `The team is already paused (${members.length} working member(s) saved, ${this.pausedTasks.length} in-flight task(s); idle members stay idle). Call resume (or /ordon resume) to continue.`,
+				messageZh: `团队已处于暂停状态（已保存 ${members.length} 名工作成员、${this.pausedTasks.length} 条在途任务；空闲成员保持 idle）。需要恢复时请调用 resume 或 /ordon resume。`,
 			};
 		}
 
@@ -453,16 +453,16 @@ export class PauseController {
 		// With only retry members and nobody working, the summary must not say "everyone idle": work still waits for the next "continue" retry.
 		const waiting = this.retryMembers.size;
 		const summary = pausedList.length > 0
-			? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /steward resume) to continue.`
+			? `Paused ${pausedList.length} working member(s)${whoText}; kept ${savedCount} in-flight task(s) and the current state${reasonSuffix}${waiting > 0 ? `, plus ${waiting} member(s) awaiting retry` : ""}; idle members stay idle. Call resume (or /ordon resume) to continue.`
 			: pauseBoss && savedCount === 0 && waiting === 0
-				? `Paused boss${bgRunning > 0 ? ` and cancelled ${bgRunning} background task(s)` : ""}${reasonSuffix}. Call resume (or /steward resume) to continue.`
-				: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /steward resume) to continue.`;
+				? `Paused boss${bgRunning > 0 ? ` and cancelled ${bgRunning} background task(s)` : ""}${reasonSuffix}. Call resume (or /ordon resume) to continue.`
+				: `Paused (nothing is running in this session${waiting > 0 ? `; ${waiting} member(s) will retry on the next "continue"` : ""}); kept ${savedCount} in-flight task(s)${reasonSuffix}. Call resume (or /ordon resume) to continue.`;
 		// The Chinese counterpart is built alongside the English `message` (which stays the only model-facing text): the zh CLI echo shows it verbatim.
 		const summaryZh = pausedList.length > 0
-			? `已暂停 ${pausedList.length} 名工作成员${whoTextZh}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffixZh}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /steward resume。`
+			? `已暂停 ${pausedList.length} 名工作成员${whoTextZh}，保留 ${savedCount} 条在途任务与当前状态${reasonSuffixZh}${waiting > 0 ? `，另有 ${waiting} 名成员待重试` : ""}；空闲成员保持 idle。恢复时请调用 resume 或 /ordon resume。`
 			: pauseBoss && savedCount === 0 && waiting === 0
-				? `已暂停 boss${bgRunning > 0 ? `并取消 ${bgRunning} 个后台任务` : ""}${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`
-				: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /steward resume。`;
+				? `已暂停 boss${bgRunning > 0 ? `并取消 ${bgRunning} 个后台任务` : ""}${reasonSuffixZh}。恢复时请调用 resume 或 /ordon resume。`
+				: `已暂停（本会话当前没有正在运行的工作${waiting > 0 ? `，另有 ${waiting} 名成员将在下次「继续」时重试` : ""}），保留 ${savedCount} 条在途任务${reasonSuffixZh}。恢复时请调用 resume 或 /ordon resume。`;
 		// A pause that never reached the disk is still in effect for this session, but it dies with it: say so instead of reporting a clean pause.
 		const persistNote = persistFailure
 			? ` Warning: the pause state could not be written to disk (${persistFailure}); it only applies to this session and can be lost on restart.`
@@ -519,7 +519,7 @@ export class PauseController {
 		return names;
 	}
 
-	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[STEWARD ACTIVE]` block); idle members stay idle. */
+	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[ORDON ACTIVE]` block); idle members stay idle. */
 	async resumeWork(): Promise<ResumeResult> {
 		return this.withLifecycle(() => this.resumeWorkInner());
 	}
@@ -530,8 +530,8 @@ export class PauseController {
 				ok: false,
 				resumedTasks: 0,
 				resumedMembers: [],
-				message: "steward is shut down or shutting down; cannot resume.",
-				messageZh: "steward 已关闭或正在清理，无法恢复。",
+				message: "ordon is shut down or shutting down; cannot resume.",
+				messageZh: "ordon 已关闭或正在清理，无法恢复。",
 			};
 		}
 
@@ -642,7 +642,7 @@ export class PauseController {
 		// resume the same task twice.
 		if (!sessionId && retryTasks.length > 0) this.pausedTasks = retryTasks;
 
-		const wakePrompt = messageFrom("steward", "Work resumed; continue what was in progress before the pause (see the latest [STEWARD ACTIVE] block below for current state).");
+		const wakePrompt = messageFrom("ordon", "Work resumed; continue what was in progress before the pause (see the latest [ORDON ACTIVE] block below for current state).");
 		// The generation is fixed the moment the list is obtained: earlier members in the loop need to await their wake-up, and later members may have been fired and re-hired
 		// meanwhile, so reading the generation "live" at that point would target the new generation instead.
 		const savedGenerations = new Map<string, number>();
@@ -1280,7 +1280,7 @@ export class PauseController {
 	resumableDiskTasks(): ReloadTask[] {
 		const { sessionId } = this.host.options;
 		if (!sessionId) return [];
-		// A corrupted ledger degrades to "no tasks awaiting resume": status hints and `/steward resume` must not be thrown off by one
+		// A corrupted ledger degrades to "no tasks awaiting resume": status hints and `/ordon resume` must not be thrown off by one
 		// bad JSON, the ledger itself stays untouched, and the unreadable state keeps being reported explicitly by get_task/the status block.
 		try {
 			return readTasks(this.host.paths).filter(

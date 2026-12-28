@@ -1,14 +1,14 @@
 /**
  * Host-side atomic storage for per-task content-addressed worktree verification results.
  *
- * Stored under `.pi/steward/teams/<name>/verification/<safeTaskId>.json` (M13-redacted, bounded to
+ * Stored under `.pi/ordon/teams/<name>/verification/<safeTaskId>.json` (M13-redacted, bounded to
  * `MAX_VERIFICATION_ENTRIES` newest entries, deduplicated per `(relCwd, normalizedCommand, fingerprint)`).
  */
 
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withFileLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { safeTaskVerificationSegment, VERIFICATION_DIR_NAME } from "../project/state-paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { incrementOpsCounters } from "./ops-counters.js";
@@ -28,20 +28,20 @@ function safeTaskSegment(taskId: string): string {
 	return safeTaskVerificationSegment(taskId) || "task";
 }
 
-export function verificationFileOf(stewardRoot: string, taskId: string): string {
-	return join(stewardRoot, VERIFICATION_DIR_NAME, `${safeTaskSegment(taskId)}.json`);
+export function verificationFileOf(ordonRoot: string, taskId: string): string {
+	return join(ordonRoot, VERIFICATION_DIR_NAME, `${safeTaskSegment(taskId)}.json`);
 }
 
 export const VERIFICATION_LOCK_FILE = "verification.sqlite";
 
 /**
  * Shared lock file guarding verification ledger read-modify-write cycles.
- * Uses `paths.locks` (`.pi/steward-locks/teams/<name>/verification.sqlite`) whenever available so per-task `.lock`
+ * Uses `paths.locks` (`.pi/ordon-locks/teams/<name>/verification.sqlite`) whenever available so per-task `.lock`
  * files never accumulate inside the team's `verification/` state directory; falls back to one shared lock under
  * `verification/` for unit tests that only pass `{ root }`.
  */
 export function verificationLockPath(
-	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 ): string {
 	return paths.locks ? join(paths.locks, VERIFICATION_LOCK_FILE) : join(paths.root, "verification", VERIFICATION_LOCK_FILE);
 }
@@ -71,7 +71,7 @@ export function summarizeVerificationStats(ledger: WorktreeVerificationLedger | 
 	return { totalVerifyRuns, totalVerifyDurationMs, duplicateVerifyRuns, duplicateVerifyDurationMs };
 }
 
-export function readTaskVerification(paths: Pick<StewardPaths, "root">, taskId: string): WorktreeVerificationLedger {
+export function readTaskVerification(paths: Pick<OrdonPaths, "root">, taskId: string): WorktreeVerificationLedger {
 	const empty: WorktreeVerificationLedger = { version: 1, taskId, entries: [] };
 	// Non-blocking read: a FIFO/special file at the ledger path degrades to an empty ledger instead of hanging.
 	const text = readRegularFileSync(verificationFileOf(paths.root, taskId));
@@ -85,7 +85,7 @@ export function readTaskVerification(paths: Pick<StewardPaths, "root">, taskId: 
 }
 
 export function recordTaskVerification(
-	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 	taskId: string,
 	entry: Omit<WorktreeVerificationEntry, "normalizedCommand"> & { normalizedCommand?: string },
 	options?: { snapshot?: SnapshotVerificationMeta },
@@ -175,7 +175,7 @@ export function recordTaskVerification(
  * digest differs and the stale check stays accurately stale.
  */
 export function rebindVerificationEntriesAfterCheckpoint(
-	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 	taskIds: readonly string[],
 	opts: {
 		preFingerprint?: string;
@@ -228,7 +228,7 @@ export function rebindVerificationEntriesAfterCheckpoint(
 }
 
 export function clearTaskVerification(
-	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 	taskId: string,
 ): void {
 	const file = verificationFileOf(paths.root, taskId);
@@ -249,8 +249,8 @@ export function clearTaskVerification(
 	}
 }
 
-/** Read all persisted per-task verification ledgers under `<stewardRoot>/verification/` (read-only, best-effort). */
-export function readAllTaskVerifications(paths: Pick<StewardPaths, "root">): WorktreeVerificationLedger[] {
+/** Read all persisted per-task verification ledgers under `<ordonRoot>/verification/` (read-only, best-effort). */
+export function readAllTaskVerifications(paths: Pick<OrdonPaths, "root">): WorktreeVerificationLedger[] {
 	const dir = join(paths.root, "verification");
 	if (!existsSync(dir)) return [];
 	let files: string[];

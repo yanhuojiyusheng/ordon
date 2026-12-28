@@ -2,14 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { dissolvePoolRecord, ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
 import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { type PoolSchedulerHooks, sweepTemporaryPoolsForHost } from "../../src/workflow/tasks/pool-scheduler.ts";
 import { copyTemplateRepoInto, freshProject, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -24,8 +24,8 @@ describe("pool-action-generation-guard", () => {
 	 * `withStateLock` callback before any pool mutation (same pattern as `updateTaskForHost`).
 	 */
 
-	function makeRuntime(dir: string): StewardRuntime {
-		const rt = new StewardRuntime({
+	function makeRuntime(dir: string): OrdonRuntime {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-pool-gen-${Date.now().toString(36)}`,
 			deliverToBoss: () => true,
@@ -180,7 +180,7 @@ describe("pool-default-distilled-context", () => {
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -195,7 +195,7 @@ describe("pool-default-distilled-context", () => {
 		team.members.r1!.pool = "rev-pool";
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -267,7 +267,7 @@ describe("pool-default-distilled-context", () => {
 
 	describe("worker pool default contextMode: distilled on brand-new wfId Round 1, continue on same-wfId loop/rework", () => {
 		it("distills on new wfId claims (immediate & queued FIFO), keeps continue on inner loop and Round 2 rework, and respects explicit overrides / non-worker pools", async () => {
-			const h = makePoolHarness("steward-pool-distill-");
+			const h = makePoolHarness("ordon-pool-distill-");
 
 			// 1) Immediate idle claim of brand-new wf1 Round 1 on worker pool -> defaults to "distilled".
 			const c1 = await h.rt.createWf("boss", {
@@ -403,7 +403,7 @@ describe("pool-pinned-queue-reclaim", () => {
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -413,7 +413,7 @@ describe("pool-pinned-queue-reclaim", () => {
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -520,7 +520,7 @@ describe("pool-pinned-queue-reclaim", () => {
 
 	describe("pinned pool rework queue falls back when the pinned claimer leaves the pool", () => {
 		it("fires the busy pinned claimer and immediately claims the queued rework with an idle peer", async () => {
-			const h = makeHarness("steward-pool-pinned-fire-");
+			const h = makeHarness("ordon-pool-pinned-fire-");
 			const { wf, original, other, wfId } = await h.preparePinnedRework("fire");
 
 			expect((await h.rt.fire([original], "boss")).ok).toBe(true);
@@ -542,7 +542,7 @@ describe("pool-pinned-queue-reclaim", () => {
 		});
 
 		it("removes the busy pinned claimer from the pool and immediately claims the queued rework with an idle peer", async () => {
-			const h = makeHarness("steward-pool-pinned-remove-");
+			const h = makeHarness("ordon-pool-pinned-remove-");
 			const { wf, original, other, wfId, busyTaskId } = await h.preparePinnedRework("remove");
 
 			const removed = await h.rt.handlePoolAction("boss", {
@@ -579,7 +579,7 @@ describe("pool-prefixed-target-visibility", () => {
 	 */
 
 	const tmpDirs: string[] = [];
-	const runtimes: StewardRuntime[] = [];
+	const runtimes: OrdonRuntime[] = [];
 
 	afterEach(async () => {
 		for (const rt of runtimes.splice(0)) {
@@ -600,7 +600,7 @@ describe("pool-prefixed-target-visibility", () => {
 		return dir;
 	}
 
-	function writeLiveWorkflowWithPoolNode(paths: ReturnType<typeof stewardPaths>, wfId: string, target: string): void {
+	function writeLiveWorkflowWithPoolNode(paths: ReturnType<typeof ordonPaths>, wfId: string, target: string): void {
 		mutateWorkflowLedger(paths, (ledger, markDirty) => {
 			const now = Date.now();
 			ledger.workflows[wfId] = {
@@ -640,8 +640,8 @@ describe("pool-prefixed-target-visibility", () => {
 	}
 
 	it("keeps a temporary pool referenced by a live workflow node with explicit pool:<name> target", async () => {
-		const dir = initDir("steward-pool-prefixed-sweep-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-pool-prefixed-sweep-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "tw1", codename: "TW1", role: "worker", department: "" }]);
@@ -689,8 +689,8 @@ describe("pool-prefixed-target-visibility", () => {
 	});
 
 	it("shows a pool:<name> workflow to its pool members via member get_task and foreground get_wf", async () => {
-		const dir = initDir("steward-pool-prefixed-visibility-");
-		const paths = stewardPaths(dir);
+		const dir = initDir("ordon-pool-prefixed-visibility-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -720,7 +720,7 @@ describe("pool-prefixed-target-visibility", () => {
 			"No unclosed tasks you can view",
 		);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 		runtimes.push(rt);
 		const foregroundView = rt.getWfText("tw1", { wfId: "wf-pool-visible" });
 		expect(foregroundView).toContain("Owner: boss");
@@ -737,8 +737,8 @@ describe("pool-remove-vanished-pool", () => {
 	 * message for a mutation that never happened. Mirrors `add` / `dissolve`, which refuse with "no longer exists".
 	 */
 
-	function makeRuntime(dir: string): StewardRuntime {
-		const rt = new StewardRuntime({
+	function makeRuntime(dir: string): OrdonRuntime {
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: `sess-pool-remove-vanished-${Date.now().toString(36)}`,
 			deliverToBoss: () => true,

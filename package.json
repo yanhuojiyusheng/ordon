@@ -1,18 +1,28 @@
 {
-	"name": "pi-steward",
+	"name": "ordon",
 	"version": "0.8.12",
-	"description": "Multi-agent coordination for pi",
+	"description": "Domain-agnostic multi-agent collaboration microkernel for pi",
 	"type": "module",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/yanhuojiyusheng/ordon.git"
+	},
+	"homepage": "https://github.com/yanhuojiyusheng/ordon#readme",
+	"bugs": {
+		"url": "https://github.com/yanhuojiyusheng/ordon/issues"
+	},
 	"keywords": [
 		"pi-package",
 		"pi",
 		"pi-extension",
-		"multi-agent"
+		"multi-agent",
+		"microkernel"
 	],
 	"license": "MIT",
 	"files": [
 		"src",
 		"dist",
+		"docs/images",
 		"LICENSE",
 		"README.md",
 		"README.zh-CN.md",
@@ -30,7 +40,7 @@
 		"check:fast": "pnpm typecheck:fast && pnpm lint && pnpm unit:changed",
 		"check:verbose": "node -e \"process.env.PI_UNIT_VERBOSE='1'; process.exitCode = require('node:child_process').spawnSync('pnpm check', { shell: true, stdio: 'inherit' }).status ?? 1\"",
 		"typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-		"typecheck:fast": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/pi-steward.src.tsbuildinfo && tsc -p tsconfig.test.json --noEmit --incremental --tsBuildInfoFile node_modules/.cache/pi-steward.test.tsbuildinfo",
+		"typecheck:fast": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/ordon.src.tsbuildinfo && tsc -p tsconfig.test.json --noEmit --incremental --tsBuildInfoFile node_modules/.cache/ordon.test.tsbuildinfo",
 		"lint": "biome lint src test scripts",
 		"e2e": "python3 scripts/e2e-tui.py",
 		"dev": "pi -e .",

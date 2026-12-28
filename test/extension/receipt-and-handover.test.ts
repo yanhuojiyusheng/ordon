@@ -1,9 +1,9 @@
 import { expect, it } from "vitest";
 import type { Team } from "../../src/team/types.js";
-import * as __load1 from "../../src/extension/steward.js";
+import * as __load1 from "../../src/extension/ordon.js";
 import * as __load3 from "../../src/project/crash-log.js";
 import * as __load4 from "../../src/project/paths.js";
-import { reportFile, stewardPaths } from "../../src/project/paths.js";
+import { reportFile, ordonPaths } from "../../src/project/paths.js";
 import { alignDepartments } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import * as __load0 from "../../src/tools/member/report.js";
@@ -88,7 +88,7 @@ interface LooseRuntime {
 	executeTask(taskId: string, target: string, text: string, reportFile: string): Promise<unknown>;
 }
 // The extension's reload handoff hangs off globalThis; add a local type declaration to silence the missing-index-signature warning.
-const reloadHandoff = globalThis as unknown as { __piStewardReload?: { sessionId?: string; bossBuffer?: ReloadItem[] } };
+const reloadHandoff = globalThis as unknown as { __piOrdonReload?: { sessionId?: string; bossBuffer?: ReloadItem[] } };
 // The legacy script was dynamic JS: array indexing and at(-1) tighten under noUncheckedIndexedAccess, so these helpers take the values back.
 const idx = <T,>(list: T[], i: number): T => dev<T>(list[i]);
 const last = <T,>(list: T[]): T => dev<T>(list.at(-1));
@@ -100,7 +100,7 @@ const handoverOf = (paths: Parameters<typeof handoverModule.loadHandover>[0]): H
 const deptOf = (book: HandoverBook, name: string): { items: ReloadItem[]; vacated?: Record<string, unknown> } =>
 	dev<{ items: ReloadItem[]; vacated?: Record<string, unknown> }>(book.departments[name]);
 const reloadSnapshot = (): { sessionId?: string; bossBuffer?: ReloadItem[] } | undefined =>
-	dev<{ sessionId?: string; bossBuffer?: ReloadItem[] } | undefined>(reloadHandoff.__piStewardReload);
+	dev<{ sessionId?: string; bossBuffer?: ReloadItem[] } | undefined>(reloadHandoff.__piOrdonReload);
 // Hook table of the fake pi: keys are hook names, values are callable handlers.
 const H = (handlers: Map<string, Handler>, key: string): Handler => {
 	const fn = handlers.get(key);
@@ -131,9 +131,9 @@ it("receipt routing: manager-dispatched work replies to the manager, boss-dispat
 });
 
 it("receipt routing: a manager-dispatched job's completion receipt lands in the manager session, not the boss conversation", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-route-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-route-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
@@ -142,7 +142,7 @@ it("receipt routing: a manager-dispatched job's completion receipt lands in the 
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
 	const toMember: Array<{ name: string; text: string }> = [];
-	const runtime = dev<LooseRuntime>(new StewardRuntime({
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text: string) => {
 			toBoss.push(text);
@@ -213,15 +213,15 @@ it("receipt routing: a manager-dispatched job's completion receipt lands in the 
 });
 
 it("receipt routing: boss-dispatched work goes to the boss conversation; a vanished recipient falls back to the boss", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-route2-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-route2-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
 	const toMember: Array<{ name: string; text: string }> = [];
-	const runtime = dev<LooseRuntime>(new StewardRuntime({
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text: string) => {
 			toBoss.push(text);
@@ -283,9 +283,9 @@ it("escalation: only reviewer reaches the boss directly; a worker passing to:\"b
 });
 
 it("handover: after a manager departs, receipts and reports addressed to its department are persisted first and never lost", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-ho-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ho-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -300,7 +300,7 @@ it("handover: after a manager departs, receipts and reports addressed to its dep
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
 	const toMember: Array<{ name: string; text: string }> = [];
-	const runtime = dev<LooseRuntime>(new StewardRuntime({
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (t: string) => {
 			toBoss.push(t);
@@ -330,9 +330,9 @@ it("handover: after a manager departs, receipts and reports addressed to its dep
 });
 
 it("handover: after a manager is re-appointed, items are delivered in arrival order and survive a restart", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-ho2-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ho2-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -354,7 +354,7 @@ it("handover: after a manager is re-appointed, items are delivered in arrival or
 	expect(first && second && first.at <= second.at, "the two messages should be ordered").toBeTruthy();
 	// "Restart": a brand-new runtime reads the same state.
 	const toMember: Array<{ name: string; text: string }> = [];
-	const runtime = dev<LooseRuntime>(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 	runtime.pool.insert = async (name: string, text: string) => {
 		toMember.push({ name, text });
 		return "";
@@ -384,9 +384,9 @@ it("handover: after a manager is re-appointed, items are delivered in arrival or
 });
 
 it("handover: after a manager departs, member reports land in the handover file instead of a void", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-ho3-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ho3-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -400,7 +400,7 @@ it("handover: after a manager departs, member reports land in the handover file 
 	alignDepartments(team);
 	saveTeam(paths, team);
 	const toBoss: string[] = [];
-	const runtime = dev<LooseRuntime>(new StewardRuntime({
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (t: string) => {
 			toBoss.push(t);
@@ -433,13 +433,13 @@ it("handover: after a manager departs, member reports land in the handover file 
 
 // ---------------------------------------------------------------- Shutdown-time follow-up buffering: storage and replay are separate (F ticket)
 it("F: on shutdown a manager buffer lands in the real department handover book, while the boss buffer replays only with the same session, exactly once", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const install = (__load1).default;
 	// Replayed entries share the same merged delivery as regular ones; assertions reuse the product's merge function instead of hand-written joined strings.
 	const { mergeFollowUpTexts } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-f-buffer-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-f-buffer-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(
@@ -455,8 +455,8 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 
 		// Capture the runtime instance the extension builds internally: ensureRuntime only fires on command/tool paths, so session_start alone never yields it.
 		const started: LooseRuntime[] = [];
-		const originalStart = StewardRuntime.prototype.start;
-		StewardRuntime.prototype.start = function patched(...args) {
+		const originalStart = OrdonRuntime.prototype.start;
+		OrdonRuntime.prototype.start = function patched(...args) {
 			started.push(dev<LooseRuntime>(this));
 			return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 		};
@@ -501,7 +501,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h1, pi: pi1 } = makePi(sent1, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi1));
 			await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
-			await H(h1, "cmd:steward")("status", ctxFor("sess-f"));
+			await H(h1, "cmd:ordon")("status", ctxFor("sess-f"));
 			const rt1 = lastStarted(started);
 			expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
 			rt1.followUpBatcher.enqueue("m1", { text: "pending receipt for the manager", kind: "receipt", from: "Alex", to: "m1" });
@@ -518,7 +518,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h2, pi: pi2 } = makePi(sent2, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi2));
 			await H(h2, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
-			await H(h2, "cmd:steward")("status", ctxFor("sess-f"));
+			await H(h2, "cmd:ordon")("status", ctxFor("sess-f"));
 			const rt2 = lastStarted(started);
 			rt2.followUpBatcher.enqueue("boss", { text: "pending receipt: w1 done" });
 			rt2.followUpBatcher.enqueue("boss", { text: "pending receipt: w2 done" });
@@ -555,7 +555,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h2b, pi: pi2b } = makePi(sent2b, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi2b));
 			await H(h2b, "session_start")({ reason: "startup" }, ctxFor("sess-f-2b"));
-			await H(h2b, "cmd:steward")("status", ctxFor("sess-f-2b"));
+			await H(h2b, "cmd:ordon")("status", ctxFor("sess-f-2b"));
 			const rt2b = lastStarted(started);
 			rt2b.followUpBatcher.enqueue("boss", { text: "regular pending A" });
 			rt2b.followUpBatcher.enqueue("boss", { text: "regular pending B" });
@@ -569,7 +569,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			// Order: the replay queue is earlier in time, so `takeBossBuffer()` puts it ahead of the regular buffer.
 			expect(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text).join("|"), `2b stopScheduling must not clear the replay queue, actual ${JSON.stringify(dev<{ bossBuffer: ReloadItem[] }>(handoff2b).bossBuffer.map((item) => item.text))}`).toBe("replayed pending|regular pending A|regular pending B");
 			expect(sent2b.length, `2b nothing may be delivered during shutdown: ${JSON.stringify(sent2b)}`).toBe(0);
-			delete reloadHandoff.__piStewardReload;
+			delete reloadHandoff.__piOrdonReload;
 
 			// ---- 4) Foreground unreachable: entries must go back to the buffer and wait, never be dropped silently ----
 			// @segment-4
@@ -578,7 +578,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h5, pi: pi5 } = makePi(sent3, dead);
 			install(dev<Parameters<typeof install>[0]>(pi5));
 			await H(h5, "session_start")({ reason: "startup" }, ctxFor("sess-f"));
-			await H(h5, "cmd:steward")("status", ctxFor("sess-f"));
+			await H(h5, "cmd:ordon")("status", ctxFor("sess-f"));
 			const rt5 = lastStarted(started);
 			rt5.followUpBatcher.enqueue("boss", { text: "an undeliverable receipt" });
 			await H(h5, "agent_settled")({ aborted: false }, ctxFor("sess-f"));
@@ -594,12 +594,12 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			// @segment-5
 			rt5.followUpBatcher.enqueue("boss", { text: "must not be consumed by another session" });
 			await H(h5, "session_shutdown")({ reason: "reload" }, ctxFor("sess-f"));
-			delete reloadHandoff.__piStewardReload;
+			delete reloadHandoff.__piOrdonReload;
 			const sent4: string[] = [];
 			const { handlers: h6, pi: pi6 } = makePi(sent4, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi6));
 			await H(h6, "session_start")({ reason: "reload" }, ctxFor("sess-f-other"));
-			await H(h6, "cmd:steward")("status", ctxFor("sess-f-other"));
+			await H(h6, "cmd:ordon")("status", ctxFor("sess-f-other"));
 			const rt6 = lastStarted(started);
 			await H(h6, "agent_settled")({ aborted: false }, ctxFor("sess-f-other"));
 			await wait();
@@ -612,7 +612,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: hA1, pi: piA1 } = makePi(sentOwnerBefore, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piA1));
 			await H(hA1, "session_start")({ reason: "startup" }, ctxFor("sess-owner"));
-			await H(hA1, "cmd:steward")("status", ctxFor("sess-owner"));
+			await H(hA1, "cmd:ordon")("status", ctxFor("sess-owner"));
 			const rtOwner = lastStarted(started);
 			rtOwner.followUpBatcher.enqueue("boss", { text: "ordered A" });
 			rtOwner.followUpBatcher.enqueue("boss", { text: "ordered B" });
@@ -624,7 +624,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: hB1, pi: piB1 } = makePi(sentIntruder, { value: false });
 			install(dev<Parameters<typeof install>[0]>(piB1));
 			await H(hB1, "session_start")({ reason: "reload" }, ctxFor("sess-intruder"));
-			await H(hB1, "cmd:steward")("status", ctxFor("sess-intruder"));
+			await H(hB1, "cmd:ordon")("status", ctxFor("sess-intruder"));
 			await microtaskBoundary();
 			expect(reloadSnapshot()?.sessionId, `another session's start must not consume the handoff of others (a mismatch must be preserved), actual ${JSON.stringify(reloadSnapshot()?.sessionId)}`).toBe("sess-owner");
 			expect(sentIntruder.length, `another session must not receive a replay, actual ${JSON.stringify(sentIntruder)}`).toBe(0);
@@ -637,7 +637,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			await microtaskBoundary();
 			expect(sentOwner.length, `the original session returning must deliver exactly once, actual ${sentOwner.length} : ${JSON.stringify(sentOwner)}`).toBe(1);
 			expect(stripCapacityFooter(idx(sentOwner, 0)), `the replay must stay ordered per the merge contract: ${JSON.stringify(idx(sentOwner, 0))}`).toBe(mergeFollowUpTexts([{ text: "ordered A" }, { text: "ordered B" }]));
-			expect(reloadHandoff.__piStewardReload, "once matched and delivered the handoff must be consumed").toBe(undefined);
+			expect(reloadHandoff.__piOrdonReload, "once matched and delivered the handoff must be consumed").toBe(undefined);
 
 			// Start once more (same session): no double delivery.
 			const sentOwnerAgain: string[] = [];
@@ -652,7 +652,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: hR0, pi: piR0 } = makePi([], { value: false });
 			install(dev<Parameters<typeof install>[0]>(piR0));
 			await H(hR0, "session_start")({ reason: "startup" }, ctxFor("sess-race"));
-			await H(hR0, "cmd:steward")("status", ctxFor("sess-race"));
+			await H(hR0, "cmd:ordon")("status", ctxFor("sess-race"));
 			lastStarted(started).followUpBatcher.enqueue("boss", { text: "concurrent once only" });
 			await H(hR0, "session_shutdown")({ reason: "reload" }, ctxFor("sess-race"));
 			expect(reloadSnapshot()?.sessionId, "setup: the race-scenario handoff should be written").toBe("sess-race");
@@ -669,14 +669,14 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			]);
 			await microtaskBoundary();
 			expect(sentRaceX.length + sentRaceY.length, `concurrent starts together may deliver once, actual ${sentRaceX.length + sentRaceY.length} : ${JSON.stringify([...sentRaceX, ...sentRaceY])}`).toBe(1);
-			delete reloadHandoff.__piStewardReload;
+			delete reloadHandoff.__piOrdonReload;
 			// ---- 6) Replayed entries must join the regular queue's **same** merged delivery, never be delivered one by one ----
 			// @segment-6
 			const sent6: string[] = [];
 			const { handlers: h7, pi: pi7 } = makePi(sent6, { value: false });
 			install(dev<Parameters<typeof install>[0]>(pi7));
 			await H(h7, "session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
-			await H(h7, "cmd:steward")("status", ctxFor("sess-f-merge"));
+			await H(h7, "cmd:ordon")("status", ctxFor("sess-f-merge"));
 			const rt7 = lastStarted(started);
 			rt7.restoreBossBuffer([{ text: "replay one" }, { text: "replay two" }]);
 			rt7.followUpBatcher.enqueue("boss", { text: "regular three" });
@@ -691,7 +691,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h8, pi: pi8 } = makePi(sent6, deadMerge);
 			install(dev<Parameters<typeof install>[0]>(pi8));
 			await H(h8, "session_start")({ reason: "startup" }, ctxFor("sess-f-merge"));
-			await H(h8, "cmd:steward")("status", ctxFor("sess-f-merge"));
+			await H(h8, "cmd:ordon")("status", ctxFor("sess-f-merge"));
 			const rt8 = lastStarted(started);
 			rt8.restoreBossBuffer([{ text: "replay A" }, { text: "replay B" }]);
 			rt8.followUpBatcher.enqueue("boss", { text: "regular C" });
@@ -712,7 +712,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			const { handlers: h9, pi: pi9 } = makePi(sent7, dead7);
 			install(dev<Parameters<typeof install>[0]>(pi9));
 			await H(h9, "session_start")({ reason: "startup" }, ctxFor("sess-f-ratio"));
-			await H(h9, "cmd:steward")("status", ctxFor("sess-f-ratio"));
+			await H(h9, "cmd:ordon")("status", ctxFor("sess-f-ratio"));
 			const rt9 = lastStarted(started);
 			const countDeliver = () => {
 				const original = dev<(text: string, delivery?: string) => unknown>(rt9.options.deliverToBoss);
@@ -750,7 +750,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 			for (const rt of started) {
 				try { rt.stop(); } catch { /* stopping again is a no-op */ }
 			}
-			StewardRuntime.prototype.start = originalStart;
+			OrdonRuntime.prototype.start = originalStart;
 		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -759,11 +759,11 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 
 // ---------------------------------------------------------------- Corrupt ledger: reload recovery only degrades, it does not block buffered replay
 it("reload: when the ledger is corrupt, interrupted-recovery only warns while the boss buffer replay still completes", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const registerSteward = (__load1).default;
+	const { OrdonRuntime } = runtimeModule;
+	const registerOrdon = (__load1).default;
 	const { mergeFollowUpTexts } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-reload-corrupt-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-reload-corrupt-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	alignDepartments(team);
@@ -771,8 +771,8 @@ it("reload: when the ledger is corrupt, interrupted-recovery only warns while th
 	ensureDirs(paths);
 	const notices: Array<{ text: string; level?: string }> = [];
 	const started: LooseRuntime[] = [];
-	const originalStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	const originalStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		started.push(this as LooseRuntime);
 		return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 	};
@@ -815,9 +815,9 @@ it("reload: when the ledger is corrupt, interrupted-recovery only warns while th
 	try {
 		const sent: string[] = [];
 		const { handlers: h1, pi: pi1 } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi1));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi1));
 		await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-corrupt-reload"));
-		await H(h1, "cmd:steward")("status", ctxFor("sess-corrupt-reload"));
+		await H(h1, "cmd:ordon")("status", ctxFor("sess-corrupt-reload"));
 		const rt1 = lastStarted(started);
 		expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
 		rt1.followUpBatcher.enqueue("boss", { text: "pending receipt: must arrive even with a corrupt ledger" });
@@ -828,7 +828,7 @@ it("reload: when the ledger is corrupt, interrupted-recovery only warns while th
 		writeFileSync(paths.tasks, "", "utf8");
 		notices.length = 0;
 		const { handlers: h2, pi: pi2 } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi2));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi2));
 		await H(h2, "session_start")({ reason: "reload" }, ctxFor("sess-corrupt-reload"));
 		await microtaskBoundary();
 		expect(sent.length, `a corrupt ledger must not block the boss buffer replay, actually received ${sent.length}: ${JSON.stringify(sent)}`).toBe(1);
@@ -842,33 +842,33 @@ it("reload: when the ledger is corrupt, interrupted-recovery only warns while th
 				// Stopping again is a no-op.
 			}
 		}
-		StewardRuntime.prototype.start = originalStart;
-		delete reloadHandoff.__piStewardReload;
+		OrdonRuntime.prototype.start = originalStart;
+		delete reloadHandoff.__piOrdonReload;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 // ---------------------------------------------------------------- headless: a corrupt-ledger warning does not depend on the UI
 it("headless: a corrupt-ledger reload warning must be persisted, queryable and redacted, the UI prompts only once, and the buffer still replays once", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const extension = __load1;
-	const registerSteward = extension.default;
+	const registerOrdon = extension.default;
 	const { logRuntimeWarning } = extension;
 	const { clearCrashLog } = __load3;
-	const dir = mkdtempSync(join(tmpdir(), "steward-headless-warn-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-headless-warn-"));
+	const paths = ordonPaths(dir);
 	const crashFile = join(dir, "crash", "crash.log");
 	// Tests default the global crash log to none (see lib/context.mjs); this points it at a temp dir so the production env config is exercised.
-	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const prevCrashEnv = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = crashFile;
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	alignDepartments(team);
 	saveTeam(paths, team);
 	ensureDirs(paths);
 	const started: LooseRuntime[] = [];
-	const originalStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	const originalStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		started.push(this as LooseRuntime);
 		return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 	};
@@ -925,9 +925,9 @@ it("headless: a corrupt-ledger reload warning must be persisted, queryable and r
 		const uiNotices: Array<{ text: string; level?: string }> = [];
 		const sent: string[] = [];
 		const { handlers: h1, pi: pi1 } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi1));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi1));
 		await H(h1, "session_start")({ reason: "startup" }, ctxFor("sess-headless-warn", true, uiNotices));
-		await H(h1, "cmd:steward")("status", ctxFor("sess-headless-warn", true, uiNotices));
+		await H(h1, "cmd:ordon")("status", ctxFor("sess-headless-warn", true, uiNotices));
 		const rt1 = lastStarted(started);
 		expect(rt1, "the extension's internal runtime instance should be reachable").toBeTruthy();
 		rt1.followUpBatcher.enqueue("boss", { text: "replayed exactly once" });
@@ -935,7 +935,7 @@ it("headless: a corrupt-ledger reload warning must be persisted, queryable and r
 		writeFileSync(paths.tasks, "", "utf8");
 		uiNotices.length = 0;
 		const { handlers: h2, pi: pi2 } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi2));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi2));
 		await H(h2, "session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", true, uiNotices));
 		await microtaskBoundary();
 		expect(sent.length, `a corrupt ledger must not block the replay, actually delivered ${sent.length}`).toBe(1);
@@ -954,7 +954,7 @@ it("headless: a corrupt-ledger reload warning must be persisted, queryable and r
 		const headlessNotices: Array<{ text: string; level?: string }> = [];
 		const beforeHeadless = warningBlocks().length;
 		const { handlers: h3, pi: pi3 } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi3));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi3));
 		await H(h3, "session_start")({ reason: "reload" }, ctxFor("sess-headless-warn", false, headlessNotices));
 		await microtaskBoundary();
 		expect(sent.length, `headless must still replay the buffer exactly once, actual ${sent.length}`).toBe(1);
@@ -996,14 +996,14 @@ it("headless: a corrupt-ledger reload warning must be persisted, queryable and r
 		expect(boundaryText.includes("token=[REDACTED] ") && !boundaryText.includes("token=s3cr3tvalue1234567890"), `the truncated token= assignment must already be replaced with [REDACTED]: ${boundaryText.match(/token=[^ ]*/) ?? "(none)"}`).toBeTruthy();
 
 		// Failure isolation: disabled (none) and an unwritable path both return undefined and never throw.
-		process.env.PI_STEWARD_CRASH_LOG = "none";
-		expect(logRuntimeWarning(paths, `disabled config ${secret}`), "it must silently skip when PI_STEWARD_CRASH_LOG=none").toBe(undefined);
-		process.env.PI_STEWARD_CRASH_LOG = crashFile;
+		process.env.PI_ORDON_CRASH_LOG = "none";
+		expect(logRuntimeWarning(paths, `disabled config ${secret}`), "it must silently skip when PI_ORDON_CRASH_LOG=none").toBe(undefined);
+		process.env.PI_ORDON_CRASH_LOG = crashFile;
 		const blocked = join(dir, "blocked");
 		mkdirSync(blocked, { recursive: true });
 		// Point path at a directory: appendFileSync must fail (EISDIR) and the existing exception isolation returns undefined.
 		expect(logRuntimeWarning(paths, "unwritable path", { path: blocked }), "a log persistence failure must be silently isolated").toBe(undefined);
-		// Existing cleanup: the same clearCrashLog used by /steward logs clear removes the main file and the rotated backup.
+		// Existing cleanup: the same clearCrashLog used by /ordon logs clear removes the main file and the rotated backup.
 		expect(clearCrashLog(crashFile), "the existing cleanup entry should clear the crash log").not.toBe(undefined);
 		expect(!existsSync(crashFile), "the main log must disappear after cleanup").toBeTruthy();
 	} finally {
@@ -1014,38 +1014,38 @@ it("headless: a corrupt-ledger reload warning must be persisted, queryable and r
 				// Stopping again is a no-op.
 			}
 		}
-		StewardRuntime.prototype.start = originalStart;
-		delete reloadHandoff.__piStewardReload;
-		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		OrdonRuntime.prototype.start = originalStart;
+		delete reloadHandoff.__piOrdonReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevCrashEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 // ---------------------------------------------------------------- stopAndWait: the warning gap when shutdown fails
 it("stopAndWait: a stop failure on session switch/team switch/close must leave a redacted warning and still wrap up, while normal start-stop logs nothing", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { createTeamDir, teamExists } = __load4;
 	const extension = __load1;
-	const registerSteward = extension.default;
-	const dir = mkdtempSync(join(tmpdir(), "steward-stop-warn-"));
-	const paths = stewardPaths(dir);
+	const registerOrdon = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stop-warn-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	saveTeam(paths, loadTeam(paths));
 	const crashFile = join(dir, "crash", "crash.log");
-	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = crashFile;
+	const prevCrashEnv = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = crashFile;
 	// The token is concatenated at runtime: the source never stores the full form, so the test stub itself is not a leak point.
 	const leak = ["sk", "deadbeef", "cafe"].join("-");
-	const originalStart = StewardRuntime.prototype.start;
-	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const originalStart = OrdonRuntime.prototype.start;
+	const originalStopAndWait = OrdonRuntime.prototype.stopAndWait;
 	const started: LooseRuntime[] = [];
 	let rejectStop = false;
-	StewardRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	OrdonRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		started.push(this as LooseRuntime);
 		return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 	};
-	StewardRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	OrdonRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		if (rejectStop) return Promise.reject(new Error(`rack did not confirm exit within 4s, leftover token=${leak}`));
 		return dev<Promise<void>>((originalStopAndWait as (...a: unknown[]) => unknown).apply(this, args));
 	};
@@ -1098,9 +1098,9 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 	try {
 		const sent: string[] = [];
 		const { handlers: h, pi } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi));
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-a"));
-		await H(h, "cmd:steward")("status", ctxFor("sess-stop-a"));
+		await H(h, "cmd:ordon")("status", ctxFor("sess-stop-a"));
 		expect(lastStarted(started), "setup: the instance should be started first").toBeTruthy();
 
 		// ---- 1) session_start detaches the old instance (same cwd, new session) and its shutdown fails: the recovery chain continues ----
@@ -1115,9 +1115,9 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 		// ---- 2) A team switch whose shutdown fails: the switch still completes ----
 		createTeamDir(dir, "beta");
 		expect(teamExists(dir, "beta"), "setup: the named team should already exist").toBeTruthy();
-		await H(h, "cmd:steward")("status", ctxFor("sess-stop-b"));
+		await H(h, "cmd:ordon")("status", ctxFor("sess-stop-b"));
 		notices.length = 0;
-		await H(h, "cmd:steward")("team use beta", ctxFor("sess-stop-b"));
+		await H(h, "cmd:ordon")("team use beta", ctxFor("sess-stop-b"));
 		expect(notices.some((notice) => notice.text.includes(`Switched to team "beta"`)), `a stop failure must not block the team switch: ${JSON.stringify(notices)}`).toBeTruthy();
 		const switchBlock = warningBlocks().find((block) => block.includes(`switching to team "beta" continues`));
 		expect(switchBlock, `a team-switch stop failure must leave a warning: ${JSON.stringify(warningBlocks())}`).toBeTruthy();
@@ -1134,7 +1134,7 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 		// ---- 3b) detach itself throws (a UI cleanup exception): it must stay inside the guard, the old instance must still stop, and the recovery must not be cut ----
 		// The test stub's ctx.ui throws when restoring the previous editor: after attach, detachRuntime's ui.exit always throws.
 		rejectStop = false;
-		await H(h, "cmd:steward")("attach", ctxFor("sess-stop-b"));
+		await H(h, "cmd:ordon")("attach", ctxFor("sess-stop-b"));
 		const beforeDetachThrow = warningBlocks().length;
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-stop-e"));
 		const detachBlocks = warningBlocks().slice(beforeDetachThrow);
@@ -1144,8 +1144,8 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 		expect(dev<string>(detachThrowBlock).includes("Old session: sess-stop-b") && dev<string>(detachThrowBlock).includes("old cwd:"), `the UI-cleanup warning must carry the old session/old cwd: ${detachThrowBlock}`).toBeTruthy();
 		expect(!detachBlocks.some((block) => block.includes("the old runtime on session/cwd switch")), `a successful stop must not be reported as a stop failure: ${JSON.stringify(detachBlocks)}`).toBeTruthy();
 		notices.length = 0;
-		await H(h, "cmd:steward")("status", ctxFor("sess-stop-e"));
-		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("steward")), `after a detach throw the recovery chain must still proceed: ${JSON.stringify(notices)}`).toBeTruthy();
+		await H(h, "cmd:ordon")("status", ctxFor("sess-stop-e"));
+		expect(notices.some((notice) => notice.text.includes("Team is empty") || notice.text.includes("member(s) online") || notice.text.includes("ordon")), `after a detach throw the recovery chain must still proceed: ${JSON.stringify(notices)}`).toBeTruthy();
 
 		// ---- 4) Normal repeated start/stop: no gratuitous warnings (only real failures are written to disk) ----
 		rejectStop = false;
@@ -1162,37 +1162,37 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 				// Stopping again is a no-op.
 			}
 		}
-		StewardRuntime.prototype.start = originalStart;
-		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
-		delete reloadHandoff.__piStewardReload;
-		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		OrdonRuntime.prototype.start = originalStart;
+		OrdonRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete reloadHandoff.__piOrdonReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevCrashEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 // ---------------------------------------------------------------- detach exceptions: a UI cleanup throw must not leave the old instance behind
 it("detach error: a throwing UI cleanup must still release the old instance and stop exactly once, and the handover binds the new session identity", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const extension = __load1;
-	const registerSteward = extension.default;
-	const dir = mkdtempSync(join(tmpdir(), "steward-detach-ui-"));
-	const paths = stewardPaths(dir);
+	const registerOrdon = extension.default;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-detach-ui-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	saveTeam(paths, loadTeam(paths));
 	const crashFile = join(dir, "crash", "crash.log");
-	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
-	process.env.PI_STEWARD_CRASH_LOG = crashFile;
-	const originalStart = StewardRuntime.prototype.start;
-	const originalStopAndWait = StewardRuntime.prototype.stopAndWait;
+	const prevCrashEnv = process.env.PI_ORDON_CRASH_LOG;
+	process.env.PI_ORDON_CRASH_LOG = crashFile;
+	const originalStart = OrdonRuntime.prototype.start;
+	const originalStopAndWait = OrdonRuntime.prototype.stopAndWait;
 	const started: LooseRuntime[] = [];
 	const stopped: LooseRuntime[] = [];
 	let stopStub = "off";
-	StewardRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	OrdonRuntime.prototype.start = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		started.push(this as LooseRuntime);
 		return dev<Promise<void>>((originalStart as (...a: unknown[]) => unknown).apply(this, args));
 	};
-	StewardRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
+	OrdonRuntime.prototype.stopAndWait = function patched(this: unknown, ...args: unknown[]): Promise<void> {
 		if (stopStub !== "off") {
 			stopped.push(dev<LooseRuntime>(this));
 			return stopStub === "reject" ? Promise.reject(new Error("rack did not confirm exit")) : Promise.resolve();
@@ -1249,9 +1249,9 @@ it("detach error: a throwing UI cleanup must still release the old instance and 
 	try {
 		const sent: string[] = [];
 		const { handlers: h, pi } = makePi(sent);
-		registerSteward(dev<Parameters<typeof registerSteward>[0]>(pi));
+		registerOrdon(dev<Parameters<typeof registerOrdon>[0]>(pi));
 		await H(h, "session_start")({ reason: "startup" }, ctxFor("sess-ui-old"));
-		await H(h, "cmd:steward")("attach", ctxFor("sess-ui-old"));
+		await H(h, "cmd:ordon")("attach", ctxFor("sess-ui-old"));
 		const old = lastStarted(started);
 		expect(old, "setup: attach should start the old instance first").toBeTruthy();
 		stopStub = "resolve";
@@ -1264,13 +1264,13 @@ it("detach error: a throwing UI cleanup must still release the old instance and 
 		expect(dev<string>(uiBlock).includes("setEditorComponent") || dev<string>(uiBlock).includes("is not a function"), `the UI diagnostic must carry the real error: ${uiBlock}`).toBeTruthy();
 		expect(!blocks.some((block) => block.includes("the old runtime on session/cwd switch")), `a successful stop must not be reported as a stop failure: ${JSON.stringify(blocks)}`).toBeTruthy();
 		// After the handover the new identity must be bound: ensureRuntime must not reuse the old instance.
-		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new"));
+		await H(h, "cmd:ordon")("status", ctxFor("sess-ui-new"));
 		expect(lastStarted(started), "the old instance is reused: the handover still hits the old runtime").not.toBe(old);
 		expect(lastStarted(started).options.sessionId, `the new instance must bind the new session: ${lastStarted(started).options.sessionId}`).toBe("sess-ui-new");
 		expect(stopped.length, `after the handover the old instance must not be stopped again: ${stopped.length}`).toBe(1);
 
 		// Double failure: the UI cleanup throws and stopAndWait rejects. There must be one diagnosis each, and the UI log must not predict the shutdown outcome.
-		await H(h, "cmd:steward")("attach", ctxFor("sess-ui-new"));
+		await H(h, "cmd:ordon")("attach", ctxFor("sess-ui-new"));
 		const old2 = lastStarted(started);
 		stopStub = "reject";
 		const beforeDouble = warningBlocks().length;
@@ -1282,7 +1282,7 @@ it("detach error: a throwing UI cleanup must still release the old instance and 
 		expect(!dev<string>(uiOnly).includes("stop") && !dev<string>(uiOnly).includes("stop"), `the UI log must not pre-announce the stop outcome: ${uiOnly}`).toBeTruthy();
 		expect(dev<string>(stopOnly).includes("Old session: sess-ui-new") && dev<string>(stopOnly).includes("new session: sess-ui-new2"), `the stop-failure diagnostic must carry both sessions: ${stopOnly}`).toBeTruthy();
 		expect(stopped.length === 2 && last(stopped) === old2, `under a double failure the old instance must still stop exactly once: ${stopped.length}`).toBeTruthy();
-		await H(h, "cmd:steward")("status", ctxFor("sess-ui-new2"));
+		await H(h, "cmd:ordon")("status", ctxFor("sess-ui-new2"));
 		expect(lastStarted(started).options.sessionId, `after a double failure the handover must still bind the new session: ${lastStarted(started)?.options.sessionId}`).toBe("sess-ui-new2");
 	} finally {
 		stopStub = "off";
@@ -1293,26 +1293,26 @@ it("detach error: a throwing UI cleanup must still release the old instance and 
 				// Stopping again is a no-op.
 			}
 		}
-		StewardRuntime.prototype.start = originalStart;
-		StewardRuntime.prototype.stopAndWait = originalStopAndWait;
-		delete reloadHandoff.__piStewardReload;
-		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
+		OrdonRuntime.prototype.start = originalStart;
+		OrdonRuntime.prototype.stopAndWait = originalStopAndWait;
+		delete reloadHandoff.__piOrdonReload;
+		if (prevCrashEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevCrashEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 // ---------------------------------------------------------------- Boss direct delivery fails: none of the three paths may swallow the receipt
 it("deliverBossDirect: when front-end delivery fails, all three paths must keep the receipt buffered and deliver it merged in order once reachable", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { mergeFollowUpTexts } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-direct-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-direct-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	saveTeam(paths, loadTeam(paths));
 	const sent: Array<{ text: string; delivery?: string }> = [];
 	const dead = { value: false };
-	const runtime = dev<LooseRuntime>(new StewardRuntime({
+	const runtime = dev<LooseRuntime>(new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-boss-direct",
 		deliverToBoss: (text, delivery) => {

@@ -2,7 +2,7 @@
  * Deterministic, zero-dependency model-based state-machine testing harness.
  *
  * Supports:
- * - Seeded PRNG (Mulberry32) with `STEWARD_SM_SEED` override for instant deterministic replay.
+ * - Seeded PRNG (Mulberry32) with `ORDON_SM_SEED` override for instant deterministic replay.
  * - Weighted action selection over dynamically enabled transitions (`canRun`).
  * - Per-step invariant checking against both the real SUT and a lightweight reference model.
  * - Rich diagnostic failure reports printing the exact seed, failed invariant, and numbered execution trace.
@@ -103,7 +103,7 @@ function formatTrace(seed: number, trace: readonly string[], phase: string, err:
 	const lines = [
 		`State-machine failure on seed=${seed} during ${phase}:`,
 		`  ${msg}`,
-		`Reproduce with: STEWARD_SM_SEED=${seed}`,
+		`Reproduce with: ORDON_SM_SEED=${seed}`,
 		"Action trace:",
 		...(trace.length > 0 ? trace.map((line) => `  ${line}`) : ["  (before step 1)"]),
 	];
@@ -115,11 +115,11 @@ function formatTrace(seed: number, trace: readonly string[], phase: string, err:
 }
 
 /**
- * Resolve the seed list for a state-machine test: honors `STEWARD_SM_SEED` (single seed or comma-separated seeds)
+ * Resolve the seed list for a state-machine test: honors `ORDON_SM_SEED` (single seed or comma-separated seeds)
  * so any CI failure can be replayed deterministically in one run.
  */
 export function resolveStateMachineSeeds(defaultSeeds: readonly number[]): number[] {
-	const env = process.env.STEWARD_SM_SEED?.trim();
+	const env = process.env.ORDON_SM_SEED?.trim();
 	if (!env) return [...defaultSeeds];
 	const parsed = env
 		.split(",")

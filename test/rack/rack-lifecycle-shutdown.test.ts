@@ -23,7 +23,7 @@ describe("rack-shutdown-close", () => {
 	}
 
 	it("rack shutdown frame drains a wedged stdout pipe before exiting and still replies", { timeout: 30_000 }, async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-rack-shutdown-flush-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-rack-shutdown-flush-"));
 		const proc = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")], {
 			cwd: dir,
 			stdio: ["pipe", "pipe", "pipe"],
@@ -111,7 +111,7 @@ describe("rack-shutdown-close", () => {
 	});
 
 	it("rack shutdown frame flushes a sub-highWaterMark pending stdout buffer without waiting for the bounded deadline", { timeout: 20_000 }, async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-rack-shutdown-small-buffer-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-rack-shutdown-small-buffer-"));
 		// Raise the child's stdout high-water mark so the queued buffer is deterministically below it: every write returns true
 		// and Node never emits `drain`, regardless of how much the OS pipe and the parent's paused reader happen to absorb.
 		const highWaterMarkPreload = `data:text/javascript,${encodeURIComponent("process.stdout._writableState.highWaterMark = 10_000_000;")}`;
@@ -286,7 +286,7 @@ describe("shutdown-timeout-cleanup", () => {
 	}
 
 	it("shutdown: a timed-out exit still clears the child reference, stdin backpressure and RPC ownership", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-shutdown-timeout-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-shutdown-timeout-"));
 		const clock = installFakeTimers();
 		try {
 			const rack = new RackProcess("rack-shutdown-timeout", dir);
@@ -326,7 +326,7 @@ describe("shutdown-timeout-cleanup", () => {
 	});
 
 	it("shutdown: the normal exit path keeps its cleanup order and remains idempotent", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-shutdown-normal-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-shutdown-normal-"));
 		const clock = installFakeTimers();
 		try {
 			const rack = new RackProcess("rack-shutdown-normal", dir);
@@ -391,7 +391,7 @@ describe("release-timeout-respawn-cwd", () => {
 	};
 
 	it("release-dir timeout: respawn replay sends the main cwd, never the released worktree", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-release-timeout-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-release-timeout-")));
 		const wtOld = join(dir, "worktree-old");
 		const lockFile = join(dir, "worktree-old.lock");
 		const wtOther = join(dir, "worktree-other");

@@ -9,16 +9,16 @@ import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { PROFILE_NOT_FOUND_PREFIX, profileKey } from "../../src/workflow/member-profile.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "README.md": "# fixture\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "README.md": "# fixture\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {
 	const dir = freshGitRepo(tag);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		idleCoalesceMs: 0,
@@ -113,7 +113,7 @@ describe("get_wf profiles metadata and section consistency", () => {
 	});
 
 	it("manager falls back to self-only profiles when team.json is missing", async () => {
-		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-profile-fallback-")));
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-profile-fallback-")));
 		writeProfilesStore(root, {
 			[profileKey("lead", 1)]: profileRecord("lead", 2, { workflow: { count: 1, lastAt: 1_000 } }),
 			[profileKey("ghost", 1)]: profileRecord("ghost", 5),

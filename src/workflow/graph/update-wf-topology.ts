@@ -750,7 +750,7 @@ export async function applyInFlightGraphPatchForHost(
 			status: "blocked",
 			code: "PAUSED",
 			wfId: cleanId,
-			message: "The team is paused; call resume (or /steward resume) before editing a running workflow graph.",
+			message: "The team is paused; call resume (or /ordon resume) before editing a running workflow graph.",
 		};
 	}
 

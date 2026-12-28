@@ -1,13 +1,13 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk, resetDiskMemberWfChangesBaseline } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import type { GetWfChangesJsonSnapshot } from "../../src/workflow/wf-changes.ts";
 import { buildWfChangesJsonPayload } from "../../src/workflow/wf-changes.ts";
@@ -17,7 +17,7 @@ import * as wt from "../../src/workflow/worktree.ts";
 import { contentText, freshRepo, TOOL_CTX, trackRuntime } from "./_worktree-fixture.ts";
 
 function setupTeamRuntime(dir: string) {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -27,7 +27,7 @@ function setupTeamRuntime(dir: string) {
 		{ name: "w3", codename: "Carol", role: "worker", department: "eng" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 	trackRuntime(runtime);
 	return { runtime, paths };
 }

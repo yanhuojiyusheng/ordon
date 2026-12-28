@@ -4,13 +4,13 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { memberDeliverableFile, stewardPaths } from "../../src/project/paths.js";
+import { memberDeliverableFile, ordonPaths } from "../../src/project/paths.js";
 import { MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX, readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
@@ -18,7 +18,7 @@ import { createWorktree } from "../../src/workflow/worktree.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -38,7 +38,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-getwf-dataplane-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-getwf-dataplane-"));
 	tempDirs.push(dir);
 	copyTemplateRepoInto(dir, {
 		branch: "master",
@@ -50,8 +50,8 @@ function initRepo(): string {
 	return dir;
 }
 
-function createRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function createRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -67,7 +67,7 @@ function fakeCtx(): ExtensionToolContext {
 describe("get_wf codemode read-only data plane (wfIds + include: deliverables, diff, integration)", () => {
 	it("combines deliverables, diff/drift, and ordered merge-tree integration preview in one Boss get_wf JSON call", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "alice", role: "worker", department: "" }]);
@@ -229,7 +229,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("supports diff on running workflows and manager disk-side Rack batch lookup with integration preview against department branch", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -383,7 +383,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("resolves archived workflows + deliverables uniformly across single wfId and batch wfIds on Host and Rack", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -738,7 +738,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("clean-worktree probe/fingerprint fast-path and settlement cache stay bit-for-bit accurate and invalidate immediately on edits, commits, or base drift", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -837,7 +837,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("deduplicates JSON payloads, supports detail=compact/full, wfId/nodeId lookup, and split Text/JSON maxChars budgets with Host/Rack parity", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1233,7 +1233,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("keeps Host and Rack get_wf parity across wfIds+member, format=definition selection, bgRunning capacity, baseSync detail, and corrupt workflows.json", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1402,7 +1402,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 
 	it("keeps pool lifecycle, contextPolicy, acceptingWork, and temporary release blockers symmetrical between Host and Rack get_wf", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1479,14 +1479,14 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 				taskId: "wf-qa-hold",
 				owner: "te1",
 				path: join(paths.root, "worktrees", "wf-qa-hold"),
-				branch: "steward/wf-qa-hold",
+				branch: "ordon/wf-qa-hold",
 				base: "master",
 				kind: "task",
 			}),
 			"utf8",
 		);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		rt.start();
 

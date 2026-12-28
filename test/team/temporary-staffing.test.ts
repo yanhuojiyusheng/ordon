@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { renderRoster } from "../../src/extension/commands.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { departmentBy, directPoolSpanUnits, directReportsOf, permanentDirectSpan } from "../../src/team/department.ts";
 import { evaluateHire } from "../../src/team/hire.ts";
 import { hireMembers, loadTeam } from "../../src/team/team.ts";
@@ -16,8 +16,8 @@ import { createHireTool as createMemberHireTool } from "../../src/tools/member/h
 import { hireApprovalDialog } from "../../src/tui/dialog.ts";
 import { ViewFeed } from "../../src/tui/view/feed.ts";
 import { buildViewSnapshot } from "../../src/tui/view/snapshot.ts";
-import { buildMemberState, buildStewardState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { buildMemberState, buildOrdonState } from "../../src/workflow/inject.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
 import { freshTemplateRepo, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -35,7 +35,7 @@ function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(`temp-${tag}`, {
 		branch: "master",
 		files: {
-			".gitignore": ".steward-tmp-owner.json\n.pi/\n",
+			".gitignore": ".ordon-tmp-owner.json\n.pi/\n",
 			"app.ts": "export const v = 1;\n",
 		},
 		userEmail: "test@example.com",
@@ -51,8 +51,8 @@ function makeRuntime(
 		approve?: boolean;
 		deliverToBoss?: (text: string) => void;
 	} = {},
-): StewardRuntime {
-	const rt = new StewardRuntime({
+): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-temp-${Date.now().toString(36)}`,
 		idleCoalesceMs: 0,
@@ -84,8 +84,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
 
 describe("Temporary members and temporary task-force departments", () => {
 	it("approval relaxation: all hires within maxTeamSize join directly (0->N, temporary, mixed, and permanent) while maxTeamSize remains a hard cap", () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-temp-eval-")));
-		const paths = stewardPaths(dir);
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-temp-eval-")));
+		const paths = ordonPaths(dir);
 		const emptyTeam = loadTeam(paths);
 
 		// Empty team (0 -> N): temporary, mixed, and permanent hires within maxTeamSize all join directly without approval.
@@ -388,7 +388,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(afterStanding.members.eng_temp_rev?.temporary).toBe(true);
 	});
 
-	it("exempts temporary members and temporary departments from permanent [span reminder] across hire and [STEWARD ACTIVE]", async () => {
+	it("exempts temporary members and temporary departments from permanent [span reminder] across hire and [ORDON ACTIVE]", async () => {
 		const dir = freshGitRepo("span-exempt");
 		const bossMessages: string[] = [];
 		const rt = makeRuntime(dir, { deliverToBoss: (msg) => bossMessages.push(msg) });
@@ -433,7 +433,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(tempBatch)).not.toContain("[org suggestion]");
 		expect(bossMessages.some((m) => m.includes("[span reminder]"))).toBe(false);
 
-		const stateBefore = buildStewardState({
+		const stateBefore = buildOrdonState({
 			team: loadTeam(rt.paths),
 			statuses: [],
 			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
@@ -495,7 +495,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(poolHire)).not.toContain("[org suggestion]");
 		expect(bossMessages.some((m) => m.includes("[span reminder]"))).toBe(false);
 
-		const stateAfterPool = buildStewardState({
+		const stateAfterPool = buildOrdonState({
 			team: loadTeam(rt.paths),
 			statuses: [],
 			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
@@ -519,7 +519,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(explorerHire)).not.toContain("[org suggestion]");
 		expect(bossMessages.some((m) => m.includes("[span reminder]"))).toBe(false);
 
-		const stateWithExplorer = buildStewardState({
+		const stateWithExplorer = buildOrdonState({
 			team: loadTeam(rt.paths),
 			statuses: [],
 			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
@@ -550,7 +550,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		);
 		expect(tempPoolHire.isError).toBe(false);
 		expect(textOf(tempPoolHire)).not.toContain("[org span warning]");
-		const stateWithTempPool = buildStewardState({
+		const stateWithTempPool = buildOrdonState({
 			team: loadTeam(rt.paths),
 			statuses: [],
 			spanConfig: { directSpanRemindThreshold: 5, maxDepartmentDepth: 2 },
@@ -647,7 +647,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		// Even when a department manager is vacant, Boss [TEAM] keeps its pooled members folded under pool:<name>.
 		const vacantTeam = structuredClone(latestTeam);
 		vacantTeam.departments.find((d) => d.name === "eng")!.manager = "";
-		const vacantBossState = buildStewardState({
+		const vacantBossState = buildOrdonState({
 			team: vacantTeam,
 			statuses: [],
 			spanConfig: { directSpanRemindThreshold: 4, maxDepartmentDepth: 2 },
@@ -1412,7 +1412,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(ungrouped4Res)).toContain("have 8 direct members");
 		expect(textOf(ungrouped4Res)).toContain("includes 4 from 1 direct pool(s) [8 members at 50%]");
 		expect(mixedBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("dev-pool(worker×8→4)"))).toBe(true);
-		const mixedState = buildStewardState({ team: loadTeam(rtMixed.paths), statuses: [] });
+		const mixedState = buildOrdonState({ team: loadTeam(rtMixed.paths), statuses: [] });
 		expect(mixedState?.scope).toContain("span:high");
 		expect(mixedState?.state).toContain("8 direct reports (includes 4 from 1 direct pool(s) at 50%)");
 
@@ -1444,7 +1444,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(textOf(bigPoolRes)).toContain("dept({ action:");
 		expect(textOf(bigPoolRes)).not.toContain("pool({ action:");
 		expect(poolOnlyBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("mega-pool(worker×16→8)"))).toBe(true);
-		const poolOnlyState = buildStewardState({ team: loadTeam(rtPoolOnly.paths), statuses: [] });
+		const poolOnlyState = buildOrdonState({ team: loadTeam(rtPoolOnly.paths), statuses: [] });
 		expect(poolOnlyState?.scope).toContain("span:high");
 		expect(poolOnlyState?.state).toContain("8 direct span units (direct pools at 50%: mega-pool(16→8))");
 
@@ -1564,7 +1564,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(noFalseSpan.spanCount).toBe(8);
 		expect(noFalseSpan.ungrouped).toHaveLength(0);
 		expect(noFalseSpan.oversizedDirectPools).toHaveLength(0);
-		const noFalseState = buildStewardState({ team: noFalseTeam, statuses: [] });
+		const noFalseState = buildOrdonState({ team: noFalseTeam, statuses: [] });
 		expect(noFalseState?.scope).not.toContain("span:high");
 		expect(noFalseState?.state).not.toContain("Before dispatch");
 	});

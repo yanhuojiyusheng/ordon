@@ -1,4 +1,4 @@
-import { assertSafeName, type StewardPaths } from "../../project/paths.js";
+import { assertSafeName, type OrdonPaths } from "../../project/paths.js";
 import { locate } from "../../team/authz.js";
 import {
 	childDepartments,
@@ -73,7 +73,7 @@ export interface TemporaryReleaseHooks {
  */
 function archiveFiredMembersOnDisk(
 	disk: Team,
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	names: string[],
 	now: number,
 ): Member[] {
@@ -183,7 +183,7 @@ export async function fireArchivedMembersForHost(
 			// Post-commit archive write failure is a wrap-up warning: the roster is already final, so teardown and waiter notification must still run.
 			postCommitWarnings.push(`failed to write member archive: ${(error as Error).message}`);
 		}
-		const actorLabel = actor === "system" ? "⚙ steward" : actor === "boss" ? "boss" : host.codenameOf(actor);
+		const actorLabel = actor === "system" ? "⚙ ordon" : actor === "boss" ? "boss" : host.codenameOf(actor);
 		finalizeArchivedMemberTeardown(host, fired, {
 			actor,
 			actorLabel,
@@ -615,7 +615,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			}
 			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
-				actorLabel: "⚙ steward",
+				actorLabel: "⚙ ordon",
 				note: "temporary auto-release",
 				markBossExternal: triggerActor !== "boss",
 			});
@@ -983,7 +983,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			finalizeBoardsAndHandover(flushedByDept);
 			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
-				actorLabel: "⚙ steward",
+				actorLabel: "⚙ ordon",
 				note: `temporary department "${deptName}" auto-dissolved`,
 				markBossExternal: triggerActor !== "boss",
 			});

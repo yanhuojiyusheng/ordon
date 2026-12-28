@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import { pickLang } from "../../i18n/index.js";
 import type { ContentIdentityReport } from "../../workflow/graph-engine.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossFinishWfParametersSchema, finishWfToolDocs } from "../wf-schema.js";
 
@@ -18,7 +18,7 @@ type FinishWfDetails = {
 };
 
 export function createFinishWfTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 	writePlanEntry?: (entry: PlanEntry) => void,
 ): ToolDefinition<typeof bossFinishWfParametersSchema, FinishWfDetails> {
 	const docs = finishWfToolDocs("boss");

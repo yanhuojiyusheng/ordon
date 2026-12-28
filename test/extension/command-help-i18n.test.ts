@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { formatAllCommandsHelp, formatSubcommandHelp, SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
-import { resolveCommandHelp } from "../../src/extension/steward.js";
+import { resolveCommandHelp } from "../../src/extension/ordon.js";
 
 /** Take the help text of one subcommand (defaults to `en` when lang is omitted). */
 const helpOf = (name: string, lang?: "en" | "zh"): string => formatSubcommandHelp(name, lang) ?? "";
@@ -23,81 +23,81 @@ const cjk = /[\u4e00-\u9fff]/;
 const ALLOWED_ZH_TOKENS: readonly string[] = ["--部门", "AI 平台部", "研发部", "平台组"];
 
 const ZH_OVERVIEW_LINES: readonly string[] = [
-	"pi-steward 专属命令总览（/steward <任务> 直接进入模式并派给 boss）",
+	"ordon 专属命令总览（/ordon <任务> 直接进入模式并派给 boss）",
 	"",
 	"[模式与会话]",
-	"  /steward start      进入 steward 模式，可选同时给 boss 下达任务",
-	"  /steward attach     挂上 steward 面板并保留当前任务标题",
-	"  /steward exit       退出 steward 面板（后台任务继续运行）",
-	"  /steward init       在当前团队生成可自定义的 boss 人设模板",
-	"  /steward switch     切换当前直接对话对象（boss 或指定成员）",
-	"  /steward settings   在会话窗口交互式修改 steward 配置并立即热生效（别名 setting）",
-	"  /steward help       查看全部 /steward 命令总览或指定子命令帮助",
+	"  /ordon start      进入 ordon 模式，可选同时给 boss 下达任务",
+	"  /ordon attach     挂上 ordon 面板并保留当前任务标题",
+	"  /ordon exit       退出 ordon 面板（后台任务继续运行）",
+	"  /ordon init       在当前团队生成可自定义的 boss 人设模板",
+	"  /ordon switch     切换当前直接对话对象（boss 或指定成员）",
+	"  /ordon settings   在会话窗口交互式修改 ordon 配置并立即热生效（别名 setting）",
+	"  /ordon help       查看全部 /ordon 命令总览或指定子命令帮助",
 	"",
 	"[团队与部门]",
-	"  /steward status     查看当前团队花名册、状态与待处理雇佣审批",
-	"  /steward hire       手动批量雇佣成员入册",
-	"  /steward fire       暂离/解雇指定成员（30 分钟内可召回）",
-	"  /steward dept       管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离）",
-	"  /steward recall     查看待召回名单，或召回暂离成员/整部门",
+	"  /ordon status     查看当前团队花名册、状态与待处理雇佣审批",
+	"  /ordon hire       手动批量雇佣成员入册",
+	"  /ordon fire       暂离/解雇指定成员（30 分钟内可召回）",
+	"  /ordon dept       管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离）",
+	"  /ordon recall     查看待召回名单，或召回暂离成员/整部门",
 	"",
 	"[任务与控制]",
-	"  /steward pause      暂停全部工作中的成员并保存断点（空闲成员不动）",
-	"  /steward resume     恢复已暂停的成员与在途任务",
-	"  /steward stop       强制停止指定成员或全员当前任务",
-	"  /steward compact    手动压缩指定成员或全员的会话上下文",
-	"  /steward delivery   查看或切换下级回执送达 boss 的策略",
+	"  /ordon pause      暂停全部工作中的成员并保存断点（空闲成员不动）",
+	"  /ordon resume     恢复已暂停的成员与在途任务",
+	"  /ordon stop       强制停止指定成员或全员当前任务",
+	"  /ordon compact    手动压缩指定成员或全员的会话上下文",
+	"  /ordon delivery   查看或切换下级回执送达 boss 的策略",
 	"",
 	"[观测与隔离]",
-	"  /steward view       打开终端全屏团队全景视图",
-	"  /steward plan       查看 boss 与各成员的三态执行计划",
-	"  /steward profile    查看或重置成员客观履历（熟悉模块、完成与返工记录）",
-	"  /steward cost       打开成本与效能分析窗口或输出纯文本报表",
-	"  /steward worktree   查看、验收合并或清理并行写任务的隔离 worktree",
-	"  /steward logs       查看或清空用户级全局崩溃日志",
-	"  /steward bg         查看运行中及近期的后台任务与实时命令输出",
-	"  /steward doctor     检查跨账本状态一致性，并支持预览与安全幂等修复",
+	"  /ordon view       打开终端全屏团队全景视图",
+	"  /ordon plan       查看 boss 与各成员的三态执行计划",
+	"  /ordon profile    查看或重置成员客观履历（熟悉模块、完成与返工记录）",
+	"  /ordon cost       打开成本与效能分析窗口或输出纯文本报表",
+	"  /ordon worktree   查看、验收合并或清理并行写任务的隔离 worktree",
+	"  /ordon logs       查看或清空用户级全局崩溃日志",
+	"  /ordon bg         查看运行中及近期的后台任务与实时命令输出",
+	"  /ordon doctor     检查本地环境就绪状态与跨账本状态一致性（支持预览与安全幂等修复）",
 	"",
 	"[多团队与清理]",
-	"  /steward team       管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）",
-	"  /steward clear      清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据）",
+	"  /ordon team       管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）",
+	"  /ordon clear      清空项目临时目录 .pi/ordon/tmp/（纯粹临时文件清理，不动任何团队数据）",
 	"",
-	"提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /steward team -h、/steward worktree -h）。",
+	"提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /ordon team -h、/ordon worktree -h）。",
 ];
 
 /** Verbatim fingerprint of `formatSubcommandHelp(name, "zh")` before the migration (department tip `9f37d3c` after `6A/6B/6C`): any change must be intentional. */
 const ZH_GOLDEN_SHA: Record<string, string> = {
-	start: "42c5f5e5907e7c6798729343005815d80a0d45414e34f7c3ce5e98d9aeb36710",
-	attach: "b1898b2d5256ddffd7e09f969ad36ed5c4f6c7a57aac8aa6f53031821d828bd6",
-	exit: "c5a1096e92857c390c3533725afa78686b954df833732c2141522f9e29bddf46",
-	init: "a3a140f161a333beeaae33de821cbf18c637d10a5cb737076bf6401458c1a6cf",
-	switch: "e4bf37701655cd7d1c309f146f972920fd66570994de1d79da35f647140664b2",
-	status: "e91b0f1809c0ab246f6e73697c63b4db4b13824b4053b7d3359c0ab3029236c4",
-	hire: "6e6826c4d7558fe10a9e6c0a7970986b22b2baba653a6f97cc396281424832e9",
-	fire: "34ef2ed1549cfd106d9d073cfa05ee27d56e1befc22d2d6038f7bdc4bf428b7f",
-	dept: "b93cee6e91517c086d049865dfacc03b74589182a6a4d5236ab631e3cb3b6828",
-	recall: "99187eb829f17100ff60950f6dc4f15f23f18ccb7671d47e9efd8126e96321db",
-	pause: "dc713b03b22b94bba7dfaa26c6aa63b0e0f469d135fd8254b0ad3d041d935827",
-	resume: "27b704e892d84afeaa1c3cb0e9bbb3b49e4cfaca20daa4e525d21ece10229ad0",
-	stop: "9a24c2e352a69294b06cb4ca436101c6b68230dae54094dd3ddfa6394d91a9c4",
-	compact: "a9884801a998da0a1a8d7d3ce907bd43a9dc5ffa7b52feaa4033fd79922862d8",
-	delivery: "0dc01f226811f3271ffdd4e8773f7511eb6238034e1a049312d06b7c91f93d3f",
-	view: "7ac35074e8f24edf320fb547f697b942e18171cb90a4a4f7a44703bb7b67ddbd",
-	plan: "90b4350dad60e8cbc9b71533ae946b05fe554c17ab386827b065cd6ffc4b520d",
-	profile: "9061f912ea140aa02f0f28d3a29d5a88cdf998c0c696d008cc35e4272ecf6cae",
-	cost: "188c7ebc2e07627ed49ccbd6515eb9e748e4fa5abbb148764c8899b81640f35c",
-	worktree: "6e7970cac5974a4e0c5fb9185f61cba5949386496e1e4f694575a916430991a0",
-	logs: "f98c52ae1180a06951bb543b78fc13320bebdbe4daa855d422c03fac1655952a",
-	bg: "8a0ad9bde41969fc219384554edb00f42643bb1c566c423adc1af57ec8ca6871",
-	doctor: "cff517f76a39add1307cf4af7ad55c59367cd9fb6e1c6a9367836f23f9872da7",
-	reconcile: "069a3e8307022dcd3b5b8a04301429bacb89aa6030576546aac58508df592a7f",
-	team: "666781925d7d1e32c9472b97f2d6508d3d7b1f2d6986b56f6ea334b351d16e88",
-	clear: "673df4e24948cacb705824659fdcd50ec49d39a6ab4eb43781a10b8db4cbba16",
-	wipe: "42c53a4c838ea7b44aeb5c156a19a2a459b4e79ee253a99fbc8aa231c3d8b9bb",
-	reset: "c9dbbb1e47d3e1713a590071996349db037374b80bcefef8bdef13a10eaf5bf3",
-	settings: "aed7d0e95ccf06db6b9e6cde3ca9e557fd8d57d94f279f70fcbc00901655b2d1",
-	setting: "0c57f9e0a29c555aab50b101cc94369c8170ad6a4b723ecec0870244576e2557",
-	help: "a32262d880ca3e4a415a6bd379b83c0ba51988a3886059bc22b76a5708c4e686",
+	start: "2b1f4a0acb9db9eae35895454c3d8c3e612786d6a42ba507c6cc04ea8ad46539",
+	attach: "9b6709bb8daec38d931221ef73a6e285ac476653bc914ca336adc2bbf82a8d0c",
+	exit: "acf1dd2dfab63166ff18f4b4a09a9b59ec664a617b684fa2d52a7e91b58a5951",
+	init: "875368548cc4dc9c21a97433faa953bbb483e2f4ee09ad44b3a963138a9c66c3",
+	switch: "35e90866e8030770b9105835d87149cf32cae09f8737e0559645ceb1278c76d4",
+	status: "e4b70af6290dfb20f319628b5c5732dfa07329fd533b87c74f4155e7d0726a27",
+	hire: "af93b947e7c455a07a4713f73535b68fd1ae4fbbdcf70828d25f8a56c8a9f557",
+	fire: "492013d8dc9140ab03d676eb7f1d6d331cc959b9ee490367d221eb1671cb1b60",
+	dept: "cd37de07813c69cc463db65246cb34e38324b14be84d75d06333b94b2faf7bc9",
+	recall: "6ac8f3ea393c2d4423a8ebc1ae54374a093c08b0b62a374f947ecc5887705cce",
+	pause: "49318e0df067214fa75d3cd86db7d1995e02bf0955ae2e6fbaa0e00542975a3b",
+	resume: "53c07cb06489062ab5d77fd237c55970e358527d57081848f501b72a45057b3c",
+	stop: "0261b244e04a8d864c17dc66fc04513d2cb68e7a075d463e53ad1b98c9990636",
+	compact: "e5e5a648dfaec9933b828db9fa91165a038f009d2285415613174f8567e35f35",
+	delivery: "bf98146af20f9fc318838eab77cdf2c3295c2c3f8f08614a5a53c5a756ef1c14",
+	view: "e59dac2f00b9bd93e5b312a192c944f49896c8d24191617bc6d6b54e88ffd319",
+	plan: "e5bd4c1af7653e2dcc5b1091990c853a837093d457f245a4b2ca0dcf716ad806",
+	profile: "b517e1e18ff3e56725b75bb17b4d2c73f48ad6490039bb38f802a6ef0c0639d6",
+	cost: "1607e71484bc256dd4f2f77c76b94e3f07de6be37ddd0ad7eae3eee543b547ca",
+	worktree: "d0b335b5af3914eb7d8c52d8c51e6bd09ee58316eaa5630f3082f567ddf32df4",
+	logs: "24b2ac91f4ed0aac7d8a50dbcb638acd397954a9f904fe85e216bbd19fde617e",
+	bg: "8fdb2cf284e2eea81cbe75fff2960638cf1d49d7eb4273ce51cfe3a265270c29",
+	doctor: "05748477649f664ba86c15303a42bff6dbbbc512922e080595b7037078eaaf32",
+	reconcile: "12e459852180be07185e4f4005bcf9b0e17a71a9821e50650a7eee6adf202958",
+	team: "1934715b3a80dfa23396effa65d247eb42f672d5934274e106e175958318c95b",
+	clear: "09bcfebcd8e049e5fe75e09b8d539bc7fbffac49410d040c5281bd7b2ed91310",
+	wipe: "a9aa01c4314d47495d9457d839538f84985fcf840707a244491842f86a133e4b",
+	reset: "5f80859343cae30ac3e3b19bd7bea4dc38f1532bb8bdd7c642073049d3391dec",
+	settings: "b8299fa51742fc3f61545631e8289f22df48cd4459179ee3dd8337c2cf4e89e6",
+	setting: "e9d6d584e0d05193e517f742a6a888e7df7b38053fbb4cce6c002ab513411c0b",
+	help: "e83af0ed22f42fdb4b1f3d92e289735e10b38a86091d2a2e2eeb12cab2dfb90c",
 };
 
 
@@ -108,7 +108,7 @@ describe("command-help: bilingual help", () => {
 	it("omitting lang outputs all-English, while `zh` matches the pre-migration copy verbatim", () => {
 		const en = formatAllCommandsHelp();
 		expect(cjk.test(en), `the default overview must not contain Chinese: ${en}`).toBe(false);
-		expect(en.includes("pi-steward command overview") && en.includes("Hint: append -h / --help"), `the en overview is missing framework copy: ${en}`).toBe(true);
+		expect(en.includes("ordon command overview") && en.includes("Hint: append -h / --help"), `the en overview is missing framework copy: ${en}`).toBe(true);
 		expect(en.includes("[Session & modes]") && en.includes("[Teams & cleanup]"), `en section names: ${en}`).toBe(true);
 		// The zh overview line-by-line snapshot: the pre-migration text, not one line of which may move.
 		expect(formatAllCommandsHelp("zh").split("\n"), "the zh overview must equal the pre-migration lines, line by line").toEqual(ZH_OVERVIEW_LINES);
@@ -132,8 +132,8 @@ describe("command-help: bilingual help", () => {
 			const en = helpOf(name);
 			const zh = helpOf(name, "zh");
 			expect(en.length > 0 && zh.length > 0, `${name} must have details in both languages`).toBe(true);
-			expect(en.startsWith(`/steward ${name} —— `), `${name} en title line: ${en.split("\n")[0]}`).toBe(true);
-			expect(zh.startsWith(`/steward ${name} —— `), `${name} zh title line: ${zh.split("\n")[0]}`).toBe(true);
+			expect(en.startsWith(`/ordon ${name} —— `), `${name} en title line: ${en.split("\n")[0]}`).toBe(true);
+			expect(zh.startsWith(`/ordon ${name} —— `), `${name} zh title line: ${zh.split("\n")[0]}`).toBe(true);
 			expect(en.includes("Usage:") && zh.includes("用法："), `${name} usage label`).toBe(true);
 			let stripped = en;
 			for (const token of ALLOWED_ZH_TOKENS) stripped = stripped.split(token).join("");

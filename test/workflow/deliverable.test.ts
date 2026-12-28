@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { memberDeliverableFile, memberDeliverablesDir, stewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDeliverablesDir, ordonPaths } from "../../src/project/paths.ts";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	DELIVERABLE_MAX_CHARS,
@@ -111,7 +111,7 @@ it("deliverable: enforces 8,000-char body cap (excluding metadata header) and 1,
 		fields: { summary: "Short fix.", verification: "pnpm unit passed" },
 		body: shortBody,
 		version: 1,
-		displayPath: ".pi/steward/teams/default/members/w1/deliverables/t-1.v1.md",
+		displayPath: ".pi/ordon/teams/default/members/w1/deliverables/t-1.v1.md",
 	});
 	expect(inlineReceipt.inline).toBe(true);
 	expect(inlineReceipt.text).toBe(shortBody);
@@ -130,19 +130,19 @@ it("deliverable: enforces 8,000-char body cap (excluding metadata header) and 1,
 		fields: longFields,
 		body: longBody,
 		version: 2,
-		displayPath: ".pi/steward/teams/default/members/w1/deliverables/t-1.v2.md",
+		displayPath: ".pi/ordon/teams/default/members/w1/deliverables/t-1.v2.md",
 	});
 	expect(pointerReceipt.inline).toBe(false);
 	expect(pointerReceipt.text).toContain("Summary: Implemented full cache-preserving refactor");
 	expect(pointerReceipt.text).toContain("Verification: pnpm check (211/211 test files passed)");
 	expect(pointerReceipt.text).toContain("Rework response: Fixed the symlink escape edge case");
-	expect(pointerReceipt.text).toContain("Deliverable v2: .pi/steward/teams/default/members/w1/deliverables/t-1.v2.md (read for full details)");
+	expect(pointerReceipt.text).toContain("Deliverable v2: .pi/ordon/teams/default/members/w1/deliverables/t-1.v2.md (read for full details)");
 });
 
 it("deliverable: writes immutable v1/v2 versions atomically and round-trips metadata in tasks.json and task-history.jsonl", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliverable-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliverable-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const delDir = memberDeliverablesDir(paths, "w1", 1);
 
 	expect(nextDeliverableVersion(delDir, "t-1")).toBe(1);
@@ -156,7 +156,7 @@ it("deliverable: writes immutable v1/v2 versions atomically and round-trips meta
 			authorName: "w1",
 			authorCodename: "Lin",
 			authorRole: "worker",
-			worktreeBranch: "steward/t-1",
+			worktreeBranch: "ordon/t-1",
 			worktreePath: join(paths.members, "w1", "worktrees", "t-1"),
 		},
 	);
@@ -300,9 +300,9 @@ it("deliverable M13 redaction: masks secrets across validation, document renderi
 	expect(receipt.text).toContain("GITHUB_TOKEN=[REDACTED]");
 
 	// task-history.jsonl redacts title, plan.note, and plan.steps[].title as well
-	const dir = mkdtempSync(join(tmpdir(), "steward-history-redact-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-history-redact-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	appendTaskHistory(paths, {
 		version: 1,
 		taskId: "t-hist-redact",

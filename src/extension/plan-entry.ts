@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 
 /** customType of the Boss plan snapshot inside the session (follows `/tree` branch rollback). */
-const PLAN_ENTRY = "steward-plan";
+const PLAN_ENTRY = "ordon-plan";
 
 /** A Boss personal execution-plan snapshot that follows the conversation branch. */
 export interface PlanEntry {
@@ -10,7 +10,7 @@ export interface PlanEntry {
 	teamName?: string;
 	/** Bound Boss root task id (produced by `create_task({ target: "boss" })`). */
 	taskId?: string;
-	/** Short summary of the current `/steward <task>` session task. */
+	/** Short summary of the current `/ordon <task>` session task. */
 	task?: string;
 	/** This branch explicitly cleared its task/plan snapshot (written by `writePlanEntry({ task: undefined })`). */
 	cleared?: boolean;

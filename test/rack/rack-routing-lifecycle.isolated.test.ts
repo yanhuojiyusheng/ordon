@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { ENV_HINT_BUILD } from "../../src/rack/host.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -19,7 +19,7 @@ const { RackProcess, rackRuntime, typeScriptEnvironmentHint } = hostModule;
 
 it("rack-routing: a spawn failure (missing cwd) must report offline, back off and respawn, and one failure emits exactly one event", async () => {
 	const scope = crashScope();
-	const missing = join(tmpdir(), `steward-rack-missing-${process.pid}-${Date.now()}`);
+	const missing = join(tmpdir(), `ordon-rack-missing-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-spawn-fail", missing);
 	const crashes: Array<{ reason: string; members: string[] }> = [];
 	rack.onCrash((reason, members) => crashes.push({ reason, members }));
@@ -48,7 +48,7 @@ it("rack-routing: a spawn failure (missing cwd) must report offline, back off an
 
 it("rack-routing: retrying immediately after an await rejects still reports each generation offline once (edge)", async () => {
 	const scope = crashScope();
-	const missing = join(tmpdir(), `steward-rack-retry-${process.pid}-${Date.now()}`);
+	const missing = join(tmpdir(), `ordon-rack-retry-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-retry", missing);
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
@@ -73,7 +73,7 @@ it("rack-routing: retrying immediately after an await rejects still reports each
 
 it("rack-routing: fixing the cwd after a spawn failure brings the next dispatch back online", async () => {
 	const scope = crashScope();
-	const dir = join(tmpdir(), `steward-rack-recover-${process.pid}-${Date.now()}`);
+	const dir = join(tmpdir(), `ordon-rack-recover-${process.pid}-${Date.now()}`);
 	const rack = new RackProcess("rack-recover", dir);
 	const crashes: string[] = [];
 	rack.onCrash((reason) => crashes.push(reason));
@@ -98,7 +98,7 @@ it("rack-routing: fixing the cwd after a spawn failure brings the next dispatch 
 
 it("rack-routing: a SIGKILL after a normal start still reports one crash and respawns (no exit-path regression)", async () => {
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-kill-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-kill-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-kill", dir);
 	const crashes: string[] = [];
@@ -127,7 +127,7 @@ it("rack-routing: an abnormal rack exit group-kills and reaps the grandchild, so
 		return;
 	}
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-orphan-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-orphan-"));
 	trackTempDir(dir);
 	const heartbeat = join(dir, "grandchild.hb");
 	const leaderClaim = join(dir, "leader.claim");
@@ -189,7 +189,7 @@ it("rack-routing: an abnormal rack exit group-kills and reaps the grandchild, so
 
 it("rack-routing: an error received while the process is already running is not passed off as a spawn failure, and the later exit log stays clean", async () => {
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-live-error-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-live-error-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-live-error", dir);
 	const crashes: string[] = [];
@@ -215,7 +215,7 @@ it("rack-routing: an error received while the process is already running is not 
 
 it("rack-routing: a respawn after a crash that again hits a spawn failure must not drop not-yet-reattached members (real regression)", async () => {
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-pending-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-pending-"));
 	trackTempDir(dir);
 	const moved = `${dir}-moved`;
 	const rack = new RackProcess("rack-pending", dir);
@@ -258,7 +258,7 @@ it("rack-routing: a respawn after a crash that again hits a spawn failure must n
 
 it("rack-routing: an explicit shutdown reports no crash and never respawns", async () => {
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-shutdown-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-shutdown-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-shutdown", dir);
 	const crashes: string[] = [];
@@ -328,7 +328,7 @@ it("rack-routing: the source-entry verdict looks at whether rack.ts sits in the 
 	// Vitest loads `src/rack/host.ts` directly: the no-arg verdict looks at the module's own directory, and rack.ts sits right next to that source.
 	// (The old runner ran from the tsc output directory, which has no rack.ts, so the old assertion was false.)
 	expect(rackRuntime.isSourceEntry(), "Vitest runs the source directly, so the module's own entry verdict must be source-direct").toBe(true);
-	const sourceDir = mkdtempSync(join(tmpdir(), "steward-rack-src-"));
+	const sourceDir = mkdtempSync(join(tmpdir(), "ordon-rack-src-"));
 	trackTempDir(sourceDir);
 	try {
 		expect(!rackRuntime.isSourceEntry(sourceDir), "an empty directory is not a source entry").toBeTruthy();
@@ -342,7 +342,7 @@ it("rack-routing: the source-entry verdict looks at whether rack.ts sits in the 
 it("rack-routing: when Node lacks TypeScript erase, starting a source rack gives an actionable hint with no pointless respawns", async () => {
 	// The capability verdict is taken over by the stand-in below, so the "missing capability" branch can be produced on any machine and no longer needs a capability-based skip.
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-nots-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-nots-"));
 	trackTempDir(dir);
 	// Only the capability verdict is swapped: `node_use_amaro` is a build-time constant and cannot be changed on this machine; everything else runs the real ensure/settle.
 	const original = {
@@ -381,7 +381,7 @@ it("rack-routing: when Node lacks TypeScript erase, starting a source rack gives
 });
 
 it("rack-routing: when Node lacks TypeScript erase but dist/rack/rack.js exists, RackProcess automatically falls back to the compiled JS entry without --experimental-strip-types", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-dist-fallback-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-dist-fallback-"));
 	trackTempDir(dir);
 	const fakeDistRack = join(dir, "dist-rack.mjs");
 	writeFileSync(
@@ -433,7 +433,7 @@ it("rack-routing: with only strip-types disabled in the parent, a child still sa
 	// Premise check: this flag only disables erasing in this process (features become false); build-time capability is still supported.
 	expect(off.status === 0 && off.stdout.trim() === "false", `--no-experimental-strip-types should only affect this process itself (features.typescript=false): ${off.stdout}${off.stderr}`).toBeTruthy();
 	expect(rackRuntime.typescriptSupported(), "a parent with strip-types disabled must not affect the build-time capability verdict, or healthy environments get misjudged").toBeTruthy();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-parent-flag-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-parent-flag-"));
 	trackTempDir(dir);
 	const rack = new RackProcess("rack-parent-flag", dir);
 	try {
@@ -470,7 +470,7 @@ it("rack-routing: after the precheck passes, a child reporting ERR_NO_TYPESCRIPT
 	// Negative-control measurement: the two guards are redundant belt and braces (each alone prevents the respawn), and only deleting **both** turns this case red
 	// (measured crashes=2); otherwise the hole "the precheck branch is covered but stopping the respawn is not" would persist forever.
 	const scope = crashScope();
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-errnots-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-errnots-"));
 	trackTempDir(dir);
 	// The fake node is the official Node running a script: cross-platform and independent of whether a distro Node exists.
 	const driver = writeFakeNode(dir, NO_TYPESCRIPT_STDERR);
@@ -508,7 +508,7 @@ it("rack-routing: after the precheck passes, a child reporting ERR_NO_TYPESCRIPT
 });
 
 it("rack-routing: an ERR_NO_TYPESCRIPT marker that is not source-direct + non-zero exit + Node's full error line must still respawn as usual", async () => {
-	// Reply boundary (measured /tmp/steward-rack-marker.*, /tmp/steward-rack-exit0.*): mistaking an **ordinary runtime error**
+	// Reply boundary (measured /tmp/ordon-rack-marker.*, /tmp/ordon-rack-exit0.*): mistaking an **ordinary runtime error**
 	// for "this machine lacks erase support" stops respawns for good — turning a one-restart-away flake into something that never comes up.
 	// Each of the three halves guards a different way to get it wrong, and each can be reddened by a negative control on its own:
 	//   compiled build: the child really prints Node's full error line, but a compiled artifact must not stop for environment capability -> deleting `this.sourceEntry &&` goes red;
@@ -525,7 +525,7 @@ it("rack-routing: an ERR_NO_TYPESCRIPT marker that is not source-direct + non-ze
 	];
 	for (const { label, sourceEntry, stderr, exitCode } of matrix) {
 		const scope = crashScope();
-		const dir = mkdtempSync(join(tmpdir(), "steward-rack-marker-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-rack-marker-"));
 		trackTempDir(dir);
 		// exitAfterMs: the generation started by the respawn gets no work, so it must time itself out for the second crash to be observable.
 		const driver = writeFakeNode(dir, stderr, 400, exitCode);
@@ -568,10 +568,10 @@ it("rack-routing: the compiled rack still says hello successfully on a distribut
 		ctx.skip(`this machine has no distribution Node lacking erase capability (${DISTRO_NODE})`);
 		return;
 	}
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-distro-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-distro-"));
 	trackTempDir(dir);
 	// Really run the child process with that binary instead of trusting the capability verdict; rack.js in the build cache is the tsc artifact.
-	const compiled = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-distro-build-")));
+	const compiled = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-distro-build-")));
 	compileRackInto(compiled, root);
 	const rack = new RackProcess("rack-distro", dir, true, undefined, true, {
 		execPath: DISTRO_NODE,
@@ -590,16 +590,16 @@ it("rack-routing: the compiled rack still says hello successfully on a distribut
 });
 
 it("rack-routing: a mid-run crash (crash:true) self-heals and reruns once, an ordinary failure is not retried, and a release-dir timeout hard-kills a zombie rack", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-rack-crash-retry-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-crash-retry-"));
 	trackTempDir(dir);
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Mira", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.setContext = async () => {};

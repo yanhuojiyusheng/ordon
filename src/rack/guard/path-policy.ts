@@ -13,11 +13,11 @@ import {
 	GIT_WORKTREE_GITDIR_RE,
 	OWN_MEMBER_WORKTREE_RE,
 	PWSH_PNPM_ENV_PREFIX,
-	STEWARD_ROOT_ARTIFACT_RE,
-	STEWARD_ROOT_TMP_RE,
-	STEWARD_TASK_WORKTREE_ID_RE,
-	STEWARD_WORKTREE_MAIN_ROOT_RE,
-	STEWARD_WORKTREE_PATH,
+	ORDON_ROOT_ARTIFACT_RE,
+	ORDON_ROOT_TMP_RE,
+	ORDON_TASK_WORKTREE_ID_RE,
+	ORDON_WORKTREE_MAIN_ROOT_RE,
+	ORDON_WORKTREE_PATH,
 	TOUCHES_SCRATCH_DIR,
 } from "./reasons.ts";
 
@@ -162,7 +162,7 @@ export function resolveWorktreeMainRoot(cwd: string): string | undefined {
 		// Ignore a failed `.git` read and fall back to the path regex.
 	}
 	const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
-	const byPath = STEWARD_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
+	const byPath = ORDON_WORKTREE_MAIN_ROOT_RE.exec(normCwd);
 	if (byPath?.[1]) return byPath[1];
 	return undefined;
 }
@@ -172,16 +172,16 @@ export function worktreeTaskIdFromCwd(cwd: string): string | undefined {
 	const trimmed = cwd.trim();
 	if (!trimmed) return undefined;
 	const norm = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
-	const match = STEWARD_TASK_WORKTREE_ID_RE.exec(norm);
+	const match = ORDON_TASK_WORKTREE_ID_RE.exec(norm);
 	return match?.[1]?.trim() || undefined;
 }
 
-/** Whether a directory is an isolated git worktree (holding the worktree lock, sitting under the steward worktrees directory, or a `.git` file pointer that is not the project root's). */
+/** Whether a directory is an isolated git worktree (holding the worktree lock, sitting under the ordon worktrees directory, or a `.git` file pointer that is not the project root's). */
 export function isIsolatedWorktreeDir(cwd: string, hasWorktreeLock = false, projectRoot?: string): boolean {
 	if (hasWorktreeLock) return true;
 	const trimmed = cwd.trim();
 	if (!trimmed) return false;
-	if (STEWARD_WORKTREE_PATH.test(trimmed)) return true;
+	if (ORDON_WORKTREE_PATH.test(trimmed)) return true;
 	if (projectRoot && projectRoot.trim()) {
 		const normCwd = canonicalExistingPath(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
 		const normProj = canonicalExistingPath(projectRoot.trim()).replace(/\\/g, "/").replace(/\/+$/, "");
@@ -243,7 +243,7 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 			probe = dirname(probe);
 		}
 	}
-	const worktreeNodeModules = /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)\/node_modules(?:\/|$)/;
+	const worktreeNodeModules = /(?:^|\/)\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)\/node_modules(?:\/|$)/;
 	return worktreeNodeModules.test(abs) || worktreeNodeModules.test(canonicalAbs);
 }
 
@@ -252,7 +252,7 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
  *
  * Allowed:
  * - inside the current isolation worktree directory (`node_modules/**` is separately blocked by `isWorktreeNodeModulesWritePath`);
- * - team state directories under the main repo's `.pi/steward/**` (or `.steward/**`) that are not `worktrees/` (e.g. the shared `patches/` archive).
+ * - team state directories under the main repo's `.pi/ordon/**` (or `.ordon/**`) that are not `worktrees/` (e.g. the shared `patches/` archive).
  */
 export function isWorktreeOutOfBoundsWritePath(
 	rawPath: string,
@@ -285,7 +285,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	const rel = abs.slice(mainRoot.length + 1);
 	// Allow only the team-shared frozen patch archive and project temp directory rooted at the repo root; main-repo sources,
 	// nested look-alike paths, sibling packages, state ledgers and other worktrees are all hard-blocked.
-	if (STEWARD_ROOT_ARTIFACT_RE.test(rel)) return false;
+	if (ORDON_ROOT_ARTIFACT_RE.test(rel)) return false;
 	return true;
 }
 
@@ -328,13 +328,13 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) return false;
 	const rel = abs.slice(normRoot.length + 1);
 	// Preserve the existing monorepo sub-package contract here: a manager starting from a sub-package may still use
-	// that sub-package's `.pi/steward/(tmp|patches)` state directory. Only out-of-bounds/read-only/writeScope guards
+	// that sub-package's `.pi/ordon/(tmp|patches)` state directory. Only out-of-bounds/read-only/writeScope guards
 	// anchor their allowlists strictly to the repository root.
-	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
+	if (/(?:^|\/)\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
 	return true;
 }
 
-/** Whether the `write`/`edit` target path of a read-only analysis task (`readOnly: true`) falls inside the allowed `.pi/steward/tmp/**` temporary directory. */
+/** Whether the `write`/`edit` target path of a read-only analysis task (`readOnly: true`) falls inside the allowed `.pi/ordon/tmp/**` temporary directory. */
 export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
@@ -351,22 +351,22 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 		.replace(/\/+$/, "");
 	if (!abs.startsWith(`${baseRoot}/`)) return false;
 	const rel = abs.slice(baseRoot.length + 1);
-	return STEWARD_ROOT_TMP_RE.test(rel);
+	return ORDON_ROOT_TMP_RE.test(rel);
 }
 
 /**
- * When a member inside an isolated worktree (where `cwd !== projectRoot`) passes a relative `.pi/steward/tmp/...`
- * path to `write` / `edit`, transparently remap it to `<projectRoot>/.pi/steward/tmp/...` after verifying there
+ * When a member inside an isolated worktree (where `cwd !== projectRoot`) passes a relative `.pi/ordon/tmp/...`
+ * path to `write` / `edit`, transparently remap it to `<projectRoot>/.pi/ordon/tmp/...` after verifying there
  * are no `..` traversals or symlink escapes. Returns `undefined` when no remap applies or the target fails validation.
  */
-export function remapRelativeStewardTmpPath(rawPath: string, cwd: string, repoRoot?: string): string | undefined {
+export function remapRelativeOrdonTmpPath(rawPath: string, cwd: string, repoRoot?: string): string | undefined {
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	if (isAbsolute(normalizedRaw)) return undefined;
 	const stripped = normalizedRaw.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 	if (!stripped || stripped.split("/").includes("..")) return undefined;
-	if (!STEWARD_ROOT_TMP_RE.test(stripped)) return undefined;
+	if (!ORDON_ROOT_TMP_RE.test(stripped)) return undefined;
 	const baseRoot = (
 		repoRoot
 			? canonicalExistingPath(repoRoot)
@@ -384,7 +384,7 @@ export function remapRelativeStewardTmpPath(rawPath: string, cwd: string, repoRo
  * Check whether a `write`/`edit` target violates an active task's `writeScope`.
  *
  * Returns the repository-relative path that was rejected, or `undefined` when the write is permitted
- * (matches `writeScope`, targets `.pi/steward/tmp/`, targets the member's own experimental `scratch-*` worktree,
+ * (matches `writeScope`, targets `.pi/ordon/tmp/`, targets the member's own experimental `scratch-*` worktree,
  * or targets a path outside the repository/worktree).
  */
 export function findWriteScopeViolationPath(
@@ -407,7 +407,7 @@ export function findWriteScopeViolationPath(
 	if (abs === normCwd) return ".";
 	if (abs.startsWith(`${normCwd}/`)) {
 		const rel = abs.slice(normCwd.length + 1);
-		if (STEWARD_ROOT_TMP_RE.test(rel)) return undefined;
+		if (ORDON_ROOT_TMP_RE.test(rel)) return undefined;
 		return writeScope.some((pattern) => matchesScopePattern(rel, pattern)) ? undefined : rel;
 	}
 	const roots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
@@ -417,7 +417,7 @@ export function findWriteScopeViolationPath(
 		if (abs === root) return ".";
 		if (abs.startsWith(`${root}/`)) {
 			const rel = abs.slice(root.length + 1);
-			if (STEWARD_ROOT_TMP_RE.test(rel)) return undefined;
+			if (ORDON_ROOT_TMP_RE.test(rel)) return undefined;
 			return writeScope.some((pattern) => matchesScopePattern(rel, pattern)) ? undefined : rel;
 		}
 	}
@@ -480,7 +480,7 @@ function worktreePathEnvPrefix(toolName: "bash" | "powershell", binDirs: readonl
 }
 
 /**
- * When commands run inside an isolation worktree, target a steward worktree path, or run `pnpm` in a `/tmp` temp directory:
+ * When commands run inside an isolation worktree, target a ordon worktree path, or run `pnpm` in a `/tmp` temp directory:
  * 1. inject `pnpm_config_verify_deps_before_run=false` so pnpm 12+ does not auto-trigger an implicit `install` that rewrites main-repo `.pnpm` links;
  * 2. prepend `<worktree>/node_modules/.bin` and `<worktree>/.venv/bin` (each falling back to the main repository)
  *    to `PATH` when present so local project JS/Python executables always win over mismatched host/global shims.
@@ -496,7 +496,7 @@ export function rewriteWorktreeBashEnv(
 	if (!args || !command?.trim()) return false;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
 	const scratchPnpm = TOUCHES_SCRATCH_DIR.test(command) && /\b(?:pnpm|pn)(?:\.(?:exe|cmd))?\b/i.test(command);
-	if (!isolated && !STEWARD_WORKTREE_PATH.test(command) && !scratchPnpm) return false;
+	if (!isolated && !ORDON_WORKTREE_PATH.test(command) && !scratchPnpm) return false;
 	const pnpmPrefix = record.toolName === "powershell" ? PWSH_PNPM_ENV_PREFIX : BASH_PNPM_ENV_PREFIX;
 	if (command.startsWith(pnpmPrefix)) return false;
 	const binDirs = resolveWorktreeBinDirs(cwd, options.repoRoot);

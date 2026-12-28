@@ -1,6 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { poolParametersSchema, poolToolDocs, type PoolToolParams } from "../pool-schema.js";
@@ -13,7 +13,7 @@ type PoolToolDetails = {
 };
 
 export function createPoolTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof poolParametersSchema, PoolToolDetails> {
 	const docs = poolToolDocs("boss");
 	return {

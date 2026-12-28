@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { departmentBoardFile } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { redactCommandSecrets } from "../../src/workflow/report.js";
 import {
 	departmentBoardSnapshotFile,
@@ -61,7 +61,7 @@ it("suspendDepartment writes a redacted dept-board snapshot for a hand-edited le
 	// Simulate a legacy/hand-edited board that bypassed writeDepartmentBoard's redaction.
 	writeFileSync(departmentBoardFile(paths, "docs"), LEGACY_BOARD, "utf8");
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onChange: () => {} });
 	rt.pool.abort = async () => {};
 	rt.pool.rebindRole = async () => true;
 	rt.pool.say = async () => {};

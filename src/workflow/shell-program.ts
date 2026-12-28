@@ -154,7 +154,7 @@ export interface ShellProgramSubstitution {
 }
 
 export interface ShellProgramSegment {
-	/** Raw segment text (with command substitutions represented as `${__STEWARD_SUB_N__}` placeholders). */
+	/** Raw segment text (with command substitutions represented as `${__ORDON_SUB_N__}` placeholders). */
 	raw: string;
 	/** Trimmed raw segment text. */
 	trimmed: string;
@@ -374,7 +374,7 @@ interface CoreShellScanOutput {
  *
  * Modes differ only in dialect-specific emission while sharing one quote/escape/comment/heredoc/
  * substitution state machine:
- * - `"worktree"`: emits `${__STEWARD_SUB_N__}` placeholders, splits on `(`/`)` & standalone `{`/`}`,
+ * - `"worktree"`: emits `${__ORDON_SUB_N__}` placeholders, splits on `(`/`)` & standalone `{`/`}`,
  *   tracks `${...}` parameter quote nesting, drops empty segments.
  * - `"marked"`: emits `SHELL_SUBSTITUTION_PLACEHOLDER` / `SHELL_PROCESS_SUBSTITUTION_MARK`, keeps
  *   empty segments so `pipedSegments` aligns 1:1 with `segments`, preserves `(` / `)` for token-level handling.
@@ -568,7 +568,7 @@ function scanShellCore(input: string, options: CoreShellScanOptions): CoreShellS
 			});
 			current +=
 				mode === "worktree"
-					? `\${__STEWARD_SUB_${idx}__}`
+					? `\${__ORDON_SUB_${idx}__}`
 					: (quote === 2 ? SHELL_QUOTED_SUBSTITUTION_MARK : "") + SHELL_SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
@@ -589,7 +589,7 @@ function scanShellCore(input: string, options: CoreShellScanOptions): CoreShellS
 			});
 			current +=
 				mode === "worktree"
-					? `\${__STEWARD_SUB_${idx}__}`
+					? `\${__ORDON_SUB_${idx}__}`
 					: (quote === 2 ? SHELL_QUOTED_SUBSTITUTION_MARK : "") + SHELL_SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
@@ -1599,7 +1599,7 @@ export function inferSimpleCommandSubstitutionOutput(command: string, depth = 0)
 			if (expansion.offset < pos || expansion.offset > word.text.length) return undefined;
 			out += word.text.slice(pos, expansion.offset);
 			pos = expansion.offset;
-			const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+			const sub = /^\$\{__ORDON_SUB_(\d+)__\}$/.exec(expansion.raw);
 			if (!sub) return undefined;
 			const inner = substitutions[Number(sub[1])];
 			const inferred = inner !== undefined ? inferSimpleCommandSubstitutionOutput(inner, depth + 1) : undefined;
@@ -1792,7 +1792,7 @@ export function maskSingleQuotedDollars(command: string, mark = SHELL_SINGLE_QUO
 export function expandShellPositionals(command: string, positionalArgs: readonly (string | undefined)[]): string {
 	let out = "";
 	let quote = 0;
-	const unresolved = "$__STEWARD_UNRESOLVED__";
+	const unresolved = "$__ORDON_UNRESOLVED__";
 	const positional = (n: number): string => {
 		if (n >= positionalArgs.length) return "";
 		return positionalArgs[n] ?? unresolved;

@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import {
-	StewardRuntime,
+	OrdonRuntime,
 	__ctx,
 	__load10,
 	__load13,
@@ -29,7 +29,7 @@ import {
 	rmSync,
 	runTool,
 	saveTeam,
-	stewardPaths,
+	ordonPaths,
 	textOf,
 	tmpdir,
 	writeFileSync,
@@ -51,9 +51,9 @@ afterEach(() => {
 it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manager can cover a vacant sub-department's tasks and receive the handover reminder, then authority is reclaimed after the vacancy is filled", async () => {
 	const { readMemberTasksFromDisk } = __load13;
 	const { readHandover } = __load6;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-vacant-proxy-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-vacant-proxy-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -67,7 +67,7 @@ it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manag
 
 		const inserts: Array<{ name?: string; who?: string; text: string }> = [];
 		const bossMsgs: Array<{ text: string; mode?: string }> = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: (text, mode) => {
@@ -165,9 +165,9 @@ it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manag
 });
 
 it("Per-level task-tree closure checks: multiple root tasks and user-direct tasks do not block each other, third-level grandchild tasks expose department and assigner, and an intermediate level finishing done is blocked by open children", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-tree-finish-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-tree-finish-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -179,7 +179,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 		team.departments = [{ name: "eng", manager: "l1", members: ["l1", "l2", "w_leaf"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -336,9 +336,9 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 
 it("P1 regression: a cross-department transferred manager's receipts are redirected, replacement drains followUpBatcher and replays handoffs even while the old manager is running, and move-away registers the vacancy", async () => {
 	const { loadHandover, readHandover } = __load6;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-lead-edge-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-lead-edge-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -348,7 +348,7 @@ it("P1 regression: a cross-department transferred manager's receipts are redirec
 			{ name: "w_b", codename: "Bo", role: "worker", department: "dept_b" },
 		]);
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const inserts: Array<{ name?: string; who?: string; text: string }> = [];
 		const rebound: string[] = [];
 		const boundUps: Array<{ name: string; up?: string }> = [];
@@ -433,9 +433,9 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 	const { push: pushHandover, readHandover } = __load6;
 	const { actingVacantDeptsOf } = __load13;
 	const { authorize } = __load5;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-vacancy-tree-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-vacancy-tree-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -451,7 +451,7 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			inner(rt).pool.insert = async () => {};
 			inner(rt).pool.say = async () => true;
@@ -594,9 +594,9 @@ it("P1 regression: cancelling an intermediate task still blocks the grandparent'
 });
 
 it("Department: when a department is created or its manager is replaced leaving the original department vacant, remaining members and direct sub-managers follow the binding (including intermediate vacancies)", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-vacate-bind-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-vacate-bind-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -618,7 +618,7 @@ it("Department: when a department is created or its manager is replaced leaving 
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const boundUps: Array<{ name: string; up?: string }> = [];
 		const originalBindRole = inner(rt).pool.bindRole.bind(inner(rt).pool);
 		inner(rt).pool.bindRole = (name, role, prompt, identity) => {
@@ -658,9 +658,9 @@ it("Department: when a department is created or its manager is replaced leaving 
 });
 
 it("Department: when a parent department with members is dissolved, the sub-departments' managers and ordinary members follow the binding", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dissolve-bind-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dissolve-bind-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -677,7 +677,7 @@ it("Department: when a parent department with members is dissolved, the sub-depa
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const bound: Array<{ name: string; up?: string; parentDepartment?: string }> = [];
 		const originalBindRole = inner(rt).pool.bindRole.bind(inner(rt).pool);
 		inner(rt).pool.bindRole = (name, role, prompt, identity) => {
@@ -716,9 +716,9 @@ it("Department: when a parent department with members is dissolved, the sub-depa
 });
 
 it("Department: dissolving an empty parent department still refreshes the parentDepartment binding of attached sub-departments", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-empty-dissolve-bind-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-empty-dissolve-bind-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -733,7 +733,7 @@ it("Department: dissolving an empty parent department still refreshes the parent
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const bound: Array<{ name: string; up?: string; parentDepartment?: string }> = [];
 		const originalBindRole = inner(rt).pool.bindRole.bind(inner(rt).pool);
 		inner(rt).pool.bindRole = (name, role, prompt, identity) => {
@@ -767,9 +767,9 @@ it("Department: dissolving an empty parent department still refreshes the parent
 });
 
 it("Department: after recalling the original manager, remaining members (including ordinary members of vacant sub-departments) follow the binding", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-recall-bind-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-recall-bind-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -783,7 +783,7 @@ it("Department: after recalling the original manager, remaining members (includi
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const bound: Array<{ name: string; up?: string; parentDepartment?: string }> = [];
 		const originalBindRole = inner(rt).pool.bindRole.bind(inner(rt).pool);
 		inner(rt).pool.bindRole = (name, role, prompt, identity) => {
@@ -821,9 +821,9 @@ it("scoped-board tools and permissions: a manager reads and writes its own depar
 		expect(!((ROLE_TOOLS as Record<string, readonly string[]>)[role] ?? []).includes("board"), `${role} must not have the board tool`).toBeTruthy();
 	}
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-board-tool-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-board-tool-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -839,7 +839,7 @@ it("scoped-board tools and permissions: a manager reads and writes its own depar
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		inner(rt).pool.setContext = async () => {};
 		const replies: Array<{ actor: string; text: string }> = [];
 		inner(rt).delivery.replyToManager = async (actor, text) => {
@@ -895,7 +895,7 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 	const { createMemberTools } = __load10;
 	const { push: pushHandover, acknowledgeHandover } = __load6;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-dissolve-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-dept-dissolve-")));
 	try {
 		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
 		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
@@ -904,7 +904,7 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 		execFileSync("git", ["add", "-A"], { cwd: dir });
 		execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -919,7 +919,7 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		inner(rt).pool.setContext = async () => {};
 		inner(rt).pool.setMemberDir = async () => {};
 		const replies: Array<{ actor: string; text: string }> = [];
@@ -929,7 +929,7 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 		try {
 			const bossDeptTool = createDeptTool(() => rt);
 
-// 1) While members are still in office, dissolution is refused with a hint to use dept move or /steward dept suspend
+// 1) While members are still in office, dissolution is refused with a hint to use dept move or /ordon dept suspend
 			const hasMember = await runTool(bossDeptTool, "d-1", { action: "dissolve", department: "quality" }, undefined, undefined, {});
 			expect(hasMember.isError && textOf(hasMember).includes("active member") && textOf(hasMember).includes("dept suspend"), `dissolution must be rejected while active members remain: ${textOf(hasMember)}`).toBeTruthy();
 
@@ -984,11 +984,11 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 it("Boss direct-command gate and vacancy auto-expansion: block create_wf/update_wf/talk that bypass a sitting manager, support overrideManager and automatic takeover during manager vacancy", async () => {
 	const { createCreateWfTool } = __load15;
 	const { createTalkTool: createBossTalkTool } = __load16;
-	const { buildStewardState } = __load7;
+	const { buildOrdonState } = __load7;
 
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-boss-direct-gate-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-boss-direct-gate-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1004,7 +1004,7 @@ it("Boss direct-command gate and vacancy auto-expansion: block create_wf/update_
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		inner(rt).pool.runTask = async () => ({ status: "done", text: "ok" });
 		inner(rt).pool.insert = async () => "";
 		inner(rt).pool.setContext = async () => {};
@@ -1051,7 +1051,7 @@ it("Boss direct-command gate and vacancy auto-expansion: block create_wf/update_
 			await rt.moveMembers("", ["m1"]);
 			const vacantState = must(
 				must(
-					buildStewardState({ team: rt.reload(), statuses: [], task: "vacancy takeover" }),
+					buildOrdonState({ team: rt.reload(), statuses: [], task: "vacancy takeover" }),
 					"state block missing",
 				).state,
 				"state block missing",
@@ -1091,12 +1091,12 @@ it("Boss direct-command gate and vacancy auto-expansion: block create_wf/update_
 });
 
 it("Usage attribution: if a member is moved out of the department while running a task, the closure metrics are no longer attributed to the old department", async () => {
-	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
+	const { OrdonRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
 	const { dir, paths } = freshProject("usage-dept-move");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Yvie", role: "worker", department: "eng" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.start();
 	try {
 // Real timeline: at activation the usage bucket snapshots the old department eng; mid-way the member is moved to a direct post (department ""), so settling must book under the new affiliation.
@@ -1141,7 +1141,7 @@ it("Department dissolution: when the department board is unreadable, the warning
 	saveTeam(paths, team);
 	const boardPath = departmentBoardFile(paths, "eng");
 	mkdirSync(boardPath, { recursive: true });
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	inner(rt).pool.say = async () => {};
 	inner(rt).pool.insert = async () => "";
 	inner(rt).pool.setContext = async () => {};
@@ -1177,7 +1177,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 
 	const bossDeliveries: string[] = [];
 	const notices = new Map<string, string[]>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossDeliveries.push(text);
@@ -1201,7 +1201,7 @@ it("Department creation and move task transfer: both Boss/manager department cre
 //    - t-m1-own: boss -> m1 (an order under the new manager itself; never transferred to itself)
 //    - t-w1-act: boss -> w1 (active, with in-memory pending + waitBarrier + usage bucket; must be transferred to m1)
 //    - t-w2-rev: boss -> w2 (pending_review; must be transferred to m1 with an acceptance-pending hint)
-//    - t-w1-usr: user -> w1 (a /steward focus user-direct order; must not be hijacked)
+//    - t-w1-usr: user -> w1 (a /ordon focus user-direct order; must not be hijacked)
 //    - t-w4-move: boss -> w4 (later exercises the two-step create + move transfer to q1)
 		const now = Date.now();
 		inner(rt).tasks.mutateAssignedTasks((tasks, markDirty) => {

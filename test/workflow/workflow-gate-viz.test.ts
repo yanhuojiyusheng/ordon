@@ -1,6 +1,6 @@
 /**
  * Visualization & timeline telemetry for workflow 0-token `run` (gate) nodes:
- * - Entering a gate emits `upstreamMember (or owner) → system` (`⚙ steward`) with the redacted command preview;
+ * - Entering a gate emits `upstreamMember (or owner) → system` (`⚙ ordon`) with the redacted command preview;
  * - Settling/blocking a gate emits `system → owner` (`receipt`, `ok: true|false`) with explicit `PASS` / `FAIL`;
  * - Routing a gate onward to a downstream agent or fail-loop emits `system → nextTarget` with `[wfId/nodeId PASS|FAIL]`
  *   (no duplicate `boss → nextTarget` arrow), recorded verbatim into `ViewFeed`'s timeline.
@@ -9,15 +9,15 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ViewFeed } from "../../src/tui/view/feed.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -31,8 +31,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface GateHarness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	feed: ViewFeed;
 	deliverAs: (member: string, taskId: string, summary: string, fields?: { verdict?: "pass" | "fail" }) => void;
 	waitForStepTask: (wfId: string, nodeId: string, prevTaskId?: string) => Promise<string>;
@@ -40,7 +40,7 @@ interface GateHarness {
 
 function makeGateHarness(prefix: string): GateHarness {
 	const dir = initGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -51,7 +51,7 @@ function makeGateHarness(prefix: string): GateHarness {
 
 	const feed = new ViewFeed();
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onWarning: () => {},

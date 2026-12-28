@@ -2,14 +2,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { mergeTaskBrief, resolveTaskContract, resolveTaskGoal } from "../../src/workflow/brief.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -26,15 +26,15 @@ afterEach(async () => {
 
 describe("structured goal + contract persistence without splitBriefTail reverse-parsing", () => {
 	it("persists goal and contract as independent JSON fields and preserves field-shaped lines in goal across updateTask", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-contract-storage-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-contract-storage-"));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
@@ -108,9 +108,9 @@ describe("structured goal + contract persistence without splitBriefTail reverse-
 	});
 
 	it("remains backward-compatible when reading legacy tasks.json rows without goal/contract", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-contract-legacy-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-contract-legacy-"));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(
 			paths.tasks,

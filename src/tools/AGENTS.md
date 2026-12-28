@@ -4,7 +4,7 @@ Defines parameter schemas, prompt-level descriptions, execution dispatch and the
 
 ## Responsibilities and entry points
 
-- [boss/](boss/AGENTS.md): assembles the foreground Boss tools; after parameter validation they call the in-process `StewardRuntime` directly.
+- [boss/](boss/AGENTS.md): assembles the foreground Boss tools; after parameter validation they call the in-process `OrdonRuntime` directly.
 - [member/](member/AGENTS.md): assembles the employee tools inside the `rack` subprocess; state-writing and management tools go through the `member_rpc` synchronous request-response channel in `request.ts` so the front office validates and persists them, then return the result in the same turn's `tool_result` (the read-only local reads of `get_wf` / `plan` are provided by callbacks injected by `rack.ts`).
 - Shared SSOT tool-spec modules (strip-types clean, `.ts` relative value imports only, zero heavy deps): [wf-schema.ts](wf-schema.ts) (`create_wf` / `update_wf` / `finish_wf` / `get_wf` schemas, normalizers, and docs), [hire-schema.ts](hire-schema.ts) (`hire` schemas, docs, and shared flattening), [pool-schema.ts](pool-schema.ts) (`pool` schema and docs), and [org-tool-schemas.ts](org-tool-schemas.ts) (`dept`, `fire`, `note`, `bg_task`, `board`, `plan`, `talk`, and shared `worktree` `show` fields / ID deduper).
 - [wait.ts](wait.ts): the `wait` primitive shared by both sides (default `mode: "any"` pipeline mode with a configurable fallback wake via `waitTimeoutMs`, 60m default; Boss and managers may pass `mode: "all"` to enable the aggregation barrier); timing and cancellation are owned by each side's host.

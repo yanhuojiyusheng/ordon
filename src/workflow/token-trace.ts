@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { tryFileLock, type NotPromise } from "../project/lock.js";
-import { logLockPath, type StewardPaths } from "../project/paths.js";
+import { logLockPath, type OrdonPaths } from "../project/paths.js";
 import {
 	extractRawUsage,
 	type TokenTraceAction,
@@ -67,7 +67,7 @@ export interface TokenTraceAgent {
 	generation?: number;
 }
 
-/** Single-line trace record persisted to the active team's `.pi/steward/teams/<name>/logs/token-trace.jsonl`. */
+/** Single-line trace record persisted to the active team's `.pi/ordon/teams/<name>/logs/token-trace.jsonl`. */
 export interface TokenTraceRecord extends TurnTracePayload {
 	version: 1;
 	agent: TokenTraceAgent;
@@ -174,7 +174,7 @@ export interface CacheCauseBucket {
 	cost: number;
 }
 
-export type CacheMissCause = "ttlExpired" | "stewardReanchor" | "postCompression" | "coldStart" | "other";
+export type CacheMissCause = "ttlExpired" | "ordonReanchor" | "postCompression" | "coldStart" | "other";
 
 export interface CacheMissEvent {
 	ts: number;
@@ -188,7 +188,7 @@ export interface CacheMissEvent {
 	input: number;
 	cacheRead: number;
 	idleMs?: number;
-	stewardReanchored?: boolean;
+	ordonReanchored?: boolean;
 	postFoldTurn?: boolean;
 	cost: number;
 	triggerKey: string;
@@ -271,16 +271,16 @@ function emptyCauseBucket(): CacheCauseBucket {
 /**
  * Parse the token-trace output path.
  *
- * - `PI_STEWARD_TOKEN_TRACE` unset: enabled by default, returns `paths.tokenTrace` (the active team's `.pi/steward/teams/<name>/logs/token-trace.jsonl`)
+ * - `PI_ORDON_TOKEN_TRACE` unset: enabled by default, returns `paths.tokenTrace` (the active team's `.pi/ordon/teams/<name>/logs/token-trace.jsonl`)
  * - set to `0` / `false` / `off` / `none` / `no` / empty: tracing off (returns `undefined`)
  * - set to `1` / `true` / `on` / `yes`: use the default path
  * - set to any other non-empty string: treated as a custom output path
  */
 export function tokenTraceFile(
-	paths: Pick<StewardPaths, "tokenTrace">,
+	paths: Pick<OrdonPaths, "tokenTrace">,
 	env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-	const raw = env.PI_STEWARD_TOKEN_TRACE;
+	const raw = env.PI_ORDON_TOKEN_TRACE;
 	if (raw === undefined) return paths.tokenTrace;
 	const trimmed = raw.trim();
 	const lower = trimmed.toLowerCase();
@@ -291,10 +291,10 @@ export function tokenTraceFile(
 
 /** Trace path for reading: even when the current environment pauses writing, historical traces at the default location can still be read back. */
 function readableTokenTraceFile(
-	paths: Pick<StewardPaths, "tokenTrace">,
+	paths: Pick<OrdonPaths, "tokenTrace">,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	const raw = env.PI_STEWARD_TOKEN_TRACE;
+	const raw = env.PI_ORDON_TOKEN_TRACE;
 	if (raw === undefined) return paths.tokenTrace;
 	const trimmed = raw.trim();
 	const lower = trimmed.toLowerCase();
@@ -304,7 +304,7 @@ function readableTokenTraceFile(
 
 /** Parse the rotation byte ceiling of a single trace file (10 MiB by default). */
 export function tokenTraceMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
-	const raw = env.PI_STEWARD_TOKEN_TRACE_MAX_BYTES;
+	const raw = env.PI_ORDON_TOKEN_TRACE_MAX_BYTES;
 	if (!raw) return DEFAULT_TOKEN_TRACE_MAX_BYTES;
 	const parsed = Number.parseInt(raw.trim(), 10);
 	if (!Number.isFinite(parsed) || parsed < 1024) return DEFAULT_TOKEN_TRACE_MAX_BYTES;
@@ -334,7 +334,7 @@ const traceLockSleepCell = new Int32Array(new SharedArrayBuffer(4));
 /** Monotonic clock for the lock budget: a clock rolled back or jumped cannot exhaust the budget early or extend it indefinitely. */
 const traceClockNow = (): number => performance.now();
 
-/** Map a steward team trace file to the permanent lock tree; custom paths outside the state tree keep their sibling `.lock` keyed by absolute path. */
+/** Map a ordon team trace file to the permanent lock tree; custom paths outside the state tree keep their sibling `.lock` keyed by absolute path. */
 function traceLockFile(file: string): string {
 	return logLockPath(file);
 }
@@ -376,7 +376,7 @@ interface TraceLockOptions {
 
 /** Append one turn-level trace record (side-channel tolerance: write or rotation failures never throw into the main flow). */
 export function appendTokenTrace(
-	paths: Pick<StewardPaths, "tokenTrace">,
+	paths: Pick<OrdonPaths, "tokenTrace">,
 	record: TokenTraceRecord,
 	opts: { env?: NodeJS.ProcessEnv; maxBytes?: number } & TraceLockOptions = {},
 ): boolean {
@@ -534,7 +534,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 					...(typeof rawCache.idleMs === "number" && Number.isFinite(rawCache.idleMs)
 						? { idleMs: Math.max(0, rawCache.idleMs) }
 						: {}),
-					...(rawCache.stewardReanchored === true ? { stewardReanchored: true } : {}),
+					...(rawCache.ordonReanchored === true ? { ordonReanchored: true } : {}),
 				}
 			: undefined;
 
@@ -684,7 +684,7 @@ function cloneTraceRecord(r: TokenTraceRecord): TokenTraceRecord {
  * `readTokenTrace`.
  */
 function readTraceFile(filePath: string, out: TokenTraceRecord[]): void {
-	// The cache key is the absolute path: a custom `PI_STEWARD_TOKEN_TRACE` may be relative, and the same file under a different cwd cannot get crossed.
+	// The cache key is the absolute path: a custom `PI_ORDON_TOKEN_TRACE` may be relative, and the same file under a different cwd cannot get crossed.
 	const cacheKey = resolve(filePath);
 	if (!existsSync(filePath)) {
 		forgetTraceFile(cacheKey);
@@ -780,7 +780,7 @@ function readFreshSnapshot(filePath: string, rotatedPath: string, includeRotated
 /**
  * Read persisted turn-level trace records (by default merging the `.1` rotation backup and returning them in time order).
  *
- * Performance: `/steward cost` calls this on every frame refresh, and the original implementation re-read and re-parsed
+ * Performance: `/ordon cost` calls this on every frame refresh, and the original implementation re-read and re-parsed
  * the whole history (possibly 4~22MB) each time. Now each file caches its parse result keyed by identity+version
  * fingerprint via `readTraceFile`, doing a single stat while the fingerprint is unchanged; any change (append, in-place
  * rewrite of the same inode, rotation changing the inode) triggers a full re-read and re-parse, never incremental splicing.
@@ -788,7 +788,7 @@ function readFreshSnapshot(filePath: string, rotatedPath: string, includeRotated
  * semantics; a fully fingerprint-fresh pair is served straight from the cache without taking the trace lock.
  */
 export function readTokenTrace(
-	paths: Pick<StewardPaths, "tokenTrace">,
+	paths: Pick<OrdonPaths, "tokenTrace">,
 	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
 ): TokenTraceRecord[] {
 	const file = readableTokenTraceFile(paths, opts.env);
@@ -802,7 +802,7 @@ export function readTokenTrace(
 		readTraceFile(file, out);
 		return out;
 	};
-	// Fast path first: a fully cached same-generation pair needs neither the lock nor a re-read (the dominant `/steward cost` refresh case).
+	// Fast path first: a fully cached same-generation pair needs neither the lock nor a re-read (the dominant `/ordon cost` refresh case).
 	let out: TokenTraceRecord[] | undefined = readFreshSnapshot(file, rotated, includeRotated);
 	if (out) {
 		traceCacheCounters.lockSkips += 1;
@@ -917,7 +917,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 
 	const causes: Record<CacheMissCause, CacheCauseBucket> = {
 		ttlExpired: emptyCauseBucket(),
-		stewardReanchor: emptyCauseBucket(),
+		ordonReanchor: emptyCauseBucket(),
 		postCompression: emptyCauseBucket(),
 		coldStart: emptyCauseBucket(),
 		other: emptyCauseBucket(),
@@ -1213,8 +1213,8 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 				r.compression.kind === "bili_acp_marker"
 			) {
 				cause = "postCompression";
-			} else if (r.cache?.stewardReanchored) {
-				cause = "stewardReanchor";
+			} else if (r.cache?.ordonReanchored) {
+				cause = "ordonReanchor";
 			} else if (r.cache?.idleMs !== undefined && r.cache.idleMs >= TRACE_CACHE_TTL_MS) {
 				cause = "ttlExpired";
 			}
@@ -1236,7 +1236,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 				input: r.usage.input,
 				cacheRead: r.usage.cacheRead,
 				...(r.cache?.idleMs !== undefined ? { idleMs: r.cache.idleMs } : {}),
-				...(r.cache?.stewardReanchored ? { stewardReanchored: true } : {}),
+				...(r.cache?.ordonReanchored ? { ordonReanchored: true } : {}),
 				...(r.compression.postFoldTurn ? { postFoldTurn: true } : {}),
 				cost: r.usage.cost,
 				triggerKey: tKey,

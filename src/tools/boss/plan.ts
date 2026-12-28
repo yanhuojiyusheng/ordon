@@ -2,7 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import { pickLang } from "../../i18n/index.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossPlanParametersSchema, planToolDocs } from "../org-tool-schemas.js";
@@ -12,7 +12,7 @@ type PlanDetails =
 	| { status: "error"; ok: false };
 
 export function createPlanTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 	writePlanEntry?: (entry: PlanEntry) => void,
 ): ToolDefinition<typeof bossPlanParametersSchema, PlanDetails> {
 	const docs = planToolDocs("boss");

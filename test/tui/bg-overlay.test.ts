@@ -1,12 +1,12 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
-import { runStewardCommand, type StewardCommandDeps } from "../../src/extension/steward.js";
+import { runOrdonCommand, type OrdonCommandDeps } from "../../src/extension/ordon.js";
 import { BgOverlayComponent, BgOverlayController, bgOverlayHeight, renderBgOverlayLines, type BgOverlayHostBridge } from "../../src/tui/bg-overlay.js";
-import { StewardPanel } from "../../src/tui/ui.js";
+import { OrdonPanel } from "../../src/tui/ui.js";
 import { createPalette } from "../../src/tui/view/palette.js";
 import { BgTaskManager, type BgTaskView } from "../../src/workflow/bg-tasks.js";
-import type { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 import { fakeTheme } from "./_view-helpers.js";
 
@@ -41,7 +41,7 @@ function makeFakeTui(rows = 30): { tui: TUI; renders: number } {
 }
 
 describe("tui/ui statusBar background count", () => {
-	function makePanel(bgRunning: number, lang: "en" | "zh"): StewardPanel {
+	function makePanel(bgRunning: number, lang: "en" | "zh"): OrdonPanel {
 		const fakeRuntime = {
 			lines: () => [
 				{ name: "w1", codename: "W1", role: "worker", department: "", state: "idle" },
@@ -52,9 +52,9 @@ describe("tui/ui statusBar background count", () => {
 			paths: { teamName: "1222" },
 			bossActivePlan: () => undefined,
 			bgTasks: { runningCountAll: () => bgRunning },
-		} as unknown as StewardRuntime;
+		} as unknown as OrdonRuntime;
 		const theme = fakeTheme("dark") as unknown as Theme;
-		return new StewardPanel(fakeRuntime, theme, () => false, () => lang);
+		return new OrdonPanel(fakeRuntime, theme, () => false, () => lang);
 	}
 
 	it("hides background task count when 0 and displays it right after running count when > 0", () => {
@@ -318,8 +318,8 @@ describe("tui/bg-overlay half-screen renderer and keyboard interaction", () => {
 	});
 });
 
-describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
-	it("lists all owners' tasks, reads redacted live output, and routes /steward bg to overlay or plain text", async () => {
+describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
+	it("lists all owners' tasks, reads redacted live output, and routes /ordon bg to overlay or plain text", async () => {
 		const { dir, paths } = freshProject("bg-overlay-cli-");
 		let completed: string | undefined;
 		const mgr = new BgTaskManager(paths, (ev) => {
@@ -350,7 +350,7 @@ describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
 		expect(out.lines.join("\n")).toContain("step-two");
 		expect(out.lines.join("\n")).not.toContain("secret-tok-9999999999");
 
-		// /steward bg opens overlay when openBg returns true, and prints plain text on --plain or when id + lines are given.
+		// /ordon bg opens overlay when openBg returns true, and prints plain text on --plain or when id + lines are given.
 		const openedIds: Array<string | undefined> = [];
 		const notes: string[] = [];
 		const deps = {
@@ -374,19 +374,19 @@ describe("BgTaskManager team-wide read APIs and /steward bg command", () => {
 				openedIds.push(initialId);
 				return true;
 			},
-		} as unknown as StewardCommandDeps;
+		} as unknown as OrdonCommandDeps;
 
-		await runStewardCommand("bg", deps);
+		await runOrdonCommand("bg", deps);
 		expect(openedIds).toEqual([undefined]);
 
-		await runStewardCommand(`bg ${id}`, deps);
+		await runOrdonCommand(`bg ${id}`, deps);
 		expect(openedIds).toEqual([undefined, id]);
 
-		await runStewardCommand("bg --plain", deps);
+		await runOrdonCommand("bg --plain", deps);
 		expect(notes[0]).toContain("[BG TASKS 1 · 0 running]");
 		expect(notes[0]).toContain(id);
 
-		await runStewardCommand(`bg ${id} 20`, deps);
+		await runOrdonCommand(`bg ${id} 20`, deps);
 		expect(notes[1]).toContain(`[BG TASK ${id}]`);
 		expect(notes[1]).toContain("Owner: boss");
 		expect(notes[1]).toContain("step-two");

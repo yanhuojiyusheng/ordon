@@ -14,13 +14,13 @@ export type ChildEnumMode = "proc" | "ps" | "none";
 
 /**
  * Child-enumeration capability: `proc` (Linux via `/proc`), `ps` (other POSIX), `none` (win32).
- * `STEWARD_UNIT_TEST_CHILD_ENUM` exists only for fixtures to force a given branch (especially `none`).
+ * `ORDON_UNIT_TEST_CHILD_ENUM` exists only for fixtures to force a given branch (especially `none`).
  */
 export function childEnumMode(): ChildEnumMode {
-	const forced = process.env.STEWARD_UNIT_TEST_CHILD_ENUM?.trim();
+	const forced = process.env.ORDON_UNIT_TEST_CHILD_ENUM?.trim();
 	if (forced === "none" || forced === "proc" || forced === "ps") return forced;
 	if (forced !== undefined && forced !== "" && forced !== "auto") {
-		throw new Error(`STEWARD_UNIT_TEST_CHILD_ENUM only supports auto/proc/ps/none, got ${JSON.stringify(forced)}`);
+		throw new Error(`ORDON_UNIT_TEST_CHILD_ENUM only supports auto/proc/ps/none, got ${JSON.stringify(forced)}`);
 	}
 	if (process.platform === "linux") return "proc";
 	if (process.platform === "win32") return "none";

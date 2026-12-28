@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { memberDeliverableFile, memberDeliverablesDir, sessionFile } from "../../src/project/paths.ts";
 import type { MemberRpcPayload } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { poolState, rackState } from "./_rack-internals.ts";
@@ -53,7 +53,7 @@ it(
 		// Defect site: `deliver` was absent from `RACK_EVENT_KINDS`, so the host's `isRackEvent` frame filter dropped the
 		// member's deliver event at the IPC boundary — the deliverable was never persisted nor forwarded, while the member
 		// was told "Delivered v1" (silent loss). Full path exercised here: real rack child → stub model tool call → event frame
-		// on stdout → host `handleLine` → `StewardRuntime.delivery.deliverDeliverable` → `.vN.md` file + ledger pointer + receipt.
+		// on stdout → host `handleLine` → `OrdonRuntime.delivery.deliverDeliverable` → `.vN.md` file + ledger pointer + receipt.
 		const { dir, paths, team } = freshProject("deliver-ipc");
 		hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 		saveTeam(paths, team);
@@ -80,7 +80,7 @@ it(
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const bossReceipts: string[] = [];
 		const warnings: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-deliver-ipc",
 			idleCoalesceMs: 0,
@@ -185,7 +185,7 @@ it(
 		});
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const bossReceipts: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-deliver-ipc-fail",
 			idleCoalesceMs: 0,
@@ -264,7 +264,7 @@ it(
 		});
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const bossReceipts: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-deliver-ipc-cancel",
 			idleCoalesceMs: 0,
@@ -394,7 +394,7 @@ it(
 		});
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const bossReceipts: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-deliver-ipc-unknown",
 			idleCoalesceMs: 0,
@@ -495,7 +495,7 @@ it(
 async function inFlightDeliverProject(
 	label: string,
 	body: (ctx: {
-		rt: StewardRuntime;
+		rt: OrdonRuntime;
 		paths: ReturnType<typeof freshProject>["paths"];
 		taskId: string;
 		generation: number;
@@ -529,7 +529,7 @@ async function inFlightDeliverProject(
 	});
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const bossReceipts: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${label}`,
 		idleCoalesceMs: 0,

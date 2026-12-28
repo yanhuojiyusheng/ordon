@@ -209,8 +209,8 @@ export function simulateCommitSequence(options: {
 	const advanceAccumulatedCommit = (treeSha: string, parentCommit: string, tipCommit: string, id: string): string | undefined => {
 		const args =
 			mode === "no-ff"
-				? ["commit-tree", treeSha, "-p", parentCommit, "-p", tipCommit, "-m", `steward-preview:${id}`]
-				: ["commit-tree", treeSha, "-p", parentCommit, "-m", `steward-preview:${id}`];
+				? ["commit-tree", treeSha, "-p", parentCommit, "-p", tipCommit, "-m", `ordon-preview:${id}`]
+				: ["commit-tree", treeSha, "-p", parentCommit, "-m", `ordon-preview:${id}`];
 		return gitTrim(targetDir, args);
 	};
 
@@ -409,7 +409,7 @@ export function buildProjectContentTree(
 	options: { isolatedObjects?: boolean } = {},
 ): ProjectContentTreeBuild {
 	if (!head) return { ok: false, error: "head commit missing" };
-	const tmpDir = mkdtempSync(join(tmpdir(), "steward-preview-idx-"));
+	const tmpDir = mkdtempSync(join(tmpdir(), "ordon-preview-idx-"));
 	// Stamp the ownership marker right after creation so a crash/SIGKILL leftover is reclaimable by
 	// `sweepStaleTempDirs` once idle; an unmarked same-prefix directory is never swept. Best-effort:
 	// a marker failure must not break the snapshot (the unmarked leftover is kept, never mis-deleted).
@@ -473,7 +473,7 @@ function snapshotWorktreeCommit(
 			"-p",
 			head,
 			"-m",
-			`steward-preview-snapshot:${record.taskId}`,
+			`ordon-preview-snapshot:${record.taskId}`,
 		]);
 		if (!virtualCommit) {
 			return { ok: false, error: "git commit-tree failed for dirty worktree snapshot" };
@@ -728,7 +728,7 @@ export interface IntegrationPreviewResult {
 	finalTreeSha?: string;
 	/** Exact resolved input commits used during simulation (`id` + snapshot commit SHA, plus the captured `head` and `treeOid` for dirty inputs). */
 	resolvedInputs?: Array<{ id: string; commit: string; head?: string; treeOid?: string }>;
-	/** Content-addressed verification provenance matched against `finalTreeSha` (populated when a steward state root is available). */
+	/** Content-addressed verification provenance matched against `finalTreeSha` (populated when a ordon state root is available). */
 	provenance?: DeliveryTreeProvenance;
 	error?: string;
 	text: string;

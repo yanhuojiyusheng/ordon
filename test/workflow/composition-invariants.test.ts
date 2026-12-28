@@ -16,14 +16,14 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { pauseStateFile, stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import { pauseStateFile, ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createDeptTool } from "../../src/tools/boss/dept.ts";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { mutateWorkflowLedger, readWorkflowLedgerStrict } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { inspectRuntimeStateForHost, reconcileRuntimeStateForHost } from "../../src/workflow/state-reconcile.ts";
 import { readTaskVerification } from "../../src/workflow/verification-store.ts";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
@@ -60,13 +60,13 @@ function sha256TeamNormalized(filePath: string): string | null {
 }
 
 /**
- * Byte-level digest of all core Steward durable ledgers (`team.json`, `workflows.json`,
+ * Byte-level digest of all core Ordon durable ledgers (`team.json`, `workflows.json`,
  * `tasks.json`, `pause.json`, and every `worktree-index/*.json`).
  * Pass `{ ignoreTeamRevision: true }` for rollback assertions where `saveTeamNow` intentionally
  * increments `team.revision` monotonically to invalidate Rack caches while restoring all team content.
  */
 function captureStateDigest(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	options?: { ignoreTeamRevision?: boolean },
 ): Record<string, string | null> {
 	const out: Record<string, string | null> = {
@@ -85,11 +85,11 @@ function captureStateDigest(
 	return out;
 }
 
-function runtimeHostOf(rt: StewardRuntime): Parameters<typeof inspectRuntimeStateForHost>[0] {
+function runtimeHostOf(rt: OrdonRuntime): Parameters<typeof inspectRuntimeStateForHost>[0] {
 	return (rt as unknown as { host: Parameters<typeof inspectRuntimeStateForHost>[0] }).host;
 }
 
-function runtimeHooksOf(rt: StewardRuntime): Parameters<typeof reconcileRuntimeStateForHost>[1] {
+function runtimeHooksOf(rt: OrdonRuntime): Parameters<typeof reconcileRuntimeStateForHost>[1] {
 	return (
 		rt as unknown as { workflowEngineHooks(): Parameters<typeof reconcileRuntimeStateForHost>[1] }
 	).workflowEngineHooks();
@@ -99,7 +99,7 @@ function runtimeHooksOf(rt: StewardRuntime): Parameters<typeof reconcileRuntimeS
  * Oracle: asserts that a legal runtime state has zero Doctor findings, and running
  * `doctor --fix` twice in a row leaves every durable ledger byte-for-byte unchanged.
  */
-async function assertDoctorCleanAndIdempotent(rt: StewardRuntime, paths: StewardPaths, label: string): Promise<void> {
+async function assertDoctorCleanAndIdempotent(rt: OrdonRuntime, paths: OrdonPaths, label: string): Promise<void> {
 	const host = runtimeHostOf(rt);
 	const hooks = runtimeHooksOf(rt);
 	const beforeDigest = captureStateDigest(paths);
@@ -121,8 +121,8 @@ async function assertDoctorCleanAndIdempotent(rt: StewardRuntime, paths: Steward
 
 /** Oracle: asserts Host and Rack return identical structured `section: "templates"` JSON views. */
 function assertHostRackTemplatesParity(
-	rt: StewardRuntime,
-	paths: StewardPaths,
+	rt: OrdonRuntime,
+	paths: OrdonPaths,
 	actor: string,
 	role: string,
 ): GetWfJsonSnapshot {
@@ -148,13 +148,13 @@ function git(cwd: string, args: string[]): string {
 }
 
 interface ControlledRuntime {
-	rt: StewardRuntime;
+	rt: OrdonRuntime;
 	deliverAs: (member: string, taskId: string, summary: string, verdict?: DeliverableVerdict) => void;
 	releaseMember: (member: string, status?: "done" | "failed") => void;
 	waitForRunning: (member: string) => Promise<void>;
 }
 
-function attachControlledPool(rt: StewardRuntime): ControlledRuntime {
+function attachControlledPool(rt: OrdonRuntime): ControlledRuntime {
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
 	const activeMembers = new Set<string>();
 
@@ -238,7 +238,7 @@ function attachControlledPool(rt: StewardRuntime): ControlledRuntime {
 }
 
 function makeRuntime(dir: string, sessionId = "sess-inv"): ControlledRuntime {
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		deliverToBoss: () => true,
@@ -256,7 +256,7 @@ function makeRuntime(dir: string, sessionId = "sess-inv"): ControlledRuntime {
 describe("composition invariants: Pillar 1 — read-only purity & preview ≡ execute", () => {
 	it("all preview and read-only query surfaces leave durable ledgers 100% byte-identical", async () => {
 		const dir = freshTemplateRepo("inv-readonly-purity");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -367,7 +367,7 @@ describe("composition invariants: Pillar 1 — read-only purity & preview ≡ ex
 		"transfer preview rework-rebind hint ≡ live manager create_wf({ wfId }) ($label)",
 		async ({ wfStatus, nodeTarget, moveMembers, expectRebindWarning, expectReworkOk }) => {
 			const dir = freshTemplateRepo("inv-transfer-rework-matrix");
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			const ctrl = makeRuntime(dir);
 			const { rt } = ctrl;
 
@@ -437,7 +437,7 @@ describe("composition invariants: Pillar 1 — read-only purity & preview ≡ ex
 		"create_wf preview settlement mode ≡ actual quiescence outcome ($label)",
 		async ({ target, readOnly, expectedSettlement }) => {
 			const dir = freshTemplateRepo("inv-settlement-preview-parity");
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			const ctrl = makeRuntime(dir);
 			const { rt } = ctrl;
 
@@ -488,7 +488,7 @@ describe("composition invariants: Pillar 1 — read-only purity & preview ≡ ex
 describe("composition invariants: Pillars 2 & 3 — doctor no-op, idempotency, reload & Host≡Rack", () => {
 	it("manager replacement (m1 -> m2) stays doctor-clean across reload and preserves Host≡Rack parity", async () => {
 		const dir = freshTemplateRepo("inv-mgr-replace-doctor-reload");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl1 = makeRuntime(dir, "sess-1");
 		const { rt: rt1 } = ctrl1;
 
@@ -529,7 +529,7 @@ describe("composition invariants: Pillars 2 & 3 — doctor no-op, idempotency, r
 
 	it("pause → restart → resume preserves pause.json SSOT, blocks dispatch while paused, and stays doctor-clean", async () => {
 		const dir = freshTemplateRepo("inv-pause-restart-resume");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl1 = makeRuntime(dir, "sess-pause-1");
 		const { rt: rt1 } = ctrl1;
 		rt1.start();
@@ -562,7 +562,7 @@ describe("composition invariants: Pillars 2 & 3 — doctor no-op, idempotency, r
 
 	it("doctor repair of cross-ledger drift is strictly idempotent: fix(fix(S)) === fix(S)", async () => {
 		const dir = freshTemplateRepo("inv-doctor-idempotent");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl = makeRuntime(dir);
 		const { rt } = ctrl;
 
@@ -615,7 +615,7 @@ describe("composition invariants: Pillars 2 & 3 — doctor no-op, idempotency, r
 describe("composition invariants: Pillar 4 — partial failure → complete rollback → reload", () => {
 	it("mid-batch multi-worktree transfer failure restores all 4 ledgers byte-for-byte and reloads cleanly", async () => {
 		const dir = freshTemplateRepo("inv-partial-rollback-reload");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl1 = makeRuntime(dir, "sess-rb-1");
 		const { rt: rt1 } = ctrl1;
 
@@ -682,7 +682,7 @@ describe("composition invariants: Pillar 4 — partial failure → complete roll
 describe("composition invariants: Pillar 5 — composed lifecycle chains", () => {
 	it("snapshot → ({ run } + Explorer verify) → hold → release → merge lands exact verified treeSha cleanly", async () => {
 		const dir = freshTemplateRepo("inv-snapshot-verify-merge");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl = makeRuntime(dir);
 		const { rt } = ctrl;
 
@@ -697,7 +697,7 @@ describe("composition invariants: Pillar 5 — composed lifecycle chains", () =>
 
 		writeFileSync(join(deptWt!.path, "verified-feature.txt"), "hello-verified\n", "utf8");
 		git(deptWt!.path, ["add", "verified-feature.txt"]);
-		git(deptWt!.path, ["commit", "-m", "feat: verified feature\n\nSteward-Unit: wf-u1"]);
+		git(deptWt!.path, ["commit", "-m", "feat: verified feature\n\nOrdon-Unit: wf-u1"]);
 
 		const wtTool = createWorktreeTool(() => rt);
 		const snap = await wtTool.execute(
@@ -762,7 +762,7 @@ describe("composition invariants: Pillar 5 — composed lifecycle chains", () =>
 
 	it("loop block → update_wf(extendCycles) → awaiting_settlement → update_wf(append check) → finish_wf(merge) leaves zero orphans", async () => {
 		const dir = freshTemplateRepo("inv-update-retry-settle");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const ctrl = makeRuntime(dir);
 		const { rt } = ctrl;
 

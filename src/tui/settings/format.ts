@@ -1,7 +1,7 @@
-import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigScope } from "../../project/config.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames } from "../../rack/model-spec.js";
-import type { MemberRole, StewardConfig, ThinkingLevel } from "../../team/types.js";
+import type { MemberRole, OrdonConfig, ThinkingLevel } from "../../team/types.js";
 import { enumeratedDepartmentDepth, LEVEL_KEY_RE, NON_MANAGER_ROLES } from "./types.js";
 
 /** Role pair copy (exported for bilingual consistency assertions). */
@@ -12,54 +12,54 @@ export const ROLE_LABELS: Record<MemberRole, BilingualText> = {
 	explorer: { en: "Explorer", zh: "探索者 (explorer)" },
 };
 
-export function languageDisplayLabel(lang: StewardLanguage): string {
+export function languageDisplayLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "en (English)", zh: "zh (中文)" });
 }
 
-export function parseLanguageDisplay(label: string): StewardLanguage {
+export function parseLanguageDisplay(label: string): OrdonLanguage {
 	return label.trim().toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-export function followBossLabel(lang: StewardLanguage): string {
+export function followBossLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "Follow Boss", zh: "跟随 boss" });
 }
 
-export function followLeaderLabel(level: number, lang: StewardLanguage): string {
+export function followLeaderLabel(level: number, lang: OrdonLanguage): string {
 	if (level <= 1) return followBossLabel(lang);
 	return pickLang(lang, { en: `Follow L${level - 1}`, zh: `继承 L${level - 1} 部长` });
 }
 
-export function managerLevelLabel(level: number, totalDepth: number, lang: StewardLanguage): string {
+export function managerLevelLabel(level: number, totalDepth: number, lang: OrdonLanguage): string {
 	if (totalDepth <= 1) return pickLang(lang, { en: "Manager (L1)", zh: "部长 (manager)" });
 	if (level === 1) return pickLang(lang, { en: "Manager L1 (Dept Lead)", zh: "一级部长 (L1)" });
 	return pickLang(lang, { en: `Manager L${level} (Sub-dept Lead)`, zh: `${level} 级部长 (L${level})` });
 }
 
-export function scopeShortLabel(scope: ConfigScope, lang: StewardLanguage): string {
+export function scopeShortLabel(scope: ConfigScope, lang: OrdonLanguage): string {
 	const zh = scope === "global" ? "全局" : scope === "team" ? "当前团队" : "项目";
 	const en = scope === "global" ? "Global" : scope === "team" ? "Team" : "Project";
 	return pickLang(lang, { en, zh });
 }
 
-export function scopeDisplayLabel(scope: ConfigScope, lang: StewardLanguage): string {
-	const zh = scope === "global" ? "全局 (~/.pi/steward)" : scope === "team" ? "当前团队" : "项目 (.pi/steward)";
-	const en = scope === "global" ? "Global (~/.pi/steward)" : scope === "team" ? "Current Team" : "Project (.pi/steward)";
+export function scopeDisplayLabel(scope: ConfigScope, lang: OrdonLanguage): string {
+	const zh = scope === "global" ? "全局 (~/.pi/ordon)" : scope === "team" ? "当前团队" : "项目 (.pi/ordon)";
+	const en = scope === "global" ? "Global (~/.pi/ordon)" : scope === "team" ? "Current Team" : "Project (.pi/ordon)";
 	return pickLang(lang, { en, zh });
 }
 
-export function offPiDefaultLabel(lang: StewardLanguage): string {
+export function offPiDefaultLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "Off (Pi default)", zh: "关闭 (Pi 默认)" });
 }
 
-export function unlimitedLabel(lang: StewardLanguage): string {
+export function unlimitedLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "Unlimited", zh: "不限" });
 }
 
-export function offLabel(lang: StewardLanguage): string {
+export function offLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "Off", zh: "关闭" });
 }
 
-export function formatRatio(ratio: number, lang: StewardLanguage): string {
+export function formatRatio(ratio: number, lang: OrdonLanguage): string {
 	return ratio <= 0 ? offPiDefaultLabel(lang) : `${Math.round(ratio * 100)}%`;
 }
 
@@ -108,7 +108,7 @@ export function parseDurationLabel(label: string): number {
 }
 
 /** Read the explicit manager model for a given department level (L1 falls back to the legacy `roleModels.manager`). */
-export function configuredManagerModelForLevel(cfg: StewardConfig, level: number): string | undefined {
+export function configuredManagerModelForLevel(cfg: OrdonConfig, level: number): string | undefined {
 	const explicit = cfg.managerModels?.[String(level)]?.trim();
 	if (explicit) return explicit;
 	if (level === 1) return cfg.roleModels?.manager?.trim() || undefined;
@@ -116,7 +116,7 @@ export function configuredManagerModelForLevel(cfg: StewardConfig, level: number
 }
 
 /** Read the explicit manager thinking level for a given department level (L1 falls back to the legacy `roleThinking.manager`). */
-export function configuredManagerThinkingForLevel(cfg: StewardConfig, level: number): ThinkingLevel | undefined {
+export function configuredManagerThinkingForLevel(cfg: OrdonConfig, level: number): ThinkingLevel | undefined {
 	const explicit = cfg.managerThinking?.[String(level)];
 	if (explicit) return explicit;
 	if (level === 1) return cfg.roleThinking?.manager;
@@ -124,7 +124,7 @@ export function configuredManagerThinkingForLevel(cfg: StewardConfig, level: num
 }
 
 /** Read the explicit manager skills allowlist for a given department level (L1 falls back to the legacy `roleSkills.manager`). */
-export function configuredManagerSkillsForLevel(cfg: StewardConfig, level: number): string[] | undefined {
+export function configuredManagerSkillsForLevel(cfg: OrdonConfig, level: number): string[] | undefined {
 	const explicit = cfg.managerSkills?.[String(level)];
 	if (Array.isArray(explicit)) return explicit;
 	if (level === 1 && Array.isArray(cfg.roleSkills?.manager)) return cfg.roleSkills.manager;
@@ -132,7 +132,7 @@ export function configuredManagerSkillsForLevel(cfg: StewardConfig, level: numbe
 }
 
 /** Resolve the effective inherited manager skills allowlist for a department level (`[]` = all disabled by default). */
-export function effectiveManagerSkillsForLevel(cfg: StewardConfig, level: number): string[] {
+export function effectiveManagerSkillsForLevel(cfg: OrdonConfig, level: number): string[] {
 	for (let cursor = Math.max(1, level); cursor >= 1; cursor -= 1) {
 		const explicit = configuredManagerSkillsForLevel(cfg, cursor);
 		if (explicit !== undefined) return normalizeSkillNames(explicit);
@@ -140,15 +140,15 @@ export function effectiveManagerSkillsForLevel(cfg: StewardConfig, level: number
 	return [];
 }
 
-export function allDisabledSkillsLabel(lang: StewardLanguage): string {
+export function allDisabledSkillsLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "All disabled", zh: "全部不启用" });
 }
 
-export function allLoadedSkillsLabel(lang: StewardLanguage): string {
+export function allLoadedSkillsLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "All loaded", zh: "全部启用" });
 }
 
-export function formatSkillListCompact(skills: readonly string[], lang: StewardLanguage): string {
+export function formatSkillListCompact(skills: readonly string[], lang: OrdonLanguage): string {
 	const list = normalizeSkillNames(skills);
 	if (list.length === 0) return allDisabledSkillsLabel(lang);
 	if (list.includes(ALL_LOADED_SKILLS_WILDCARD)) return allLoadedSkillsLabel(lang);
@@ -162,7 +162,7 @@ export function formatSkillListCompact(skills: readonly string[], lang: StewardL
 export function formatSkillTierValue(
 	explicit: readonly string[] | undefined,
 	inheritLabel: string | undefined,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): string {
 	if (explicit === undefined) return inheritLabel ?? allDisabledSkillsLabel(lang);
 	const list = normalizeSkillNames(explicit);
@@ -182,7 +182,7 @@ function formatSkillBadge(skills: readonly string[]): string {
 	return `${list.length}`;
 }
 
-export function summarizeSkillOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+export function summarizeSkillOverrides(cfg: OrdonConfig, lang: OrdonLanguage): string {
 	const pairs: string[] = [];
 	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();
@@ -210,7 +210,7 @@ export function summarizeSkillOverrides(cfg: StewardConfig, lang: StewardLanguag
 	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
-export function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+export function summarizeModelOverrides(cfg: OrdonConfig, lang: OrdonLanguage): string {
 	const pairs: string[] = [];
 	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();
@@ -236,7 +236,7 @@ export function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguag
 	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
-export function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+export function summarizeThinkingOverrides(cfg: OrdonConfig, lang: OrdonLanguage): string {
 	const pairs: string[] = [];
 	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();

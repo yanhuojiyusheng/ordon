@@ -1,10 +1,10 @@
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import type { HireRequest } from "../team/approval.js";
 import type { MemberStatus, Team } from "../team/types.js";
-import { buildStewardState, type InjectInput, type MemberTaskEntry, type StewardState, type StatePaths, type WorkflowBoardEntry } from "./inject.js";
+import { buildOrdonState, type InjectInput, type MemberTaskEntry, type OrdonState, type StatePaths, type WorkflowBoardEntry } from "./inject.js";
 
 /**
- * Assembles the front-desk Boss's task title, self-edit counters, stall reminders and the `[STEWARD ACTIVE]` state block.
+ * Assembles the front-desk Boss's task title, self-edit counters, stall reminders and the `[ORDON ACTIVE]` state block.
  *
  * The kickoff dialog and the `propose_plan` draft lock have been removed: the Boss builds root tasks itself via
  * `create_task({ target: "boss", ... })`, maintains personal steps with `plan`, and closes tasks with `finish_task`.
@@ -19,7 +19,7 @@ export class PlanState {
 
 	private readonly onChange?: () => void;
 
-	constructor(_paths: StewardPaths, onChange?: () => void) {
+	constructor(_paths: OrdonPaths, onChange?: () => void) {
 		this.onChange = onChange;
 	}
 
@@ -64,8 +64,8 @@ export class PlanState {
 		pausedMembers?: number;
 		pausedReason?: string;
 		externalRevision?: number;
-	}): StewardState | undefined {
-		const state = buildStewardState({
+	}): OrdonState | undefined {
+		const state = buildOrdonState({
 			task: this.task,
 			spanConfig: input.spanConfig,
 			team: input.team,

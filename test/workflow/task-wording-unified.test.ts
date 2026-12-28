@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { notifyDependencyBlockedForHost } from "../../src/workflow/tasks/dependencies.ts";
 import { activeReviewRefusalMessage } from "../../src/workflow/tasks/shared.ts";
@@ -35,9 +35,9 @@ it("task-model wording: shared review refusal and dependency-blocked notice refe
 });
 
 it("task-model wording: task operation refusals never expose legacy tool names", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-task-wording-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-task-wording-"));
 	buildSampleTeam(dir);
-	const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-task-wording", deliverToBoss: () => {} }));
+	const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-task-wording", deliverToBoss: () => {} }));
 	try {
 		rt.pool.runTask = async () => ({ status: "done", text: "done" });
 		rt.pool.say = async () => {};

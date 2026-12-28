@@ -63,7 +63,7 @@ export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "mana
  * - `interrupted` — a previous process died with the run unfinished; nothing is
  *                   running now, so it must not be reported as stuck (report M3)
  * - `dead`    — process/session gone without a clean finish
- * - `stopped` — the user asked this member's session to stop (`/steward stop`);
+ * - `stopped` — the user asked this member's session to stop (`/ordon stop`);
  *               the session is gone on purpose, so `/reload` must not rebuild it
  */
 export type MemberState = "idle" | "running" | "waiting" | "stuck" | "interrupted" | "dead" | "stopped";
@@ -344,9 +344,9 @@ export function maxUsage(a: MemberUsage | undefined, b: MemberUsage | undefined)
 	};
 }
 
-export interface StewardConfig {
-	/** Project primary language for Steward UI/settings (`"en"` default, `"zh"` supported). */
-	language: StewardLanguage;
+export interface OrdonConfig {
+	/** Project primary language for Ordon UI/settings (`"en"` default, `"zh"` supported). */
+	language: OrdonLanguage;
 	/** Sessions hosted per rack process. */
 	rackSize: number;
 	/** Hard cap on total team size. */
@@ -410,13 +410,13 @@ export interface StewardConfig {
 	codemode: boolean;
 	/** Whether to run the read-only role's (reviewer) bash inside a Linux bubblewrap read-only sandbox (default true; falls back to the role convention when unavailable). */
 	readonlySandbox: boolean;
-	/** Automatically checkpoint uncommitted changes on Steward-owned department (`dept-*`) worktrees before branching subordinate worktrees so they inherit department WIP cleanly without merge-back or writeScope conflicts (default true; never touches the user's root repo). */
+	/** Automatically checkpoint uncommitted changes on Ordon-owned department (`dept-*`) worktrees before branching subordinate worktrees so they inherit department WIP cleanly without merge-back or writeScope conflicts (default true; never touches the user's root repo). */
 	deptAutoCheckpoint: boolean;
 	/** Direct inline token cap for clone hiring (cloneFrom) and role-switch history distillation (default 50000; beyond it Pi's compaction summary is used). */
 	cloneInlineTokenLimit: number;
 	/** Context compaction config for member sessions (whether to load the user's installed billion-context extension and the Pi native compaction trigger cap). */
 	memberCompaction: MemberCompactionConfig;
-	/** Optional config for the `/steward view` visualization. */
+	/** Optional config for the `/ordon view` visualization. */
 	view?: {
 		/** Motion switch: with `off` arrows do not fly — the whole line appears and disappears after 1 second. */
 		motion?: "on" | "off";
@@ -447,7 +447,7 @@ export interface GateQueueConfig {
 export interface RackConfig {
 	/**
 	 * Environment variables injected into rack child processes (`string` sets, `null` unsets an inherited or
-	 * upper-layer variable). Protected kernel invariants (`PI_STEWARD_IN_RACK`, `PI_STEWARD_HOST_SDK`) cannot be
+	 * upper-layer variable). Protected kernel invariants (`PI_ORDON_IN_RACK`, `PI_ORDON_HOST_SDK`) cannot be
 	 * overridden. Takes effect for newly spawned or respawned rack processes.
 	 */
 	env?: Record<string, string | null>;
@@ -472,12 +472,12 @@ export interface MemberCompactionConfig {
 }
 
 /** Body language option (default `"en"`; full Chinese `"zh"` switching is kept). */
-export type StewardLanguage = "en" | "zh";
+export type OrdonLanguage = "en" | "zh";
 
 /** How receipts are delivered. */
 export type BossDelivery = "auto" | "steer" | "queue";
 
-export const DEFAULT_CONFIG: StewardConfig = {
+export const DEFAULT_CONFIG: OrdonConfig = {
 	language: "en",
 	rackSize: 6,
 	maxTeamSize: 30,

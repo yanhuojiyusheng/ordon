@@ -1,6 +1,6 @@
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { BRIEF_TAIL_START_RE } from "./brief.js";
 import { clipText, redactCommandSecrets, summarizeReceipt } from "./report.js";
@@ -16,7 +16,7 @@ export interface SharedFact {
 	report: string;
 	/** Branch name recorded when finishing inside an isolated worktree; updated after merge or discard. */
 	worktreeBranch?: string;
-	/** Actual changed-file list extracted from git (Steward state directories excluded). */
+	/** Actual changed-file list extracted from git (Ordon state directories excluded). */
 	touchedFiles?: string[];
 	at: number;
 }
@@ -51,7 +51,7 @@ function redactFactText(fact: SharedFact): SharedFact {
 }
 
 function escapeFactsClosingTag(text: string): string {
-	return text.replace(/<\/steward-facts>/gi, "<\\/steward-facts>");
+	return text.replace(/<\/ordon-facts>/gi, "<\\/ordon-facts>");
 }
 
 /** Build the compact fact record about to be written to facts.json. */
@@ -137,7 +137,7 @@ function sanitizeStoredFact(value: unknown): SharedFact | undefined {
 }
 
 /** Read the recorded shared facts; a missing file or a FIFO placeholder returns empty, while corruption or other read errors throw. */
-export function readFacts(paths: StewardPaths): SharedFact[] {
+export function readFacts(paths: OrdonPaths): SharedFact[] {
 	const read = readRegularFileDetailedSync(paths.facts);
 	if (!read.ok) {
 		if (read.reason === "missing" || read.reason === "fifo") return [];
@@ -163,7 +163,7 @@ export function readFacts(paths: StewardPaths): SharedFact[] {
 }
 
 /** Update facts.json inside the state lock; a corrupted original is first quarantined as `.corrupt-<ts>`, never silently overwritten. */
-function mutateFacts(paths: StewardPaths, update: (facts: SharedFact[]) => SharedFact[]): void {
+function mutateFacts(paths: OrdonPaths, update: (facts: SharedFact[]) => SharedFact[]): void {
 	withStateLock(paths, () => {
 		let current: SharedFact[];
 		try {
@@ -180,12 +180,12 @@ function mutateFacts(paths: StewardPaths, update: (facts: SharedFact[]) => Share
 }
 
 /** Append or overwrite the completed fact of the same taskId. */
-export function recordFact(paths: StewardPaths, fact: SharedFact): void {
+export function recordFact(paths: OrdonPaths, fact: SharedFact): void {
 	mutateFacts(paths, (facts) => [...facts.filter((item) => item.taskId !== fact.taskId), redactFactText(fact)]);
 }
 
 /** When the worktree has been merged, clear the pending-merge marker so later members know the change is on the base branch. */
-export function markFactMerged(paths: StewardPaths, taskId: string): void {
+export function markFactMerged(paths: OrdonPaths, taskId: string): void {
 	if (!existsSync(paths.facts)) return;
 	mutateFacts(paths, (facts) => {
 		if (!facts.some((item) => item.taskId === taskId && item.worktreeBranch)) return facts;
@@ -198,13 +198,13 @@ export function markFactMerged(paths: StewardPaths, taskId: string): void {
 }
 
 /** When a worktree's change is discarded, remove the shared fact so later members are not misled into thinking it still applies. */
-export function removeFact(paths: StewardPaths, taskId: string): void {
+export function removeFact(paths: OrdonPaths, taskId: string): void {
 	if (!existsSync(paths.facts)) return;
 	mutateFacts(paths, (facts) => facts.filter((item) => item.taskId !== taskId));
 }
 
 /** Clear the previous task's shared facts when starting a brand new task. */
-export function clearFacts(paths: StewardPaths): void {
+export function clearFacts(paths: OrdonPaths): void {
 	withStateLock(paths, () => {
 		rmSync(paths.facts, { force: true });
 	});

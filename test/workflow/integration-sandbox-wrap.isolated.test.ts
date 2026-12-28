@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import {
@@ -11,7 +11,7 @@ import {
 	type RunAcceptanceChecksOptions,
 } from "../../src/workflow/acceptance-runner.js";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 const { sandboxState, sandboxCalls, readonlySandboxCalls } = vi.hoisted(() => ({
@@ -51,13 +51,13 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 function freshGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 function addWorkerWorktree(dir: string, name: string): string {
 	const baseSha = gitIn(dir, "rev-parse", "HEAD");
-	const wtDir = join(dir, ".pi", "steward", "worktrees", name);
-	gitIn(dir, "worktree", "add", "-b", `steward/${name}`, wtDir, baseSha);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", name);
+	gitIn(dir, "worktree", "add", "-b", `ordon/${name}`, wtDir, baseSha);
 	return wtDir;
 }
 
@@ -72,15 +72,15 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000, label = "co
 
 interface GraphHarness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	deliverAs: (memberName: string, taskId: string, summary: string, onBeforeDeliver?: () => void) => void;
 	waitForMemberRunning: (memberName: string) => Promise<void>;
 }
 
 function makeGraphHarness(prefix: string): GraphHarness {
 	const dir = freshGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -89,7 +89,7 @@ function makeGraphHarness(prefix: string): GraphHarness {
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -200,8 +200,8 @@ function runCheckOptions(spy: { mock: { calls: unknown[][] } }): RunAcceptanceCh
 
 describe("integration candidate sandbox wrap", () => {
 	it("runs integration candidate checks through the supplied sandboxWrap", async () => {
-		const dir = freshGitRepo("steward-integ-wrap-");
-		const paths = stewardPaths(dir);
+		const dir = freshGitRepo("ordon-integ-wrap-");
+		const paths = ordonPaths(dir);
 		const wtDir = addWorkerWorktree(dir, "wt-wrap");
 		writeFileSync(join(wtDir, "a.ts"), "export const a = 2;\n", "utf8");
 		gitIn(wtDir, "add", "a.ts");
@@ -230,8 +230,8 @@ describe("integration candidate sandbox wrap", () => {
 	});
 
 	it("still runs integration candidate checks normally without a sandboxWrap", async () => {
-		const dir = freshGitRepo("steward-integ-wrap-plain-");
-		const paths = stewardPaths(dir);
+		const dir = freshGitRepo("ordon-integ-wrap-plain-");
+		const paths = ordonPaths(dir);
 		const wtDir = addWorkerWorktree(dir, "wt-plain");
 		writeFileSync(join(wtDir, "a.ts"), "export const a = 3;\n", "utf8");
 		gitIn(wtDir, "add", "a.ts");
@@ -254,7 +254,7 @@ describe("integration candidate sandbox wrap", () => {
 
 	it("forwards the non-boss sandboxWrap into integration candidate checks from the workflow engine", async () => {
 		sandboxState.available = true;
-		const h = makeGraphHarness("steward-integ-graph-nonboss-");
+		const h = makeGraphHarness("ordon-integ-graph-nonboss-");
 		const spy = await runNonBossIntegrationPipeline(h, ["echo integ-ok"]);
 
 		const calls = runCheckOptions(spy);
@@ -273,7 +273,7 @@ describe("integration candidate sandbox wrap", () => {
 
 	it("keeps boss integration gate runs unsandboxed", async () => {
 		sandboxState.available = true;
-		const h = makeGraphHarness("steward-integ-graph-boss-");
+		const h = makeGraphHarness("ordon-integ-graph-boss-");
 		const spy = vi.spyOn(AcceptanceRunner.prototype, "runChecks");
 
 		const created = await h.rt.createWf("boss", {
@@ -296,7 +296,7 @@ describe("integration candidate sandbox wrap", () => {
 
 	it("omits sandboxWrap from both gate and integration runs when no sandbox is available", async () => {
 		sandboxState.available = false;
-		const h = makeGraphHarness("steward-integ-graph-nosandbox-");
+		const h = makeGraphHarness("ordon-integ-graph-nosandbox-");
 		const spy = await runNonBossIntegrationPipeline(h, ["echo nosandbox-ok"]);
 
 		const calls = runCheckOptions(spy);
@@ -311,7 +311,7 @@ describe("integration candidate sandbox wrap", () => {
 
 	it("wraps non-isolated non-boss read-only { run } gates in read-only sandboxCommand", async () => {
 		sandboxState.available = true;
-		const h = makeGraphHarness("steward-ro-run-sandbox-");
+		const h = makeGraphHarness("ordon-ro-run-sandbox-");
 		const init = h.rt.ensureDepartmentWorktree("dev", { owner: "m1", assigner: "boss" });
 		expect(init.ok, init.message).toBe(true);
 		const deptWt = h.rt.departmentWorktreeOf("dev")!;
@@ -341,8 +341,8 @@ describe("integration candidate sandbox wrap", () => {
 	});
 
 	it("prepends both node_modules/.bin and .venv/bin into AcceptanceRunner PATH", async () => {
-		const dir = freshGitRepo("steward-venv-bin-");
-		const paths = stewardPaths(dir);
+		const dir = freshGitRepo("ordon-venv-bin-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const nmBin = join(dir, "node_modules", ".bin");
 		const venvBin = join(dir, ".venv", "bin");
@@ -367,7 +367,7 @@ describe("integration candidate sandbox wrap", () => {
 
 	it("sandboxes manager bg_task under frozen worktrees and active readOnly tasks, and applies PATH env prefix on writable worktrees", async () => {
 		sandboxState.available = true;
-		const h = makeGraphHarness("steward-bg-sandbox-wire-");
+		const h = makeGraphHarness("ordon-bg-sandbox-wire-");
 		const nmBin = join(h.dir, "node_modules", ".bin");
 		const venvBin = join(h.dir, ".venv", "bin");
 		mkdirSync(nmBin, { recursive: true });

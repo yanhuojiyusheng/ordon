@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import * as __load8 from "../../src/extension/commands.js";
-import * as __load6 from "../../src/extension/steward.js";
+import * as __load6 from "../../src/extension/ordon.js";
 import * as __load11 from "../../src/project/paths.js";
 import * as __load13 from "../../src/project/tmp-cleanup.js";
 import * as __load10 from "../../src/team/team.js";
@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 
-it("command: /steward dept supports --parent sub-departments, move, and the full multi-level tree view (including renderRoster indentation)", async () => {
+it("command: /ordon dept supports --parent sub-departments, move, and the full multi-level tree view (including renderRoster indentation)", async () => {
 	const { handleDeptCommand, renderRoster } = __load8;
 	const calls: Array<{ op: string; name?: string; manager?: string; opts?: { parent?: string }; department?: string; members?: string[] }> = [];
 	const notices: Array<{ msg: string; level?: string }> = [];
@@ -47,16 +47,16 @@ it("command: /steward dept supports --parent sub-departments, move, and the full
 		},
 	};
 
-	// 1) The full `/steward dept` tree listing
+	// 1) The full `/ordon dept` tree listing
 	await handleDeptCommand([], deps as unknown as CommandDeps);
 	const listOut = notices.at(-1)?.msg ?? "";
 	expect(listOut.includes("「eng」· 部长 Ivy") && listOut.includes("  └─ 「cache」（隶属 eng）· 部长 Kai") && listOut.includes("boss 直属 · Dana(d0)"), `the dept listing must render the multi-level tree with indentation:\n${listOut}`).toBeTruthy();
 
-	// 2) /steward dept new cache l2a --parent "AI Infra"
+	// 2) /ordon dept new cache l2a --parent "AI Infra"
 	await handleDeptCommand(["new", "cache", "l2a", "--parent", '"AI', 'Infra"'], deps as unknown as CommandDeps);
 	expect(calls.at(-1)?.op === "create" && calls.at(-1)?.name === "cache" && calls.at(-1)?.manager === "l2a" && calls.at(-1)?.opts?.parent === "AI Infra", `dept new --parent must parse a quoted parent department containing spaces: ${JSON.stringify(calls.at(-1))}`).toBeTruthy();
 
-	// 3) /steward dept move cache w1 w2
+	// 3) /ordon dept move cache w1 w2
 	await handleDeptCommand(["move", "cache", "w1", "w2"], deps as unknown as CommandDeps);
 	expect(calls.at(-1)?.op === "move" && calls.at(-1)?.department === "cache" && calls.at(-1)?.members?.join(",") === "w1,w2", `dept move must parse the target department and member list: ${JSON.stringify(calls.at(-1))}`).toBeTruthy();
 
@@ -73,14 +73,14 @@ it("command: /steward dept supports --parent sub-departments, move, and the full
 });
 
 
-it("/steward settings: in-place hot apply at runtime, quick CLI read/write, three-tier clearing, and Pi-style interactive key switching", async () => {
+it("/ordon settings: in-place hot apply at runtime, quick CLI read/write, three-tier clearing, and Pi-style interactive key switching", async () => {
 	
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { ensureDirs, hireMembers, loadTeam, saveTeam } = __load10;
-	const { stewardPaths } = __load11;
-	const { parseStewardCommand, resolveCommandHelp, runStewardCommand } = __load6;
-	const { StewardSettingsComponent } = __load12;
-	const dir = mkdtempSync(join(tmpdir(), "steward-settings-hot-"));
+	const { ordonPaths } = __load11;
+	const { parseOrdonCommand, resolveCommandHelp, runOrdonCommand } = __load6;
+	const { OrdonSettingsComponent } = __load12;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-settings-hot-"));
 	const globalDir = join(dir, "fake-global");
 	mkdirSync(globalDir, { recursive: true });
 	const globalCfg = join(globalDir, "config.json");
@@ -90,18 +90,18 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 	}));
 
 	try {
-		expect(parseStewardCommand("settings").sub, "settings must be recognised as a subcommand").toBe("settings");
-		expect(parseStewardCommand("setting").sub, "the setting alias must be recognised as a subcommand").toBe("setting");
-		expect(resolveCommandHelp("settings -h")?.text.includes("/steward settings"), "settings -h must return help").toBeTruthy();
-		expect(resolveCommandHelp("setting -h")?.text.includes("/steward setting"), "setting -h must return help").toBeTruthy();
+		expect(parseOrdonCommand("settings").sub, "settings must be recognised as a subcommand").toBe("settings");
+		expect(parseOrdonCommand("setting").sub, "the setting alias must be recognised as a subcommand").toBe("setting");
+		expect(resolveCommandHelp("settings -h")?.text.includes("/ordon settings"), "settings -h must return help").toBeTruthy();
+		expect(resolveCommandHelp("setting -h")?.text.includes("/ordon setting"), "setting -h must return help").toBeTruthy();
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const origConfigRef = rt.config;
 		const poolUpdates: Array<{ memberCompaction?: { bili?: boolean } }> = [];
 		const dirtyMarked: string[] = [];
@@ -133,7 +133,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			const diskCfg = JSON.parse(readFileSync(paths.projectConfig, "utf8"));
 			expect(diskCfg.memberCompaction.bili === false && diskCfg.memberCompaction.maxTokens === null, `project config.json must persist the null sentinel that clears the global value: ${JSON.stringify(diskCfg)}`).toBeTruthy();
 
-			// 2) Run `/steward setting set ...` and `--plain` through runStewardCommand
+			// 2) Run `/ordon setting set ...` and `--plain` through runOrdonCommand
 			const notices: Array<{ msg: string; level?: string }> = [];
 			const configEvents: Array<{ codemodeChanged?: boolean }> = [];
 			const deps = {
@@ -152,53 +152,53 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 				onConfigUpdated: (info: { codemodeChanged?: boolean }) => configEvents.push(info),
 			};
 
-			await runStewardCommand("setting set codemode false", deps as unknown as CommandDeps);
+			await runOrdonCommand("setting set codemode false", deps as unknown as CommandDeps);
 			expect(rt.config.codemode, "a CLI codemode change must take effect immediately").toBe(false);
 			expect(configEvents.at(-1)?.codemodeChanged, "a codemode change must notify the host to hot-swap the Boss toolset").toBe(true);
 
-			await runStewardCommand("settings set cloneInlineTokenLimit 80k", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set cloneInlineTokenLimit 80k", deps as unknown as CommandDeps);
 			expect(rt.config.cloneInlineTokenLimit, `cloneInlineTokenLimit must parse 80k: ${rt.config.cloneInlineTokenLimit}`).toBe(80_000);
 
-			await runStewardCommand("settings set roleModels.worker anthropic/claude-sonnet-4-5", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set roleModels.worker anthropic/claude-sonnet-4-5", deps as unknown as CommandDeps);
 			expect(rt.config.roleModels?.worker, "roleModels.worker must hot-update").toBe("anthropic/claude-sonnet-4-5");
 
-			await runStewardCommand("settings set roleModels.worker clear", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set roleModels.worker clear", deps as unknown as CommandDeps);
 			expect(rt.config.roleModels?.worker, "roleModels.worker clear must remove the override").toBe(undefined);
 
-			await runStewardCommand("settings set roleThinking.reviewer high", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set roleThinking.reviewer high", deps as unknown as CommandDeps);
 			expect(rt.config.roleThinking?.reviewer, "roleThinking.reviewer must hot-update").toBe("high");
 
-			await runStewardCommand("settings set maxTeamSize 15", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set maxTeamSize 15", deps as unknown as CommandDeps);
 			expect(rt.config.maxTeamSize, "maxTeamSize must hot-update to 15").toBe(15);
 
-			await runStewardCommand("settings set directSpanRemindThreshold 9", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set directSpanRemindThreshold 9", deps as unknown as CommandDeps);
 			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold must hot-update to 9").toBe(9);
 
-			await runStewardCommand("settings set directSpanRemindThreshold off", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set directSpanRemindThreshold off", deps as unknown as CommandDeps);
 			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold off must become 0").toBe(0);
 
-			await runStewardCommand("settings set directSpanRemindThreshold 7", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set directSpanRemindThreshold 7", deps as unknown as CommandDeps);
 			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold must return to 7").toBe(7);
 
-			await runStewardCommand("settings set managerModels.1 anthropic/claude-opus-4-6", deps as unknown as CommandDeps);
-			await runStewardCommand("settings set managerModels.2 openai/gpt-5.3-codex", deps as unknown as CommandDeps);
-			await runStewardCommand("settings set managerThinking.2 medium", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set managerModels.1 anthropic/claude-opus-4-6", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set managerModels.2 openai/gpt-5.3-codex", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set managerThinking.2 medium", deps as unknown as CommandDeps);
 			expect(rt.config.managerModels?.["1"]).toBe("anthropic/claude-opus-4-6");
 			expect(rt.config.managerModels?.["2"]).toBe("openai/gpt-5.3-codex");
 			expect(rt.config.managerThinking?.["2"]).toBe("medium");
 
-			await runStewardCommand("settings set managerModels.2 clear", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set managerModels.2 clear", deps as unknown as CommandDeps);
 			expect(rt.config.managerModels?.["2"], "managerModels.2 clear must remove the level-2 manager override").toBe(undefined);
 
-			await runStewardCommand("settings set unknownKey foo", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings set unknownKey foo", deps as unknown as CommandDeps);
 			expect(
 				notices.at(-1)?.level === "warning" && notices.at(-1)?.msg.includes("Unknown setting"),
 				`an invalid key must warn in English under the default English mode: ${notices.at(-1)?.msg}`,
 			).toBeTruthy();
 
-			await runStewardCommand("settings --plain", deps as unknown as CommandDeps);
+			await runOrdonCommand("settings --plain", deps as unknown as CommandDeps);
 			expect(
-				notices.at(-1)?.msg.includes("Steward Active Settings") &&
+				notices.at(-1)?.msg.includes("Ordon Active Settings") &&
 					notices.at(-1)?.msg.includes("maxTeamSize") &&
 					notices.at(-1)?.msg.includes("directSpanRemindThreshold") &&
 					notices.at(-1)?.msg.includes("memberCompaction.bili") &&
@@ -206,9 +206,9 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 				`the default English plain summary must list the key settings: ${notices.at(-1)?.msg}`,
 			).toBeTruthy();
 
-			// 3) The interactive StewardSettingsComponent: English by default, keeping all Chinese copy after the switch, left/right stepping, Enter numeric input and the tiered manager submenu
+			// 3) The interactive OrdonSettingsComponent: English by default, keeping all Chinese copy after the switch, left/right stepping, Enter numeric input and the tiered manager submenu
 			let closed = false;
-			const comp = new StewardSettingsComponent(
+			const comp = new OrdonSettingsComponent(
 				{
 					getConfig: () => rt.config,
 					getAvailableScopes: () => ["project", "global"],
@@ -228,7 +228,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			);
 			const initialScreen = comp.render(100).join("\n");
 			expect(
-				initialScreen.includes("Steward Settings") &&
+				initialScreen.includes("Ordon Settings") &&
 					initialScreen.includes("Project Language") &&
 					initialScreen.includes("Member Bili Extension") &&
 					initialScreen.includes("Member Compaction Trigger Ratio (%)"),
@@ -241,7 +241,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			expect(rt.config.language, "language must hot-switch to zh").toBe("zh");
 			const zhScreen = comp.render(100).join("\n");
 			expect(
-				zhScreen.includes("Steward 设置") &&
+				zhScreen.includes("Ordon 设置") &&
 					zhScreen.includes("项目主体语言") &&
 					zhScreen.includes("员工启用 Bili 扩展") &&
 					zhScreen.includes("员工原生压缩触发比例"),
@@ -308,17 +308,17 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 });
 
 
-it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) stay separated, plus the background TTL/size sweep", async () => {
+it("/ordon clear (tmp cleanup only) and /ordon team clear (wipes a team) stay separated, plus the background TTL/size sweep", async () => {
 	
-	const { createTeamDir, projectTmpDir, stewardPaths } = __load11;
+	const { createTeamDir, projectTmpDir, ordonPaths } = __load11;
 	const { clearProjectTmpDir, sweepProjectTmpDir } = __load13;
 	const { ensureDirs } = __load10;
-	const { runStewardCommand } = __load6;
+	const { runOrdonCommand } = __load6;
 	const { readdirSync, symlinkSync, utimesSync } = await import("node:fs");
-	const dir = mkdtempSync(join(tmpdir(), "steward-tmp-clear-split-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tmp-clear-split-"));
 
 	try {
-		const defPaths = stewardPaths(dir, "default");
+		const defPaths = ordonPaths(dir, "default");
 		ensureDirs(defPaths);
 		expect(existsSync(defPaths.tmp) && defPaths.tmp === projectTmpDir(dir), `ensureDirs must create the project tmp directory automatically: ${defPaths.tmp}`).toBeTruthy();
 
@@ -357,7 +357,7 @@ it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) sta
 		expect(existsSync(nestedFreshDir), "a directory with a file active 10 minutes ago must never be removed").toBeTruthy();
 		expect(swept.removed.length >= 2 && swept.freedBytes >= 800, `the sweep statistics must be accurate: ${JSON.stringify(swept)}`).toBeTruthy();
 
-		// 2) `/steward clear` empties `.pi/steward/tmp/` only and never touches team data; `--force` gives a migration hint
+		// 2) `/ordon clear` empties `.pi/ordon/tmp/` only and never touches team data; `--force` gives a migration hint
 		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
 		const alphaPaths = createTeamDir(dir, "alpha");
 		ensureDirs(alphaPaths);
@@ -408,26 +408,26 @@ it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) sta
 			currentTeam: () => "default",
 		};
 
-		await runStewardCommand("clear --force", deps as unknown as CommandDeps);
-		expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("/steward team clear"), `clear --force must point at team clear instead: ${JSON.stringify(notes.at(-1))}`).toBeTruthy();
+		await runOrdonCommand("clear --force", deps as unknown as CommandDeps);
+		expect(notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("/ordon team clear"), `clear --force must point at team clear instead: ${JSON.stringify(notes.at(-1))}`).toBeTruthy();
 		expect(existsSync(defPaths.team) && resetCalls === 0, "clear --force must not touch team data").toBeTruthy();
 
-		await runStewardCommand("clear", deps as unknown as CommandDeps);
-		expect(existsSync(defPaths.tmp) && readdirSync(defPaths.tmp).length === 0, "/steward clear must empty every tmp entry and keep the empty tmp directory").toBeTruthy();
+		await runOrdonCommand("clear", deps as unknown as CommandDeps);
+		expect(existsSync(defPaths.tmp) && readdirSync(defPaths.tmp).length === 0, "/ordon clear must empty every tmp entry and keep the empty tmp directory").toBeTruthy();
 		expect(readFileSync(outside, "utf8"), "clearing a symlink inside tmp must never delete the external target file").toBe("KEEP_OUTSIDE");
-		expect(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/steward clear must never touch any team roster or trigger resetAll").toBeTruthy();
+		expect(existsSync(defPaths.team) && existsSync(alphaPaths.team) && resetCalls === 0, "/ordon clear must never touch any team roster or trigger resetAll").toBeTruthy();
 
 		// A second clear reports nothing to clear
-		await runStewardCommand("clear", deps as unknown as CommandDeps);
+		await runOrdonCommand("clear", deps as unknown as CommandDeps);
 		expect(notes.at(-1)?.text.includes("已是空的"), `clear on an empty directory must give a friendly notice: ${notes.at(-1)?.text}`).toBeTruthy();
 
-		// 3) `/steward team clear alpha` empties a non-current team (without stopping the current team or triggering resetAll)
-		await runStewardCommand("team clear alpha", deps as unknown as CommandDeps);
+		// 3) `/ordon team clear alpha` empties a non-current team (without stopping the current team or triggering resetAll)
+		await runOrdonCommand("team clear alpha", deps as unknown as CommandDeps);
 		expect(existsSync(alphaPaths.root) && !existsSync(alphaPaths.team), "team clear alpha must wipe alpha data and keep the empty directory").toBeTruthy();
 		expect(existsSync(defPaths.team) && resetCalls === 0, "wiping a non-current team must not affect the current team or trigger resetAll").toBeTruthy();
 
-		// 4) `/steward team clear` empties the current team (triggering resetAll, keeping the tmp directory itself)
-		await runStewardCommand("team clear", deps as unknown as CommandDeps);
+		// 4) `/ordon team clear` empties the current team (triggering resetAll, keeping the tmp directory itself)
+		await runOrdonCommand("team clear", deps as unknown as CommandDeps);
 		expect(!existsSync(defPaths.team) && resetCalls === 1, "team clear must wipe the current default team and reset").toBeTruthy();
 		expect(existsSync(defPaths.tmp), "team clear must not destroy the project tmp directory").toBeTruthy();
 		void clearProjectTmpDir;
@@ -436,13 +436,13 @@ it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) sta
 	}
 });
 
-it("/steward team clear treats a team literally named force as the target name, not the --force flag", async () => {
-	const { createTeamDir, stewardPaths } = __load11;
+it("/ordon team clear treats a team literally named force as the target name, not the --force flag", async () => {
+	const { createTeamDir, ordonPaths } = __load11;
 	const { ensureDirs } = __load10;
-	const { runStewardCommand } = __load6;
-	const dir = mkdtempSync(join(tmpdir(), "steward-team-clear-force-"));
+	const { runOrdonCommand } = __load6;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-team-clear-force-"));
 	try {
-		const defPaths = stewardPaths(dir, "default");
+		const defPaths = ordonPaths(dir, "default");
 		ensureDirs(defPaths);
 		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
 		const forcePaths = createTeamDir(dir, "force");
@@ -472,7 +472,7 @@ it("/steward team clear treats a team literally named force as the target name, 
 		};
 
 		// The bare word `force` is a legal team name: it must wipe that team and leave the current team alone.
-		await runStewardCommand("team clear force", deps as unknown as CommandDeps);
+		await runOrdonCommand("team clear force", deps as unknown as CommandDeps);
 		expect(!existsSync(forcePaths.team), `team clear force must wipe the force team: ${notes.at(-1)?.text}`).toBeTruthy();
 		expect(existsSync(defPaths.team) && resetCalls === 0, `team clear force must not touch the current default team: ${notes.at(-1)?.text}`).toBeTruthy();
 		expect(notes.at(-1)?.text.includes("force"), `the receipt must name the force team: ${notes.at(-1)?.text}`).toBeTruthy();
@@ -480,7 +480,7 @@ it("/steward team clear treats a team literally named force as the target name, 
 		// `--force` / `-f` still act as the flag (here combined with the same team name).
 		ensureDirs(forcePaths);
 		writeFileSync(forcePaths.team, JSON.stringify({ members: { f1: { name: "f1", role: "worker" } } }));
-		await runStewardCommand("team clear force --force", deps as unknown as CommandDeps);
+		await runOrdonCommand("team clear force --force", deps as unknown as CommandDeps);
 		expect(!existsSync(forcePaths.team) && existsSync(defPaths.team) && resetCalls === 0, `team clear force --force must still target the force team: ${notes.at(-1)?.text}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -488,8 +488,8 @@ it("/steward team clear treats a team literally named force as the target name, 
 });
 
 
-it("/steward dept and recall only signal external state changes when a mutation succeeds", async () => {
-	const { runStewardCommand } = __load6;
+it("/ordon dept and recall only signal external state changes when a mutation succeeds", async () => {
+	const { runOrdonCommand } = __load6;
 	const notices: Array<{ text: string; level?: string }> = [];
 	let reanchors = 0;
 	let failOps = false;
@@ -522,7 +522,7 @@ it("/steward dept and recall only signal external state changes when a mutation 
 	};
 	const run = async (input: string): Promise<number> => {
 		reanchors = 0;
-		await runStewardCommand(input, deps as unknown as CommandDeps);
+		await runOrdonCommand(input, deps as unknown as CommandDeps);
 		return reanchors;
 	};
 
@@ -550,7 +550,7 @@ it("/steward dept and recall only signal external state changes when a mutation 
 });
 
 
-it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
+it("/ordon dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleDeptCommand, handleRecallCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
 	const backend = {
@@ -698,17 +698,17 @@ it("dept: quoted space-bearing member codenames work and ambiguous unquoted span
 	).toBeTruthy();
 });
 
-it("/steward clear --cache and --all clean .pi/steward/sandbox-cache/ selectively, and /steward team clear reclaims only that team's sandbox cache", async () => {
-	const { createTeamDir, projectSandboxCacheDir, stewardPaths } = __load11;
+it("/ordon clear --cache and --all clean .pi/ordon/sandbox-cache/ selectively, and /ordon team clear reclaims only that team's sandbox cache", async () => {
+	const { createTeamDir, projectSandboxCacheDir, ordonPaths } = __load11;
 	const { ensureDirs } = __load10;
-	const { runStewardCommand } = __load6;
+	const { runOrdonCommand } = __load6;
 	const { readdirSync, symlinkSync } = await import("node:fs");
-	const dir = mkdtempSync(join(tmpdir(), "steward-clear-cache-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-clear-cache-"));
 	const outside = join(dir, "outside-cache-secret.txt");
 	writeFileSync(outside, "KEEP_OUTSIDE_CACHE", "utf8");
 
 	try {
-		const defPaths = stewardPaths(dir, "default");
+		const defPaths = ordonPaths(dir, "default");
 		ensureDirs(defPaths);
 		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
 		const alphaPaths = createTeamDir(dir, "alpha");
@@ -768,20 +768,20 @@ it("/steward clear --cache and --all clean .pi/steward/sandbox-cache/ selectivel
 			currentTeam: () => "default",
 		};
 
-		// 1) Bare `/steward clear` cleans only `tmp/` and preserves warm `sandbox-cache/`.
-		await runStewardCommand("clear", deps as unknown as CommandDeps);
+		// 1) Bare `/ordon clear` cleans only `tmp/` and preserves warm `sandbox-cache/`.
+		await runOrdonCommand("clear", deps as unknown as CommandDeps);
 		expect(readdirSync(defPaths.tmp).length).toBe(0);
 		expect(existsSync(join(cacheRoot, "default", "w1", "go-build", "a.obj"))).toBe(true);
 		expect(existsSync(join(cacheRoot, "alpha", "w1", "cargo-target", "b.rlib"))).toBe(true);
 
-		// 2) `/steward team clear alpha` reclaims `sandbox-cache/alpha` automatically while keeping `sandbox-cache/default`.
-		await runStewardCommand("team clear alpha", deps as unknown as CommandDeps);
+		// 2) `/ordon team clear alpha` reclaims `sandbox-cache/alpha` automatically while keeping `sandbox-cache/default`.
+		await runOrdonCommand("team clear alpha", deps as unknown as CommandDeps);
 		expect(existsSync(join(cacheRoot, "alpha"))).toBe(false);
 		expect(existsSync(join(cacheRoot, "default", "w1", "go-build", "a.obj"))).toBe(true);
 
-		// 3) `/steward clear --cache` clears `sandbox-cache/` without touching `tmp/` or following symlinks.
+		// 3) `/ordon clear --cache` clears `sandbox-cache/` without touching `tmp/` or following symlinks.
 		writeFileSync(join(defPaths.tmp, "keep-tmp.log"), "stay");
-		await runStewardCommand("clear --cache", deps as unknown as CommandDeps);
+		await runOrdonCommand("clear --cache", deps as unknown as CommandDeps);
 		expect(readdirSync(cacheRoot).length).toBe(0);
 		expect(notes.at(-1)?.text).toContain("Cleaned sandbox cache");
 		expect(existsSync(join(defPaths.tmp, "keep-tmp.log"))).toBe(true);
@@ -789,13 +789,13 @@ it("/steward clear --cache and --all clean .pi/steward/sandbox-cache/ selectivel
 		expect(existsSync(defPaths.team)).toBe(true);
 
 		// Repeat `--cache` when empty gives friendly empty message.
-		await runStewardCommand("clear --cache", deps as unknown as CommandDeps);
+		await runOrdonCommand("clear --cache", deps as unknown as CommandDeps);
 		expect(notes.at(-1)?.text).toContain("is already empty");
 
-		// 4) `/steward clear --all` cleans both `tmp/` and `sandbox-cache/` in one command.
+		// 4) `/ordon clear --all` cleans both `tmp/` and `sandbox-cache/` in one command.
 		mkdirSync(join(cacheRoot, "default", "boss"), { recursive: true });
 		writeFileSync(join(cacheRoot, "default", "boss", "c.bin"), "z".repeat(2048));
-		await runStewardCommand("clear --all", deps as unknown as CommandDeps);
+		await runOrdonCommand("clear --all", deps as unknown as CommandDeps);
 		expect(readdirSync(defPaths.tmp).length).toBe(0);
 		expect(readdirSync(cacheRoot).length).toBe(0);
 		expect(notes.at(-1)?.text).toContain("Cleaned temp");

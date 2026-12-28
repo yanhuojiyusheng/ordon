@@ -431,8 +431,8 @@ describe("shell-program unified IR & policy visitor", () => {
 	});
 
 	it("wires one parsed ShellProgram IR through checkWorktreeToolCall across stash, dep-install, symlink, sleep, and commondir guards", () => {
-		const repo = "/tmp/steward-ir-hotpath-repo";
-		const wt = `${repo}/.pi/steward/teams/default/worktrees/wf-ir`;
+		const repo = "/tmp/ordon-ir-hotpath-repo";
+		const wt = `${repo}/.pi/ordon/teams/default/worktrees/wf-ir`;
 		// Every policy runs over the single pre-parsed ShellProgram without regressions.
 		const stashBlocked = checkWorktreeToolCall({ toolName: "bash", input: { command: "git status && git stash" } }, wt, {
 			isolated: true,

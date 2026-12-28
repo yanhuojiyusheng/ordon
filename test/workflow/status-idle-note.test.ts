@@ -4,15 +4,15 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { getStatus, ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { StatusTracker, safeStatusNote } from "../../src/workflow/status.ts";
 
 const dirs: string[] = [];
 
-function freshTracker(tag: string): { paths: StewardPaths; tracker: StatusTracker } {
-	const dir = mkdtempSync(join(tmpdir(), `steward-idle-note-${tag}-`));
+function freshTracker(tag: string): { paths: OrdonPaths; tracker: StatusTracker } {
+	const dir = mkdtempSync(join(tmpdir(), `ordon-idle-note-${tag}-`));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);

@@ -1318,7 +1318,7 @@ it("guard blocks git transport push commands send-pack and http-push", () => {
 
 it("guard blocks dangerous printf -v variable names and GIT_* assignments", () => {
 	for (const command of [
-		"printf -v 'a[$(touch /tmp/steward-pwn)]' x",
+		"printf -v 'a[$(touch /tmp/ordon-pwn)]' x",
 		"printf -v 'a[$(git push origin main)]' x",
 		"printf -va'[$(git push)]' x",
 		'printf -v "a[`git push`]" x',
@@ -1339,16 +1339,16 @@ it("guard blocks dangerous printf -v variable names and GIT_* assignments", () =
 
 it("guard blocks bash array-subscript arithmetic builtins while allowing safe builtins", () => {
 	for (const command of [
-		"let 'a[$(id>/tmp/steward-pwn)]'",
-		"[[ -v 'a[$(id>/tmp/steward-pwn)]' ]]",
-		"read 'a[$(id>/tmp/steward-pwn)]' </dev/null",
-		"unset -v 'a[$(id>/tmp/steward-pwn)]'",
-		"declare 'a[$(id>/tmp/steward-pwn)]'",
-		"typeset 'a[$(id>/tmp/steward-pwn)]'",
-		"local 'a[$(id>/tmp/steward-pwn)]'",
-		"readonly 'a[$(id>/tmp/steward-pwn)]'",
-		"export 'a[$(id>/tmp/steward-pwn)]'",
-		"test -v 'a[$(id>/tmp/steward-pwn)]'",
+		"let 'a[$(id>/tmp/ordon-pwn)]'",
+		"[[ -v 'a[$(id>/tmp/ordon-pwn)]' ]]",
+		"read 'a[$(id>/tmp/ordon-pwn)]' </dev/null",
+		"unset -v 'a[$(id>/tmp/ordon-pwn)]'",
+		"declare 'a[$(id>/tmp/ordon-pwn)]'",
+		"typeset 'a[$(id>/tmp/ordon-pwn)]'",
+		"local 'a[$(id>/tmp/ordon-pwn)]'",
+		"readonly 'a[$(id>/tmp/ordon-pwn)]'",
+		"export 'a[$(id>/tmp/ordon-pwn)]'",
+		"test -v 'a[$(id>/tmp/ordon-pwn)]'",
 		"let 'a[$(git${IFS}push${IFS}origin${IFS}HEAD:main)]'",
 		"let 'a[$(git${IFS}stash)]'",
 		"let 'a[$(pnpm${IFS}install)]'",

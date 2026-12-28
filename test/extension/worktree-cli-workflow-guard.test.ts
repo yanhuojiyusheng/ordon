@@ -1,14 +1,14 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.js";
 import { freshProject } from "../helpers/fixture.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 type Notice = { text: string; level?: string };
 
-function seedWorkflows(paths: StewardPaths, workflows: Record<string, unknown>): void {
+function seedWorkflows(paths: OrdonPaths, workflows: Record<string, unknown>): void {
 	mkdirSync(dirname(paths.workflows), { recursive: true });
 	writeFileSync(paths.workflows, JSON.stringify({ version: 3, workflows }), "utf8");
 }
@@ -35,11 +35,11 @@ function makeDeps(dir: string, records: Array<{ taskId: string }>) {
 	const deps = {
 		runtime: {
 			config: { bossDelivery: "auto", language: "en" },
-			paths: stewardPaths(dir),
+			paths: ordonPaths(dir),
 			worktreeList: () =>
 				records.map((r) => ({
 					...r,
-					branch: `steward/${r.taskId}`,
+					branch: `ordon/${r.taskId}`,
 					base: "main",
 					path: join(dir, "worktrees", r.taskId),
 					root: dir,
@@ -83,7 +83,7 @@ function makeDeps(dir: string, records: Array<{ taskId: string }>) {
 	return { deps, notes, confirms, settles, batchSettles, batchDiscards };
 }
 
-it("/steward worktree merge|drop refuses active/unsettled workflow-owned worktrees before confirm and settle", async () => {
+it("/ordon worktree merge|drop refuses active/unsettled workflow-owned worktrees before confirm and settle", async () => {
 	const { dir, paths } = freshProject("cli-wf-guard");
 	seedWorkflows(paths, {
 		"wf-owned": workflowRecord("wf-owned", "running"),
@@ -99,7 +99,7 @@ it("/steward worktree merge|drop refuses active/unsettled workflow-owned worktre
 		notes.length = 0;
 		confirms.length = 0;
 		settles.length = 0;
-		await runStewardCommand(cmd, deps);
+		await runOrdonCommand(cmd, deps);
 		expect(confirms.length, `${cmd} must not prompt for confirmation`).toBe(0);
 		expect(settles.length, `${cmd} must not call settle/merge/discard`).toBe(0);
 		expect(
@@ -114,24 +114,24 @@ it("/steward worktree merge|drop refuses active/unsettled workflow-owned worktre
 	notes.length = 0;
 	confirms.length = 0;
 	settles.length = 0;
-	await runStewardCommand("worktree merge t-plain", deps);
+	await runOrdonCommand("worktree merge t-plain", deps);
 	expect(confirms.length, "a non-workflow merge still confirms").toBe(1);
 	expect(settles.length === 1 && settles[0]?.taskId === "t-plain" && settles[0]?.action === "merge").toBe(true);
 
 	notes.length = 0;
 	confirms.length = 0;
 	settles.length = 0;
-	await runStewardCommand("worktree drop t-plain", deps);
+	await runOrdonCommand("worktree drop t-plain", deps);
 	expect(confirms.length, "a non-workflow drop still confirms").toBe(1);
 	expect(settles.length === 1 && settles[0]?.taskId === "t-plain" && settles[0]?.action === "drop").toBe(true);
 });
 
-it("/steward worktree drop --all refuses when an active/unsettled workflow worktree exists, and still drops non-workflow worktrees", async () => {
+it("/ordon worktree drop --all refuses when an active/unsettled workflow worktree exists, and still drops non-workflow worktrees", async () => {
 	const { dir, paths } = freshProject("cli-wf-guard-all");
 	seedWorkflows(paths, { "wf-owned": workflowRecord("wf-owned", "blocked") });
 
 	const blocked = makeDeps(dir, [{ taskId: "wf-owned" }, { taskId: "t-plain" }]);
-	await runStewardCommand("worktree drop --all", blocked.deps);
+	await runOrdonCommand("worktree drop --all", blocked.deps);
 	expect(blocked.confirms.length, "drop --all must refuse before confirmation").toBe(0);
 	expect(blocked.batchSettles.length + blocked.batchDiscards.length, "drop --all must not invoke the bulk drop").toBe(0);
 	expect(
@@ -142,17 +142,17 @@ it("/steward worktree drop --all refuses when an active/unsettled workflow workt
 	).toBe(true);
 
 	const plain = makeDeps(dir, [{ taskId: "t-plain" }]);
-	await runStewardCommand("worktree drop --all", plain.deps);
+	await runOrdonCommand("worktree drop --all", plain.deps);
 	expect(plain.confirms.length, "drop --all with no workflow-owned records still confirms").toBe(1);
 	expect(plain.batchSettles.length, "settleAllWorktrees path preserved").toBe(1);
 	expect(plain.batchDiscards.length).toBe(0);
 });
 
-it("/steward worktree guard still resolves workflows.json when runtime.paths is narrowed (no workflows field)", async () => {
+it("/ordon worktree guard still resolves workflows.json when runtime.paths is narrowed (no workflows field)", async () => {
 	const { dir, paths } = freshProject("cli-wf-guard-narrowed-paths");
 	seedWorkflows(paths, { "wf-narrow": workflowRecord("wf-narrow", "awaiting_settlement") });
 	const { deps, notes, confirms, settles } = makeDeps(dir, [{ taskId: "wf-narrow" }]);
-	// Narrow runtime.paths to the StewardCommandDeps surface (team state root only, without `.workflows`).
+	// Narrow runtime.paths to the OrdonCommandDeps surface (team state root only, without `.workflows`).
 	deps.runtime.paths = {
 		config: paths.config,
 		plan: paths.plan,
@@ -160,7 +160,7 @@ it("/steward worktree guard still resolves workflows.json when runtime.paths is 
 		root: paths.root,
 		teamName: paths.teamName,
 	};
-	await runStewardCommand("worktree drop wf-narrow", deps);
+	await runOrdonCommand("worktree drop wf-narrow", deps);
 	expect(confirms.length).toBe(0);
 	expect(settles.length).toBe(0);
 	expect(

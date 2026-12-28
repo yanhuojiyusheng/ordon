@@ -11,7 +11,7 @@ import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableDecisionBrief } from "../../src/workflow/deliverable.ts";
 import type { GraphNodeRecord, GraphNodeState, GraphWorkflowStatus } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -117,7 +117,7 @@ function seedWorkflowStepFixture(
 }
 
 function makeRuntime(dir: string) {
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: SESSION_ID,
 		deliverToBoss: () => {},

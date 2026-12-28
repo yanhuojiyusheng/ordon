@@ -9,7 +9,7 @@ import { trackTempDir } from "../helpers/fixture.ts";
  * The rack is the last gate before `mkdirSync` + `SessionManager.open`: a session path that reaches outside the team's storage through a symlink must be
  * refused there too, even if a stale roster, a clone-seed or a crafted frame hands it over. Two shapes are covered: the member's own directory
  * (`sessions/w1` → outside) and the sessions root itself (`sessions` → outside), which makes every path below it consistently "inside its own root" and
- * is therefore only caught by checking the root against the steward team root.
+ * is therefore only caught by checking the root against the ordon team root.
  *
  * Real child processes are spawned (no model provider is registered, so nothing can reach an external API): the guard throws before any session is
  * created, and the outside directory must stay empty.
@@ -17,7 +17,7 @@ import { trackTempDir } from "../helpers/fixture.ts";
 
 interface Scene {
 	dir: string;
-	stewardRoot: string;
+	ordonRoot: string;
 	sessionsDir: string;
 	outside: string;
 	savedAgentDir: string | undefined;
@@ -26,16 +26,16 @@ interface Scene {
 /** Isolated pool scene: agent dir, team root, sessions root and an outside directory to watch. */
 function scene(prefix: string): Scene {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
-	const stewardRoot = join(dir, ".pi", "steward", "teams", "default");
-	const sessionsDir = join(stewardRoot, "sessions");
+	const ordonRoot = join(dir, ".pi", "ordon", "teams", "default");
+	const sessionsDir = join(ordonRoot, "sessions");
 	const outside = join(dir, "outside-sessions");
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(outside, { recursive: true });
-	mkdirSync(stewardRoot, { recursive: true });
+	mkdirSync(ordonRoot, { recursive: true });
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
-	return { dir, stewardRoot, sessionsDir, outside, savedAgentDir };
+	return { dir, ordonRoot, sessionsDir, outside, savedAgentDir };
 }
 
 async function withRack(
@@ -45,10 +45,10 @@ async function withRack(
 	customSessionsDir?: string,
 	refreshMemberAvailability?: (member: string) => { sessionFile?: string; unavailable?: string } | undefined,
 ): Promise<void> {
-	const { dir, stewardRoot, sessionsDir, savedAgentDir } = current;
+	const { dir, ordonRoot, sessionsDir, savedAgentDir } = current;
 	const rootDir = customSessionsDir ?? sessionsDir;
 	if (sessions || customSessionsDir) mkdirSync(rootDir, { recursive: true });
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: rootDir, stewardRoot, refreshMemberAvailability });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: rootDir, ordonRoot, refreshMemberAvailability });
 	try {
 		await run(pool);
 	} finally {
@@ -60,7 +60,7 @@ async function withRack(
 }
 
 it("rack subprocess: a session file reached through an outside `sessions/<name>` symlink is refused before any outside write", async () => {
-	const sceneHere = scene("steward-rack-member-link-");
+	const sceneHere = scene("ordon-rack-member-link-");
 	await withRack(sceneHere, true, async (pool) => {
 		//  `sessions/w1` is a symlink pointing outside the team's storage: every path "inside" it really lands outside.
 		symlinkSync(sceneHere.outside, join(sceneHere.sessionsDir, "w1"));
@@ -72,7 +72,7 @@ it("rack subprocess: a session file reached through an outside `sessions/<name>`
 });
 
 it("rack subprocess: a `sessions` root symlinked outside the team root is refused (the root itself is checked, not only its children)", async () => {
-	const sceneHere = scene("steward-rack-root-link-");
+	const sceneHere = scene("ordon-rack-root-link-");
 	await withRack(sceneHere, false, async (pool) => {
 		//  Every path under this root resolves consistently inside *this* root, so only the team-root containment of the root itself can catch it.
 		symlinkSync(sceneHere.outside, sceneHere.sessionsDir);
@@ -85,19 +85,19 @@ it("rack subprocess: a `sessions` root symlinked outside the team root is refuse
 });
 
 it("rack subprocess: a not-yet-created sessions root inside the team root still spawns and writes inside it", async () => {
-	const sceneHere = scene("steward-rack-missing-root-");
+	const sceneHere = scene("ordon-rack-missing-root-");
 	await withRack(sceneHere, false, async (pool) => {
 		pool.bindSession("w1", join(sceneHere.sessionsDir, "w1", "1.jsonl"));
 		pool.bindRole("w1", "worker", undefined, { codename: "Ari" });
 		//  The sessions root does not exist yet: its deepest existing ancestor (the team root) must be verified, not trusted blindly.
 		await expect(pool.ensureMember("w1"), "a missing sessions root inside the team root is the normal first-hire case").resolves.toBeDefined();
-		expect(existsSync(join(sceneHere.stewardRoot, "sessions")), "the sessions root is created inside the team root").toBe(true);
+		expect(existsSync(join(sceneHere.ordonRoot, "sessions")), "the sessions root is created inside the team root").toBe(true);
 		expect(readdirSync(sceneHere.outside), "nothing may be written outside").toEqual([]);
 	});
 });
 
 it("rack subprocess: a rebind onto an escaping session file is refused as well", async () => {
-	const sceneHere = scene("steward-rack-rebind-link-");
+	const sceneHere = scene("ordon-rack-rebind-link-");
 	await withRack(sceneHere, true, async (pool) => {
 		pool.bindSession("w1", join(sceneHere.sessionsDir, "w1", "1.jsonl"));
 		pool.bindRole("w1", "worker", undefined, { codename: "Ari" });
@@ -116,7 +116,7 @@ it("rack subprocess: a rebind onto an escaping session file is refused as well",
 });
 
 it("rack subprocess: a member whose recorded session path is marked unavailable is refused instead of started on an empty in-memory session", async () => {
-	const sceneHere = scene("steward-rack-unavailable-session-");
+	const sceneHere = scene("ordon-rack-unavailable-session-");
 	await withRack(sceneHere, true, async (pool) => {
 		//  The foreground marks the member in the roster (its path resolves outside the team's sessions root); the frame carries that marker.
 		pool.bindSession("w1", join(sceneHere.sessionsDir, "w1", "1.jsonl"), 'roster member "w1": sessionFile marked unavailable (resolves outside the sessions root)');
@@ -130,7 +130,7 @@ it("rack subprocess: a member whose recorded session path is marked unavailable 
 });
 
 it("rack pool: a repaired sessions link clears the in-process refusal at the next dispatch (no restart needed)", async () => {
-	const sceneHere = scene("steward-rack-repaired-session-");
+	const sceneHere = scene("ordon-rack-repaired-session-");
 	//  The roster still says unavailable at bind time; the resolver answers from a fresh roster read on every start, exactly like the runtime does.
 	let broken = true;
 	await withRack(
@@ -148,10 +148,10 @@ it("rack pool: a repaired sessions link clears the in-process refusal at the nex
 	);
 });
 
-it("rack subprocess: a custom sessions root that is not `<stewardRoot>/sessions` still spawns normally", async () => {
-	const sceneHere = scene("steward-rack-custom-sessions-");
+it("rack subprocess: a custom sessions root that is not `<ordonRoot>/sessions` still spawns normally", async () => {
+	const sceneHere = scene("ordon-rack-custom-sessions-");
 	//  A legal custom layout: the pool's sessionsDir is inside the team root but not the conventional `sessions` name.
-	const custom = join(sceneHere.stewardRoot, "member-sessions");
+	const custom = join(sceneHere.ordonRoot, "member-sessions");
 	await withRack(sceneHere, false, async (pool) => {
 		pool.bindSession("w1", join(custom, "w1", "1.jsonl"));
 		pool.bindRole("w1", "worker", undefined, { codename: "Ari" });

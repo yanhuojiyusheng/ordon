@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
 
 /**
@@ -17,7 +17,7 @@ type Notice = { text: string; level?: string };
 type BilingualReceipt = { ok: boolean; message: string; messageZh?: string };
 
 /** The command layer only touches a handful of runtime methods, so each case fakes the exact deps shape it needs. */
-const runCmd = (args: string, deps: unknown): Promise<void> => runStewardCommand(args, deps as CommandDeps);
+const runCmd = (args: string, deps: unknown): Promise<void> => runOrdonCommand(args, deps as CommandDeps);
 
 const NESTED_TARGET_ZH = "\u5d4c\u5957\u90e8\u95e8\u76ee\u6807";
 const SQUASH_REFUSED_ZH = "\u4e0d\u652f\u6301 squash";
@@ -32,7 +32,7 @@ const baseDeps = (cfg: { cwd: string; language: "zh" | "en"; worktreeList?: unkn
 		focus: undefined,
 		focusOn: () => ({ ok: true, who: "boss" }),
 		config: { bossDelivery: "auto", language: cfg.language },
-		paths: stewardPaths(cfg.cwd),
+		paths: ordonPaths(cfg.cwd),
 		blockedByDraft: () => undefined,
 		getTaskText: () => "no active plan",
 		setTask: () => {},
@@ -56,10 +56,10 @@ const baseDeps = (cfg: { cwd: string; language: "zh" | "en"; worktreeList?: unkn
 	reviewPendingHire: async () => {},
 });
 
-it("/steward worktree merge precheck speaks Chinese when the UI language is zh", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cmd-merge-zh-"));
+it("/ordon worktree merge precheck speaks Chinese when the UI language is zh", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cmd-merge-zh-"));
 	// parentPath outside the root canonicalises to a nested (department) target, which refuses an explicit squash before any Git work.
-	const record = { taskId: "t-1", root: dir, path: join(dir, "isolated"), branch: "steward/t-1", base: "main", parentPath: join(dir, "dept-eng") };
+	const record = { taskId: "t-1", root: dir, path: join(dir, "isolated"), branch: "ordon/t-1", base: "main", parentPath: join(dir, "dept-eng") };
 	try {
 		const zhNotes: Notice[] = [];
 		await runCmd("worktree merge t-1 --squash", baseDeps({ cwd: dir, language: "zh", worktreeList: [record], notes: zhNotes }));
@@ -77,9 +77,9 @@ it("/steward worktree merge precheck speaks Chinese when the UI language is zh",
 	}
 });
 
-it("/steward worktree drop echoes the receipt's Chinese original in zh mode", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cmd-drop-zh-"));
-	const record = { taskId: "t-2", root: dir, path: join(dir, "isolated"), branch: "steward/t-2", base: "main" };
+it("/ordon worktree drop echoes the receipt's Chinese original in zh mode", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cmd-drop-zh-"));
+	const record = { taskId: "t-2", root: dir, path: join(dir, "isolated"), branch: "ordon/t-2", base: "main" };
 	try {
 		for (const [language, want] of [
 			["zh", RESIDENT_ZH],
@@ -101,9 +101,9 @@ it("/steward worktree drop echoes the receipt's Chinese original in zh mode", as
 	}
 });
 
-it("/steward team clear --force reports the discard receipt in zh and not the English half", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cmd-clear-zh-"));
-	const paths = stewardPaths(dir);
+it("/ordon team clear --force reports the discard receipt in zh and not the English half", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cmd-clear-zh-"));
+	const paths = ordonPaths(dir);
 	mkdirSync(join(paths.root, "worktrees", "t-1"), { recursive: true });
 	try {
 		const notes: Notice[] = [];
@@ -131,7 +131,7 @@ const BULK_REFUSED_ZH = "\u62d2\u7edd\u6279\u91cf\u4e22\u5f03";
 const SETTLE_FIRST_ZH = "\u8bf7\u5148\u7528 finish_wf";
 
 const seedWorkflowLedger = (dir: string, id: string, status: string): void => {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	mkdirSync(dirname(paths.workflows), { recursive: true });
 	writeFileSync(
 		paths.workflows,
@@ -153,10 +153,10 @@ const seedWorkflowLedger = (dir: string, id: string, status: string): void => {
 	);
 };
 
-it("/steward worktree merge|drop refusals for active workflows speak Chinese in zh mode", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cmd-guard-zh-"));
+it("/ordon worktree merge|drop refusals for active workflows speak Chinese in zh mode", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cmd-guard-zh-"));
 	seedWorkflowLedger(dir, "wf-active", "running");
-	const record = { taskId: "wf-active", root: dir, path: join(dir, "isolated"), branch: "steward/wf-active", base: "main" };
+	const record = { taskId: "wf-active", root: dir, path: join(dir, "isolated"), branch: "ordon/wf-active", base: "main" };
 	try {
 		for (const cmd of ["worktree merge wf-active", "worktree drop wf-active"]) {
 			const zhNotes: Notice[] = [];
@@ -179,10 +179,10 @@ it("/steward worktree merge|drop refusals for active workflows speak Chinese in 
 	}
 });
 
-it("/steward worktree drop --all refusal speaks Chinese in zh mode", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cmd-guard-all-zh-"));
+it("/ordon worktree drop --all refusal speaks Chinese in zh mode", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cmd-guard-all-zh-"));
 	seedWorkflowLedger(dir, "wf-active", "blocked");
-	const record = { taskId: "wf-active", root: dir, path: join(dir, "isolated"), branch: "steward/wf-active", base: "main" };
+	const record = { taskId: "wf-active", root: dir, path: join(dir, "isolated"), branch: "ordon/wf-active", base: "main" };
 	try {
 		const zhNotes: Notice[] = [];
 		await runCmd("worktree drop --all", baseDeps({ cwd: dir, language: "zh", worktreeList: [record], notes: zhNotes }));

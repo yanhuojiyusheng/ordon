@@ -21,8 +21,8 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect } from "vitest";
 import {
 	reportFile,
-	type StewardPaths,
-	stewardPaths,
+	type OrdonPaths,
+	ordonPaths,
 } from "../../src/project/paths.ts";
 import type { TaskOutcome } from "../../src/rack/host.ts";
 import type {
@@ -43,13 +43,13 @@ import {
 import type { Member, Team } from "../../src/team/types.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import type { TaskLifecycleState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import type { TaskController } from "../../src/workflow/runtime-tasks.ts";
 import type {
 	QueuedTask,
 	ReloadTask,
-	StewardRuntimeOptions,
+	OrdonRuntimeOptions,
 } from "../../src/workflow/runtime-types.ts";
 import type {
 	LegacyAssignedRead,
@@ -106,7 +106,7 @@ export function expectDefined<T>(
 
 export interface LedgerFixture {
 	readonly dir: string;
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	readonly team: Team;
 }
 
@@ -123,17 +123,17 @@ export interface RuntimeWiring {
 	readonly taskQueues: Map<string, Promise<void>>;
 	readonly worktrees: WorktreeCoordinator;
 	readonly waitBarriers: WaitBarrierManager;
-	readonly options: StewardRuntimeOptions;
+	readonly options: OrdonRuntimeOptions;
 	readonly usageTracker: TaskUsageTracker;
 	closing: boolean;
 }
 
-/** Take the public surface only (`keyof StewardRuntime` naturally excludes private members), then layer the internal view the tests need. */
-type StewardRuntimePublic = { [K in keyof StewardRuntime]: StewardRuntime[K] };
+/** Take the public surface only (`keyof OrdonRuntime` naturally excludes private members), then layer the internal view the tests need. */
+type OrdonRuntimePublic = { [K in keyof OrdonRuntime]: OrdonRuntime[K] };
 
-export type RuntimeInternals = StewardRuntimePublic & RuntimeWiring;
+export type RuntimeInternals = OrdonRuntimePublic & RuntimeWiring;
 
-export function runtimeInternals(runtime: StewardRuntime): RuntimeInternals {
+export function runtimeInternals(runtime: OrdonRuntime): RuntimeInternals {
 	return runtime as unknown as RuntimeInternals;
 }
 
@@ -384,7 +384,7 @@ export type LedgerSeed = Omit<Partial<UnifiedTaskRecord>, "state"> & {
 	state?: TaskLifecycleState | string;
 };
 
-function fullRecord(paths: StewardPaths, seed: LedgerSeed): UnifiedTaskRecord {
+function fullRecord(paths: OrdonPaths, seed: LedgerSeed): UnifiedTaskRecord {
 	return {
 		reportPath: reportFile(paths, seed.taskId),
 		createdAt: 1,
@@ -393,7 +393,7 @@ function fullRecord(paths: StewardPaths, seed: LedgerSeed): UnifiedTaskRecord {
 }
 
 export function seedLedger(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	records: readonly LedgerSeed[],
 ): void {
 	const ledger = new Map<string, UnifiedTaskRecord>();
@@ -453,7 +453,7 @@ export function runSnapshot(
 
 /** A v2 record with every field present (a case may edit fields in place; each call returns a fresh object). */
 export function ledgerRecord(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	taskId: string,
 	overrides: Partial<LedgerSeed> = {},
 ): UnifiedTaskRecord {
@@ -475,7 +475,7 @@ export interface LedgerHeaderView {
 }
 
 /** A read-only view of the raw v2 ledger header on disk (for judging "persisted or not": never written, never merged with a legacy package). */
-export function ledgerHeader(paths: StewardPaths): LedgerHeaderView {
+export function ledgerHeader(paths: OrdonPaths): LedgerHeaderView {
 	const parsed = JSON.parse(readFileSync(paths.tasks, "utf8")) as {
 		tasks?: readonly UnifiedTaskRecord[];
 		legacyMigrated?: readonly string[];
@@ -489,7 +489,7 @@ export function ledgerHeader(paths: StewardPaths): LedgerHeaderView {
 }
 
 export function appendLedger(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	records: readonly LedgerSeed[],
 ): void {
 	const ledger = readTaskLedger(paths);
@@ -497,12 +497,12 @@ export function appendLedger(
 	writeTaskLedger(paths, ledger);
 }
 
-export function ledgerIds(paths: StewardPaths): string[] {
+export function ledgerIds(paths: OrdonPaths): string[] {
 	return [...readTaskLedger(paths).keys()];
 }
 
 /** The ledger's raw bytes: compare with `Buffer.equals`, since `===` compares references and is always false. */
-export function ledgerBytes(paths: StewardPaths): Buffer | undefined {
+export function ledgerBytes(paths: OrdonPaths): Buffer | undefined {
 	return existsSync(paths.tasks) ? readFileSync(paths.tasks) : undefined;
 }
 
@@ -523,7 +523,7 @@ export function sha256(file: string): string {
  * Turning the tmp path into a directory first makes the temp write fail with EISDIR/EACCES while **reading the ledger keeps working** — that is the write-broken case;
  * replacing `tasks.json` with a directory instead would hit the read-broken case first (which is E1's scenario).
  */
-export function breakLedgerWrite(paths: StewardPaths): () => void {
+export function breakLedgerWrite(paths: OrdonPaths): () => void {
 	const tmp = `${paths.tasks}.${process.pid}.tmp`;
 	rmSync(tmp, { force: true, recursive: true });
 	mkdirSync(tmp, { recursive: true });
@@ -533,7 +533,7 @@ export function breakLedgerWrite(paths: StewardPaths): () => void {
 /** Isolated rework needs a real worktree: a throwaway git repository plus paths/team shaped like `freshProject`'s. */
 export function freshGitProject(tag: string): LedgerFixture {
 	const dir = freshGitRepo(tag);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
 }
@@ -552,8 +552,8 @@ function freshGitRepo(tag: string): string {
 // ---------------------------------------------------------------- fake rack
 
 /** Replace the real rack with a fake reply that does not block the event loop; tests only care about the ledger path. */
-export function stubPool(raw: StewardRuntime | RuntimeInternals): void {
-	const runtime = runtimeInternals(raw as StewardRuntime);
+export function stubPool(raw: OrdonRuntime | RuntimeInternals): void {
+	const runtime = runtimeInternals(raw as OrdonRuntime);
 	runtime.pool.say = async () => {};
 	runtime.pool.insert = async () => "";
 	runtime.pool.setContext = async () => {};
@@ -573,7 +573,7 @@ export interface HeldLock {
  * The child does not run `ensureDirs`: this process must create the lock directory first, or `DatabaseSync` fails with ENOENT.
  */
 export async function holdLockElsewhere(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 ): Promise<HeldLock> {
 	mkdirSync(paths.locks, { recursive: true });
 	const lockPath = join(paths.locks, "state.sqlite");
@@ -619,9 +619,9 @@ export const NO_RETRY: Readonly<{ attempts: number; intervalMs: number }> = {
 
 /** Capture delivery results: boss-direct and member-direct are recorded separately so routing assertions have something to look at. */
 export function observeDelivery(
-	raw: StewardRuntime | RuntimeInternals,
+	raw: OrdonRuntime | RuntimeInternals,
 ): DeliveryObservations {
-	const runtime = runtimeInternals(raw as StewardRuntime);
+	const runtime = runtimeInternals(raw as OrdonRuntime);
 	const announced: ObservedAnnouncement[] = [];
 	const inserts: ObservedInsert[] = [];
 	runtime.delivery.announceToBoss = (text, urgent, opts) => {
@@ -733,7 +733,7 @@ export interface ObservedInsertWithOpts extends ObservedInsert {
 
 /** The uniform "unregistered done receipt" row: only the fields routing and the ledger require. */
 export function noopRow(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	{
 		taskId,
 		target,
@@ -764,9 +764,9 @@ export function noopRow(
  * `stubPool` has already replaced `insert`/`runTask` with stubs; this wraps the stubs one more layer to observe without changing behaviour.
  */
 export function observeDirs(
-	raw: StewardRuntime | RuntimeInternals,
+	raw: OrdonRuntime | RuntimeInternals,
 ): DirObservations {
-	const runtime = runtimeInternals(raw as StewardRuntime);
+	const runtime = runtimeInternals(raw as OrdonRuntime);
 	const inserts: ObservedInsert[] = [];
 	const prompts: ObservedInsert[] = [];
 	const realInsert = runtime.pool.insert.bind(runtime.pool);
@@ -814,9 +814,9 @@ export function liveRoundPending(
  * Only after the first talk walks into that window can the second talk hit the stale "no in-memory pending" state.
  */
 export function fenceSyncMemberContext(
-	raw: StewardRuntime | RuntimeInternals,
+	raw: OrdonRuntime | RuntimeInternals,
 ): { entered: Promise<void>; release: () => void } {
-	const runtime = runtimeInternals(raw as StewardRuntime);
+	const runtime = runtimeInternals(raw as OrdonRuntime);
 	const entered = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const realSync = runtime.syncMemberContext.bind(runtime);
@@ -933,7 +933,7 @@ export interface InterceptRecord {
 
 /** `onViz` callback events. */
 export type VizEvent = Parameters<
-	NonNullable<StewardRuntimeOptions["onViz"]>
+	NonNullable<OrdonRuntimeOptions["onViz"]>
 >[0];
 
 // ---------------------------------------------------------------- both sides read the same ledger
@@ -959,7 +959,7 @@ export interface LedgerSide {
 }
 
 /**
- * Read the same ledger from both sides: the front desk uses a real `StewardRuntime` (startup warnings + boss `get_task`),
+ * Read the same ledger from both sides: the front desk uses a real `OrdonRuntime` (startup warnings + boss `get_task`),
  * the rack uses the member-side entry point `readMemberTasksFromDisk`. Returns both sides' visibility verdicts for consistency assertions.
  */
 export async function readLedgerOnBothSides(
@@ -980,7 +980,7 @@ export async function readLedgerOnBothSides(
 		writeFileSync(fixture.paths.assignedTasks, assignedText, "utf8");
 	const bytes = ledgerBytes(fixture.paths);
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: fixture.dir,
 		sessionId: `sess-${tag}`,
 		deliverToBoss: () => {},
@@ -1133,7 +1133,7 @@ export async function openSnapshotFront(
 	sessionId: string,
 ): Promise<SnapshotFront> {
 	const warnings: string[] = [];
-	const raw = new StewardRuntime({
+	const raw = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		deliverToBoss: () => {},

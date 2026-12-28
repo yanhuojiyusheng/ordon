@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
 import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.js";
 
 /**
@@ -29,7 +29,7 @@ function stubUpdateTool(updateWfResult: Record<string, unknown>): Executable {
 		config: { language: "en" },
 		isPaused: false,
 		updateWf: async () => updateWfResult,
-	} as unknown as StewardRuntime;
+	} as unknown as OrdonRuntime;
 	return createUpdateWfTool(() => runtime) as unknown as Executable;
 }
 
@@ -87,12 +87,12 @@ it("update_wf keeps warnings the runtime message did not carry alongside embedde
 it("update_wf topology patch over a real runtime reports the overlap warning exactly once", async () => {
 	const dir = freshTemplateRepo("update-wf-dedupe", {
 		branch: "master",
-		files: { ".gitignore": ".steward-tmp-owner.json\n", "other.ts": "export const other = 1;\n" },
+		files: { ".gitignore": ".ordon-tmp-owner.json\n", "other.ts": "export const other = 1;\n" },
 		userEmail: "test@example.com",
 		userName: "Test",
 		commitMessage: "initial commit",
 	});
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-update-wf-dedupe", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-update-wf-dedupe", deliverToBoss: () => {} });
 	trackRuntime(rt);
 	rt.pool.setMemberTaskReadOnly = async () => {};
 	rt.pool.setMemberWriteScope = async () => {};

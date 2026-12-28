@@ -13,7 +13,7 @@ const HOLD_PROBE = fileURLToPath(new URL("./_config-patch-probes/hold-config-loc
 
 /** A temp dir with an empty `config.json`; reclaimed by the fixture afterEach. */
 function configFixture(tag: string): string {
-	const file = join(trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`))), "config.json");
+	const file = join(trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))), "config.json");
 	writeFileSync(file, "{}\n", "utf8");
 	return file;
 }
@@ -47,19 +47,19 @@ it("patchConfigFile waits for a peer writer's lock and merges into its snapshot 
 });
 
 it("each config layer gets its own lock file under the permanent lock directory, so global/project/team writers never exclude each other", () => {
-	const base = "/tmp/project/.pi/steward";
+	const base = "/tmp/project/.pi/ordon";
 	const project = join(base, "config.json");
 	const team = join(base, "teams", "default", "config.json");
-	const global = join("/tmp/home/.pi/steward", "config.json");
-	const legacyProject = "/tmp/project/.steward/config.json";
-	const legacyTeam = "/tmp/project/.steward/teams/alpha/config.json";
+	const global = join("/tmp/home/.pi/ordon", "config.json");
+	const legacyProject = "/tmp/project/.ordon/config.json";
+	const legacyTeam = "/tmp/project/.ordon/teams/alpha/config.json";
 	const locks = [project, team, global, legacyProject, legacyTeam].map((path) => configLockPath(path));
 	expect(locks, `lock paths must stay out of the wipeable state dirs and distinct per layer: ${locks.join(", ")}`).toEqual([
-		"/tmp/project/.pi/steward-locks/config.json.lock",
-		"/tmp/project/.pi/steward-locks/teams/default/config.json.lock",
-		"/tmp/home/.pi/steward-locks/config.json.lock",
-		"/tmp/project/.pi/steward-locks/config.json.lock",
-		"/tmp/project/.pi/steward-locks/teams/alpha/config.json.lock",
+		"/tmp/project/.pi/ordon-locks/config.json.lock",
+		"/tmp/project/.pi/ordon-locks/teams/default/config.json.lock",
+		"/tmp/home/.pi/ordon-locks/config.json.lock",
+		"/tmp/project/.pi/ordon-locks/config.json.lock",
+		"/tmp/project/.pi/ordon-locks/teams/alpha/config.json.lock",
 	]);
 	expect(new Set(locks).size, "a shared lock path would serialize unrelated config layers").toBe(4);
 });

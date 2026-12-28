@@ -55,7 +55,7 @@ function textOf(content: unknown): string {
 
 describe("host-context-reanchor", () => {
 	it("assigns a fresh sequence to each explicit reanchor while replays and false broadcasts reuse the same one", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-reanchor-live-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-host-reanchor-live-")));
 		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
 		const rack = new RackProcess("rack-ctx-live", dir);
 		const frames: Frame[] = [];
@@ -66,7 +66,7 @@ describe("host-context-reanchor", () => {
 		const sentContexts = (): SentContext[] =>
 			frames.filter((frame) => frame.type === "context").map((frame) => frame.context as SentContext);
 		try {
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] live", true));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] live", true));
 			expect(sentContexts().length, "the explicit reanchor must be pushed once").toBe(1);
 			const first = sentContexts()[0]!;
 			expect(first.reanchor).toBe(true);
@@ -81,14 +81,14 @@ describe("host-context-reanchor", () => {
 			expect(sentContexts()[1]!.reanchorSeq, "a replay must not mint a new sequence").toBe(firstSeq);
 
 			// A later broadcast (reanchor: false) must not wipe the unconsumed one-shot: it keeps the same sequence.
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] live\n[BOARD] changed", false));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] live\n[BOARD] changed", false));
 			expect(sentContexts().length).toBe(3);
 			expect(sentContexts()[2]!.reanchor).toBe(true);
 			expect(sentContexts()[2]!.reanchorSeq, "a false broadcast must preserve the pending sequence").toBe(firstSeq);
 			expect(sentContexts()[2]!.state).toContain("[BOARD] changed");
 
 			// A genuinely new explicit reanchor gets a strictly newer sequence, even with identical content.
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] live\n[BOARD] changed", true));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] live\n[BOARD] changed", true));
 			expect(sentContexts().length).toBe(4);
 			expect(sentContexts()[3]!.reanchor).toBe(true);
 			expect(sentContexts()[3]!.reanchorSeq, "a new explicit reanchor must advance the sequence").toBeGreaterThan(firstSeq);
@@ -100,7 +100,7 @@ describe("host-context-reanchor", () => {
 	});
 
 	it("keeps the pending sequence across a later false broadcast so the spawn frame delivers the first request's reanchor", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-reanchor-spawn-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-host-reanchor-spawn-")));
 		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
 		const rack = new RackProcess("rack-ctx-spawn", dir);
 		const frames: Frame[] = [];
@@ -109,10 +109,10 @@ describe("host-context-reanchor", () => {
 		poolState(pool).memberRack.set("w1", rack.name);
 		try {
 			// Not spawned yet: nothing is written, and the one-shot stays pending in the pool.
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] initial", true));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] initial", true));
 			const pendingSeq = poolState(pool).memberContexts.get("w1")?.reanchorSeq;
 			expect(typeof pendingSeq).toBe("number");
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] initial\n[BOARD] updated", false));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] initial\n[BOARD] updated", false));
 			expect(frames.length, "a not-yet-spawned member receives no context frame").toBe(0);
 
 			await rack.spawnMember("w1");
@@ -137,7 +137,7 @@ describe("host-context-reanchor", () => {
 	});
 
 	it("keeps the sequence after a failed push so the ensure replay can retry the same one-shot reanchor", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-reanchor-retry-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-host-reanchor-retry-")));
 		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
 		const rack = new RackProcess("rack-ctx-retry", dir);
 		const frames: Frame[] = [];
@@ -150,7 +150,7 @@ describe("host-context-reanchor", () => {
 			frames.filter((frame) => frame.type === "context").map((frame) => frame.context as SentContext);
 		try {
 			writeState.failNextWrite = true;
-			await pool.setContext("w1", contextBlock("[STEWARD ACTIVE] retry", true));
+			await pool.setContext("w1", contextBlock("[ORDON ACTIVE] retry", true));
 			expect(sentContexts().length, "the failed write must not deliver a context frame").toBe(0);
 			const stored = poolState(pool).memberContexts.get("w1");
 			expect(stored?.reanchor, "a failed push must keep the pending reanchor").toBe(true);
@@ -169,7 +169,7 @@ describe("host-context-reanchor", () => {
 	});
 
 	it("rack consumes each reanchor sequence once and ignores replays on later context/rebind frames", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-host-reanchor-rack-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-host-reanchor-rack-")));
 		const agentDir = join(dir, "agent");
 		const workdir = join(dir, "wt");
 		mkdirSync(agentDir, { recursive: true });
@@ -218,7 +218,7 @@ describe("host-context-reanchor", () => {
 			pool.bindRole("w1", "worker", undefined, { codename: "Wren", model: "stub/probe", thinkingLevel: "low" });
 			await pool.setMemberDir("w1", workdir);
 			const rack = await pool.ensureMember("w1");
-			const base = { state: "[STEWARD ACTIVE] reanchor-probe", scope: "scope-1" };
+			const base = { state: "[ORDON ACTIVE] reanchor-probe", scope: "scope-1" };
 			await pool.setContext("w1", base);
 
 			const blockAndPrompt = (index: number, prompt: string) => {

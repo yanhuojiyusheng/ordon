@@ -1,11 +1,11 @@
 /**
  * Layered board (root, department, and workflow-scoped) & handover-note read/write service extracted from `runtime.ts`.
  *
- * Coordinates board propagation into affected member `[STEWARD ACTIVE]` contexts, workflow-board scope authorization
+ * Coordinates board propagation into affected member `[ORDON ACTIVE]` contexts, workflow-board scope authorization
  * across `workflows.json` and `tasks.json`, and handover-note delegation through `runtime-notes.ts`.
  */
 
-import { departmentBoardFile, type StewardPaths } from "../project/paths.js";
+import { departmentBoardFile, type OrdonPaths } from "../project/paths.js";
 import type { MemberRpcReply } from "../rack/rack-protocol.js";
 import {
 	actingSuperiorOfDepartment,
@@ -38,7 +38,7 @@ import type {
 import type { MutateAssignedTasksFn } from "./tasks/shared.js";
 
 export interface WorkflowBoardHost {
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	readonly team: Team;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
 
@@ -134,7 +134,7 @@ export class WorkflowBoardService {
 		return path;
 	}
 
-	// ---- Layered board projection for `[STEWARD ACTIVE]` context ----
+	// ---- Layered board projection for `[ORDON ACTIVE]` context ----
 
 	resolveMemberBoardContext(
 		member: Member,

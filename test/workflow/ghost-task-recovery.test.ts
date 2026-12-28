@@ -15,7 +15,7 @@ import { ProjectBusyError } from "../../src/project/lock.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { GraphNodeRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -32,7 +32,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "con
 
 function makeRuntime(dir: string, sessionId: string) {
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId,
 			deliverToBoss: () => {},
@@ -309,7 +309,7 @@ it("startup reconciliation hydrates deliverableVerdict/output from task history 
 		closedBy: "r1",
 		closedByLabel: "Cora",
 		deliverableVerdict: "pass",
-		deliverablePath: ".pi/steward/teams/default/members/reviewer-Cora-r1/deliverables/t-ghost-review-pass.v1.md",
+		deliverablePath: ".pi/ordon/teams/default/members/reviewer-Cora-r1/deliverables/t-ghost-review-pass.v1.md",
 		deliverableVersion: 1,
 		summary: "All checks clean",
 	});
@@ -331,7 +331,7 @@ it("startup reconciliation hydrates deliverableVerdict/output from task history 
 	}
 });
 
-it("startup ghost reconciliation survives a busy state lock without aborting StewardRuntime.start()", () => {
+it("startup ghost reconciliation survives a busy state lock without aborting OrdonRuntime.start()", () => {
 	const fixture = freshProject("ghost-task-recovery-busy");
 	hireMembers(fixture.team, fixture.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(fixture.paths, fixture.team);
@@ -339,7 +339,7 @@ it("startup ghost reconciliation survives a busy state lock without aborting Ste
 
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-ghost-busy",
 			deliverToBoss: () => {},

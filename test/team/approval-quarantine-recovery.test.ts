@@ -12,7 +12,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { backupUnreadableApproval, loadApproval, reconcileApproval, saveApproval, type HireRequest } from "../../src/team/approval.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 
@@ -28,14 +28,14 @@ const pending = (id: string, name: string): HireRequest => ({
 	members: [{ name, role: "worker", department: "" }],
 });
 
-const backups = (paths: ReturnType<typeof stewardPaths>): string[] =>
+const backups = (paths: ReturnType<typeof ordonPaths>): string[] =>
 	readdirSync(dirname(paths.approval)).filter((name) => name.startsWith("approval.json.corrupt-"));
 
 describe("approval recovery: structurally invalid files and the read-then-act race", () => {
 	it("treats a parseable but impossible structure like corrupt JSON: reported, backed up, original left in place", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-shape-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-shape-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			const shapes: Array<{ label: string; text: string; reason: RegExp }> = [
 				{ label: "top-level array", text: "[1, 2, 3]", reason: /invalid approval structure \(top-level value is an array\)/ },
@@ -75,9 +75,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 	});
 
 	it("keeps legacy member entries without a role as worker without treating them as corrupt", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-role-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-legacy-role-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			writeFileSync(paths.approval, '{"kind":"hire","status":"pending","members":[{"name":"legacy","department":"docs"}]}', "utf8");
 			const warnings: string[] = [];
@@ -91,9 +91,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 	});
 
 	it("keeps reconcileApproval honest on an invalid structure: no request, one warning, backup kept, live path untouched", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-shape-reconcile-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-shape-reconcile-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			writeFileSync(paths.approval, '{"requests": {"batch": 1}}', "utf8");
 			const warnings: string[] = [];
@@ -107,9 +107,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 	});
 
 	it("never moves a request that a concurrent writer installed after the corrupt bytes were read", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-race-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-race-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			const corrupt = '{"kind":"hire","status":"pending",';
 			writeFileSync(paths.approval, corrupt, "utf8");
@@ -128,9 +128,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 	});
 
 	it("backs up one file per distinct bad content and reports once per content instead of on every poll", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-backup-dedupe-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-backup-dedupe-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			writeFileSync(paths.approval, "not json", "utf8");
 			const first: string[] = [];
@@ -150,9 +150,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 		}
 	});
 	it("a preserved chmod-000 original does not poison the next write: the approval is stored readable and stays owner-private", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-chmod-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-chmod-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			writeFileSync(paths.approval, "garbage request", "utf8");
 			//  The recovery path deliberately leaves an unreadable original in place; its mode is what the next atomic write would inherit.
@@ -177,9 +177,9 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 	});
 
 	it("a readable approval keeps exactly its permissions across a corrupt-backup and rewrite", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-approval-mode-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-approval-mode-"));
 		try {
-			const paths = stewardPaths(dir);
+			const paths = ordonPaths(dir);
 			ensureDirs(paths);
 			writeFileSync(paths.approval, "[1,2,3]", "utf8");
 			chmodSync(paths.approval, 0o640);

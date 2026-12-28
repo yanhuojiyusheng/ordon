@@ -1,19 +1,19 @@
 import { expect, it } from "vitest";
 import * as __load8 from "../../src/extension/commands.js";
-import * as __load6 from "../../src/extension/steward.js";
+import * as __load6 from "../../src/extension/ordon.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
-import { runStewardCommand } from "../../src/index.js";
+import { runOrdonCommand } from "../../src/index.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The command layer only reads a handful of mocked methods; tests fake the deps shape on demand. */
-const runCmd = (args: string, deps: unknown): Promise<void> => runStewardCommand(args, deps as CommandDeps);
+const runCmd = (args: string, deps: unknown): Promise<void> => runOrdonCommand(args, deps as CommandDeps);
 
-/** pi-steward repo root (the cases read and write in-repo files such as README and scripts). */
+/** ordon repo root (the cases read and write in-repo files such as README and scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 type Handler = (...args: unknown[]) => unknown;
@@ -24,7 +24,7 @@ type Handoff = { sessionId?: string; cwd?: string; tasks?: unknown };
 type Confirm = { title: string; body: string };
 
 
-it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure reset + R-02 shutdown failure still persists handoff", async () => {
+it("/ordon worktree prune safe-cleanup summary + R-01 clear --force failure reset + R-02 shutdown failure still persists handoff", async () => {
 	const called: Array<{ pruneOrphanBranches?: boolean } | undefined> = [];
 	const notes: Notice[] = [];
 	await runCmd("worktree prune", {
@@ -35,7 +35,7 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 			focus: undefined,
 			focusOn: () => ({ ok: true, who: "boss" }),
 			config: { bossDelivery: "auto", language: "zh" },
-			paths: stewardPaths(root),
+			paths: ordonPaths(root),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "当前没有活跃的执行计划。",
 			setTask: () => {},
@@ -60,9 +60,9 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 	expect(notes.some((n) => n.text.includes("已清理 1 项无效 worktree") && n.level === "info"), `the cleanup result must be notified: ${JSON.stringify(notes)}`).toBeTruthy();
 
 	// R-01: stopAndWait() already marked RackPool closed, so even when dropping the isolated dir fails and returns early resetAll must still run,
-	// otherwise the runtime keeps a closed pool and every later /steward command throws rack pool is closed.
-	const clearDir = mkdtempSync(join(tmpdir(), "steward-clear-force-"));
-	const clearPaths = stewardPaths(clearDir);
+	// otherwise the runtime keeps a closed pool and every later /ordon command throws rack pool is closed.
+	const clearDir = mkdtempSync(join(tmpdir(), "ordon-clear-force-"));
+	const clearPaths = ordonPaths(clearDir);
 	mkdirSync(join(clearPaths.root, "worktrees", "t-1"), { recursive: true });
 	const clearNotes: Notice[] = [];
 	let resets = 0;
@@ -108,8 +108,8 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 	// R-02: when the rack has not confirmed exit within 4s stopAndWait() rejects, and the handoff must already be on disk,
 	// otherwise reload loses the in-flight task snapshot, the pause plan and boss's pending delivery buffer.
 	const { default: install } = __load6;
-	const { StewardRuntime } = runtimeModule;
-	const handoffDir = mkdtempSync(join(tmpdir(), "steward-r02-handoff-"));
+	const { OrdonRuntime } = runtimeModule;
+	const handoffDir = mkdtempSync(join(tmpdir(), "ordon-r02-handoff-"));
 	const handlers = new Map<string, Handler>();
 	const branch: Array<{ type: string; customType: string; data: unknown }> = [];
 	install({
@@ -131,9 +131,9 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 		if (!fn) throw new Error(`unregistered extension hook: ${name}`);
 		return fn;
 	};
-	const readHandoff = (): Handoff | undefined => (globalThis as unknown as { __piStewardReload?: Handoff }).__piStewardReload;
+	const readHandoff = (): Handoff | undefined => (globalThis as unknown as { __piOrdonReload?: Handoff }).__piOrdonReload;
 	const clearHandoff = (): void => {
-		delete (globalThis as unknown as Record<string, unknown>).__piStewardReload;
+		delete (globalThis as unknown as Record<string, unknown>).__piOrdonReload;
 	};
 	const handoffCtx = {
 		cwd: handoffDir,
@@ -150,13 +150,13 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 		},
 		sessionManager: { getBranch: () => branch, getSessionId: () => "sess-r02", getEntries: () => branch },
 	};
-	const originalStop = StewardRuntime.prototype.stopAndWait;
-	StewardRuntime.prototype.stopAndWait = async () => {
+	const originalStop = OrdonRuntime.prototype.stopAndWait;
+	OrdonRuntime.prototype.stopAndWait = async () => {
 		throw new Error("rack rack-1 did not confirm exit");
 	};
 	try {
 		await hook("session_start")({ type: "session_start", reason: "startup" }, handoffCtx);
-		await hook("cmd:steward")("status", handoffCtx);
+		await hook("cmd:ordon")("status", handoffCtx);
 		clearHandoff();
 		await hook("session_shutdown")({ type: "session_shutdown", reason: "reload" }, handoffCtx);
 		const handoff = readHandoff();
@@ -165,7 +165,7 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 
 		// R-02b: same for session_start's detach branch -- when another session's leftover runtime rejects on shutdown,
 		// the handoff hit must still be consumed and fed back (the in-flight snapshot and boss buffer must survive).
-		const otherDir = mkdtempSync(join(tmpdir(), "steward-r02-other-"));
+		const otherDir = mkdtempSync(join(tmpdir(), "ordon-r02-other-"));
 		try {
 			const otherCtx = {
 				...handoffCtx,
@@ -180,14 +180,14 @@ it("/steward worktree prune safe-cleanup summary + R-01 clear --force failure re
 			rmSync(otherDir, { recursive: true, force: true });
 		}
 	} finally {
-		StewardRuntime.prototype.stopAndWait = originalStop;
+		OrdonRuntime.prototype.stopAndWait = originalStop;
 		clearHandoff();
 		rmSync(handoffDir, { recursive: true, force: true });
 	}
 });
 
 
-it("/steward worktree drop resolves --force before or after the task into the same task, and keeps the batch and index-less paths", async () => {
+it("/ordon worktree drop resolves --force before or after the task into the same task, and keeps the batch and index-less paths", async () => {
 	const makeDeps = () => {
 		const dropped: Array<{ taskId?: string; opts?: { force?: boolean } }> = [];
 		const discardedAll: boolean[] = [];
@@ -201,13 +201,13 @@ it("/steward worktree drop resolves --force before or after the task into the sa
 				focus: undefined,
 				focusOn: () => ({ ok: true, who: "boss" }),
 				config: { bossDelivery: "auto", language: "zh" },
-				paths: stewardPaths(root),
+				paths: ordonPaths(root),
 				blockedByDraft: () => undefined,
 				getTaskText: () => "当前没有活跃的执行计划。",
 				setTask: () => {},
 				hire: async () => ({ ok: true, message: "" }),
 				fire: async () => ({ ok: true, message: "" }),
-				worktreeList: () => [{ taskId: "t-batch", branch: "steward/t-batch", base: "main", path: "/tmp/t-batch" }],
+				worktreeList: () => [{ taskId: "t-batch", branch: "ordon/t-batch", base: "main", path: "/tmp/t-batch" }],
 				inspectWorktree: () => ({ ok: false, message: "" }),
 				mergeWorktree: () => ({ ok: false, message: "" }),
 				discardWorktree: (taskId: string, opts?: { force?: boolean }) => {
@@ -314,7 +314,7 @@ it("command: worktree merge distinguishes -m commit messages from taskId", async
 		},
 		runtime: {
 			config: { bossDelivery: "auto", language: "zh" },
-			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			worktreeList: () => [{ taskId: "t-123", branch: "ordon/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 			settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 				settles.push({ taskId, action, options });
 				return { ok: true, message: "ok" };
@@ -350,7 +350,7 @@ it("command: worktree merge rejects conflicting strategy flags readably instead 
 		},
 		runtime: {
 			config: { bossDelivery: "auto", language: "zh" },
-			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+			worktreeList: () => [{ taskId: "t-123", branch: "ordon/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 			settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 				settles.push({ taskId, action, options });
 				return { ok: true, message: "ok" };
@@ -378,7 +378,7 @@ it("command: worktree merge does not treat UI focus as the requester identity (C
 			runtime: {
 			config: { bossDelivery: "auto", language: "zh" },
 				focus,
-				worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
+				worktreeList: () => [{ taskId: "t-123", branch: "ordon/t-123", base: "main", path: join(tmpdir(), "wt-123"), root }],
 				settleWorktree: async (taskId: string, action: string, options?: { message?: string; strategy?: string; force?: boolean; requester?: string }) => {
 					settles.push({ taskId, action, options });
 					return { ok: true, message: "ok" };
@@ -402,10 +402,10 @@ it("command: worktree merge rejects --squash for nested department targets and m
 	const aliasPath = join(aliasDir, "repo");
 	symlinkSync(root, aliasPath);
 	const records = [
-		{ taskId: "t-sub", branch: "steward/t-sub", base: "steward/dept", path: join(tmpdir(), "wt-sub"), root, parentPath: join(tmpdir(), "dept") },
-		{ taskId: "t-root", branch: "steward/t-root", base: "main", path: join(tmpdir(), "wt-root"), root },
-		{ taskId: "t-root-alias", branch: "steward/t-root-alias", base: "main", path: join(tmpdir(), "wt-root-alias"), root, parentPath: `${root}//` },
-		{ taskId: "t-root-symlink", branch: "steward/t-root-symlink", base: "main", path: join(tmpdir(), "wt-root-symlink"), root, parentPath: aliasPath },
+		{ taskId: "t-sub", branch: "ordon/t-sub", base: "ordon/dept", path: join(tmpdir(), "wt-sub"), root, parentPath: join(tmpdir(), "dept") },
+		{ taskId: "t-root", branch: "ordon/t-root", base: "main", path: join(tmpdir(), "wt-root"), root },
+		{ taskId: "t-root-alias", branch: "ordon/t-root-alias", base: "main", path: join(tmpdir(), "wt-root-alias"), root, parentPath: `${root}//` },
+		{ taskId: "t-root-symlink", branch: "ordon/t-root-symlink", base: "main", path: join(tmpdir(), "wt-root-symlink"), root, parentPath: aliasPath },
 	];
 	const deps = {
 		ctx: {
@@ -471,8 +471,8 @@ it("command: under the default language (no language configured) the worktree co
 	const deps = {
 		runtime: {
 			config: { bossDelivery: "auto" },
-			paths: stewardPaths(root),
-			worktreeList: () => [{ taskId: "t-en", branch: "steward/t-en", base: "main", path: "/tmp/t-en" }],
+			paths: ordonPaths(root),
+			worktreeList: () => [{ taskId: "t-en", branch: "ordon/t-en", base: "main", path: "/tmp/t-en" }],
 			inspectWorktree: () => ({ ok: false, message: "" }),
 			mergeWorktree: () => ({ ok: false, message: "" }),
 			discardWorktree: () => ({ ok: false, message: "" }),
@@ -511,13 +511,13 @@ it("command: under the default language (no language configured) the worktree co
 });
 
 
-it("/steward worktree echo across five commands: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
+it("/ordon worktree echo across five commands: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleWorktreeCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh`; the command layer picks by UI language, and `show`'s diff is still appended.
 	const backend = {
 		prune: { en: "Pruned 1 stale worktree (t-1)", zh: "已清理 1 项无效 worktree（t-1）" },
 		dropAll: { en: "Discarded all 1 isolated worktree(s)", zh: "已丢弃全部 1 项隔离目录" },
-		show: { en: "Isolated task t-1 on steward/t-1", zh: "隔离任务 t-1 · 分支 steward/t-1" },
+		show: { en: "Isolated task t-1 on ordon/t-1", zh: "隔离任务 t-1 · 分支 ordon/t-1" },
 		merge: { en: "Merged task t-1 into main", zh: "已将任务 t-1 合并回 main" },
 		drop: { en: "Discarded task t-1", zh: "已丢弃任务 t-1 的隔离目录" },
 	} as const;
@@ -529,8 +529,8 @@ it("/steward worktree echo across five commands: zh echoes the backend messageZh
 		const notes: Notice[] = [];
 		const runtime = {
 			config: { bossDelivery: "auto", language },
-			paths: stewardPaths(root),
-			worktreeList: () => [{ taskId: "t-1", branch: "steward/t-1", base: "main", path: "/tmp/t-1", root, parentPath: root }],
+			paths: ordonPaths(root),
+			worktreeList: () => [{ taskId: "t-1", branch: "ordon/t-1", base: "main", path: "/tmp/t-1", root, parentPath: root }],
 			pruneWorktrees: () => reply("prune", { prunedIds: ["t-1"], prunedBranches: [], kept: [], failed: [] }),
 			settleAllWorktrees: async () => reply("dropAll"),
 			inspectWorktree: () => reply("show", { diff: "diff --git a/x b/x" }),
@@ -588,7 +588,7 @@ it("command: worktree show/list reject extra arguments instead of silently dropp
 			focus: undefined,
 			focusOn: () => ({ ok: true, who: "boss" }),
 			config: { bossDelivery: "auto", language: "zh" },
-			paths: stewardPaths(root),
+			paths: ordonPaths(root),
 			blockedByDraft: () => undefined,
 			getTaskText: () => "",
 			setTask: () => {},

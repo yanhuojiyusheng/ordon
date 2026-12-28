@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as statusModule from "../../src/workflow/status.ts";
@@ -18,7 +18,7 @@ import {
 import { execFileSync, } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, } from "node:fs";
 import { join } from "node:path";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 /** What the checkout handoff ready signal writes (per the `_worktree-probes/checkout-holder.probe.ts` contract). */
 interface HolderReady {
@@ -70,7 +70,7 @@ const withResolvers = <T>(): { promise: Promise<T>; resolve: (value: T) => void;
 it("worktree: another foreground cannot clean up an isolated directory in use by a running rack or one that has not exited yet", async () => {
 	const dir = freshRepo("wt-process");
 	const holder = await spawnCheckoutHolder(dir);
-	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const reviewer = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack: number | undefined;
 	try {
 		const { taskId, path } = JSON.parse(
@@ -117,7 +117,7 @@ it("worktree: after the foreground exits, a rack that has not exited still holds
 		if (process.platform === "win32") ctx.skip("win32 has no SIGSTOP, so no scene where the foreground exited while the rack stays alive can be constructed");
 	const dir = freshRepo("wt-process-exit");
 	const holder = await spawnCheckoutHolder(dir);
-	const reviewer = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const reviewer = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	let frozenRack: number | undefined;
 	try {
 		const { taskId, path } = JSON.parse(
@@ -220,7 +220,7 @@ it("worktree: after changing directory inside a real rack the member writes in t
 	const { RackProcess } = hostModule;
 	const dir = freshRepo("wt-e2e");
 	const wt = join(dir, "wt-e2e-one");
-	execFileSync("git", ["worktree", "add", "-q", "-b", "steward/e2e", wt, "main"], { cwd: dir });
+	execFileSync("git", ["worktree", "add", "-q", "-b", "ordon/e2e", wt, "main"], { cwd: dir });
 	const rack = new RackProcess("rack-e2e", dir);
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir);
@@ -248,7 +248,7 @@ it("worktree: after changing directory inside a real rack the member writes in t
 		);
 	});
 	const events: string[] = [];
-	const tracker = new statusModule.StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
+	const tracker = new statusModule.StatusTracker(ordonPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
 	const homeSettled = withResolvers<void>();
 	let home = false;
 	const homeStates: Array<[string, string | undefined]> = [];

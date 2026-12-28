@@ -2,14 +2,14 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { AcceptanceRunner, computeIntegrationDrift, runIntegrationCandidateChecks } from "../../src/workflow/acceptance-runner.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -41,8 +41,8 @@ function freshGitRepo(prefix: string): string {
 }
 
 function addWorktree(dir: string, name: string, baseSha: string): string {
-	const wtDir = join(dir, ".pi", "steward", "worktrees", name);
-	gitIn(dir, "worktree", "add", "-b", `steward/${name}`, wtDir, baseSha);
+	const wtDir = join(dir, ".pi", "ordon", "worktrees", name);
+	gitIn(dir, "worktree", "add", "-b", `ordon/${name}`, wtDir, baseSha);
 	return wtDir;
 }
 
@@ -79,7 +79,7 @@ function createTestRuntime(
 	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
 ) {
 	const bossMessages: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		idleCoalesceMs: 0,
@@ -115,7 +115,7 @@ function createTestRuntime(
 }
 
 it("detects a base file colliding with a task touched descendant path", () => {
-	const dir = freshGitRepo("steward-drift-fd-forward");
+	const dir = freshGitRepo("ordon-drift-fd-forward");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
 	const wtDir = addWorktree(dir, "wt-fd-forward", baseC0);
 	mkdirSync(join(wtDir, "docs"), { recursive: true });
@@ -133,7 +133,7 @@ it("detects a base file colliding with a task touched descendant path", () => {
 });
 
 it("detects a task touched file colliding with a base path descendant", () => {
-	const dir = freshGitRepo("steward-drift-fd-reverse");
+	const dir = freshGitRepo("ordon-drift-fd-reverse");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
 	const wtDir = addWorktree(dir, "wt-fd-reverse", baseC0);
 	writeFileSync(join(wtDir, "docs"), "worker file\n", "utf8");
@@ -150,7 +150,7 @@ it("detects a task touched file colliding with a base path descendant", () => {
 });
 
 it("does not misreport unrelated sibling prefixes such as docs2", () => {
-	const dirA = freshGitRepo("steward-drift-fd-prefix-a");
+	const dirA = freshGitRepo("ordon-drift-fd-prefix-a");
 	const baseA = gitIn(dirA, "rev-parse", "HEAD");
 	const wtA = addWorktree(dirA, "wt-fd-prefix-a", baseA);
 	mkdirSync(join(wtA, "docs2"), { recursive: true });
@@ -168,7 +168,7 @@ it("does not misreport unrelated sibling prefixes such as docs2", () => {
 	expect(reportA.overlappingFiles).toEqual([]);
 	expect(reportA.relatedModuleFiles).toEqual([]);
 
-	const dirB = freshGitRepo("steward-drift-fd-prefix-b");
+	const dirB = freshGitRepo("ordon-drift-fd-prefix-b");
 	const baseB = gitIn(dirB, "rev-parse", "HEAD");
 	const wtB = addWorktree(dirB, "wt-fd-prefix-b", baseB);
 	writeFileSync(join(wtB, "docs"), "worker file\n", "utf8");
@@ -186,7 +186,7 @@ it("does not misreport unrelated sibling prefixes such as docs2", () => {
 });
 
 it("detects writeScope path and glob literal collisions in both directions", () => {
-	const dir = freshGitRepo("steward-drift-fd-scope-forward");
+	const dir = freshGitRepo("ordon-drift-fd-scope-forward");
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
 	const wtDir = addWorktree(dir, "wt-fd-scope-forward", baseC0);
 	commitFile(dir, "docs", "base file\n");
@@ -201,7 +201,7 @@ it("detects writeScope path and glob literal collisions in both directions", () 
 		expect(report.overlappingFiles, JSON.stringify(writeScope)).toEqual(["docs"]);
 	}
 
-	const dirReverse = freshGitRepo("steward-drift-fd-scope-reverse");
+	const dirReverse = freshGitRepo("ordon-drift-fd-scope-reverse");
 	const baseReverse = gitIn(dirReverse, "rev-parse", "HEAD");
 	const wtReverse = addWorktree(dirReverse, "wt-fd-scope-reverse", baseReverse);
 	commitFile(dirReverse, "docs/probe.txt", "base probe\n");
@@ -215,8 +215,8 @@ it("detects writeScope path and glob literal collisions in both directions", () 
 });
 
 it("reports conflict on file-directory drift collision during integration candidate checks", async () => {
-	const dir = freshGitRepo("steward-drift-fd-e2e");
-	const paths = stewardPaths(dir);
+	const dir = freshGitRepo("ordon-drift-fd-e2e");
+	const paths = ordonPaths(dir);
 	const runner = new AcceptanceRunner();
 	const { rt, gates, boundDirs } = createTestRuntime(dir, "boss-drift-fd-e2e", [
 		{ name: "hai", codename: "Hai", role: "worker" },

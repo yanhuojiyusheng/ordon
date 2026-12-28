@@ -8,7 +8,7 @@ import { sanitizedGitEnv } from "../project/git-env.ts";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import { distillSessionFileForContextMode, resetSessionFileFresh } from "../workflow/clone-seed.js";
 import type { WriteScopeEntry } from "../workflow/brief.js";
-import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../i18n/index.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import {
 	EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS,
@@ -88,10 +88,10 @@ export interface HostOptions {
 	rackSize: number;
 	sessionsDir: string;
 	/**
-	 * The real path of `.pi/steward`; passed down to the member side so it can locate the task ledger directly.
+	 * The real path of `.pi/ordon`; passed down to the member side so it can locate the task ledger directly.
 	 * When omitted, the member side can only infer it from sessionFile, and a split-directory layout infers one level wrong.
 	 */
-	stewardRoot?: string;
+	ordonRoot?: string;
 	/** Whether to register and activate the codemode tool for member sessions (default true). */
 	codemode?: boolean;
 	/** Whether to enable the read-only sandbox for bash of reviewer (and of a manager inside a git repo that has not yet entered its department worktree) (default true). */
@@ -193,70 +193,70 @@ export const rackRuntime = {
  * `reason` is a **verified** cause supplied by the caller: only when the build-time field really read `false` may it say
  * `node_use_amaro=false`; when the cause is inferred from a child's error line the field may never have been read, so its value must not be invented.
  */
-export function typeScriptEnvironmentHint(reason: BilingualText = ENV_HINT_DEFAULT, lang?: StewardLanguage): string {
+export function typeScriptEnvironmentHint(reason: BilingualText = ENV_HINT_DEFAULT, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `Node.js ${process.version} (${process.execPath}) ${reason.en}; the rack source cannot be run directly - use the official Node.js >=22.19.0 / 24.x (or a distribution's full build), or run the rack.js produced by tsc`,
 		zh: `Node.js ${process.version}（${process.execPath}）${reason.zh}，无法直接运行 rack 源码；请改用官方 Node.js ≥22.19.0 / 24.x（或发行版的完整构建），或改用 tsc 编译后的 rack.js 运行`,
 	});
 }
 
-function hintCannotStart(name: string, failure: string, lang?: StewardLanguage): string {
+function hintCannotStart(name: string, failure: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `rack ${name} cannot start: ${failure}`,
 		zh: `rack ${name} 无法启动：${failure}`,
 	});
 }
 
-function hintCrashLogNote(summary: string, logFile: string, lang?: StewardLanguage): string {
+function hintCrashLogNote(summary: string, logFile: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `${summary} (crash log: ${logFile})`,
 		zh: `${summary}（崩溃日志：${logFile}）`,
 	});
 }
 
-function hintCrashLogSuffix(logFile: string, lang?: StewardLanguage): string {
+function hintCrashLogSuffix(logFile: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: ` (crash log: ${logFile})`,
 		zh: `（崩溃日志：${logFile}）`,
 	});
 }
 
-function hintRespawnExhausted(name: string, attempts: number, headline: string | undefined, lang?: StewardLanguage): string {
+function hintRespawnExhausted(name: string, attempts: number, headline: string | undefined, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `rack ${name}: ${attempts} consecutive respawns failed; automatic retry is disabled${headline ? ` (${headline})` : ""}`,
 		zh: `rack ${name}: 连续 ${attempts} 次重拉失败，不再自动重试${headline ? `（${headline}）` : ""}`,
 	});
 }
 
-function hintProtocolFrameCorrupt(name: string, message: string, lang?: StewardLanguage): string {
+function hintProtocolFrameCorrupt(name: string, message: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `rack ${name} received an unparsable protocol frame (${message})`,
 		zh: `rack ${name} 收到无法解析的协议帧（${message}）`,
 	});
 }
 
-function hintExitUnconfirmed(name: string, lang?: StewardLanguage): string {
+function hintExitUnconfirmed(name: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `rack ${name} did not confirm exit`,
 		zh: `rack ${name} 未确认退出`,
 	});
 }
 
-function hintStaleDirReleaseFailed(member: string, stale: string, message: string, lang?: StewardLanguage): string {
+function hintStaleDirReleaseFailed(member: string, stale: string, message: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `member ${member}'s isolated directory ${stale} is unusable, and releasing the old session failed: ${message}`,
 		zh: `成员 ${member} 的隔离目录 ${stale} 不可用，但旧会话释放失败：${message}`,
 	});
 }
 
-function hintStaleDirWhy(staleExists: boolean, lang?: StewardLanguage): string {
+function hintStaleDirWhy(staleExists: boolean, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: staleExists ? "exists but its git worktree metadata is stale" : "no longer exists",
 		zh: staleExists ? "存在但 git worktree 元数据已失效" : "已不存在",
 	});
 }
 
-function hintTaskStopped(name: string, lang?: StewardLanguage): string {
+function hintTaskStopped(name: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: `${name}'s task has stopped`,
 		zh: `${name} 的任务已停止`,
@@ -264,7 +264,7 @@ function hintTaskStopped(name: string, lang?: StewardLanguage): string {
 }
 
 /** cwd hint at the tail of a crash summary: zh keeps the original full-width parentheses (en uses half-width, so English text carries no full-width punctuation). */
-function hintCwdNote(cwd: string, lang?: StewardLanguage): string {
+function hintCwdNote(cwd: string, lang?: OrdonLanguage): string {
 	return pickLang(lang, {
 		en: ` (cwd: ${cwd})`,
 		zh: `（cwd: ${cwd}）`,
@@ -277,7 +277,7 @@ function hintStaleDirRefusal(
 	stale: string,
 	why: string,
 	cwd: string,
-	lang?: StewardLanguage,
+	lang?: OrdonLanguage,
 ): string {
 	return pickLang(lang, {
 		en: `member ${member}'s isolated directory ${stale} ${why}: refusing to fall back to the project root ${cwd} for a session (to avoid writing the root main branch); rebuild the worktree, call setMemberDir again, then dispatch`,
@@ -298,8 +298,8 @@ export const ENV_HINT_BUILD: BilingualText = {
 };
 
 /** Language of human-visible text: neither the host nor the child process can read the runtime config, so follow the rack-side on-disk convention (en when unreadable). */
-function langAt(stewardRoot: string | undefined, cwd: string): StewardLanguage {
-	return memberLanguageOf(stewardRoot ?? join(cwd, ".pi", "steward"));
+function langAt(ordonRoot: string | undefined, cwd: string): OrdonLanguage {
+	return memberLanguageOf(ordonRoot ?? join(cwd, ".pi", "ordon"));
 }
 
 /**
@@ -338,7 +338,7 @@ function typeScriptUnsupportedEvidence(stderr: string, exitCode: number | null |
 /**
  * Locate the `@earendil-works/pi-coding-agent` ESM entry belonging to the currently running host `pi` process.
  *
- * When `pi-steward` runs from a local checkout (`pi -e .`) or carries an older local `node_modules/@earendil-works/pi-coding-agent`
+ * When `ordon` runs from a local checkout (`pi -e .`) or carries an older local `node_modules/@earendil-works/pi-coding-agent`
  * devDependency, Node's default ESM resolution from `src/rack/rack.ts` hits the package-local copy instead of the host `pi` SDK,
  * causing built-in providers added in newer Pi versions (e.g. `google-ai-ultra`) to exist in Boss but vanish in member racks.
  */
@@ -346,7 +346,7 @@ export function resolveHostCodingAgentEntry(
 	entryScript: string | undefined = process.argv[1],
 	baseEnv: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-	const explicit = baseEnv.PI_STEWARD_HOST_SDK?.trim();
+	const explicit = baseEnv.PI_ORDON_HOST_SDK?.trim();
 	if (explicit) return explicit;
 	if (!entryScript) return undefined;
 	let realEntry: string;
@@ -407,7 +407,7 @@ export function resolveHostCodingAgentEntry(
  * automatically pass through `max(2, rackSize)` so concurrent slow scripts in one rack do not starve each other.
  */
 const RACK_SPAWN_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PROTECTED_SPAWN_ENV_KEYS = new Set(["PI_STEWARD_IN_RACK", "PI_STEWARD_HOST_SDK"]);
+const PROTECTED_SPAWN_ENV_KEYS = new Set(["PI_ORDON_IN_RACK", "PI_ORDON_HOST_SDK"]);
 
 export function rackSpawnEnv(
 	rackSize: number,
@@ -462,9 +462,9 @@ export function rackSpawnEnv(
 		}
 	}
 	// Protected kernel invariants are enforced AFTER user `rack.env` overrides:
-	// prevent the rack child from recursively loading pi-steward itself and keep the host SDK entry version-aligned.
-	env.PI_STEWARD_IN_RACK = "1";
-	if (hostSdk) env.PI_STEWARD_HOST_SDK = hostSdk;
+	// prevent the rack child from recursively loading ordon itself and keep the host SDK entry version-aligned.
+	env.PI_ORDON_IN_RACK = "1";
+	if (hostSdk) env.PI_ORDON_HOST_SDK = hostSdk;
 	if (options.allowBili === false) {
 		// Isolate non-bili racks (e.g. explorer or memberCompaction.bili=false) at the OS-process boundary:
 		// strip inherited bili proxy/rewrite env vars from the Boss process and arm bili's native kill switches
@@ -486,7 +486,7 @@ export class RackNotSentError extends Error {
 	}
 }
 
-/** A `[STEWARD ACTIVE]` block plus the host's monotonic one-shot `reanchorSeq` marker (ignored by older racks). */
+/** A `[ORDON ACTIVE]` block plus the host's monotonic one-shot `reanchorSeq` marker (ignored by older racks). */
 type SequencedContext = MemberContextBlock & { reanchorSeq?: number };
 
 export class RackProcess {
@@ -540,7 +540,7 @@ export class RackProcess {
 	private generations = new Map<string, number>();
 	/** Member → working directory (defaults to the pool's cwd). Points at a temporary worktree during parallel write tasks. */
 	private dirs = new Map<string, MemberDirectory>();
-	/** Member → latest `[STEWARD ACTIVE]` dynamic status block. */
+	/** Member → latest `[ORDON ACTIVE]` dynamic status block. */
 	private contexts = new Map<string, SequencedContext | null>();
 	/** Member → read-only analysis guard for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
 	private readOnlyTasks = new Map<string, boolean>();
@@ -688,13 +688,13 @@ export class RackProcess {
 	 * a branch like "the compiled build hits an ordinary error" needs an entry that is an existing process without depending on a real rack run.
 	 */
 	private readonly entryOverride: string | undefined;
-	/** Real path of `.pi/steward` (issued by the pool; the member side reads its ledger through get_task). */
-	private readonly stewardRoot: string | undefined;
+	/** Real path of `.pi/ordon` (issued by the pool; the member side reads its ledger through get_task). */
+	private readonly ordonRoot: string | undefined;
 	/** The pool's actual sessions root (it may be custom); handed to the child for its session-file guard. */
 	private readonly sessionsDir: string | undefined;
 	/** Language of human-visible text (spawn frames and warnings are read by humans): follows the task's on-disk config, en when unreadable. */
-	private get lang(): StewardLanguage {
-		return langAt(this.stewardRoot, this.cwd);
+	private get lang(): OrdonLanguage {
+		return langAt(this.ordonRoot, this.cwd);
 	}
 
 	/** Concurrent member capacity this rack is designed for, used to pass `PI_CODEMODE_MAX_WORKERS` proportionally. */
@@ -734,14 +734,14 @@ export class RackProcess {
 		name: string,
 		cwd: string,
 		codemode = true,
-		stewardRoot?: string,
+		ordonRoot?: string,
 		readonlySandbox = true,
 		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean; roleTier?: RackRoleTier; rackEnv?: Record<string, string | null> } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
 		this.codemode = codemode;
-		this.stewardRoot = stewardRoot;
+		this.ordonRoot = ordonRoot;
 		this.readonlySandbox = readonlySandbox;
 		this.execPath = options.execPath ?? process.execPath;
 		this.entryOverride = options.entry;
@@ -942,7 +942,7 @@ export class RackProcess {
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk: string) => {
 			if (this.child !== child) return;
-			if (process.env.PI_STEWARD_DEBUG) process.stderr.write(chunk);
+			if (process.env.PI_ORDON_DEBUG) process.stderr.write(chunk);
 			stderrTail += chunk;
 			if (stderrTail.length > DEFAULT_MAX_DETAIL_CHARS) {
 				stderrTail = stderrTail.slice(stderrTail.length - DEFAULT_MAX_DETAIL_CHARS);
@@ -1221,9 +1221,9 @@ export class RackProcess {
 			...(this.allowBili
 				? (this.memberCompaction ? { memberCompaction: this.memberCompaction } : {})
 				: { memberCompaction: { ...this.memberCompaction, bili: false } }),
-			...(this.stewardRoot ? { stewardRoot: this.stewardRoot } : {}),
+			...(this.ordonRoot ? { ordonRoot: this.ordonRoot } : {}),
 			// The pool owns the sessions root (`options.sessionsDir` may be custom); the rack validates the session file against the real one instead of
-			// deriving `join(stewardRoot, "sessions")` and wrongly refusing a legal custom layout.
+			// deriving `join(ordonRoot, "sessions")` and wrongly refusing a legal custom layout.
 			sessionsRoot: this.sessionsDir,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
@@ -2009,7 +2009,7 @@ export class RackPool implements Host {
 
 	/** Member → task-level working directory (the worktree of a parallel write task). */
 	private memberDirs = new Map<string, MemberDirectory>();
-	/** Member → latest `[STEWARD ACTIVE]` dynamic status block (used by lazy spawn and hot push). */
+	/** Member → latest `[ORDON ACTIVE]` dynamic status block (used by lazy spawn and hot push). */
 	private memberContexts = new Map<string, SequencedContext | null>();
 	/** Monotonic sequence assigned to each explicit one-shot reanchor so the rack can consume it exactly once. */
 	private reanchorSeq = 0;
@@ -2230,7 +2230,7 @@ export class RackPool implements Host {
 			name,
 			this.options.cwd,
 			this.options.codemode ?? true,
-			this.options.stewardRoot,
+			this.options.ordonRoot,
 			this.options.readonlySandbox ?? true,
 			{
 				rackSize: this.options.rackSize,
@@ -2472,10 +2472,10 @@ export class RackPool implements Host {
 			try {
 				await rack.releaseDir(member);
 			} catch (error) {
-				this.options.onWarning?.(hintStaleDirReleaseFailed(member, stale, (error as Error).message, langAt(this.options.stewardRoot, this.options.cwd)));
+				this.options.onWarning?.(hintStaleDirReleaseFailed(member, stale, (error as Error).message, langAt(this.options.ordonRoot, this.options.cwd)));
 				throw error;
 			}
-			const lang = langAt(this.options.stewardRoot, this.options.cwd);
+			const lang = langAt(this.options.ordonRoot, this.options.cwd);
 			const message = hintStaleDirRefusal(member, stale, hintStaleDirWhy(existsSync(stale), lang), this.options.cwd, lang);
 			this.options.onWarning?.(message);
 			throw new Error(message);
@@ -2803,7 +2803,7 @@ export class RackPool implements Host {
 
 	/** Append a user message into the member's session without starting a new turn. */
 	/**
-	 * Update a member's dynamic `[STEWARD ACTIVE]` status block.
+	 * Update a member's dynamic `[ORDON ACTIVE]` status block.
 	 *
 	 * Only record it in the pool and hot-push it when the member session is online, never cold-starting an idle child process just to refresh status.
 	 */
@@ -3266,7 +3266,7 @@ export class RackPool implements Host {
 
 	async abort(name: string): Promise<void> {
 		// Also revoke notifications and handovers still waiting for the session, so no new turn starts right after the stop.
-		this.promptPermits.get(name)?.abort(new Error(hintTaskStopped(name, langAt(this.options.stewardRoot, this.options.cwd))));
+		this.promptPermits.get(name)?.abort(new Error(hintTaskStopped(name, langAt(this.options.ordonRoot, this.options.cwd))));
 		this.promptPermits.delete(name);
 		const rack = this.racks.get(this.memberRack.get(name) ?? "");
 		if (!rack?.isUp) return;

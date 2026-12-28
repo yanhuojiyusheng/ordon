@@ -10,15 +10,15 @@
 import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
 import { loadTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(`temp-departure-${tag}`, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(`temp-departure-${tag}`, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
-function makeRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function makeRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-temp-departure-${Date.now().toString(36)}`,
 		idleCoalesceMs: 0,
@@ -45,7 +45,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000, label = "con
 	}
 }
 
-function internalRoster(rt: StewardRuntime): {
+function internalRoster(rt: OrdonRuntime): {
 	sweepDeferredTemporaryReleases(options?: { actor?: string }): Promise<string[]>;
 	releaseTemporaryAfterTask(
 		target: string,
@@ -65,11 +65,11 @@ function internalRoster(rt: StewardRuntime): {
 	).roster;
 }
 
-async function sweepDeferred(rt: StewardRuntime): Promise<string[]> {
+async function sweepDeferred(rt: OrdonRuntime): Promise<string[]> {
 	return internalRoster(rt).sweepDeferredTemporaryReleases({ actor: "boss" });
 }
 
-function installGatedRunner(rt: StewardRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
+function installGatedRunner(rt: OrdonRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
 	const gates = new Map<string, () => void>();
 	rt.pool.runTask = async (member) => {
 		if (!gatedMembers.has(member)) return { status: "done", text: "done" };

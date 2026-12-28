@@ -66,13 +66,13 @@ async function until(predicate: () => boolean, timeoutMs = 2_000): Promise<void>
 
 /** One pool + one stubbed RackProcess with a live generation-1 member `w1` (spawned, assigned, one session file). */
 function makeFixture(tag: string): Fixture {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	const sessions = join(dir, "sessions");
 	mkdirSync(sessions, { recursive: true });
-	const stewardRoot = join(dir, ".pi", "steward", "teams", "default");
+	const ordonRoot = join(dir, ".pi", "ordon", "teams", "default");
 	const sessionFile = join(sessions, "w1", "1.jsonl");
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: sessions, stewardRoot });
-	const rack = new RackProcess("rack-1", dir, true, stewardRoot, true, { rackSize: 1, sessionsDir: sessions });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: sessions, ordonRoot });
+	const rack = new RackProcess("rack-1", dir, true, ordonRoot, true, { rackSize: 1, sessionsDir: sessions });
 	const rackProbe = rack as unknown as RackProbe;
 	// A fake live child makes `isUp` true without ever starting a subprocess (stubbed `send` handles every frame).
 	rackProbe.child = {

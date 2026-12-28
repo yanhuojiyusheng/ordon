@@ -6,7 +6,7 @@
  */
 
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { isThinkingLevel, resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
 import { bareRecord, loadTeam, saveTeamNow } from "../team/team.js";
@@ -17,7 +17,7 @@ import {
 	type Member,
 	type MemberCost,
 	type MemberUsage,
-	type StewardConfig,
+	type OrdonConfig,
 	type Team,
 	type ThinkingLevel,
 } from "../team/types.js";
@@ -33,8 +33,8 @@ import type { WorktreeRecord } from "./worktree.js";
 type TurnTracePayload = Extract<RackEvent, { kind: "turn_trace" }>["trace"];
 
 export interface UsageAccountantHost {
-	readonly paths: StewardPaths;
-	readonly config: StewardConfig;
+	readonly paths: OrdonPaths;
+	readonly config: OrdonConfig;
 	readonly team: Team;
 	readonly tracker: StatusTracker;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
@@ -387,7 +387,7 @@ export class UsageAccountant {
 			});
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) throw error;
-			// Another Steward process holds the state lock: this round neither persists nor counts as success, and the watermark stays put;
+			// Another Ordon process holds the state lock: this round neither persists nor counts as success, and the watermark stays put;
 			// the next round that gets the lock makes up this increment from the old watermark, and the view keeps using the committed total for now.
 			const committed = normalizeUsage(this.host.team.bossUsage);
 			const committedCost = this.host.team.bossCost ?? 0;
@@ -410,7 +410,7 @@ export class UsageAccountant {
 				const model = resolveMemberModelConfig(member, this.host.config, this.host.defaultModel, this.host.team).model;
 				const parsedHired = Date.parse(member.hiredAt);
 				return {
-					// The report row is rendered straight into `/steward cost` notify text, and a hand-edited team.json can put ESC/C1 in either field,
+					// The report row is rendered straight into `/ordon cost` notify text, and a hand-edited team.json can put ESC/C1 in either field,
 					// so both halves are sanitized here, the same way every other dynamic value is.
 					who: `${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)})`,
 					name: member.name,

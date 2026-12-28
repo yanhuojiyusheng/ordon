@@ -24,7 +24,7 @@ type RackChild = {
 
 /** Spawn the real rack entry from source and collect its stdout frames, so a refusal is observed as the host would see it. */
 function spawnRack(tag: string, options: { readStdout?: boolean } = {}): { child: RackChild; dir: string; close(): void; stderr(): string } {
-	const dir = mkdtempSync(join(tmpdir(), `steward-rack-cap-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-rack-cap-${tag}-`));
 	let stderr = "";
 	const proc = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")], {
 		cwd: dir,

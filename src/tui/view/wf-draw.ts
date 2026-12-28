@@ -9,7 +9,7 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Canvas, CellStyle } from "./canvas.js";
 import type { ViewPalette } from "./palette.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { type WfEdgeRoute, type WfGraphLayout, wfPillText, wfStateIcon } from "./wf-layout.js";
 
@@ -129,7 +129,7 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 	}
 }
 
-export function wfStateWord(node: ViewWfNode, lang: StewardLanguage): string {
+export function wfStateWord(node: ViewWfNode, lang: OrdonLanguage): string {
 	const T = TXT.wfState;
 	switch (node.state) {
 		case "running":
@@ -166,7 +166,7 @@ export function wfClock(ms: number): string {
 
 export interface WfDrawOptions {
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	/** Flow dot + running-card breathing (config `view.motion`). */
 	motion: boolean;

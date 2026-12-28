@@ -9,17 +9,17 @@
  * old cards being redrawn in the current language after a language switch is acceptable (human-side hot-switch semantics).
  */
 
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 
-let current: StewardLanguage = "en";
+let current: OrdonLanguage = "en";
 
 /** Refreshed from execute: unset/illegal values always fall back to English (same rule as `DEFAULT_CONFIG.language`). */
-export function setCardLang(lang: StewardLanguage | undefined): void {
+export function setCardLang(lang: OrdonLanguage | undefined): void {
 	current = lang === "zh" ? "zh" : "en";
 }
 
 /** Card rendering language; English when no execute has refreshed it. */
-export function cardLang(): StewardLanguage {
+export function cardLang(): OrdonLanguage {
 	return current;
 }
 

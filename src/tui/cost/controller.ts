@@ -7,7 +7,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { createPalette, type ViewThemeLike } from "../view/palette.js";
 import { DeliverableContentCache } from "../view/transcript.js";
@@ -26,18 +26,18 @@ export interface CostHostBridge {
 	getSnapshotInput(): CostSnapshotInput;
 	getViewConfig(): ViewConfig | undefined;
 	/** Active UI language (read every frame so a hot switch take effect immediately); defaults to `en` rendering. */
-	getLanguage?(): StewardLanguage;
+	getLanguage?(): OrdonLanguage;
 	/** Optional project root for displaying relative deliverable/report paths in Goal task detail modals. */
 	getProjectRoot?(): string | undefined;
-	/** Optional active team state root (`.pi/steward/teams/<name>`) for artifact path containment. */
+	/** Optional active team state root (`.pi/ordon/teams/<name>`) for artifact path containment. */
 	getTeamRoot?(): string | undefined;
 	subscribe?(onChange: () => void): () => void;
 }
 
 /**
-  * Full-screen `/steward cost` visualization controller.
+  * Full-screen `/ordon cost` visualization controller.
  *
-  * Reuses `StewardViewController`'s overlay + `registerDialogGuard` lifecycle contract:
+  * Reuses `OrdonViewController`'s overlay + `registerDialogGuard` lifecycle contract:
   * - returns `false` on non-interactive terminals so the command handler falls back to the plain-text cost summary;
   * - `suspend()` yields automatically while a dialog is up, and `resume()` restores automatically.
  */
@@ -275,7 +275,7 @@ export class CostOverlayComponent implements Component {
 		return this.snapshot;
 	}
 
-	private get lang(): StewardLanguage {
+	private get lang(): OrdonLanguage {
 		return this.bridge.getLanguage?.() ?? "en";
 	}
 
@@ -284,7 +284,7 @@ export class CostOverlayComponent implements Component {
 		return errorScreenLines(
 			width,
 			height,
-			pickLang(lang, bi("Failed to read usage data · press q to close", "steward 成本窗口读取用量数据失败 · 按 q 关闭")),
+			pickLang(lang, bi("Failed to read usage data · press q to close", "ordon 成本窗口读取用量数据失败 · 按 q 关闭")),
 			`${pickLang(lang, bi("Reason: ", "原因: "))}${summarizeTuiError(this.loadError, Math.max(20, width - 10), lang)}`,
 		);
 	}

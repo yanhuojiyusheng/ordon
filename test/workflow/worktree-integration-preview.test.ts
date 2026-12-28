@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import {
 	DEFAULT_STALE_TMP_MS,
 	MANAGED_TMP_MARKER,
@@ -13,13 +13,13 @@ import {
 } from "../../src/project/tmp-cleanup.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
 import { previewWorktreeIntegration } from "../../src/workflow/worktree-integration-preview.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -39,7 +39,7 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initRepo(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-integration-preview-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-integration-preview-"));
 	tempDirs.push(dir);
 	copyTemplateRepoInto(dir, {
 		branch: "master",
@@ -76,7 +76,7 @@ function initRepo(): string {
 describe("worktree show integration conflict preview (git merge-tree)", () => {
 	it("distinguishes non-conflicting file overlap from true conflicts, simulates ordered combined merges, handles dirty worktrees, and leaves all checkouts untouched", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 
 		// Create 4 worktrees off initial commit.
@@ -266,7 +266,7 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 
 	it("catches pairwise sibling conflict even when each branch is CLEAN individually against base, and works via Boss tool and Manager RPC", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -277,7 +277,7 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -370,9 +370,9 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 		expect(mgrCrossDept.text).toContain("UNKNOWN:");
 	});
 
-	it("stamps its steward-preview-idx-* temp dir with the ownership marker so a crash leftover is reclaimable", () => {
+	it("stamps its ordon-preview-idx-* temp dir with the ownership marker so a crash leftover is reclaimable", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const wt = createWorktree({ root: dir, taskId: "wf-dirty", owner: "w1" });
 		writeFileSync(join(wt.path, "extra.txt"), "dirty edit\n");
@@ -391,7 +391,7 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 			expect(readdirSync(isolatedTmp), "normal completion must remove its temp directory").toEqual([]);
 
 			// Simulated crash residue: mkdtemp dir + ownership marker, no process left to clean it.
-			const marked = join(isolatedTmp, "steward-preview-idx-crash");
+			const marked = join(isolatedTmp, "ordon-preview-idx-crash");
 			mkdirSync(marked);
 			writeFileSync(join(marked, "index"), "", "utf8");
 			markManagedTempDir(marked);
@@ -409,9 +409,9 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 				fileURLToPath(new URL("../../src/workflow/worktree-integration-preview.ts", import.meta.url)),
 				"utf8",
 			);
-			const createIdx = source.indexOf('mkdtempSync(join(tmpdir(), "steward-preview-idx-"))');
+			const createIdx = source.indexOf('mkdtempSync(join(tmpdir(), "ordon-preview-idx-"))');
 			const markIdx = source.indexOf("markManagedTempDir(tmpDir)");
-			expect(createIdx, "steward-preview-idx-* temp dir creation must stay present").toBeGreaterThanOrEqual(0);
+			expect(createIdx, "ordon-preview-idx-* temp dir creation must stay present").toBeGreaterThanOrEqual(0);
 			expect(markIdx, "the temp dir must be marked via markManagedTempDir(tmpDir)").toBeGreaterThan(createIdx);
 		} finally {
 			if (prevTmpdir === undefined) delete process.env.TMPDIR;
@@ -423,7 +423,7 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 describe("worktree integration preview/snapshot nested department targets", () => {
 	it("resolves sibling sub-department batch previews/snapshots against the shared parent department worktree (no-ff), refuses mixed targets, and keeps explicit targetDir first", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		// Files shared by the parent department branch and its sub-departments.
 		writeFileSync(join(dir, "x.ts"), "export const x = 1;\n");
@@ -488,7 +488,7 @@ describe("worktree integration preview/snapshot nested department targets", () =
 		git(deptC.path, ["add", "z.ts"]);
 		git(deptC.path, ["commit", "-m", "dept-c edits z.ts"]);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -580,7 +580,7 @@ describe("worktree integration preview/snapshot nested department targets", () =
 describe("worktree integration preview of a child worktree cut from a parent pipeline worktree", () => {
 	it("targets the parent pipeline worktree with no-ff, refuses mixing it with the root-based parent, and snapshots against the parent branch", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 
 		const parent = createWorktree({ root: dir, taskId: "wf-parent", owner: "w1" });
@@ -601,7 +601,7 @@ describe("worktree integration preview of a child worktree cut from a parent pip
 		git(child.path, ["add", "x.ts"]);
 		git(child.path, ["commit", "-m", "child edits x.ts"]);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,

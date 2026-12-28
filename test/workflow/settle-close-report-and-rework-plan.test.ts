@@ -10,7 +10,7 @@ import { mkdirSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
@@ -19,7 +19,7 @@ it("finish_task: a close report that cannot be written warns and never reports t
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-close-report",
 			deliverToBoss: () => {},
@@ -64,7 +64,7 @@ it("finish_task: a normal close still reports the saved report path and stays si
 	buildTeam(fixture);
 	const warnings: string[] = [];
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-close-report-ok",
 			deliverToBoss: () => {},

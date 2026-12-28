@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import * as __load0 from "../../src/project/config.js";
 import * as __load9 from "../../src/project/lock.js";
 import * as __load5 from "../../src/project/paths.js";
-import { reportFile, stewardPaths, wipeStewardState } from "../../src/project/paths.js";
+import { reportFile, ordonPaths, wipeOrdonState } from "../../src/project/paths.js";
 import * as __load8 from "../../src/project/tmp-cleanup.js";
 import * as __load4 from "../../src/rack/host.js";
 import { ROLE_TOOLS, toolsForRole } from "../../src/rack/rack-protocol.js";
@@ -16,13 +16,13 @@ import * as __load12 from "../../src/tui/view/feed.js";
 import * as __load10 from "../../src/workflow/metrics.js";
 import * as __load7 from "../../src/workflow/readonly.js";
 import * as __load13 from "../../src/workflow/repo-map.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import * as statusModule from "../../src/workflow/status.js";
 import * as __load11 from "../../src/workflow/task-history.js";
 import { freshProject } from "../helpers/fixture.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.js";
-import type { StewardPaths } from "../../src/project/paths.js";
+import type { OrdonPaths } from "../../src/project/paths.js";
 import type { Role } from "../../src/team/types.js";
 
 import {
@@ -106,7 +106,7 @@ const SRC_ROOT = fileURLToPath(new URL("../../src", import.meta.url));
 it("receipts use the codename, not the internal name", async () => {
 	const { dir } = freshProject("codename");
 	const seen: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			seen.push(text);
@@ -123,7 +123,7 @@ it("receipts use the codename, not the internal name", async () => {
 it("insert mode: new work is injected into the current turn when a member is busy, not queued", async () => {
 	const { dir } = freshProject("insert");
 	// Lay down a team.json that already has members, bypassing hire.
-	const paths2 = stewardPaths(dir);
+	const paths2 = ordonPaths(dir);
 	ensureDirs(paths2);
 	saveTeam(paths2, {
 		root: dir,
@@ -133,7 +133,7 @@ it("insert mode: new work is injected into the current turn when a member is bus
 		},
 	} as unknown as Parameters<typeof saveTeam>[1]);
 
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 	});
@@ -295,33 +295,33 @@ it("board: ensureDirs creates an empty board.md that reads back after writing", 
 });
 
 // ---- State-dir compatibility ----
-it("paths: the default team always lands in teams/default without falling back to the old flat dir; when old and new .steward/teams/default coexist, the new location wins", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-legacy-roster-"));
+it("paths: the default team always lands in teams/default without falling back to the old flat dir; when old and new .ordon/teams/default coexist, the new location wins", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-legacy-roster-"));
 	try {
-		// Neither the old flat .pi/steward/team.json nor .steward/team.json is read again by the default-team fallback
-		mkdirSync(join(dir, ".steward"), { recursive: true });
-		writeFileSync(join(dir, ".steward", "team.json"), JSON.stringify({ members: { flatOld: { name: "flatOld", role: "worker" } } }));
-		mkdirSync(join(dir, ".pi/steward"), { recursive: true });
-		writeFileSync(join(dir, ".pi/steward", "team.json"), JSON.stringify({ members: { flatNew: { name: "flatNew", role: "worker" } } }));
-		const defaultPaths = stewardPaths(dir);
-		expect(defaultPaths.root, `the default team must land in teams/default: ${defaultPaths.root}`).toBe(join(dir, ".pi/steward/teams/default"));
+		// Neither the old flat .pi/ordon/team.json nor .ordon/team.json is read again by the default-team fallback
+		mkdirSync(join(dir, ".ordon"), { recursive: true });
+		writeFileSync(join(dir, ".ordon", "team.json"), JSON.stringify({ members: { flatOld: { name: "flatOld", role: "worker" } } }));
+		mkdirSync(join(dir, ".pi/ordon"), { recursive: true });
+		writeFileSync(join(dir, ".pi/ordon", "team.json"), JSON.stringify({ members: { flatNew: { name: "flatNew", role: "worker" } } }));
+		const defaultPaths = ordonPaths(dir);
+		expect(defaultPaths.root, `the default team must land in teams/default: ${defaultPaths.root}`).toBe(join(dir, ".pi/ordon/teams/default"));
 		expect(!loadTeam(defaultPaths).members.flatOld && !loadTeam(defaultPaths).members.flatNew, "must not fall back to reading the old flat team.json").toBeTruthy();
 
-		// When old and new .steward/teams/default coexist, an empty shell in the new location must not hide the old roster, and the new location wins as soon as it has its own team.json
-		const legacyDef = join(dir, ".steward/teams/default");
+		// When old and new .ordon/teams/default coexist, an empty shell in the new location must not hide the old roster, and the new location wins as soon as it has its own team.json
+		const legacyDef = join(dir, ".ordon/teams/default");
 		mkdirSync(legacyDef, { recursive: true });
-		const legacyPaths = stewardPaths(dir);
-		expect(legacyPaths.root, `when the old .steward/teams/default exists it should be read: ${legacyPaths.root}`).toBe(legacyDef);
+		const legacyPaths = ordonPaths(dir);
+		expect(legacyPaths.root, `when the old .ordon/teams/default exists it should be read: ${legacyPaths.root}`).toBe(legacyDef);
 		const oldTeam = loadTeam(legacyPaths);
 		hireMembers(oldTeam, legacyPaths, [{ name: "w1", role: "worker", department: "" }]);
 		saveTeam(legacyPaths, oldTeam);
 
-		const preferredDef = join(dir, ".pi/steward/teams/default");
+		const preferredDef = join(dir, ".pi/ordon/teams/default");
 		mkdirSync(preferredDef, { recursive: true });
-		const resumed = stewardPaths(dir);
+		const resumed = ordonPaths(dir);
 		expect(resumed.root === legacyDef && loadTeam(resumed).members.w1, "when the new teams/default is only an empty shell the old roster should still be read").toBeTruthy();
 		writeFileSync(join(preferredDef, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
-		expect(stewardPaths(dir).root, "when the new teams/default already has a roster use the new location, even if the team is empty").toBe(preferredDef);
+		expect(ordonPaths(dir).root, "when the new teams/default already has a roster use the new location, even if the team is empty").toBe(preferredDef);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -329,32 +329,32 @@ it("paths: the default team always lands in teams/default without falling back t
 
 it("paths: half migration (old teams/default + new named teams) does not swallow the old roster; only a full migration switches to the new location", async () => {
 	const pathsMod = __load5;
-	const dir = mkdtempSync(join(tmpdir(), "steward-half-migration-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-half-migration-"));
 	try {
-		// Old layout: default team w1 lives in .steward/teams/default, plus an old-style named team in .steward/teams/legacy-foo.
-		const legacy = join(dir, ".steward");
+		// Old layout: default team w1 lives in .ordon/teams/default, plus an old-style named team in .ordon/teams/legacy-foo.
+		const legacy = join(dir, ".ordon");
 		const legacyDef = join(legacy, "teams", "default");
 		mkdirSync(legacyDef, { recursive: true });
-		const oldPaths = stewardPaths(dir);
+		const oldPaths = ordonPaths(dir);
 		expect(oldPaths.root, `when the new location does not exist the default team should land in the old teams/default: ${oldPaths.root}`).toBe(legacyDef);
 		const oldTeam = loadTeam(oldPaths);
 		hireMembers(oldTeam, oldPaths, [{ name: "w1", role: "worker", department: "" }]);
 		saveTeam(oldPaths, oldTeam);
 		// Under the old layout a newly created named team still lands in the old dir (the new location did not exist yet); once the new location appears, new teams land there.
-		expect(stewardPaths(dir, "fresh-foo").root, "a named team created under the pure old layout should land in the old dir").toBe(join(legacy, "teams", "fresh-foo"));
-		const legacyNamed = stewardPaths(dir, "legacy-foo");
+		expect(ordonPaths(dir, "fresh-foo").root, "a named team created under the pure old layout should land in the old dir").toBe(join(legacy, "teams", "fresh-foo"));
+		const legacyNamed = ordonPaths(dir, "legacy-foo");
 		expect(legacyNamed.root, `a legacy named team should stay in the old dir: ${legacyNamed.root}`).toBe(join(legacy, "teams", "legacy-foo"));
 		mkdirSync(legacyNamed.root, { recursive: true });
 		const legacyNamedTeam = loadTeam(legacyNamed);
 		hireMembers(legacyNamedTeam, legacyNamed, [{ name: "lf1", role: "worker", department: "" }]);
 		saveTeam(legacyNamed, legacyNamedTeam);
 
-		// Partially ready new location: a partial migration created .pi/steward/teams/new-foo while the default roster still lives only in the old dir.
-		const preferred = join(dir, ".pi/steward");
+		// Partially ready new location: a partial migration created .pi/ordon/teams/new-foo while the default roster still lives only in the old dir.
+		const preferred = join(dir, ".pi/ordon");
 		const preferredDef = join(preferred, "teams", "default");
 		const newNamedRoot = join(preferred, "teams", "new-foo");
 		mkdirSync(newNamedRoot, { recursive: true });
-		const newNamed = stewardPaths(dir, "new-foo");
+		const newNamed = ordonPaths(dir, "new-foo");
 		expect(newNamed.root, `an existing named team dir should be used in place: ${newNamed.root}`).toBe(newNamedRoot);
 		mkdirSync(newNamed.root, { recursive: true });
 		const newNamedTeam = loadTeam(newNamed);
@@ -362,33 +362,33 @@ it("paths: half migration (old teams/default + new named teams) does not swallow
 		saveTeam(newNamed, newNamedTeam);
 
 		// Half-migrated restart: the default team still reads the old teams/default and the group is not split apart.
-		const half = stewardPaths(dir);
+		const half = ordonPaths(dir);
 		expect(half.root, `during half migration the default team should keep reading the old teams/default: ${half.root}`).toBe(legacyDef);
 		expect(loadTeam(half).members.w1, "a half-migration restart must not read the default roster as empty").toBeTruthy();
 		expect(half.team === join(legacyDef, "team.json") && half.tasks === join(legacyDef, "tasks.json"), "roster and ledgers stay together in the old dir, never split apart").toBeTruthy();
 		const names = pathsMod.listTeamNames(dir);
 		expect(names.includes("legacy-foo") && names.includes("new-foo"), `both old and new named teams should be listed: ${names.join(",")}`).toBeTruthy();
-		expect(stewardPaths(dir, "fresh-bar").root, "during half migration a newly created named team should land in the new location").toBe(join(preferred, "teams", "fresh-bar"));
+		expect(ordonPaths(dir, "fresh-bar").root, "during half migration a newly created named team should land in the new location").toBe(join(preferred, "teams", "fresh-bar"));
 		expect(pathsMod.teamExists(dir, "legacy-foo") && pathsMod.teamExists(dir, "new-foo"), "both named teams should count as existing").toBeTruthy();
-		expect(stewardPaths(dir, "legacy-foo").root === legacyNamed.root && loadTeam(stewardPaths(dir, "legacy-foo")).members.lf1, "the legacy named team entry still works").toBeTruthy();
+		expect(ordonPaths(dir, "legacy-foo").root === legacyNamed.root && loadTeam(ordonPaths(dir, "legacy-foo")).members.lf1, "the legacy named team entry still works").toBeTruthy();
 		expect(pathsMod.activeTeamFile(dir), "the project pointer is a project-level file and writes to the new location").toBe(join(preferred, "active-team"));
 
 		// Activating an old-style named team: the pointer is written in the new location but still recognises a team living in the old dir.
 		pathsMod.writeActiveTeam(dir, "legacy-foo");
 		expect(pathsMod.readActiveTeam(dir), "an active-team pointing at a named team in the old dir should take effect").toBe("legacy-foo");
-		expect(stewardPaths(dir).root, `resolving the pointer should land on the named team in the old dir: ${stewardPaths(dir).root}`).toBe(legacyNamed.root);
+		expect(ordonPaths(dir).root, `resolving the pointer should land on the named team in the old dir: ${ordonPaths(dir).root}`).toBe(legacyNamed.root);
 		pathsMod.writeActiveTeam(dir, "default");
 
 		// Full migration: the new location's teams/default has its own team.json -> the default team switches there and the old data is kept as-is.
 		mkdirSync(preferredDef, { recursive: true });
 		writeFileSync(join(preferredDef, "team.json"), JSON.stringify(oldTeam));
-		const migrated = stewardPaths(dir);
+		const migrated = ordonPaths(dir);
 		expect(migrated.root === preferredDef && loadTeam(migrated).members.w1, "after a full migration the new location roster should be read").toBeTruthy();
 		expect(existsSync(join(legacyDef, "team.json")) && loadTeam(oldPaths).members.w1, "old data must not be overwritten or deleted").toBeTruthy();
 
 		// Conflict: when both locations hold a complete roster the new location wins, and the old file is still kept as-is.
 		writeFileSync(join(preferredDef, "team.json"), JSON.stringify({ ...oldTeam, members: {} }));
-		expect(stewardPaths(dir, "default").root, "conflicting data defers to the new location").toBe(preferredDef);
+		expect(ordonPaths(dir, "default").root, "conflicting data defers to the new location").toBe(preferredDef);
 		expect(loadTeam(oldPaths).members.w1, "on conflict the old roster is not rewritten").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -401,15 +401,15 @@ it("clear: removes both old and new teams/default dirs while keeping the project
 	// Create some content so this is not merely deleting empty dirs; also place the project shared config, which clear must not wipe.
 	writeFileSync(paths.projectConfig, JSON.stringify({ maxTeamSize: 20 }));
 	writeFileSync(join(paths.root, "team.json"), JSON.stringify({ members: { w1: {} } }));
-	mkdirSync(join(dir, ".steward/teams/default"), { recursive: true });
-	writeFileSync(join(dir, ".steward/teams/default/team.json"), "{}");
-	const { removed } = wipeStewardState(dir);
+	mkdirSync(join(dir, ".ordon/teams/default"), { recursive: true });
+	writeFileSync(join(dir, ".ordon/teams/default/team.json"), "{}");
+	const { removed } = wipeOrdonState(dir);
 	expect(removed.length, `should remove two locations, actual ${removed.join(",")}`).toBe(2);
-	expect(!existsSync(paths.root), ".pi/steward/teams/default still exists").toBeTruthy();
-	expect(!existsSync(join(dir, ".steward/teams/default")), ".steward/teams/default still exists").toBeTruthy();
-	expect(existsSync(paths.projectConfig), "clearing the default team must not delete the project-level .pi/steward/config.json").toBeTruthy();
+	expect(!existsSync(paths.root), ".pi/ordon/teams/default still exists").toBeTruthy();
+	expect(!existsSync(join(dir, ".ordon/teams/default")), ".ordon/teams/default still exists").toBeTruthy();
+	expect(existsSync(paths.projectConfig), "clearing the default team must not delete the project-level .pi/ordon/config.json").toBeTruthy();
 	// Idempotent: a second clear does not throw and returns empty.
-	expect(wipeStewardState(dir).removed.length, "the second run should have nothing left to delete").toBe(0);
+	expect(wipeOrdonState(dir).removed.length, "the second run should have nothing left to delete").toBe(0);
 	// Must not touch code or another plugin's state.
 	expect(existsSync(join(dir, ".pi")), "the .pi directory was deleted by mistake").toBeTruthy();
 });
@@ -424,7 +424,7 @@ it("read-only sandbox: reviewer rewrites bash through bwrap by default, degradin
 	expect(pickConfig({}, "config.json").readonlySandbox, "readonlySandbox should default to true when absent from config").toBe(true);
 	expect(pickConfig({ readonlySandbox: false }, "config.json").readonlySandbox, "config should support disabling readonlySandbox").toBe(false);
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-ro-sandbox-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-ro-sandbox-"));
 	try {
 		const nonBash = { toolName: "read", input: { path: "README.md" } };
 		expect(rewriteReadOnlyBashToolCall(nonBash, dir, { enabled: true, sandboxAvailable: () => true }), "a non-bash tool should not be rewritten").toBe(false);
@@ -454,10 +454,10 @@ it("read-only sandbox: reviewer rewrites bash through bwrap by default, degradin
 
 it("markManagedTempDir: rejects a non-absolute path instead of creating a relative dir under cwd", () => {
 	const { markManagedTempDir } = __load8;
-	expect(() => markManagedTempDir("steward-relative-prefix-"), "a relative marker path must fail loudly").toThrow(/requires an absolute path/);
+	expect(() => markManagedTempDir("ordon-relative-prefix-"), "a relative marker path must fail loudly").toThrow(/requires an absolute path/);
 });
 
-it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no active writes, no lock, and not excluded, subject to a budget", async () => {
+it("temp cleanup: only cleans ordon temp dirs older than 30 minutes with no active writes, no lock, and not excluded, subject to a budget", async () => {
 	
 	const { sweepStaleTempDirs, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir } = __load8;
 	const { acquireProjectLock } = __load9;
@@ -469,24 +469,24 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 	const touch = (target: string, sec: number) => utimesSync(target, sec, sec);
 
 	try {
-		// 1) steward-* / pi-steward-* dirs older than 30 minutes (with an ownership marker): should be deleted.
-		const oldSteward = join(root, "steward-old-1");
-		const oldPiSteward = join(root, "pi-steward-old-2");
-		mkdirSync(join(oldSteward, "sub"), { recursive: true });
-		writeFileSync(join(oldSteward, "sub", "a.txt"), "x", "utf8");
-		markManagedTempDir(oldSteward);
-		touch(join(oldSteward, MANAGED_TMP_MARKER), oldSec);
-		touch(join(oldSteward, "sub", "a.txt"), oldSec);
-		touch(join(oldSteward, "sub"), oldSec);
-		touch(oldSteward, oldSec);
+		// 1) ordon-* / pi-ordon-* dirs older than 30 minutes (with an ownership marker): should be deleted.
+		const oldOrdon = join(root, "ordon-old-1");
+		const oldPiOrdon = join(root, "pi-ordon-old-2");
+		mkdirSync(join(oldOrdon, "sub"), { recursive: true });
+		writeFileSync(join(oldOrdon, "sub", "a.txt"), "x", "utf8");
+		markManagedTempDir(oldOrdon);
+		touch(join(oldOrdon, MANAGED_TMP_MARKER), oldSec);
+		touch(join(oldOrdon, "sub", "a.txt"), oldSec);
+		touch(join(oldOrdon, "sub"), oldSec);
+		touch(oldOrdon, oldSec);
 
-		mkdirSync(oldPiSteward, { recursive: true });
-		markManagedTempDir(oldPiSteward);
-		touch(join(oldPiSteward, MANAGED_TMP_MARKER), oldSec);
-		touch(oldPiSteward, oldSec);
+		mkdirSync(oldPiOrdon, { recursive: true });
+		markManagedTempDir(oldPiOrdon);
+		touch(join(oldPiOrdon, MANAGED_TMP_MARKER), oldSec);
+		touch(oldPiOrdon, oldSec);
 
 		// 1b) A real dir with the same prefix but no ownership marker: never deleted, however old (the old implementation took it for our own artifact).
-		const unowned = join(root, "steward-unrelated-project");
+		const unowned = join(root, "ordon-unrelated-project");
 		mkdirSync(unowned, { recursive: true });
 		writeFileSync(join(unowned, "draft.txt"), "do not touch", "utf8");
 		touch(join(unowned, "draft.txt"), oldSec);
@@ -496,13 +496,13 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		const markerSource = join(root, "marker-source");
 		mkdirSync(markerSource, { recursive: true });
 		markManagedTempDir(markerSource);
-		const symlinkMarkerDir = join(root, "steward-symlink-marker");
+		const symlinkMarkerDir = join(root, "ordon-symlink-marker");
 		mkdirSync(symlinkMarkerDir, { recursive: true });
 		writeFileSync(join(symlinkMarkerDir, "payload.txt"), "someone else's", "utf8");
 		symlinkSync(join(markerSource, MANAGED_TMP_MARKER), join(symlinkMarkerDir, MANAGED_TMP_MARKER), "file");
 
 		// 1e) The marker exists but is not a regular file (a directory): likewise not ours.
-		const dirMarkerDir = join(root, "steward-dir-marker");
+		const dirMarkerDir = join(root, "ordon-dir-marker");
 		mkdirSync(join(dirMarkerDir, MANAGED_TMP_MARKER), { recursive: true });
 		writeFileSync(join(dirMarkerDir, "payload.txt"), "someone else's", "utf8");
 		for (const rel of ["payload.txt", MANAGED_TMP_MARKER, ""]) {
@@ -511,7 +511,7 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		}
 
 		// 1c) A marker exists, but sub-dirs remain at the scan-depth limit (4 levels): deep writes cannot be ruled out, so it must be kept.
-		const deepUnknown = join(root, "steward-deep-unknown");
+		const deepUnknown = join(root, "ordon-deep-unknown");
 		mkdirSync(join(deepUnknown, "a/b/c/d/live"), { recursive: true });
 		writeFileSync(join(deepUnknown, "a/b/c/d/live", "blob.bin"), "x", "utf8");
 		markManagedTempDir(deepUnknown);
@@ -520,12 +520,12 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		}
 
 		// 2) An active dir younger than 30 minutes: kept.
-		const freshDir = join(root, "steward-fresh");
+		const freshDir = join(root, "ordon-fresh");
 		mkdirSync(freshDir, { recursive: true });
 		touch(freshDir, recentSec);
 
 		// 3) The top-level dir mtime is old but an inner file was written 2 minutes ago: the depth check must keep it.
-		const deepActive = join(root, "steward-deep-active");
+		const deepActive = join(root, "ordon-deep-active");
 		mkdirSync(join(deepActive, "nested"), { recursive: true });
 		markManagedTempDir(deepActive);
 		touch(join(deepActive, MANAGED_TMP_MARKER), oldSec);
@@ -535,7 +535,7 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		touch(join(deepActive, "nested"), oldSec);
 		touch(deepActive, oldSec);
 
-		// 4) Non-steward prefixes and symlinks: never touched (and the target dir stays intact).
+		// 4) Non-ordon prefixes and symlinks: never touched (and the target dir stays intact).
 		const otherApp = join(root, "other-app-old");
 		mkdirSync(otherApp, { recursive: true });
 		touch(otherApp, oldSec);
@@ -543,19 +543,19 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		const symlinkTarget = join(root, "external-target");
 		mkdirSync(symlinkTarget, { recursive: true });
 		touch(symlinkTarget, oldSec);
-		const symlinkEntry = join(root, "steward-symlink-old");
+		const symlinkEntry = join(root, "ordon-symlink-old");
 		symlinkSync(symlinkTarget, symlinkEntry, "dir");
 
 		// 5) An old dir on the exclude list: kept.
-		const excludedDir = join(root, "steward-excluded-old");
+		const excludedDir = join(root, "ordon-excluded-old");
 		mkdirSync(excludedDir, { recursive: true });
 		markManagedTempDir(excludedDir);
 		touch(join(excludedDir, MANAGED_TMP_MARKER), oldSec);
 		touch(excludedDir, oldSec);
 
 		// 6) An old dir holding a live SQLite exclusive lock: skipped even when the mtime is very old.
-		const lockedDir = join(root, "steward-locked-old");
-		const lockFile = join(lockedDir, ".pi/steward-locks/state.sqlite");
+		const lockedDir = join(root, "ordon-locked-old");
+		const lockFile = join(lockedDir, ".pi/ordon-locks/state.sqlite");
 		const release = acquireProjectLock(lockFile, "exclusive");
 		let maxDeleteRes;
 		let sweepRes;
@@ -563,7 +563,7 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 			markManagedTempDir(lockedDir);
 			touch(join(lockedDir, MANAGED_TMP_MARKER), oldSec);
 			touch(lockFile, oldSec);
-			touch(join(lockedDir, ".pi/steward-locks"), oldSec);
+			touch(join(lockedDir, ".pi/ordon-locks"), oldSec);
 			touch(join(lockedDir, ".pi"), oldSec);
 			touch(lockedDir, oldSec);
 
@@ -590,7 +590,7 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 			release();
 		}
 
-		expect(!existsSync(oldSteward) && !existsSync(oldPiSteward), "steward temp dirs older than 30 minutes without a lock should all be cleaned").toBeTruthy();
+		expect(!existsSync(oldOrdon) && !existsSync(oldPiOrdon), "ordon temp dirs older than 30 minutes without a lock should all be cleaned").toBeTruthy();
 		expect(existsSync(freshDir), "a new temp dir younger than 30 minutes must not be cleaned").toBeTruthy();
 		expect(existsSync(unowned) && existsSync(join(unowned, "draft.txt")), "same-prefix dirs without an ownership marker and their contents must never be deleted").toBeTruthy();
 		expect(sweepRes.skippedUnowned, `same-prefix dirs without an ownership marker should count into skippedUnowned: ${JSON.stringify(sweepRes)}`).toBeGreaterThanOrEqual(1);
@@ -598,7 +598,7 @@ it("temp cleanup: only cleans steward temp dirs older than 30 minutes with no ac
 		expect(existsSync(symlinkMarkerDir) && existsSync(join(symlinkMarkerDir, "payload.txt")), "a dir whose marker is a symlink must not be cleaned").toBeTruthy();
 		expect(existsSync(dirMarkerDir) && existsSync(join(dirMarkerDir, "payload.txt")), "a dir whose marker is not a regular file must not be cleaned").toBeTruthy();
 		expect(existsSync(deepActive) && existsSync(nestedFile), "a temp dir with recent writes inside must not be cleaned").toBeTruthy();
-		expect(existsSync(otherApp), "non-steward-prefix dirs must not be touched").toBeTruthy();
+		expect(existsSync(otherApp), "non-ordon-prefix dirs must not be touched").toBeTruthy();
 		expect(existsSync(symlinkEntry) && existsSync(symlinkTarget), "symlinks and their target dirs must not be deleted").toBeTruthy();
 		expect(existsSync(excludedDir), "dirs excluded by exclude must not be deleted").toBeTruthy();
 		expect(existsSync(lockedDir) && sweepRes.skippedLocked >= 1, `dirs held by an active SQLite lock must be skipped: ${JSON.stringify(sweepRes)}`).toBeTruthy();
@@ -621,12 +621,12 @@ it("temp cleanup: keeps the original ownership marker bytes when a sweep hits an
 		const touch = (target: string, sec: number) => utimesSync(target, sec, sec);
 
 		// The original marker's pid/createdAt clearly are not this process: restoration must write it back as-is, never overwrite it with a new marker.
-		const dir = join(root, "steward-eacces-marker");
+		const dir = join(root, "ordon-eacces-marker");
 		const blocked = join(dir, "s-blocked");
 		const markerPath = join(dir, MANAGED_TMP_MARKER);
 		const markerBytes = `${JSON.stringify({
 			version: 1,
-			tool: "pi-steward",
+			tool: "ordon",
 			pid: 424242,
 			createdAt: "1999-01-01T00:00:00.000Z",
 		})}\n`;
@@ -830,7 +830,7 @@ const diskTaskIds = (file: string): string[] => {
 };
 
 /** Hot read through the module's readTaskMetrics (single-file semantics when legacy is empty). */
-const hotTaskIds = (readTaskMetrics: (paths: StewardPaths) => TaskMetricRecord[], paths: StewardPaths): string =>
+const hotTaskIds = (readTaskMetrics: (paths: OrdonPaths) => TaskMetricRecord[], paths: OrdonPaths): string =>
 	readTaskMetrics(paths)
 		.map((r) => r.taskId)
 		.join(",");
@@ -1091,7 +1091,7 @@ it("lock wait: with a cross-process hold the busy timeout must wait and succeed 
 	const { spawn } = await import("node:child_process");
 	const { DatabaseSync } = await import("node:sqlite");
 	const { acquireProjectLock, ProjectBusyError } = __load9;
-	const dir = mkdtempSync(join(tmpdir(), "steward-lock-timeout-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-lock-timeout-"));
 	const lockFile = join(dir, "wait.sqlite");
 	const ready = join(dir, "ready");
 	const childScript = [
@@ -1160,7 +1160,7 @@ it("lock wait: with a cross-process hold the busy timeout must wait and succeed 
 
 it("lock unavailable: ENOENT/EEXIST/ENOTDIR and a read-only dir (SQLITE_CANTOPEN) must all map to readable messages, never raw syscall/SQLite text", async () => {
 	const { acquireProjectLock, LockUnavailableError, ProjectBusyError } = __load9;
-	const dir = mkdtempSync(join(tmpdir(), "steward-lock-unavailable-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-lock-unavailable-"));
 	const readOnlyDir = join(dir, "readonly");
 	const grab = (lockPath: string): unknown => {
 		try {

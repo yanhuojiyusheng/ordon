@@ -1,11 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { trackRuntime } from "../helpers/fixture.ts";
@@ -16,7 +16,7 @@ function textOf(res: { content: Array<{ type: string; text?: string }> }): strin
 }
 
 /** Keep member turns gated so the dispatcher's task stays active while the member RPC is exercised. */
-function stubGatedPool(rt: StewardRuntime): () => void {
+function stubGatedPool(rt: OrdonRuntime): () => void {
 	let release!: () => void;
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
@@ -41,15 +41,15 @@ function stubGatedPool(rt: StewardRuntime): () => void {
 	return () => release();
 }
 
-function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPayload) => Promise<MemberRpcReply> {
+function rpcCallerOf(rt: OrdonRuntime): (member: string, payload: MemberRpcPayload) => Promise<MemberRpcReply> {
 	return (rt as unknown as {
 		handleMemberRpc(member: string, payload: MemberRpcPayload): Promise<MemberRpcReply>;
 	}).handleMemberRpc.bind(rt);
 }
 
 it("member RPC batch create_wf: accepts empty-goal independent: true explorer item and still rejects other empty-goal items", async () => {
-	const dir = initGitRepo("steward-member-batch-independent-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-member-batch-independent-");
+	const paths = ordonPaths(dir);
 	mkdirSync(paths.root, { recursive: true });
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -60,7 +60,7 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "qing", "w1"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-member-batch-independent", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-member-batch-independent", deliverToBoss: () => {} });
 	trackRuntime(rt);
 	const releasePool = stubGatedPool(rt);
 
@@ -163,8 +163,8 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 });
 
 it("member RPC update_wf graph patch reports the overlap warning block exactly once like the boss tool", async () => {
-	const dir = initGitRepo("steward-member-rpc-update-dedupe-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-member-rpc-update-dedupe-");
+	const paths = ordonPaths(dir);
 	mkdirSync(paths.root, { recursive: true });
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -176,7 +176,7 @@ it("member RPC update_wf graph patch reports the overlap warning block exactly o
 	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1", "w2", "w3"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-member-rpc-update-dedupe", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-member-rpc-update-dedupe", deliverToBoss: () => {} });
 	trackRuntime(rt);
 	const releasePool = stubGatedPool(rt);
 	const waiters: Record<string, Array<() => void>> = {};

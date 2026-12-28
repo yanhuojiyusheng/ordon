@@ -18,7 +18,7 @@ function createOwnedTempFd(tmp: string, mode?: number): { path: string; fd: numb
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		// There is still a race window between EEXIST and lstat: the leftover tmp holding the name could just have been
-		// removed by a concurrent party (leftover cleanup, another Steward finishing up, manual cleanup). Read "does it still
+		// removed by a concurrent party (leftover cleanup, another Ordon finishing up, manual cleanup). Read "does it still
 		// exist now" with `throwIfNoEntry: false` rather than "throw when unreadable": gone = the occupant belongs to
 		// nobody any more, so safely degrade to the private random-name branch instead of failing the whole atomic write.
 		const occupied = lstatSync(tmp, { throwIfNoEntry: false });

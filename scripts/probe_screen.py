@@ -2,7 +2,7 @@
 """Shared screen parsing, approval reading and offline fixtures for the terminal probes.
 
 Only the current panel shape is recognized: the focus block header `╭─ ● Aria · worker/docs · running`,
-a body that starts with `│ ` and ends at the status bar `├─ steward · <dialog target> ...`. The legacy
+a body that starts with `│ ` and ends at the status bar `├─ ordon · <dialog target> ...`. The legacy
 `┃` full-screen frame was removed and is deliberately unsupported here, so an old fixture is never
 mistaken for "a window".
 
@@ -25,7 +25,7 @@ FOCUS_WINDOW_ROWS = 8
 FOCUS_HEAD = re.compile(r"^\s*╭─\s+[●◐!◌×○■?]\s+\S+\s+·\s+")
 # `src/tui/ui.ts:489`: with a focus block the status bar starts with `├─ `, otherwise `── `.
 # The dialog target label is `talking to ` in English; the legacy Chinese label is a frozen fallback.
-STATUS_BAR = re.compile(r"^\s*(?:├─|──)\s*steward\s+·\s*(?:talking to|对话对象)\s")
+STATUS_BAR = re.compile(r"^\s*(?:├─|──)\s*ordon\s+·\s*(?:talking to|对话对象)\s")
 # Status words inside the focus block header (`running` / `idle` / ...).
 FOCUS_STATE = re.compile(r"·\s+(running|waiting|idle|stuck|interrupted|dead|stopped)\s*(?:·|$)")
 
@@ -111,11 +111,11 @@ def read_json(path: str, default):
 
 
 def read_approval(cwd: str) -> dict:
-    return read_json(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), {})
+    return read_json(os.path.join(cwd, ".pi/ordon/teams/default/approval.json"), {})
 
 
 def read_members(cwd: str) -> dict:
-    team = read_json(os.path.join(cwd, ".pi/steward/teams/default/team.json"), {})
+    team = read_json(os.path.join(cwd, ".pi/ordon/teams/default/team.json"), {})
     return team.get("members", {}) if isinstance(team, dict) else {}
 
 
@@ -200,7 +200,7 @@ def focus_frame(state: str = "running", live: str = "", steps: tuple[str, ...] =
             lines.append("│   hello")
         else:
             lines.append("│")
-    lines.append("├─ steward · talking to Aria · 2 members · 1 running · task ──── esc interrupt ─")
+    lines.append("├─ ordon · talking to Aria · 2 members · 1 running · task ──── esc interrupt ─")
     return "\n".join(lines) + "\n"
 
 
@@ -208,7 +208,7 @@ APPROVAL_FRAME = """\
 Hire approval · req-1
 The first team build needs approval
 Aria (m1) · worker · Boss direct
-Esc to defer · reopen with /steward status
+Esc to defer · reopen with /ordon status
 > Approve hire
   Refuse hire
 """
@@ -219,7 +219,7 @@ LEGACY_ZH_APPROVAL_FRAME = """\
 雇佣审批 · req-1
 首批组队需要审批
 阿岩（阿岩） · worker · boss 直属
-Esc 暂缓 · /steward status 可重新打开
+Esc 暂缓 · /ordon status 可重新打开
 > 同意雇佣
   拒绝雇佣
 """
@@ -236,7 +236,7 @@ LEGACY_ZH_FRAME = "\n".join(
         "│",
         "│",
         "│ ▸ 正在写的这一句",
-        "├─ steward · 对话对象 阿岩 · 2 人 · 1 运行 · 任务 ──── esc 中断 ─",
+        "├─ ordon · 对话对象 阿岩 · 2 人 · 1 运行 · 任务 ──── esc 中断 ─",
     ]
 )
 
@@ -253,6 +253,6 @@ REAL_FRAME = "\n".join(
         "│",
         "│   ```ts",
         "│ ▸   run();",
-        "├─ steward · talking to Kai · 2 members · 0 running · task ──── esc exit ─",
+        "├─ ordon · talking to Kai · 2 members · 0 running · task ──── esc exit ─",
     ]
 )

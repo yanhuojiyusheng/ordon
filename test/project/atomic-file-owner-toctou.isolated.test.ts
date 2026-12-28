@@ -41,7 +41,7 @@ afterEach(() => {
 
 it("atomic-file: still degrades to a private name and writes successfully when the concurrent party clears the placeholder tmp after EEXIST (lstat hits ENOENT)", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
-	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-toctou-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-atomic-toctou-"));
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
@@ -65,7 +65,7 @@ it("atomic-file: still degrades to a private name and writes successfully when t
 
 it("atomic-file: throws a write failure when the same-name tmp is occupied by a directory, without taking it over or cleaning it up", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
-	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-dirtmp-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-atomic-dirtmp-"));
 	try {
 		const target = join(dir, "ledger.json");
 		const tmp = join(dir, "ledger.json.tmp");
@@ -89,7 +89,7 @@ it("atomic-file: throws a write failure when the same-name tmp is occupied by a 
 
 it("atomic-file: refuses to write when the same-name tmp is occupied by a symlink, preserving the link as-is", async () => {
 	const { replaceFileAtomic } = await import("../../src/project/atomic-file.ts");
-	const dir = mkdtempSync(join(tmpdir(), "steward-atomic-linktmp-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-atomic-linktmp-"));
 	try {
 		const target = join(dir, "ledger.json");
 		const decoy = join(dir, "decoy.json");

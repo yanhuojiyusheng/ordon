@@ -1,8 +1,8 @@
 import { hireStaff, isWellFormed, errorMessage, MemberMessage, NoticeRecord } from "./_receipt-fixture.ts";
 import type { VizEvent } from "../../src/tui/view/types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { expect, it } from "vitest";
-import * as __load1 from "../../src/extension/steward.ts";
+import * as __load1 from "../../src/extension/ordon.ts";
 import * as __load2 from "../../src/project/paths.ts";
 import * as __load3 from "../../src/tools/member/index.ts";
 import * as __load4 from "../../src/workflow/inject.ts";
@@ -11,13 +11,13 @@ import * as __load0 from "../../src/workflow/report.ts";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 
 
 it("note cap: prependBoundedNote puts newest at 1. and trims the oldest entries from the tail when over the char cap", async () => {
 	const { prependBoundedNote } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-"));
 	try {
 		const file = join(dir, "w1.md");
 		for (let i = 1; i <= 10; i++) {
@@ -43,7 +43,7 @@ it("note cap: prependBoundedNote puts newest at 1. and trims the oldest entries 
 it("note cap: with one oversized note next to old entries the final text stays within the 4000-char cap", async () => {
 	const { prependBoundedNote, MAX_NOTES_CHARS } = __load0;
 	expect(MAX_NOTES_CHARS, "default note cap must be 4000").toBe(4_000);
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-long-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-long-"));
 	try {
 		const file = join(dir, "w1.md");
 		prependBoundedNote(file, "2026-11-30 old entry: do not touch exported names", 4_000);
@@ -67,7 +67,7 @@ it("note cap: with one oversized note next to old entries the final text stays w
 
 it("note cap: when everything fits already, no old entry may be dropped to reserve room for the hint footer", async () => {
 	const { prependBoundedNote } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-fit-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-fit-"));
 	try {
 		const file = join(dir, "w1.md");
 		const first = "A".repeat(87);
@@ -85,7 +85,7 @@ it("note cap: when everything fits already, no old entry may be dropped to reser
 
 it("note cap: when maxChars is shorter than the hint footer, skip the footer rather than exceed the cap", async () => {
 	const { prependBoundedNote } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-tiny-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-tiny-"));
 	try {
 		const file = join(dir, "w1.md");
 		prependBoundedNote(file, "2026-11-30 old entry", 20);
@@ -101,7 +101,7 @@ it("note cap: when maxChars is shorter than the hint footer, skip the footer rat
 
 it("note cap: an explicit maxChars=0 writes nothing and never degrades to a newline or drops history", async () => {
 	const { prependBoundedNote } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-zero-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-zero-"));
 	try {
 		const file = join(dir, "w1.md");
 		prependBoundedNote(file, "2026-11-30 old entry", 0);
@@ -114,7 +114,7 @@ it("note cap: an explicit maxChars=0 writes nothing and never degrades to a newl
 
 it("note cap: when old entries are really trimmed the text ends with the hint footer and the footer counts against the cap", async () => {
 	const { prependBoundedNote } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-cap-notice-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-cap-notice-"));
 	try {
 		const file = join(dir, "w1.md");
 		// 60 chars per entry ("N. " + 60 = 63 chars/line): three entries (192 chars, no footer) fit in 200; a fourth triggers trimming.
@@ -158,11 +158,11 @@ it("note cap: clipped newest entry renders the trim notice when prior non-empty 
 	expect(!tiny.text.includes(NOTES_TRIM_NOTICE), "a notice that cannot fit must not exceed the cap").toBe(true);
 });
 
-it("session compaction: /steward compact refuses running members and resets the dedupe snapshot after compacting an idle one", async () => {
-	const { runStewardCommand } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-compact-"));
+it("session compaction: /ordon compact refuses running members and resets the dedupe snapshot after compacting an idle one", async () => {
+	const { runOrdonCommand } = __load1;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-compact-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		saveTeam(paths, team);
@@ -170,7 +170,7 @@ it("session compaction: /steward compact refuses running members and resets the 
 
 		const compacted: Array<{ name: string; instructions?: string }> = [];
 		const sent: string[] = [];
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		runtime.pool.runTask = async (_member, prompt) => {
 			sent.push(prompt);
 			return { status: "done", text: "ok" };
@@ -190,10 +190,10 @@ it("session compaction: /steward compact refuses running members and resets the 
 		expect(!busy.ok && (busy.message ?? "").includes("running"), `a running member must be refused: ${busy.message ?? ""}`).toBeTruthy();
 		expect(compacted.length, "a refusal must not call pool.compact").toBe(0);
 
-		// Once idle, `/steward compact` triggers compaction and clears the snapshot cache.
+		// Once idle, `/ordon compact` triggers compaction and clears the snapshot cache.
 		runtime.tracker.finish("w1", "done", false);
 		const notices: NoticeRecord[] = [];
-		await runStewardCommand("compact Alex keep unfinished items only", {
+		await runOrdonCommand("compact Alex keep unfinished items only", {
 			runtime,
 			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 			ctx: { cwd: dir, ui: { notify: (text: string, level?: string) => notices.push({ text, level }), confirm: async () => true } },
@@ -216,9 +216,9 @@ it("session compaction: /steward compact refuses running members and resets the 
 it("M11: whitespace-only manager notes are not persisted and emit no note event, legal notes are kept byte for byte", async () => {
 	const { notesFile } = __load2;
 	const { createMemberTools } = __load3;
-	const dir = mkdtempSync(join(tmpdir(), "steward-note-blank-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-note-blank-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "docs" },
@@ -228,7 +228,7 @@ it("M11: whitespace-only manager notes are not persisted and emit no note event,
 
 		const viz: VizEvent[] = [];
 		const replies: MemberMessage[] = [];
-		const runtime = new StewardRuntime({
+		const runtime = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -300,9 +300,9 @@ it("M11: whitespace-only manager notes are not persisted and emit no note event,
 
 it("M14: zero-width bodies and notes are judged empty by visible characters, and interspersed zero-width bytes persist untouched", async () => {
 	const { notesFile } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-invisible-body-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-invisible-body-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "docs" },
@@ -313,7 +313,7 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 
 		const viz: VizEvent[] = [];
 		const replies: MemberMessage[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -463,9 +463,9 @@ it("M14: zero-width bodies and notes are judged empty by visible characters, and
 it("notes two-tier lifecycle: task notes render ahead of project notes as numbered 1. 2. 3., survive rework, and auto-clean on finish_task", async () => {
 	const { readMemberTasksFromDisk } = __load5;
 	const { MAX_NOTES_CHARS } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-task-notes-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-task-notes-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
@@ -476,7 +476,7 @@ it("notes two-tier lifecycle: task notes render ahead of project notes as number
 		saveTeam(paths, team);
 
 		const replies: MemberMessage[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -647,9 +647,9 @@ it("notes injection truncation: task notes + project notes cap at 800 chars with
 it("M13: note helpers, boss/member notes, and task rec.notes redact credentials before disk and measure after redaction", async () => {
 	const { writeNoteFile, prependBoundedNote } = __load0;
 	const { notesFile } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-notes-redact-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-notes-redact-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireStaff(team, paths, [
 			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
@@ -682,7 +682,7 @@ it("M13: note helpers, boss/member notes, and task rec.notes redact credentials 
 		expect(!capped.includes("pppp") && capped.includes("[REDACTED]"), `redaction must precede clipping: ${capped}`).toBeTruthy();
 
 		const replies: MemberMessage[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			requestHireApproval: async () => true,
 			deliverToBoss: () => {},
@@ -743,7 +743,7 @@ it("M13: note helpers, boss/member notes, and task rec.notes redact credentials 
 });
 
 it("session compaction CLI: quoted space-bearing codenames work, ambiguous unquoted targets are refused, and free-text instructions stay verbatim", async () => {
-	const { runStewardCommand } = __load1;
+	const { runOrdonCommand } = __load1;
 	const compacted: Array<{ target: string; instructions?: string }> = [];
 	const notices: NoticeRecord[] = [];
 	const rows = [
@@ -765,7 +765,7 @@ it("session compaction CLI: quoted space-bearing codenames work, ambiguous unquo
 		resetAll: () => {},
 		reviewPendingHire: async () => {},
 	};
-	const run = (command: string) => runStewardCommand(command, deps as unknown as Parameters<typeof runStewardCommand>[1]);
+	const run = (command: string) => runOrdonCommand(command, deps as unknown as Parameters<typeof runOrdonCommand>[1]);
 
 	await run('compact "Ada Lovelace" keep API notes');
 	expect(
@@ -813,7 +813,7 @@ it("session compaction CLI: quoted space-bearing codenames work, ambiguous unquo
 });
 
 it("session compaction CLI: unmatched quotes in free-text instructions are accepted and multi-space codenames match after whitespace normalization", async () => {
-	const { runStewardCommand } = __load1;
+	const { runOrdonCommand } = __load1;
 	const compacted: Array<{ target: string; instructions?: string }> = [];
 	const notices: NoticeRecord[] = [];
 	const rows = [
@@ -834,7 +834,7 @@ it("session compaction CLI: unmatched quotes in free-text instructions are accep
 		resetAll: () => {},
 		reviewPendingHire: async () => {},
 	};
-	const run = (command: string) => runStewardCommand(command, deps as unknown as Parameters<typeof runStewardCommand>[1]);
+	const run = (command: string) => runOrdonCommand(command, deps as unknown as Parameters<typeof runOrdonCommand>[1]);
 
 	await run('compact bob explain "foo');
 	expect(

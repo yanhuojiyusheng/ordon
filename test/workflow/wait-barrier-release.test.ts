@@ -35,8 +35,8 @@ it("deliverBarrierRelease: stale-dropping a receipt keeps the timeout header and
 	// Red/green: with `filtered.dropped.length > 0` the release fell back to joining only the surviving receipt bodies, so the boss
 	// lost the `formatBarrierBatch` header (wait outcome / counts / still-in-flight list) and the [IN-FLIGHT PROGRESS] appendix built
 	// by releaseWaitBarrierForHost — the wait outcome was simply gone from the message.
-	const keep: BufferedReceipt = { taskId: "t-keep", from: "steward", text: "T-KEEP is done", receiptVersion: 1 };
-	const stale: BufferedReceipt = { taskId: "t-stale", from: "steward", text: "T-STALE body", receiptVersion: 1 };
+	const keep: BufferedReceipt = { taskId: "t-keep", from: "ordon", text: "T-KEEP is done", receiptVersion: 1 };
+	const stale: BufferedReceipt = { taskId: "t-stale", from: "ordon", text: "T-STALE body", receiptVersion: 1 };
 	const header = formatBarrierBatch([keep, stale], { reason: "timeout", total: 3, remaining: ["t-live"] });
 	const text = `${header}\n\n[IN-FLIGHT PROGRESS]\n- Alex(w1) · t-live · running`;
 	const { hooks, routed } = hooksOf(new Set(["t-stale"]));
@@ -44,7 +44,7 @@ it("deliverBarrierRelease: stale-dropping a receipt keeps the timeout header and
 	expect(verdict).toBe("delivered");
 	expect(routed, "exactly one routed release").toHaveLength(1);
 	const sent = routed[0]!.text;
-	expect(sent, "the wait-outcome header survives the drop").toContain("[steward wait timeout]");
+	expect(sent, "the wait-outcome header survives the drop").toContain("[ordon wait timeout]");
 	expect(sent, "the still-in-flight note survives the drop").toContain("still in flight: t-live");
 	expect(sent, "the surviving receipt body is still carried").toContain("T-KEEP is done");
 	expect(sent, "the stale body must not be delivered").not.toContain("T-STALE body");
@@ -54,9 +54,9 @@ it("deliverBarrierRelease: stale-dropping a receipt keeps the timeout header and
 
 it("deliverBarrierRelease: a shrunk completed batch keeps the batch-receipt header and settles only surviving markers", () => {
 	const receipts: BufferedReceipt[] = [
-		{ taskId: "t-a", from: "steward", text: "A is done", receiptVersion: 1 },
-		{ taskId: "t-b", from: "steward", text: "B is done", receiptVersion: 1 },
-		{ taskId: "t-c", from: "steward", text: "C is done", receiptVersion: 1 },
+		{ taskId: "t-a", from: "ordon", text: "A is done", receiptVersion: 1 },
+		{ taskId: "t-b", from: "ordon", text: "B is done", receiptVersion: 1 },
+		{ taskId: "t-c", from: "ordon", text: "C is done", receiptVersion: 1 },
 	];
 	const text = formatBarrierBatch(receipts, { reason: "completed", total: 3 });
 	const { hooks, routed } = hooksOf(new Set(["t-a", "t-c"]));
@@ -65,7 +65,7 @@ it("deliverBarrierRelease: a shrunk completed batch keeps the batch-receipt head
 	expect(routed).toHaveLength(1);
 	const sent = routed[0]!.text;
 	expect(sent, "the batch header survives dropping two of three receipts").toContain(
-		"[steward batch receipt] all 3 awaited tasks completed",
+		"[ordon batch receipt] all 3 awaited tasks completed",
 	);
 	expect(sent).toContain("B is done");
 	expect(sent).not.toContain("A is done");
@@ -75,8 +75,8 @@ it("deliverBarrierRelease: a shrunk completed batch keeps the batch-receipt head
 });
 
 it("deliverBarrierRelease: an intact release text is passed through unchanged", () => {
-	const a: BufferedReceipt = { taskId: "t-x", from: "steward", text: "X is done", receiptVersion: 1 };
-	const b: BufferedReceipt = { taskId: "t-y", from: "steward", text: "Y is done", receiptVersion: 1 };
+	const a: BufferedReceipt = { taskId: "t-x", from: "ordon", text: "X is done", receiptVersion: 1 };
+	const b: BufferedReceipt = { taskId: "t-y", from: "ordon", text: "Y is done", receiptVersion: 1 };
 	const text = formatBarrierBatch([a, b], { reason: "completed", total: 2 });
 	const { hooks, routed } = hooksOf(new Set());
 	const verdict = deliverBarrierReleaseForHost(host, hooks, { owner: "boss", text, collected: [a, b] }, "t-x");

@@ -1,9 +1,9 @@
 import { expect, it } from "vitest";
 import { buildSampleTeam, deferred, initGitRepo, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 import type { Member } from "../../src/team/types.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as store from "../../src/workflow/task-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 import { rmSync } from "node:fs";
 
@@ -12,7 +12,7 @@ const tick = (ms = 50) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A second foreground session over the same project: it shares the on-disk ledger but none of runtime A's in-memory pending state. */
 const secondForeground = (dir: string): TestRuntime => {
-	const b = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const b = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	b.pool.insert = async () => "";
 	b.pool.say = async () => {};
 	b.pool.abort = async () => {};
@@ -22,8 +22,8 @@ const secondForeground = (dir: string): TestRuntime => {
 };
 
 it("settlement race: finish_task(done) on a task whose member is still running it stops the live turn instead of leaving it running", async () => {
-	const dir = initGitRepo("steward-settle-running-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-settle-running-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const entered = deferred();
 	const hold = deferred();
 	let runs = 0;
@@ -68,8 +68,8 @@ it("settlement race: finish_task(done) on a task whose member is still running i
 });
 
 it("settlement race: another member's concurrent ticket must not shield a lone unreported turn from the abort", async () => {
-	const dir = initGitRepo("steward-settle-cross-member-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-settle-cross-member-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const reviewEntered = deferred();
 	const holdReview = deferred();
 	const workEntered = deferred();
@@ -125,8 +125,8 @@ it("settlement race: another member's concurrent ticket must not shield a lone u
 });
 
 it("settlement race: an early done close waits for the aborted turn's delayed usage settlement instead of booking an empty metric", async () => {
-	const dir = initGitRepo("steward-settle-late-usage-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-late-usage", deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-settle-late-usage-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-late-usage", deliverToBoss: () => {} }));
 	const entered = deferred();
 	const hold = deferred();
 	const aborts: string[] = [];
@@ -173,8 +173,8 @@ it("settlement race: an early done close waits for the aborted turn's delayed us
 });
 
 it("settlement compatibility: a member parked in waiting, or one that already reported done, still settles as before", async () => {
-	const dir = initGitRepo("steward-settle-compat-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-settle-compat-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const waitingEntered = deferred();
 	const holdWaiting = deferred();
 	const reportedEntered = deferred();
@@ -227,8 +227,8 @@ it("settlement compatibility: a member parked in waiting, or one that already re
 });
 
 it("settlement race: an unreported concurrent ticket riding in the member's live turn is not settled as done", async () => {
-	const dir = initGitRepo("steward-settle-concurrent-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-settle-concurrent-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const entered = deferred();
 	const hold = deferred();
 	try {
@@ -268,8 +268,8 @@ it("settlement race: an unreported concurrent ticket riding in the member's live
 });
 
 it("start race: a first dispatch settled by another foreground before its turn starts must not run", async () => {
-	const dir = initGitRepo("steward-start-settled-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-start-settled-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const gated = deferred();
 	const hold = deferred();
 	let runs = 0;
@@ -299,7 +299,7 @@ it("start race: a first dispatch settled by another foreground before its turn s
 		const dispatch = rt.createTask("w1", "must be cancelled before it starts");
 		await gated.promise;
 		taskId = (await dispatch).taskId;
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		expect(store.readTaskLedger(paths).get(taskId)?.state, "precondition: the first dispatch writes an active row before running").toBe("active");
 
 		// Another foreground really settles the ticket (row, history and ledger cleanup) while runtime A is still blocked before its turn.
@@ -324,8 +324,8 @@ it("start race: a first dispatch settled by another foreground before its turn s
 });
 
 it("start race: a crash retry must not run again once the member already reported done for that row", async () => {
-	const dir = initGitRepo("steward-retry-reported-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-retry-reported-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const entered = deferred();
 	const firstRun = deferred();
 	let runs = 0;
@@ -359,7 +359,7 @@ it("start race: a crash retry must not run again once the member already reporte
 		expect(runs, "precondition: the first attempt is in flight").toBe(1);
 		firstRun.resolve();
 		await tick(200);
-		expect(store.readTaskLedger(stewardPaths(dir)).get(task.taskId)?.reportedDone, "precondition: the row carries the done report").toBe(true);
+		expect(store.readTaskLedger(ordonPaths(dir)).get(task.taskId)?.reportedDone, "precondition: the row carries the done report").toBe(true);
 		expect(runs, "a reported row must not be re-run by the crash retry").toBe(1);
 	} finally {
 		firstRun.resolve();
@@ -369,8 +369,8 @@ it("start race: a crash retry must not run again once the member already reporte
 });
 
 it("start race: a crash retry whose row was settled during the crash must not start again", async () => {
-	const dir = initGitRepo("steward-retry-settled-");
-	const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const dir = initGitRepo("ordon-retry-settled-");
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 	const firstRun = deferred();
 	const entered = deferred();
 	let runs = 0;
@@ -386,7 +386,7 @@ it("start race: a crash retry whose row was settled during the crash must not st
 			entered.resolve();
 			await firstRun.promise;
 			// The first attempt crashes; while it is still unreported, another foreground settles the row.
-			const row = store.readTaskLedger(stewardPaths(dir));
+			const row = store.readTaskLedger(ordonPaths(dir));
 			for (const [id, record] of row) {
 				if (record.target === "w1" && record.state === "active" && b) await b.finishTask("boss", id, { outcome: "cancelled", summary: "settled mid-crash" });
 			}

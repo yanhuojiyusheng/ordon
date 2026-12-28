@@ -474,7 +474,7 @@ export function composeTaskPromptForHost(
 			: " Previous plan was reset; if you need a checklist, create it with plan({ steps: [...] }) before calling plan({ advance: true }).";
 		const trigger = `Continue task ${taskId}: the latest contract governs the requirements (see the latest [TASKS] state block below; call get_wf({ wfId: "${taskId}" }) for the full text).${planGuidance}`;
 		const readOnlyReworkNote = pending.readOnly
-			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
+			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/ordon/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 			: undefined;
 		const contextResetReworkNote =
 			pending.contextMode === "fresh"
@@ -497,7 +497,7 @@ export function composeTaskPromptForHost(
 		};
 	}
 	const readOnlyNote = pending.readOnly
-		? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
+		? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/ordon/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 		: undefined;
 	const contextModeNote =
 		!prior && pending.contextMode === "fresh"
@@ -1358,7 +1358,7 @@ export function settleTaskOutcomeForHost(
 	const isolationNote = record
 		? record.parentPath
 			? `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, department base ${record.base}); after acceptance, merge them into the department main branch with worktree({ action: "merge", taskId: "${taskId}" })`
-			: `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, base ${record.base}); after boss accepts them, merge with the worktree tool (taskId: "${taskId}") or /steward worktree merge ${taskId}`
+			: `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, base ${record.base}); after boss accepts them, merge with the worktree tool (taskId: "${taskId}") or /ordon worktree merge ${taskId}`
 		: isolation.reason
 			? `\n\n[worktree] ${isolation.reason}`
 			: "";
@@ -1368,13 +1368,13 @@ export function settleTaskOutcomeForHost(
 	const finishReminder = endedWithoutDeliver
 		? `\n\n[ENDED WITHOUT DELIVER] ${who}'s turn ended for task ${taskId} with no formal deliverable and no reply text (report: ${basename(effectiveReportPath)}). Inspect via get_wf({ wfId: "${assigned.workflowId ?? taskId}" }), start a rework round via create_wf({ wfId: "${assigned.workflowId ?? taskId}", ... }), or cancel via finish_wf({ wfId: "${assigned.workflowId ?? taskId}", outcome: "cancelled" }).`
 		: !error && !alreadyReportedDone && assigned && !autoClosed
-			? `\n\n[steward] Task ${taskId} is not settled yet; call finish_wf({ wfId: "${assigned.workflowId ?? taskId}" }) or start a rework round via create_wf({ wfId: "${assigned.workflowId ?? taskId}", ... }).`
+			? `\n\n[ordon] Task ${taskId} is not settled yet; call finish_wf({ wfId: "${assigned.workflowId ?? taskId}" }) or start a rework round via create_wf({ wfId: "${assigned.workflowId ?? taskId}", ... }).`
 			: "";
 	const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
-		? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
+		? `\n\n[ordon] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
 		: "";
 	const apiActiveNote = keptActiveOnApiError
-		? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly; use finish_wf({ wfId: "${assigned.workflowId ?? taskId}", outcome: "cancelled" }) only to cancel it.`
+		? `\n\n[ordon] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly; use finish_wf({ wfId: "${assigned.workflowId ?? taskId}", outcome: "cancelled" }) only to cancel it.`
 		: "";
 	let workflowHandledTurnEnd = false;
 	if (!host.closing && !alreadyReportedDone && assigned.workflowId && assigned.workflowNodeId) {

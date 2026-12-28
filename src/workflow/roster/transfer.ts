@@ -1109,7 +1109,7 @@ export async function transferToDepartmentForHost(
 
 	await host.syncMemberContext(plan.targetManager, true).catch(() => {});
 	const noticeParts: string[] = [
-		`[steward] Management transfer into department "${plan.targetDepartment}" from ${actor}:`,
+		`[ordon] Management transfer into department "${plan.targetDepartment}" from ${actor}:`,
 	];
 	if (movedMembers.length > 0) noticeParts.push(`members=${movedMembers.join(",")}`);
 	if (transferredWfIds.length > 0) {

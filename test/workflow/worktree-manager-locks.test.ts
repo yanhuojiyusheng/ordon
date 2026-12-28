@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import * as __load3 from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as __load0 from "../../src/rack/rack-protocol.ts";
 import * as __load4 from "../../src/rack/worktree-guard.ts";
 import * as __load1 from "../../src/team/authz.ts";
@@ -12,7 +12,7 @@ import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 it("worktree: the manager worktree tool supports this department's init/merge/sync/list/show/drop/prune, and strictly forbids cross-department, boss-direct, unknown ownership or unauthorized merges into the root main branch", async () => {
 	const { ROLE_TOOLS, toolsForRole } = __load0;
@@ -48,7 +48,7 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 
 	// 2) Runtime permissions: the core manager m_core may only list/show/drop/prune its own department, while docs / direct / unknown ownership are all refused.
 	const dir = freshRepo("wt-mgr-authz");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m_core", codename: "Zhou", role: "manager", department: "core" },
@@ -75,7 +75,7 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 
 	type WtPayload = { action: Extract<RackEvent, { kind: "worktree" }>["action"]; taskId?: string };
 	const replies: Array<{ name: string; text: string }> = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.pool.insert = async (name, text) => {
 		replies.push({ name, text: String(text) });
 		return "";
@@ -137,7 +137,7 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 it("worktree: cleaning up a checkout reclaims its lock file, and prune sweeps historical stale worktree locks while keeping in-use and resident locks", async () => {
 	const { acquireProjectLock } = __load3;
 	const dir = freshRepo("wt-lock-cleanup");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m_core", codename: "Zhou", role: "manager", department: "core" },
@@ -145,7 +145,7 @@ it("worktree: cleaning up a checkout reclaims its lock file, and prune sweeps hi
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		// 1) Build a resident lock, a session lock, a stale orphan lock from history and a shared-lock-without-dir lock.
 		mkdirSync(paths.locks, { recursive: true });
@@ -310,9 +310,9 @@ const deadPid = async (): Promise<number> => {
 
 /** Prune handshake env: the child signals once it has judged stale, waits for the parent's ack, and the delay is only the hard cap. */
 const pruneHandshakeEnv = (signalFile: string, ackFile: string): Record<string, string> => ({
-	PI_STEWARD_TEST_PRUNE_DELAY_MS: String(SEIZE_GATE_BUDGET_MS),
-	PI_STEWARD_TEST_PRUNE_SIGNAL_FILE: signalFile,
-	PI_STEWARD_TEST_PRUNE_ACK_FILE: ackFile,
+	PI_ORDON_TEST_PRUNE_DELAY_MS: String(SEIZE_GATE_BUDGET_MS),
+	PI_ORDON_TEST_PRUNE_SIGNAL_FILE: signalFile,
+	PI_ORDON_TEST_PRUNE_ACK_FILE: ackFile,
 });
 
 it("worktree: prune reclaims only the very claim it judged, and a live claim swapped in after the judgement must not be deleted (R-30)", async () => {
@@ -617,7 +617,7 @@ it("worktree: package-manager dependency writes and whole-directory node_modules
 			expect(rewriteWorktreeBashEnv(wtPwsh, created.path), "powershell inside an isolated worktree should also get the environment variable injected").toBe(true);
 			expect(wtPwsh.args.command, `the powershell injection result is wrong: ${wtPwsh.args.command}`).toBe("$env:pnpm_config_verify_deps_before_run = 'false'\npnpm unit");
 
-			// Explicitly cd-ing from the main repo into a steward worktree likewise blocks dependency writes/symlinks and injects the no-auto-reinstall variable for pnpm check
+			// Explicitly cd-ing from the main repo into a ordon worktree likewise blocks dependency writes/symlinks and injects the no-auto-reinstall variable for pnpm check
 			const crossInstall = checkWorktreeToolCall(
 				{ toolName: "bash", input: { command: `cd ${created.path} && pnpm install` } },
 				dir,

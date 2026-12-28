@@ -70,7 +70,7 @@ import {
 } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS, sanitizeWorktreeLandings, type WorktreeLandingRecord } from "../workflow/worktree-git-state.ts";
 import { classifyWorkflowStepRow, type ActorReadScope } from "../workflow/wf-read-model.ts";
-import { projectRootFromStewardRoot } from "./member-cwd.ts";
+import { projectRootFromOrdonRoot } from "./member-cwd.ts";
 import {
 	actingVacantDeptsOf,
 	canonicalDiskPath,
@@ -96,13 +96,13 @@ export function formatDiskWorkflowDetail(
 	wf: GraphWorkflowRecord,
 	memberName: string,
 	isOwner: boolean,
-	stewardRoot: string,
+	ordonRoot: string,
 	includeDeliverables = false,
 	detail: GetWfDetailLevel = "standard",
 ): string {
-	const projectRoot = projectRootFromStewardRoot(stewardRoot);
-	const membersRoot = join(stewardRoot, "members");
-	const liveDigest = sampleDiskLiveDigest(stewardRoot, wf);
+	const projectRoot = projectRootFromOrdonRoot(ordonRoot);
+	const membersRoot = join(ordonRoot, "members");
+	const liveDigest = sampleDiskLiveDigest(ordonRoot, wf);
 	if (detail === "compact") {
 		return renderCompactSingleWorkflowText(wf, { liveDigest });
 	}
@@ -187,9 +187,9 @@ export function formatDiskWorkflowDetail(
 			}
 		}
 	}
-	const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
+	const verEntries = readDiskWorkflowVerifications(ordonRoot, wf);
 	if (verEntries.length > 0) {
-		const wtPath = resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id);
+		const wtPath = resolveDiskWorktreePath(ordonRoot, wf.worktreeId ?? wf.id);
 		const liveFp = wtPath ? computeWorktreeContentFingerprint(wtPath) : undefined;
 		const verBlock = formatVerificationBlock({
 			entries: verEntries,
@@ -244,7 +244,7 @@ function isDiskNonReadOnlyManager(diskTeam: DiskTeamJson, node: GraphNodeRecord)
 }
 
 export function buildDiskSettlementPrediction(
-	stewardRoot: string,
+	ordonRoot: string,
 	diskTeam: DiskTeamJson,
 	wf: GraphWorkflowRecord,
 	qctx: DiskSettlementQueryContext,
@@ -254,7 +254,7 @@ export function buildDiskSettlementPrediction(
 ): DescribeWorkflowSettlementOptions {
 	const resolvedBase =
 		runBaseCwd ??
-		(wf.ownerDepartment?.trim() ? findDiskDeptWorktreePath(stewardRoot, wf.ownerDepartment.trim()) : undefined) ??
+		(wf.ownerDepartment?.trim() ? findDiskDeptWorktreePath(ordonRoot, wf.ownerDepartment.trim()) : undefined) ??
 		projectRoot;
 	return {
 		inGitRepo: isDiskProjectInGitRepo(projectRoot, qctx),
@@ -352,27 +352,27 @@ function summarizeDiskSettlementDiff(
 }
 
 export function buildDiskSettlementWorkflowInput(
-	stewardRoot: string,
+	ordonRoot: string,
 	wf: GraphWorkflowRecord,
 	diskTeam: DiskTeamJson,
 	allTasks: readonly DiskTaskRecord[] = [],
 	ctx?: DiskSettlementQueryContext,
 ): SettlementWorkflowInput {
 	const qctx = ctx ?? createDiskSettlementQueryContext();
-	const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
+	const verEntries = readDiskWorkflowVerifications(ordonRoot, wf);
 	const wtId = wf.worktreeId ?? wf.id;
-	const wtEntry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
+	const wtEntry = readDiskWorktreeIndexEntry(ordonRoot, wtId);
 	const wtPath =
 		wtEntry?.path?.trim() && wtEntry.kind !== "department" && existsSync(wtEntry.path)
 			? wtEntry.path
-			: resolveDiskWorktreePath(stewardRoot, wtId);
+			: resolveDiskWorktreePath(ordonRoot, wtId);
 	const probe = wtPath ? probeWorktreeCleanState(wtPath) : undefined;
 	const liveFingerprint =
 		wtPath && verEntries.length > 0
 			? computeWorktreeContentFingerprint(wtPath, probe ? { headSha: probe.headSha, clean: probe.clean } : undefined)
 			: undefined;
-	const projectRoot = projectRootFromStewardRoot(stewardRoot);
-	const membersRoot = join(stewardRoot, "members");
+	const projectRoot = projectRootFromOrdonRoot(ordonRoot);
+	const membersRoot = join(ordonRoot, "members");
 	let liveContentDigest: string | undefined;
 	let contentDigestUnreadable = false;
 	if (wtPath && wtEntry?.kind !== "department") {
@@ -396,7 +396,7 @@ export function buildDiskSettlementWorkflowInput(
 	const getDeptWtPath = (): string | undefined => {
 		if (!deptLookupKey) return undefined;
 		if (qctx.deptWtPathCache.has(deptLookupKey)) return qctx.deptWtPathCache.get(deptLookupKey);
-		const found = findDiskDeptWorktreePath(stewardRoot, deptLookupKey);
+		const found = findDiskDeptWorktreePath(ordonRoot, deptLookupKey);
 		qctx.deptWtPathCache.set(deptLookupKey, found);
 		return found;
 	};
@@ -484,13 +484,13 @@ export function buildDiskSettlementWorkflowInput(
 		...(liveContentDigest ? { liveContentDigest } : {}),
 		...(contentDigestUnreadable ? { contentDigestUnreadable: true } : {}),
 		...(() => {
-			const deptWtId = resolveDiskDepartmentWorktreeIdForWorkflow(stewardRoot, diskTeam, wf);
+			const deptWtId = resolveDiskDepartmentWorktreeIdForWorkflow(ordonRoot, diskTeam, wf);
 			const runBaseCwd =
 				wtPath && wtEntry?.kind !== "department"
 					? wtPath
 					: (getDeptWtPath() ?? projectRoot);
 			const settlementPrediction = buildDiskSettlementPrediction(
-				stewardRoot,
+				ordonRoot,
 				diskTeam,
 				wf,
 				qctx,
@@ -501,7 +501,7 @@ export function buildDiskSettlementWorkflowInput(
 			const provenance = liveContentDigest?.startsWith("git:")
 				? (() => {
 						if (!qctx.verificationLedgersCache) {
-							qctx.verificationLedgersCache = readAllDiskVerifications(stewardRoot);
+							qctx.verificationLedgersCache = readAllDiskVerifications(ordonRoot);
 						}
 						const baseRev = baseBranch
 							? wtEntry?.baseCommit
@@ -509,7 +509,7 @@ export function buildDiskSettlementWorkflowInput(
 								: baseBranch
 							: undefined;
 						return resolveDeliveryTreeProvenance({
-							stewardRoot,
+							ordonRoot,
 							resultTree: liveContentDigest,
 							...(baseRev ? { baseRevision: baseRev } : {}),
 							sourceRevision: wf.worktreeId ?? wf.id,
@@ -533,12 +533,12 @@ export function buildDiskSettlementWorkflowInput(
 }
 
 export function inspectDiskSubDeptDeliveryReport(
-	stewardRoot: string,
+	ordonRoot: string,
 	myDept: string,
 	subDeptName: string,
 	wfHistory: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
 ): DepartmentDeliveryReport | undefined {
-	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
+	const indexDir = join(ordonRoot, WORKTREE_INDEX_DIR_NAME);
 	let entries: string[];
 	try {
 		entries = readdirSync(indexDir);
@@ -559,9 +559,9 @@ export function inspectDiskSubDeptDeliveryReport(
 			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
 			// Same state-root real-path containment as `readDiskWorktreeIndexEntry` (escaping department worktrees are ignored).
 			const wtPathRaw = typeof parsed.path === "string" ? parsed.path.trim() : "";
-			const wtPath = wtPathRaw ? (diskStatePathInside(stewardRoot, wtPathRaw) ?? "") : "";
+			const wtPath = wtPathRaw ? (diskStatePathInside(ordonRoot, wtPathRaw) ?? "") : "";
 			const parentPathRaw = typeof parsed.parentPath === "string" ? parsed.parentPath.trim() : "";
-			const parentPath = parentPathRaw ? diskStatePathInside(stewardRoot, parentPathRaw) : undefined;
+			const parentPath = parentPathRaw ? diskStatePathInside(ordonRoot, parentPathRaw) : undefined;
 			if (dept === subDeptName) {
 				const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
 				const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
@@ -593,14 +593,14 @@ export function inspectDiskSubDeptDeliveryReport(
 }
 
 export function collectDiskSubDeptDeliveryReports(
-	stewardRoot: string,
+	ordonRoot: string,
 	actorScope: ActorReadScope,
 ): DepartmentDeliveryReport[] {
 	if (!actorScope.isManager || !actorScope.ownerDept || actorScope.directChildDepts.length === 0) return [];
-	const wfHistory = readDiskWorkflowHistoryMap(stewardRoot);
+	const wfHistory = readDiskWorkflowHistoryMap(ordonRoot);
 	const reports: DepartmentDeliveryReport[] = [];
 	for (const d of actorScope.directChildDepts) {
-		const rep = inspectDiskSubDeptDeliveryReport(stewardRoot, actorScope.ownerDept, d.name, wfHistory);
+		const rep = inspectDiskSubDeptDeliveryReport(ordonRoot, actorScope.ownerDept, d.name, wfHistory);
 		if (rep?.ok && rep.readyUnits.length > 0) reports.push(rep);
 	}
 	return reports;
@@ -609,7 +609,7 @@ export function collectDiskSubDeptDeliveryReports(
 export function formatDiskWorkflowReadyOrDecisions(
 	wfs: readonly GraphWorkflowRecord[],
 	heading: "[READY]" | "[DECISIONS]",
-	stewardRoot: string,
+	ordonRoot: string,
 	diskTeam: DiskTeamJson = {},
 	allTasks: readonly DiskTaskRecord[] = [],
 ): string {
@@ -623,7 +623,7 @@ export function formatDiskWorkflowReadyOrDecisions(
 			...renderAwaitingSettlementWorkflowsBlock(
 				(() => {
 					const diskSettlementCtx = createDiskSettlementQueryContext();
-					return awaiting.map((wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks, diskSettlementCtx));
+					return awaiting.map((wf) => buildDiskSettlementWorkflowInput(ordonRoot, wf, diskTeam, allTasks, diskSettlementCtx));
 				})(),
 			),
 		);
@@ -695,12 +695,12 @@ function compactDiskReadySnippet(raw: unknown, maxChars: number): string | undef
 }
 
 function resolveDiskTaskWorktreeConflict(
-	stewardRoot: string,
+	ordonRoot: string,
 	taskId: string,
 	memberDir?: string,
 ): string | undefined {
 	const rel = worktreeIndexFileRel(taskId);
-	const indexFile = rel ? join(stewardRoot, rel) : "";
+	const indexFile = rel ? join(ordonRoot, rel) : "";
 	// Non-blocking read: a FIFO/special placeholder at the index entry counts as missing.
 	const indexText = indexFile ? readRegularFileSync(indexFile) : undefined;
 	if (indexText !== undefined) {
@@ -708,7 +708,7 @@ function resolveDiskTaskWorktreeConflict(
 			const rec = JSON.parse(indexText) as { path?: unknown; kind?: unknown };
 			if (rec.kind === "department") return undefined;
 			if (typeof rec.path === "string" && rec.path.trim()) {
-				const candidate = diskStatePathInside(stewardRoot, rec.path.trim());
+				const candidate = diskStatePathInside(ordonRoot, rec.path.trim());
 				if (candidate && existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
 			}
 		} catch {
@@ -716,7 +716,7 @@ function resolveDiskTaskWorktreeConflict(
 		}
 	}
 	if (memberDir) {
-		const candidate = diskMemberPathInside(stewardRoot, join(memberDir, "worktrees", taskId));
+		const candidate = diskMemberPathInside(ordonRoot, join(memberDir, "worktrees", taskId));
 		if (candidate && existsSync(candidate)) return fastWorktreeConflictMarker(candidate);
 	}
 	return undefined;
@@ -737,18 +737,18 @@ export function formatDiskAge(ms: number): string {
 	return `${hr}h${min % 60 ? `${min % 60}m` : ""}`;
 }
 
-export function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
+export function formatDiskReadyQueue(ordonRoot: string, delegated: readonly DiskTaskRecord[]): string {
 	if (delegated.length === 0) return "[READY]\n(no tasks awaiting acceptance or blocked)";
-	const diskTeam = readDiskTeamJson(stewardRoot);
+	const diskTeam = readDiskTeamJson(ordonRoot);
 	const members = diskTeam.members ?? {};
-	const memberDirOf = createDiskMemberDirResolver(stewardRoot, diskTeam);
+	const memberDirOf = createDiskMemberDirResolver(ordonRoot, diskTeam);
 
 	const statusCache = new Map<string, { state?: string; taskId?: string; note?: string } | undefined>();
 	const statusOf = (name: string): { state?: string; taskId?: string; note?: string } | undefined => {
 		if (statusCache.has(name)) return statusCache.get(name);
 		let status: { state?: string; taskId?: string; note?: string } | undefined;
 		const memberDir = memberDirOf(name);
-		const file = memberDir ? diskMemberPathInside(stewardRoot, join(memberDir, "status.json")) : undefined;
+		const file = memberDir ? diskMemberPathInside(ordonRoot, join(memberDir, "status.json")) : undefined;
 		if (file) {
 			// Non-blocking read: a FIFO/special placeholder at status.json counts as no status.
 			const statusText = readRegularFileSync(file);
@@ -791,7 +791,7 @@ export function formatDiskReadyQueue(stewardRoot: string, delegated: readonly Di
 	const VERDICT_PREFIX_RE =
 		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|gaps[\s_-]+found|missing[\s_-]+gaps|accepted|approved|lgtm|pass(?:ed)?|fail(?:ed)?|需修改|需要修改|打回|不通过|存在缺口|发现缺口|审查通过|验收通过|通过)\s*[:：\-—–·]?\s*/i;
 
-	const workflows = readDiskWorkflows(stewardRoot);
+	const workflows = readDiskWorkflows(ordonRoot);
 	for (const rec of delegated) {
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
 		const target = typeof rec.target === "string" ? rec.target.trim() : "";
@@ -812,7 +812,7 @@ export function formatDiskReadyQueue(stewardRoot: string, delegated: readonly Di
 			cleanDiskReadyLine(rec.title, 28) ??
 			cleanDiskReadyLine(resolveTaskGoal(rec) || rec.text, 28);
 		const memberInfo = members[target];
-		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberDirOf(target));
+		const conflict = resolveDiskTaskWorktreeConflict(ordonRoot, taskId, memberDirOf(target));
 		const liveStatus = statusOf(target);
 		const stalledNote =
 			(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
@@ -1007,8 +1007,8 @@ function formatDiskMergeReadyFinishItems(
 	return `${sample}${workflows.size > 5 ? ", ..." : ""}`;
 }
 
-export function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
-	const { members, memberDirOf } = readDiskTeamMemberMeta(stewardRoot);
+export function formatDiskDecisionsQueue(ordonRoot: string, delegated: readonly DiskTaskRecord[]): string {
+	const { members, memberDirOf } = readDiskTeamMemberMeta(ordonRoot);
 	const mergeReady: Array<{ taskId: string; workflowId?: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
 	const rework: Array<{ line: string; createdAt: number }> = [];
 	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
@@ -1028,7 +1028,7 @@ export function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonl
 		}
 	}
 
-	const workflows = readDiskWorkflows(stewardRoot);
+	const workflows = readDiskWorkflows(ordonRoot);
 	for (const rec of delegated) {
 		const taskId = typeof rec.taskId === "string" ? rec.taskId : "";
 		if (!taskId) continue;
@@ -1071,7 +1071,7 @@ export function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonl
 			continue;
 		}
 
-		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberDirOf(target));
+		const conflict = resolveDiskTaskWorktreeConflict(ordonRoot, taskId, memberDirOf(target));
 		if (conflict) {
 			needsDecision.push({
 				line: `  ${[taskId, target, ...(label ? [label] : []), `git conflict (${conflict})`].join("  ")}`,
@@ -1204,13 +1204,13 @@ function sessionContextWindowOf(
 }
 
 export function formatDiskMemberProfiles(
-	stewardRoot: string,
+	ordonRoot: string,
 	memberName: string,
 	role: string,
 	filter?: { member?: string; module?: string },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 ): string {
-	const store = readMemberProfilesFromRoot(stewardRoot);
+	const store = readMemberProfilesFromRoot(ordonRoot);
 	interface DiskTeamMember {
 		name?: string;
 		codename?: string;
@@ -1220,9 +1220,9 @@ export function formatDiskMemberProfiles(
 		temporary?: boolean;
 		sessionFile?: string;
 	}
-	const diskTeam = readDiskTeamJson(stewardRoot);
+	const diskTeam = readDiskTeamJson(ordonRoot);
 	const members: Record<string, DiskTeamMember> = diskTeam.members ?? {};
-	const memberDirOf = createDiskMemberDirResolver(stewardRoot, diskTeam);
+	const memberDirOf = createDiskMemberDirResolver(ordonRoot, diskTeam);
 	// `loadTeam` already trimmed department names/parents and aligned the manager seats.
 	const depts = (diskTeam.departments ?? []).map((d) => ({
 		name: (d.name ?? "").trim(),
@@ -1232,7 +1232,7 @@ export function formatDiskMemberProfiles(
 
 	const liveStatusOf = (name: string): string => {
 		const memberDir = memberDirOf(name);
-		const file = memberDir ? diskMemberPathInside(stewardRoot, join(memberDir, "status.json")) : undefined;
+		const file = memberDir ? diskMemberPathInside(ordonRoot, join(memberDir, "status.json")) : undefined;
 		if (file) {
 			// Non-blocking read: a FIFO/special placeholder at status.json counts as idle.
 			const statusText = readRegularFileSync(file);
@@ -1285,7 +1285,7 @@ export function formatDiskMemberProfiles(
 		// `loadTeam` already normalized the recorded session path (a recorded in-`members/` file such as
 		// `members/<dir>/alt.jsonl` is preserved; legacy flat/contested/retired recordings resolve to canonical).
 		const sessionRel = typeof m.sessionFile === "string" && m.sessionFile.trim() ? m.sessionFile.trim() : undefined;
-		const sessionPath = sessionRel ? resolve(stewardRoot, sessionRel) : undefined;
+		const sessionPath = sessionRel ? resolve(ordonRoot, sessionRel) : undefined;
 		if (sessionPath) {
 			try {
 				const contextWindow = resolveContextWindow ? sessionContextWindowOf(sessionPath, resolveContextWindow) : undefined;
@@ -1348,7 +1348,7 @@ export function formatDiskMemberProfiles(
 	}
 
 	const myDept = (members[memberName]?.department ?? "").trim();
-	const actingVacant = actingVacantDeptsOf(stewardRoot, memberName, role);
+	const actingVacant = actingVacantDeptsOf(ordonRoot, memberName, role);
 	const directSubManagers = new Set<string>();
 	for (const d of depts) {
 		if ((d.parent ?? "") !== myDept || !d.manager) continue;
@@ -1404,7 +1404,7 @@ export function formatDiskMemberProfiles(
 
 
 export function attachDiskIntegrationPreview(
-	stewardRoot: string,
+	ordonRoot: string,
 	projectRoot: string | undefined,
 	ownerDept: string,
 	candidates: readonly WfIntegrationCandidate[],
@@ -1420,7 +1420,7 @@ export function attachDiskIntegrationPreview(
 		candidates,
 		(wf) => {
 			const wtId = wf.worktreeId ?? wf.id;
-			const entry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
+			const entry = readDiskWorktreeIndexEntry(ordonRoot, wtId);
 			if (!entry) return wf.worktreeId ? { kind: "worktree_missing" } : { kind: "no_worktree" };
 			if (entry.kind === "department") return { kind: "department_worktree" };
 			if (!entry.path || !entry.branch || !existsSync(entry.path)) return { kind: "worktree_missing" };
@@ -1436,7 +1436,7 @@ export function attachDiskIntegrationPreview(
 			return { kind: "integrable", worktreeId: recId };
 		},
 	);
-	const deptWtInfo = ownerDept ? findDiskDeptWorktreeInfo(stewardRoot, ownerDept) : undefined;
+	const deptWtInfo = ownerDept ? findDiskDeptWorktreeInfo(ordonRoot, ownerDept) : undefined;
 	const hasDeptWt = Boolean(deptWtInfo && existsSync(deptWtInfo.path));
 	if (includedWorktreeIds.length === 0) {
 		if (options?.emitWhenAllSkipped && skipped.length > 0) {
@@ -1482,7 +1482,7 @@ export function attachDiskIntegrationPreview(
 							? rawPreview.resolvedInputs.map((i) => `${i.id}@${i.commit.slice(0, 8)}`).join(", ")
 							: rawPreview.subjectId;
 					const provenance = resolveDeliveryTreeProvenance({
-						stewardRoot,
+						ordonRoot,
 						resultTree: rawPreview.finalTreeSha,
 						baseRevision: baseRev,
 						sourceRevision: sourceRev,

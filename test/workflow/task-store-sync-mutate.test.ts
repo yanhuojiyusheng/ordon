@@ -11,7 +11,7 @@
 
 import { rmSync } from "node:fs";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -20,7 +20,7 @@ import { NO_RETRY } from "./_ledger-fixture.ts";
 it("task-store-sync-mutate/A1: the synchronous callback's value flows through the state lock with its exact type", () => {
 	const fixture = freshProject("store-mutate-sync");
 	try {
-		const store = new TaskStore(stewardPaths(fixture.dir), { retry: NO_RETRY });
+		const store = new TaskStore(ordonPaths(fixture.dir), { retry: NO_RETRY });
 		// The callback neither marks dirty nor changes rows: the point is the in-lock value, not persistence.
 		const result = store.mutate(() => ({ value: 42, rows: ["a", "b"] }));
 		expect(result.applied, `a synchronous callback must commit: ${JSON.stringify(result)}`).toBe(true);
@@ -36,7 +36,7 @@ it("task-store-sync-mutate/A1: the synchronous callback's value flows through th
 it("task-store-sync-mutate/A2: a throwing synchronous callback propagates its original error and persists nothing", () => {
 	const fixture = freshProject("store-mutate-throw");
 	try {
-		const store = new TaskStore(stewardPaths(fixture.dir), { retry: NO_RETRY });
+		const store = new TaskStore(ordonPaths(fixture.dir), { retry: NO_RETRY });
 		expect(
 			() =>
 				store.mutate(() => {

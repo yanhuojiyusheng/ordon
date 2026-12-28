@@ -25,7 +25,7 @@ import { collectWorkflowVerificationIds } from "../workflow/settlement-summary.t
 import type { GetWfJsonVerificationRun } from "../workflow/wf-snapshot.ts";
 import { computeActorReadScope, managerOwnsDelegatedTask } from "../workflow/wf-read-model.ts";
 import { computeWorktreeContentDigest } from "../workflow/worktree-fingerprint.ts";
-import { projectRootFromStewardRoot } from "./member-cwd.ts";
+import { projectRootFromOrdonRoot } from "./member-cwd.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -667,9 +667,9 @@ function loadDiskTaskHistoryFile(filePath: string): CachedDiskTaskHistory {
  * (`done`/`cancelled`/`stopped`); normal/non-terminal history rows must not hide valid legacy tasks; a missing or unreadable history is no evidence
  * and backfills as "never migrated" as usual. taskIds are globally unique and never recycled, and role/target play no part in the judgment.
  */
-function settledHistoryTaskIds(stewardRoot: string): ReadonlySet<string> {
-	const legacy = loadDiskTaskHistoryFile(join(stewardRoot, "task-history.jsonl"));
-	const current = loadDiskTaskHistoryFile(join(stewardRoot, "logs", "task-history.jsonl"));
+function settledHistoryTaskIds(ordonRoot: string): ReadonlySet<string> {
+	const legacy = loadDiskTaskHistoryFile(join(ordonRoot, "task-history.jsonl"));
+	const current = loadDiskTaskHistoryFile(join(ordonRoot, "logs", "task-history.jsonl"));
 	if (legacy.settledIds.size === 0) return current.settledIds;
 	if (current.settledIds.size === 0) return legacy.settledIds;
 	const ids = new Set<string>(legacy.settledIds);
@@ -734,9 +734,9 @@ function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
 	return normalized;
 }
 
-export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
-	const primaryPath = join(stewardRoot, "tasks.json");
-	const legacyPath = join(stewardRoot, "assigned-tasks.json");
+export function readDiskTaskLedger(ordonRoot: string): DiskLedgerRead {
+	const primaryPath = join(ordonRoot, "tasks.json");
+	const legacyPath = join(ordonRoot, "assigned-tasks.json");
 	let tasks: DiskTaskRecord[] = [];
 	let version: 0 | 1 | 2 = 0;
 	const migrated = new Set<string>();
@@ -760,7 +760,7 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		// are identified as "migrated and terminal" via settlement history, same policy as the foreground `readTaskLedgerState`; history is read only when orphan rows exist.
 		const orphans = legacy.records.filter((rec) => !merged.has(rec.taskId as string) && !migrated.has(rec.taskId as string));
 		if (orphans.length > 0) {
-			const settled = settledHistoryTaskIds(stewardRoot);
+			const settled = settledHistoryTaskIds(ordonRoot);
 			for (const rec of orphans) {
 				if (settled.has(rec.taskId as string)) migrated.add(rec.taskId as string);
 			}
@@ -792,8 +792,8 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
  *
  * New code should use [`readDiskTaskLedger`] directly: this wrapper loses both "what broke" and the legacy diagnostics.
  */
-export function loadDiskTaskRecords(stewardRoot: string): DiskTaskRecord[] | undefined {
-	const read = readDiskTaskLedger(stewardRoot);
+export function loadDiskTaskRecords(ordonRoot: string): DiskTaskRecord[] | undefined {
+	const read = readDiskTaskLedger(ordonRoot);
 	return read.ok ? read.tasks : undefined;
 }
 
@@ -810,23 +810,23 @@ function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
 	}
 }
 
-export function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
+export function findParentInHistory(ordonRoot: string, parentId: string): DiskHistoryParent | undefined {
 	const wantedId = parentId.trim();
 	if (!wantedId) return undefined;
-	const current = loadDiskTaskHistoryFile(join(stewardRoot, "logs", "task-history.jsonl")).byId.get(wantedId);
+	const current = loadDiskTaskHistoryFile(join(ordonRoot, "logs", "task-history.jsonl")).byId.get(wantedId);
 	if (current) return current;
-	return loadDiskTaskHistoryFile(join(stewardRoot, "task-history.jsonl")).byId.get(wantedId);
+	return loadDiskTaskHistoryFile(join(ordonRoot, "task-history.jsonl")).byId.get(wantedId);
 }
 
 /**
  * Compute every vacant child department currently backstopped by an in-post manager (multi-level chains included).
  * Reused by the subprocess-side `get_task` and `wait({ tasks })` checks so an acting superior is not rejected by a local wait after receiving a taskId.
  */
-export function actingVacantDeptsOf(stewardRoot: string, memberName: string, role: string): Set<string> {
+export function actingVacantDeptsOf(ordonRoot: string, memberName: string, role: string): Set<string> {
 	if (role !== "manager") return new Set<string>();
 	try {
 		// Normalized roster view (`readDiskTeamJson`) so legacy department aliases / roles match `loadTeam`.
-		return actingVacantDeptsOfActor(readDiskTeamJson(stewardRoot), memberName, role);
+		return actingVacantDeptsOfActor(readDiskTeamJson(ordonRoot), memberName, role);
 	} catch {
 		// A failed team.json read does not block basic get_task / wait.
 		return new Set<string>();
@@ -852,7 +852,7 @@ export function isDelegatedDiskTask(
  * plus delegated tasks matched through the canonical department key.
  */
 export function readDiskManagerWaitOwnership(
-	stewardRoot: string,
+	ordonRoot: string,
 	memberName: string,
 	role: string,
 	diskTasks: readonly DiskTaskRecord[],
@@ -864,23 +864,23 @@ export function readDiskManagerWaitOwnership(
 	if (role !== "manager") {
 		return { actingVacantDepts: new Set(), delegatedTasks: [], ownedWorkflows: [] };
 	}
-	const actorScope = computeActorReadScope(readDiskTeamJson(stewardRoot), memberName, role);
+	const actorScope = computeActorReadScope(readDiskTeamJson(ordonRoot), memberName, role);
 	const actingVacantDepts = actorScope.actingVacantDepts;
 	return {
 		actingVacantDepts,
 		delegatedTasks: diskTasks.filter((record) => isDelegatedDiskTask(record, memberName, actingVacantDepts)),
-		ownedWorkflows: Object.values(readDiskWorkflows(stewardRoot)).filter((wf) => actorScope.canOwnWorkflow(wf)),
+		ownedWorkflows: Object.values(readDiskWorkflows(ordonRoot)).filter((wf) => actorScope.canOwnWorkflow(wf)),
 	};
 }
 
-/** Read running `bg_task` IDs owned by `ownerName` directly from `<stewardRoot>/bg-tasks.json` (strip-types safe, non-blocking). */
+/** Read running `bg_task` IDs owned by `ownerName` directly from `<ordonRoot>/bg-tasks.json` (strip-types safe, non-blocking). */
 export function readDiskRunningBgTaskIds(
-	stewardRoot: string,
+	ordonRoot: string,
 	ownerName: string,
 	generation?: number,
 ): Set<string> {
 	const out = new Set<string>();
-	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	const text = readRegularFileSync(join(ordonRoot, "bg-tasks.json"));
 	if (text === undefined) return out;
 	try {
 		const raw = JSON.parse(text) as { tasks?: unknown };
@@ -907,17 +907,17 @@ export function readDiskRunningBgTaskIds(
 }
 
 /**
- * Read running and recent completed `bg_task` verification runs owned by `ownerName` from `<stewardRoot>/bg-tasks.json`
+ * Read running and recent completed `bg_task` verification runs owned by `ownerName` from `<ordonRoot>/bg-tasks.json`
  * (strip-types safe, non-blocking, M13-redacted).
  */
 export function readDiskRecentBgTasks(
-	stewardRoot: string,
+	ordonRoot: string,
 	ownerName: string,
 	generation?: number,
 	maxCompleted = 5,
 	now = Date.now(),
 ): GetWfJsonVerificationRun[] {
-	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	const text = readRegularFileSync(join(ordonRoot, "bg-tasks.json"));
 	if (text === undefined) return [];
 	try {
 		const raw = JSON.parse(text) as { tasks?: unknown };
@@ -985,7 +985,7 @@ export function readDiskRecentBgTasks(
 		return [...running, ...finished].map((t) => {
 			let tree: string | undefined;
 			if (t.taskId?.startsWith("snap-")) {
-				const wtEntry = readDiskWorktreeIndexEntry(stewardRoot, t.taskId);
+				const wtEntry = readDiskWorktreeIndexEntry(ordonRoot, t.taskId);
 				if (wtEntry?.snapshotTreeSha) tree = wtEntry.snapshotTreeSha;
 			}
 			const elapsedMs = Math.max(0, (t.status === "running" ? now : (t.finishedAt ?? now)) - t.startedAt);
@@ -1006,12 +1006,12 @@ export function readDiskRecentBgTasks(
 	}
 }
 
-/** Count currently running `bg_task` records from `<stewardRoot>/bg-tasks.json` (optionally filtered to `visibleOwners`). */
+/** Count currently running `bg_task` records from `<ordonRoot>/bg-tasks.json` (optionally filtered to `visibleOwners`). */
 export function countDiskRunningBgTasks(
-	stewardRoot: string,
+	ordonRoot: string,
 	visibleOwners?: ReadonlySet<string>,
 ): number {
-	const text = readRegularFileSync(join(stewardRoot, "bg-tasks.json"));
+	const text = readRegularFileSync(join(ordonRoot, "bg-tasks.json"));
 	if (text === undefined) return 0;
 	try {
 		const raw = JSON.parse(text) as { tasks?: unknown };
@@ -1035,8 +1035,8 @@ export type DiskWorkflowLedgerReadResult =
 	| { ok: false; path: string; reason: string };
 
 /** Read v3 `workflows.json` directly from disk with explicit corruption/abnormality reporting for member-side `get_wf`. */
-export function readDiskWorkflowsDetailed(stewardRoot: string): DiskWorkflowLedgerReadResult {
-	const file = join(stewardRoot, "workflows.json");
+export function readDiskWorkflowsDetailed(ordonRoot: string): DiskWorkflowLedgerReadResult {
+	const file = join(ordonRoot, "workflows.json");
 	const read = readRegularFileDetailedSync(file);
 	if (!read.ok) {
 		if (read.reason === "missing") {
@@ -1074,34 +1074,34 @@ export function readDiskWorkflowsDetailed(stewardRoot: string): DiskWorkflowLedg
 }
 
 /** Read v3 `workflows.json` directly from disk for member-side `get_wf` and `checkMemberWait` (best-effort, fail-safe). */
-export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWorkflowRecord> {
-	const res = readDiskWorkflowsDetailed(stewardRoot);
+export function readDiskWorkflows(ordonRoot: string): Record<string, GraphWorkflowRecord> {
+	const res = readDiskWorkflowsDetailed(ordonRoot);
 	return res.ok ? res.workflows : {};
 }
 
-export function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined): string | undefined {
+export function resolveDiskWorktreePath(ordonRoot: string, wtId: string | undefined): string | undefined {
 	if (!wtId) return undefined;
 	const safeSlug = wtId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
+	const indexFile = safeSlug ? join(ordonRoot, "worktree-index", `${safeSlug}.json`) : "";
 	// Non-blocking read: a FIFO/special placeholder at the index entry counts as missing.
 	const indexText = indexFile ? readRegularFileSync(indexFile) : undefined;
 	if (indexText !== undefined) {
 		try {
 			const rec = JSON.parse(indexText) as { path?: unknown };
 			if (typeof rec.path === "string" && rec.path.trim()) {
-				const candidate = diskStatePathInside(stewardRoot, rec.path.trim());
+				const candidate = diskStatePathInside(ordonRoot, rec.path.trim());
 				if (candidate && existsSync(candidate)) return candidate;
 			}
 		} catch {
 			// Fall back to canonical team worktree directory below.
 		}
 	}
-	const fallback = diskStatePathInside(stewardRoot, join(stewardRoot, "worktrees", wtId));
+	const fallback = diskStatePathInside(ordonRoot, join(ordonRoot, "worktrees", wtId));
 	return fallback && existsSync(fallback) ? fallback : undefined;
 }
 
 export function readDiskWorkflowVerifications(
-	stewardRoot: string,
+	ordonRoot: string,
 	wf: GraphWorkflowRecord,
 ): Array<NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]> {
 	const verEntries: Array<
@@ -1109,7 +1109,7 @@ export function readDiskWorkflowVerifications(
 	> = [];
 	for (const vid of collectWorkflowVerificationIds(wf)) {
 		const vRel = verificationFileRel(vid);
-		const vFile = vRel ? join(stewardRoot, vRel) : "";
+		const vFile = vRel ? join(ordonRoot, vRel) : "";
 		// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
 		const vText = vFile ? readRegularFileSync(vFile) : undefined;
 		if (vText === undefined) continue;
@@ -1124,13 +1124,13 @@ export function readDiskWorkflowVerifications(
 }
 
 export function sampleDiskLiveDigest(
-	stewardRoot: string,
+	ordonRoot: string,
 	wf: GraphWorkflowRecord,
 ): string | null | undefined {
 	if (!wf.worktreeId && !wf.contentRevisions?.length) return undefined;
-	const projectRoot = projectRootFromStewardRoot(stewardRoot);
-	const membersRoot = join(stewardRoot, "members");
-	const wtPath = wf.worktreeId ? resolveDiskWorktreePath(stewardRoot, wf.worktreeId) : undefined;
+	const projectRoot = projectRootFromOrdonRoot(ordonRoot);
+	const membersRoot = join(ordonRoot, "members");
+	const wtPath = wf.worktreeId ? resolveDiskWorktreePath(ordonRoot, wf.worktreeId) : undefined;
 	const sampled = wf.worktreeId
 		? wtPath
 			? computeWorktreeContentDigest(wtPath)
@@ -1146,12 +1146,12 @@ export function sampleDiskLiveDigest(
 
 
 export function readDiskWorktreeIndexEntry(
-	stewardRoot: string,
+	ordonRoot: string,
 	wtId: string,
 ): { taskId?: string; kind?: string; department?: string; root?: string; path?: string; branch?: string; base?: string; baseCommit?: string; parentPath?: string; snapshotTreeSha?: string } | undefined {
 	const rel = worktreeIndexFileRel(wtId);
 	if (!rel) return undefined;
-	const text = readRegularFileSync(join(stewardRoot, rel));
+	const text = readRegularFileSync(join(ordonRoot, rel));
 	if (text === undefined) return undefined;
 	try {
 		const parsed = JSON.parse(text) as Record<string, unknown>;
@@ -1159,12 +1159,12 @@ export function readDiskWorktreeIndexEntry(
 		// `loadWorktreesDetailed` drops escaping member worktrees), so settlement diff/fingerprint probes and integration
 		// previews never read or run git against an outside repository. `root` is different: a real record stores the
 		// project repository root, which legitimately lives outside the team state, so it is validated against the
-		// trusted project root derived from the steward-root context instead.
+		// trusted project root derived from the ordon-root context instead.
 		const containedPath = (value: unknown): string | undefined =>
-			typeof value === "string" && value.trim() ? diskStatePathInside(stewardRoot, value.trim()) : undefined;
+			typeof value === "string" && value.trim() ? diskStatePathInside(ordonRoot, value.trim()) : undefined;
 		const path = containedPath(parsed.path);
 		const parentPath = containedPath(parsed.parentPath);
-		const root = resolveDiskIndexProjectRoot(stewardRoot, parsed.root);
+		const root = resolveDiskIndexProjectRoot(ordonRoot, parsed.root);
 		const snapshotMeta = parsed.snapshotMeta && typeof parsed.snapshotMeta === "object" ? (parsed.snapshotMeta as { treeSha?: unknown }) : undefined;
 		const snapshotTreeSha = typeof snapshotMeta?.treeSha === "string" && snapshotMeta.treeSha.trim() ? snapshotMeta.treeSha.trim() : undefined;
 		return {
@@ -1185,15 +1185,15 @@ export function readDiskWorktreeIndexEntry(
 }
 
 /**
- * Resolve a worktree-index `root` against the trusted project root taken from the steward-root context
- * (`projectRootFromStewardRoot`): a recorded root is kept only when it is that project root or a real repository root
+ * Resolve a worktree-index `root` against the trusted project root taken from the ordon-root context
+ * (`projectRootFromOrdonRoot`): a recorded root is kept only when it is that project root or a real repository root
  * containing it (`worktree.ts` records `repoRoot(anchor)`); a missing/escaping/arbitrary path falls back to the trusted
  * project root. This keeps the default-team / boss-direct workflow settlement drift working (its `driftTargetDir`
  * falls back to `root`) without trusting index data for the repository location.
  */
-function resolveDiskIndexProjectRoot(stewardRoot: string, rawRoot: unknown): string | undefined {
-	const trusted = projectRootFromStewardRoot(stewardRoot);
-	const candidate = typeof rawRoot === "string" && rawRoot.trim() ? resolve(stewardRoot, rawRoot.trim()) : undefined;
+function resolveDiskIndexProjectRoot(ordonRoot: string, rawRoot: unknown): string | undefined {
+	const trusted = projectRootFromOrdonRoot(ordonRoot);
+	const candidate = typeof rawRoot === "string" && rawRoot.trim() ? resolve(ordonRoot, rawRoot.trim()) : undefined;
 	if (candidate) {
 		try {
 			const candidateReal = realpathSync(candidate);
@@ -1219,12 +1219,12 @@ export function canonicalDiskPath(dir: string): string {
 }
 
 export function findDiskDeptWorktreeInfo(
-	stewardRoot: string,
+	ordonRoot: string,
 	deptName: string,
 ): { taskId?: string; path: string; branch?: string } | undefined {
 	const clean = deptName.trim();
 	if (!clean) return undefined;
-	const indexDir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
+	const indexDir = join(ordonRoot, WORKTREE_INDEX_DIR_NAME);
 	let entries: string[];
 	try {
 		entries = readdirSync(indexDir);
@@ -1242,7 +1242,7 @@ export function findDiskDeptWorktreeInfo(
 			const taskId = typeof parsed.taskId === "string" ? parsed.taskId.trim() : "";
 			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
 			const branch = typeof parsed.branch === "string" ? parsed.branch.trim() : "";
-			const contained = wtPath ? diskStatePathInside(stewardRoot, wtPath) : undefined;
+			const contained = wtPath ? diskStatePathInside(ordonRoot, wtPath) : undefined;
 			if (dept === clean && contained && existsSync(contained)) {
 				return { ...(taskId ? { taskId } : {}), path: contained, ...(branch ? { branch } : {}) };
 			}
@@ -1254,7 +1254,7 @@ export function findDiskDeptWorktreeInfo(
 }
 
 export function resolveDiskDepartmentWorktreeIdForWorkflow(
-	stewardRoot: string,
+	ordonRoot: string,
 	diskTeam: DiskTeamJson,
 	wf: GraphWorkflowRecord,
 ): string | undefined {
@@ -1272,24 +1272,24 @@ export function resolveDiskDepartmentWorktreeIdForWorkflow(
 		const who = n.assignedMember ?? n.target;
 		const meta = who ? rawMembers[who] : undefined;
 		if (meta?.role === "manager" && meta.department?.trim()) {
-			const info = findDiskDeptWorktreeInfo(stewardRoot, meta.department.trim());
+			const info = findDiskDeptWorktreeInfo(ordonRoot, meta.department.trim());
 			if (info?.taskId) return info.taskId;
 		}
 	}
 	return undefined;
 }
 
-export function findDiskDeptWorktreePath(stewardRoot: string, deptName: string): string | undefined {
-	return findDiskDeptWorktreeInfo(stewardRoot, deptName)?.path;
+export function findDiskDeptWorktreePath(ordonRoot: string, deptName: string): string | undefined {
+	return findDiskDeptWorktreeInfo(ordonRoot, deptName)?.path;
 }
 
-export function readDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
-	return loadDiskWorkflowHistoryMap(stewardRoot);
+export function readDiskWorkflowHistoryMap(ordonRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	return loadDiskWorkflowHistoryMap(ordonRoot);
 }
 
 
-export function diskMemberPathInside(stewardRoot: string, candidate: string): string | undefined {
-	return memberPathInside({ root: stewardRoot, members: join(stewardRoot, "members") }, candidate) ? candidate : undefined;
+export function diskMemberPathInside(ordonRoot: string, candidate: string): string | undefined {
+	return memberPathInside({ root: ordonRoot, members: join(ordonRoot, "members") }, candidate) ? candidate : undefined;
 }
 
 /**
@@ -1297,10 +1297,10 @@ export function diskMemberPathInside(stewardRoot: string, candidate: string): st
  * `pathWithinState` + member containment): an entry whose directory is a symlink pointing outside the team state is
  * dropped, so a disk-side conflict/fingerprint probe never reads `.git`/`MERGE_HEAD` from outside the team state.
  */
-export function diskStatePathInside(stewardRoot: string, candidate: string): string | undefined {
+export function diskStatePathInside(ordonRoot: string, candidate: string): string | undefined {
 	try {
-		const stateReal = realpathSync(stewardRoot);
-		const resolved = resolve(stewardRoot, candidate);
+		const stateReal = realpathSync(ordonRoot);
+		const resolved = resolve(ordonRoot, candidate);
 		const candidateReal = realpathSync(resolved);
 		const rel = relative(stateReal, candidateReal);
 		if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
@@ -1317,13 +1317,13 @@ export function diskStatePathInside(stewardRoot: string, candidate: string): str
  * loads — valid members only, roles/departments/session paths normalized, department seats and parents aligned — instead
  * of duplicating that normalization or re-reading the file per member.
  */
-export function readDiskTeamJson(stewardRoot: string): DiskTeamJson {
+export function readDiskTeamJson(ordonRoot: string): DiskTeamJson {
 	const paths = {
-		root: stewardRoot,
-		team: join(stewardRoot, "team.json"),
-		members: join(stewardRoot, "members"),
-		projectRoot: projectRootFromStewardRoot(stewardRoot) ?? stewardRoot,
-		teamName: basename(stewardRoot),
+		root: ordonRoot,
+		team: join(ordonRoot, "team.json"),
+		members: join(ordonRoot, "members"),
+		projectRoot: projectRootFromOrdonRoot(ordonRoot) ?? ordonRoot,
+		teamName: basename(ordonRoot),
 	};
 	try {
 		const team = loadRosterForRead(paths);
@@ -1344,9 +1344,9 @@ export function readDiskTeamJson(stewardRoot: string): DiskTeamJson {
  * a `members/<dir>` or `members/` symlink pointing outside the team state makes the directory unavailable instead of
  * letting a disk-side read follow it.
  */
-export function createDiskMemberDirResolver(stewardRoot: string, diskTeam: DiskTeamJson): (name: string) => string | undefined {
-	const membersRoot = join(stewardRoot, "members");
-	const rosterPaths = { root: stewardRoot, members: membersRoot };
+export function createDiskMemberDirResolver(ordonRoot: string, diskTeam: DiskTeamJson): (name: string) => string | undefined {
+	const membersRoot = join(ordonRoot, "members");
+	const rosterPaths = { root: ordonRoot, members: membersRoot };
 	const cache = new Map<string, string | undefined>();
 	return (name: string): string | undefined => {
 		if (cache.has(name)) return cache.get(name);
@@ -1355,7 +1355,7 @@ export function createDiskMemberDirResolver(stewardRoot: string, diskTeam: DiskT
 		if (record) {
 			const sessionFile = typeof record.sessionFile === "string" && record.sessionFile.trim() ? record.sessionFile.trim() : "";
 			if (sessionFile) {
-				const candidate = dirname(resolve(stewardRoot, sessionFile));
+				const candidate = dirname(resolve(ordonRoot, sessionFile));
 				dir = memberPathInside(rosterPaths, candidate) ? candidate : undefined;
 			} else {
 				try {
@@ -1375,12 +1375,12 @@ export function createDiskMemberDirResolver(stewardRoot: string, diskTeam: DiskT
 }
 
 
-export function readDiskTeamMemberMeta(stewardRoot: string): {
+export function readDiskTeamMemberMeta(ordonRoot: string): {
 	members: Record<string, { role?: string; sessionFile?: string; generation?: number }>;
 	memberDirOf: (name: string) => string | undefined;
 } {
-	const diskTeam = readDiskTeamJson(stewardRoot);
-	return { members: diskTeam.members ?? {}, memberDirOf: createDiskMemberDirResolver(stewardRoot, diskTeam) };
+	const diskTeam = readDiskTeamJson(ordonRoot);
+	return { members: diskTeam.members ?? {}, memberDirOf: createDiskMemberDirResolver(ordonRoot, diskTeam) };
 }
 
 
@@ -1409,10 +1409,10 @@ export interface DiskTeamJson {
 	}>;
 }
 
-/** Non-blocking disk scan of `<stewardRoot>/worktree-index/*.json` counting non-scratch/snapshot/department worktrees owned by `memberSet`. */
-export function countDiskBlockingPoolWorktrees(stewardRoot: string, memberSet: ReadonlySet<string>): number {
+/** Non-blocking disk scan of `<ordonRoot>/worktree-index/*.json` counting non-scratch/snapshot/department worktrees owned by `memberSet`. */
+export function countDiskBlockingPoolWorktrees(ordonRoot: string, memberSet: ReadonlySet<string>): number {
 	if (memberSet.size === 0) return 0;
-	const dir = join(stewardRoot, WORKTREE_INDEX_DIR_NAME);
+	const dir = join(ordonRoot, WORKTREE_INDEX_DIR_NAME);
 	let files: string[];
 	try {
 		files = readdirSync(dir);
@@ -1440,11 +1440,11 @@ export function countDiskBlockingPoolWorktrees(stewardRoot: string, memberSet: R
 }
 
 export function readDiskMemberLiveStatus(
-	stewardRoot: string,
+	ordonRoot: string,
 	memberDir: string | undefined,
 ): { state?: string; taskId?: string; lastEventAt?: number; activityPhase?: string } | undefined {
 	if (!memberDir) return undefined;
-	const file = diskMemberPathInside(stewardRoot, join(memberDir, "status.json"));
+	const file = diskMemberPathInside(ordonRoot, join(memberDir, "status.json"));
 	if (!file) return undefined;
 	const statusText = readRegularFileSync(file);
 	if (!statusText) return undefined;
@@ -1499,8 +1499,8 @@ function parseDiskWorkflowHistoryInto(text: string, target: Map<string, GraphWor
 	return added;
 }
 
-function loadDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
-	const filePath = join(stewardRoot, WORKFLOW_HISTORY_REL);
+function loadDiskWorkflowHistoryMap(ordonRoot: string): ReadonlyMap<string, GraphWorkflowHistoryRecord> {
+	const filePath = join(ordonRoot, WORKFLOW_HISTORY_REL);
 	let st: ReturnType<typeof statSync>;
 	try {
 		st = statSync(filePath);
@@ -1614,28 +1614,28 @@ function loadDiskWorkflowHistoryMap(stewardRoot: string): ReadonlyMap<string, Gr
 }
 
 export function buildDiskArchivedLookup(
-	stewardRoot: string,
+	ordonRoot: string,
 ): (wfId: string) => GraphWorkflowHistoryRecord | undefined {
 	let byId: ReadonlyMap<string, GraphWorkflowHistoryRecord> | undefined;
 	return (wfId: string) => {
-		if (!byId) byId = loadDiskWorkflowHistoryMap(stewardRoot);
+		if (!byId) byId = loadDiskWorkflowHistoryMap(ordonRoot);
 		return byId.get(wfId);
 	};
 }
 
-export function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
-	return buildDiskArchivedLookup(stewardRoot)(wfId);
+export function readDiskArchivedWorkflow(ordonRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
+	return buildDiskArchivedLookup(ordonRoot)(wfId);
 }
 
 
 export function buildDiskArchivedWorkflowStatusMap(
-	stewardRoot: string,
+	ordonRoot: string,
 	removedIds: readonly string[],
 ): Map<string, "completed" | "cancelled"> | undefined {
 	if (removedIds.length === 0) return undefined;
 	const wanted = new Set(removedIds);
 	const out = new Map<string, "completed" | "cancelled">();
-	const hist = readDiskWorkflowHistoryMap(stewardRoot);
+	const hist = readDiskWorkflowHistoryMap(ordonRoot);
 	for (const id of wanted) {
 		const rec = hist.get(id);
 		if (rec) out.set(id, rec.status);

@@ -1,13 +1,13 @@
 import { expect, it } from "vitest";
 import * as __load7 from "../../src/extension/command-help.js";
-import * as __load6 from "../../src/extension/steward.js";
+import * as __load6 from "../../src/extension/ordon.js";
 import * as __load5 from "../../src/team/types.js";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { formatAllCommandsHelp, formatSubcommandHelp } from "../../src/extension/command-help.js";
 import { evaluateHire } from "../../src/team/hire.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,50 +15,50 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { makeCmdDeps, type CommandDeps } from "./helpers/make-command-deps.js";
 
-/** pi-steward repo root (tests read and write in-repo files such as README and scripts). */
+/** ordon repo root (tests read and write in-repo files such as README and scripts). */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 
-it("M12: /steward attach leaves the task title alone (and no longer clears tasks on the side)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
+it("M12: /ordon attach leaves the task title alone (and no longer clears tasks on the side)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m12-"));
 	const { deps, calls } = makeCmdDeps(dir);
-	await runStewardCommand("attach", deps);
+	await runOrdonCommand("attach", deps);
 	expect(calls.attached, `attach must attach the panel exactly once, actual: ${calls.attached}`).toBe(1);
 	expect(calls.title.length, `attach must not change the title, actual writes: ${JSON.stringify(calls.title)}`).toBe(0);
-	// A bare /steward keeps the old "clear the title + attach the panel" semantics; this case must not be changed along with it.
-	await runStewardCommand("", deps);
-	expect(calls.title.length === 1 && calls.title[0] === undefined, `a bare /steward must clear the title, actual: ${JSON.stringify(calls.title)}`).toBeTruthy();
+	// A bare /ordon keeps the old "clear the title + attach the panel" semantics; this case must not be changed along with it.
+	await runOrdonCommand("", deps);
+	expect(calls.title.length === 1 && calls.title[0] === undefined, `a bare /ordon must clear the title, actual: ${JSON.stringify(calls.title)}`).toBeTruthy();
 	rmSync(dir, { recursive: true, force: true });
 });
 
 
-it("M12: /steward delivery uses the parsed mode (not the second character of the raw string)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
+it("M12: /ordon delivery uses the parsed mode (not the second character of the raw string)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m12-"));
 	const { deps, calls } = makeCmdDeps(dir);
-	await runStewardCommand("delivery queue", deps);
+	await runOrdonCommand("delivery queue", deps);
 	expect(deps.runtime.config.bossDelivery, `must switch to queue, actual: ${deps.runtime.config.bossDelivery}`).toBe("queue");
 	const saved = JSON.parse(readFileSync(deps.runtime.paths.config, "utf8"));
 	expect(saved.bossDelivery, `the config must be persisted as queue, actual: ${JSON.stringify(saved)}`).toBe("queue");
 	// Invalid arguments: nothing is written, only the usage hint is emitted.
-	await runStewardCommand("delivery bogus", deps);
+	await runOrdonCommand("delivery bogus", deps);
 	expect(deps.runtime.config.bossDelivery, `an invalid argument must not change the config, actual: ${deps.runtime.config.bossDelivery}`).toBe("queue");
 	expect(JSON.parse(readFileSync(deps.runtime.paths.config, "utf8")).bossDelivery, "an invalid argument must not be written to disk either").toBe("queue");
 	expect(calls.notify.some((t) => t.includes("不是合法模式") && t.includes("steer|queue")), `must print the usage hint, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
 	writeFileSync(deps.runtime.paths.config, "[]", "utf8");
-	await runStewardCommand("delivery steer", deps);
+	await runOrdonCommand("delivery steer", deps);
 	expect(readFileSync(deps.runtime.paths.config, "utf8"), "an invalid config format must leave the original file intact").toBe("[]");
 	expect(deps.runtime.config.bossDelivery, "a failed disk write must keep the previous delivery mode").toBe("queue");
 	rmSync(dir, { recursive: true, force: true });
 });
 
 
-it("M12: /steward switch recognises codenames; a duplicated codename errors instead of guessing", async () => {
+it("M12: /ordon switch recognises codenames; a duplicated codename errors instead of guessing", async () => {
 	// This case needs a real runtime: codename resolution happens inside runtime.focusOn, so a fake runtime could only prove
 	// that the argument is forwarded, not whether it is recognised or resolves to the wrong member.
-	const dir = mkdtempSync(join(tmpdir(), "steward-m12-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m12-"));
+	const paths = ordonPaths(dir);
 	// Verbatim Chinese regression: the real runtime reads config from disk, so write zh first (the default is en).
-	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
+	mkdirSync(join(dir, ".pi/ordon/teams/default"), { recursive: true });
 	writeFileSync(paths.config, JSON.stringify({ language: "zh" }), "utf8");
 	const team = loadTeam(paths);
 	// Regular hiring rejects duplicate codenames (correctly), so the roster is written directly here to
@@ -68,30 +68,30 @@ it("M12: /steward switch recognises codenames; a duplicated codename errors inst
 	team.members["w2"] = { ...twin, department: "" } as unknown as (typeof team)["members"][string];
 	team.members["w3"] = { ...twin, name: "w3" } as unknown as (typeof team)["members"][string];
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const { deps, calls } = makeCmdDeps(dir);
 	deps.runtime = runtime;
-	await runStewardCommand("switch Alex", deps);
+	await runOrdonCommand("switch Alex", deps);
 	expect(runtime.focus, `codename "Alex" must switch to w1, actual: ${runtime.focus}`).toBe("w1");
 	expect(calls.notify.some((t) => t.includes("Alex")), `the notice must mention switching to Alex, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
-	await runStewardCommand("switch duplicate", deps);
+	await runOrdonCommand("switch duplicate", deps);
 	expect(runtime.focus, `a duplicate codename must not switch members (and never guess), actual: ${runtime.focus}`).toBe("w1");
 	// #46: focusOn now carries `messageZh`, so under zh config the refusal must arrive in Chinese while still pointing at the internal name.
 	expect(calls.notify.some((t) => t.includes("\u4ee3\u53f7") && t.includes("\u4ee3\u53f7\u300cduplicate\u300d\u88ab 2 \u540d\u6210\u5458\u4f7f\u7528") && t.includes("switch w2")), `a duplicate codename must error in zh and point the way, actual: ${calls.notify.join(" | ")}`).toBeTruthy();
 	// The internal name still works.
-	await runStewardCommand("switch w3", deps);
+	await runOrdonCommand("switch w3", deps);
 	expect(runtime.focus, `the internal name must still work, actual: ${runtime.focus}`).toBe("w3");
-	await runStewardCommand("switch", deps);
+	await runOrdonCommand("switch", deps);
 	expect(calls.notify.at(-1)?.includes("▸ 2. duplicate(w3)"), "the switchable list is grouped by department and highlights the current index").toBeTruthy();
-	await runStewardCommand("switch 3", deps);
+	await runOrdonCommand("switch 3", deps);
 	expect(runtime.focus, "index 3 must point at the third member after grouping").toBe("w2");
-	await runStewardCommand("switch 1", deps);
+	await runOrdonCommand("switch 1", deps);
 	expect(runtime.focus, "a pure number switches by index").toBe("w1");
 	team.members["1"] = { ...twin, name: "1", codename: "numeric name", department: "" } as unknown as (typeof team)["members"][string];
 	saveTeam(paths, team);
-	await runStewardCommand("switch name:1", deps);
+	await runOrdonCommand("switch name:1", deps);
 	expect(runtime.focus, "a purely numeric name in a legacy roster can still be switched to explicitly").toBe("1");
-	await runStewardCommand("switch 99", deps);
+	await runOrdonCommand("switch 99", deps);
 	expect(runtime.focus === "1" && calls.notify.at(-1)?.includes("没有编号 99"), "an invalid index must not move the focus").toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -137,18 +137,18 @@ it("doc contract: the three hire-approval threshold factors match the README des
 });
 
 
-it("dedicated help: /steward -h and every subcommand -h/--help print usage with no side effects, and task bodies containing -h are not intercepted", async () => {
+it("dedicated help: /ordon -h and every subcommand -h/--help print usage with no side effects, and task bodies containing -h are not intercepted", async () => {
 	const { SUBCOMMAND_LIST } = __load7;
-	const { parseStewardCommand, runStewardCommand } = __load6;
+	const { parseOrdonCommand, runOrdonCommand } = __load6;
 
 	// 1) SUBCOMMANDS and the help list match exactly, so no help entry can be missing.
-	const stewardSrc = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
-	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(stewardSrc)?.[1] ?? "";
+	const ordonSrc = readFileSync(join(root, "src/extension/ordon.ts"), "utf8");
+	const block = /const SUBCOMMANDS = new Set\(\[([\s\S]*?)\]\);/.exec(ordonSrc)?.[1] ?? "";
 	const registeredSubs = [...block.matchAll(/"([a-z]+)"/g)].map((m) => m[1] ?? "");
 	expect(registeredSubs.length === SUBCOMMAND_LIST.length && registeredSubs.every((s) => (SUBCOMMAND_LIST as readonly string[]).includes(s)), `SUBCOMMANDS must match the command-help.ts list: registered=${registeredSubs.join(",")} help=${SUBCOMMAND_LIST.join(",")}`).toBeTruthy();
 
 	// 2) Build deps with side-effect probes: no -h/--help call may trigger real execution.
-	const dir = mkdtempSync(join(tmpdir(), "steward-help-test-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-help-test-"));
 	let sideEffects = 0;
 	const notices: Array<{ text: string; level?: string }> = [];
 	const deps = {
@@ -208,33 +208,33 @@ it("dedicated help: /steward -h and every subcommand -h/--help print usage with 
 		// Root-command overview: -h / --help / help
 		for (const input of ["-h", "--help", "help"]) {
 			notices.length = 0;
-			await runStewardCommand(input, deps as unknown as CommandDeps);
+			await runOrdonCommand(input, deps as unknown as CommandDeps);
 			// Fixture config.language = "zh": the help entry emits Chinese via `currentLang`, keeping the pre-migration copy verbatim.
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("pi-steward 专属命令总览") && notices[0]?.text.includes("/steward team"), `/steward ${input} must print the full overview help: ${JSON.stringify(notices)}`).toBeTruthy();
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("ordon 专属命令总览") && notices[0]?.text.includes("/ordon team"), `/ordon ${input} must print the full overview help: ${JSON.stringify(notices)}`).toBeTruthy();
 		}
 
 		// Every registered subcommand supports -h and --help and produces no side effects.
 		for (const sub of registeredSubs) {
 			for (const flag of ["-h", "--help"]) {
 				notices.length = 0;
-				await runStewardCommand(`${sub} ${flag}`, deps as unknown as CommandDeps);
-				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/steward ${sub}`) && notices[0]?.text.includes("用法："), `/steward ${sub} ${flag} must print the detailed usage of that command: ${JSON.stringify(notices)}`).toBeTruthy();
+				await runOrdonCommand(`${sub} ${flag}`, deps as unknown as CommandDeps);
+				expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes(`/ordon ${sub}`) && notices[0]?.text.includes("用法："), `/ordon ${sub} ${flag} must print the detailed usage of that command: ${JSON.stringify(notices)}`).toBeTruthy();
 			}
 		}
 
 		// Multi-level subcommands followed by -h (such as team create -h, worktree drop -h) and help [subcommand]
 		for (const input of ["team create -h", "worktree drop --help", "help hire", "-h clear"]) {
 			notices.length = 0;
-			await runStewardCommand(input, deps as unknown as CommandDeps);
-			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("用法："), `/steward ${input} must show the matching help`).toBeTruthy();
+			await runOrdonCommand(input, deps as unknown as CommandDeps);
+			expect(notices.length === 1 && notices[0]?.level === "info" && notices[0]?.text.includes("用法："), `/ordon ${input} must show the matching help`).toBeTruthy();
 		}
 		expect(sideEffects, `no -h / --help / help call may trigger side effects, actual triggers: ${sideEffects}`).toBe(0);
 
 		// Natural-language tasks containing -h must not be misread as help requests.
-		const bareTask = parseStewardCommand("add a -h flag to the script");
+		const bareTask = parseOrdonCommand("add a -h flag to the script");
 		expect(bareTask.sub === "" && bareTask.task === "add a -h flag to the script", "a natural-language task containing -h must still be handed to boss as a task").toBeTruthy();
 		notices.length = 0;
-		await runStewardCommand("start add a -h flag to the script", deps as unknown as CommandDeps);
+		await runOrdonCommand("start add a -h flag to the script", deps as unknown as CommandDeps);
 		expect(sideEffects > 0 && notices.length === 0, "a task body containing -h after start must not be intercepted as help").toBeTruthy();
 
 		const docsHelp = execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs"), "-h"], { cwd: root, encoding: "utf8" });
@@ -255,7 +255,7 @@ it("view: a failed open must produce a visible receipt (notify when available, s
 	};
 	const runView = async (hasUI: boolean, openView: () => boolean, lang?: "en" | "zh") => {
 		notes.length = 0;
-		await runStewardCommand("view", {
+		await runOrdonCommand("view", {
 			...base,
 			runtime: lang ? { members: () => [], config: { language: lang } } : base.runtime,
 			ctx: {
@@ -293,7 +293,7 @@ it("view: a failed open must produce a visible receipt (notify when available, s
 
 	// plan's existing notice boundary: when the view refuses, keep one warning plus the text fallback (2 notices total, no duplicates).
 	notes.length = 0;
-	await runStewardCommand("plan", {
+	await runOrdonCommand("plan", {
 		...base,
 		runtime: { ...base.runtime, getTaskText: () => "task plan body" },
 		ctx: {
@@ -310,7 +310,7 @@ it("view: a failed open must produce a visible receipt (notify when available, s
 // In print (`-p`) and JSON modes Pi has `hasUI === false` and `ui.notify` is a no-op (the real host uses noOpUIContext),
 // so the report body must go to stderr while stdout belongs to the host event stream. TUI/RPC still use notify only, never stderr.
 it("M13: plan/cost write to stderr without UI, only notify under TUI/RPC, and never pollute stdout", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-m13-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-m13-"));
 	const { deps } = makeCmdDeps(dir);
 	deps.runtime.costReport = () => [
 		{ who: "Alex", tokens: 1200, cost: 0.25, usage: { input: 600, output: 600, cacheRead: 0, cacheWrite: 0, total: 1200 } },
@@ -327,12 +327,12 @@ it("M13: plan/cost write to stderr without UI, only notify under TUI/RPC, and ne
 		// print / JSON: real-host noOpUI with hasUI=false, so notify receives nothing
 		deps.ctx.hasUI = false;
 		deps.ctx.ui.notify = () => {};
-		await runStewardCommand("plan", deps);
-		await runStewardCommand("plan --plain", deps);
-		await runStewardCommand("cost", deps);
-		await runStewardCommand("cost --plain", deps);
-		await runStewardCommand("cost detail --plain", deps);
-		await runStewardCommand("cost goals", deps);
+		await runOrdonCommand("plan", deps);
+		await runOrdonCommand("plan --plain", deps);
+		await runOrdonCommand("cost", deps);
+		await runOrdonCommand("cost --plain", deps);
+		await runOrdonCommand("cost detail --plain", deps);
+		await runOrdonCommand("cost goals", deps);
 		expect(stderr.join("").includes("当前没有活跃的执行计划。") && stderr.join("").includes("Alex"), `without UI plan/cost must write the body to stderr: ${stderr.join("")}`).toBeTruthy();
 		expect(stderr.join("").includes("暂无可按目标树统计的任务记录"), `cost goals must write to stderr too: ${stderr.join("")}`).toBeTruthy();
 		expect(stdout.length, `the extension must not write stdout in print/JSON mode (it would pollute the event stream): ${stdout.join("")}`).toBe(0);
@@ -341,8 +341,8 @@ it("M13: plan/cost write to stderr without UI, only notify under TUI/RPC, and ne
 		const stderrBefore = stderr.length;
 		deps.ctx.hasUI = true;
 		deps.ctx.ui.notify = (text: string) => notify.push(text);
-		await runStewardCommand("plan", deps);
-		await runStewardCommand("cost --plain", deps);
+		await runOrdonCommand("plan", deps);
+		await runOrdonCommand("cost --plain", deps);
 		expect(notify.length === 2 && notify[0]?.includes("执行计划") && notify[1]?.includes("Alex"), `TUI/RPC must keep using notify: ${JSON.stringify(notify)}`).toBeTruthy();
 		expect(stderr.length, `TUI/RPC must not write extra stderr: ${stderr.slice(stderrBefore).join("")}`).toBe(stderrBefore);
 	} finally {
@@ -360,8 +360,8 @@ it("i18n gate: the command overview and help details differ across languages and
 	// Overview: en by default vs an explicit zh call — the two must really differ and only swap copy, not line counts.
 	const en = formatAllCommandsHelp();
 	const zh = formatAllCommandsHelp("zh");
-	expect(en.includes("pi-steward command overview"), `en overview title: ${en.split("\n")[0]}`).toBe(true);
-	expect(zh.includes("pi-steward 专属命令总览"), `zh overview title: ${zh.split("\n")[0]}`).toBe(true);
+	expect(en.includes("ordon command overview"), `en overview title: ${en.split("\n")[0]}`).toBe(true);
+	expect(zh.includes("ordon 专属命令总览"), `zh overview title: ${zh.split("\n")[0]}`).toBe(true);
 	expect(en === zh, "the overview cannot be one shared copy across languages (an unmigrated en or an accidentally edited zh trips this)").toBe(false);
 	expect(en.split("\n").length, "both overviews must have the same line count").toBe(zh.split("\n").length);
 	expect(cjk.test(en), `the en overview still contains Chinese:\n${en}`).toBe(false);
@@ -369,16 +369,16 @@ it("i18n gate: the command overview and help details differ across languages and
 	// The `help` subcommand detail: equally self-consistent bilingual (no lang means en).
 	const enHelp = formatSubcommandHelp("help") ?? "";
 	const zhHelp = formatSubcommandHelp("help", "zh") ?? "";
-	expect(enHelp.startsWith("/steward help —— ") && zhHelp.startsWith("/steward help —— "), `/steward help detail title: en=${enHelp.split("\n")[0]} / zh=${zhHelp.split("\n")[0]}`).toBe(true);
-	expect(enHelp.includes("Usage:") && zhHelp.includes("用法："), "the /steward help usage label must follow the language").toBe(true);
-	expect(enHelp === zhHelp, "the /steward help details cannot be identical across languages").toBe(false);
-	expect(cjk.test(enHelp), `the /steward help en details still contain Chinese:\n${enHelp}`).toBe(false);
+	expect(enHelp.startsWith("/ordon help —— ") && zhHelp.startsWith("/ordon help —— "), `/ordon help detail title: en=${enHelp.split("\n")[0]} / zh=${zhHelp.split("\n")[0]}`).toBe(true);
+	expect(enHelp.includes("Usage:") && zhHelp.includes("用法："), "the /ordon help usage label must follow the language").toBe(true);
+	expect(enHelp === zhHelp, "the /ordon help details cannot be identical across languages").toBe(false);
+	expect(cjk.test(enHelp), `the /ordon help en details still contain Chinese:\n${enHelp}`).toBe(false);
 });
 
 // Human-facing cost-report copy goes through `renderCostReport({ lang })`: it used to be en under a dirty config,
 // so zh users never saw the Chinese total line. This case guards that the real entry forwards the language.
 it("cost: the report language follows the config (zh prints the Chinese total line, en prints Total, and the two differ)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cost-lang-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cost-lang-"));
 	const report = async (language: "en" | "zh") => {
 		const { deps } = makeCmdDeps(dir);
 		deps.runtime.config = { bossDelivery: "auto", language };
@@ -391,7 +391,7 @@ it("cost: the report language follows the config (zh prints the Chinese total li
 		const notes: string[] = [];
 		deps.ctx.hasUI = true;
 		deps.ctx.ui.notify = (text: string) => notes.push(text);
-		await runStewardCommand("cost", deps);
+		await runOrdonCommand("cost", deps);
 		return notes.join("\n");
 	};
 	const zh = await report("zh");
@@ -434,11 +434,11 @@ it("quoted space-bearing member arguments work for stop, recall, switch, and pro
 		reviewPendingHire: async () => {},
 	};
 
-	await runStewardCommand('stop "Ada Lovelace"', deps as unknown as CommandDeps);
-	await runStewardCommand('recall "Ada Lovelace"', deps as unknown as CommandDeps);
-	await runStewardCommand('switch "Ada Lovelace"', deps as unknown as CommandDeps);
-	await runStewardCommand('switch name:"w1"', deps as unknown as CommandDeps);
-	await runStewardCommand('profile "Ada Lovelace" --module workflow', deps as unknown as CommandDeps);
+	await runOrdonCommand('stop "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runOrdonCommand('recall "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runOrdonCommand('switch "Ada Lovelace"', deps as unknown as CommandDeps);
+	await runOrdonCommand('switch name:"w1"', deps as unknown as CommandDeps);
+	await runOrdonCommand('profile "Ada Lovelace" --module workflow', deps as unknown as CommandDeps);
 	expect(
 		calls.join("|"),
 		`quoted codenames must reach every single-target command: ${calls.join("|")}`,
@@ -446,7 +446,7 @@ it("quoted space-bearing member arguments work for stop, recall, switch, and pro
 
 	notices.length = 0;
 	const before = calls.length;
-	await runStewardCommand('stop "Ada Lovelace', deps as unknown as CommandDeps);
+	await runOrdonCommand('stop "Ada Lovelace', deps as unknown as CommandDeps);
 	expect(calls.length === before && notices.length === 1, `an unclosed quote must not stop anyone: ${JSON.stringify(notices)}`).toBe(true);
 });
 
@@ -494,7 +494,7 @@ it("broken team.json: switch boss does not read runtime.lines, and other CLI par
 		resetAll: () => {},
 		reviewPendingHire: async () => {},
 	};
-	const run = (command: string) => runStewardCommand(command, deps as unknown as CommandDeps);
+	const run = (command: string) => runOrdonCommand(command, deps as unknown as CommandDeps);
 
 	await run("switch boss");
 	expect(linesCalls, "switch boss must not read runtime.lines").toBe(0);

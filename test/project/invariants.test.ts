@@ -16,7 +16,7 @@ import { clipDisplay, displayWidth } from "../../src/workflow/status.js";
 import { buildCapabilitiesSnapshot, formatCapabilitiesText } from "../../src/workflow/wf-snapshot.js";
 import { freshTemplateRepo, trackTempDir } from "../helpers/fixture.ts";
 import { scanLockCallbacks } from "../helpers/lock-callback-guard.js";
-import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
+import { readOrdonSubcommands } from "../helpers/ordon-subcommands.js";
 
 /** Repository root (this file lives in `test/project/`). */
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -73,15 +73,15 @@ it("L3: display width matches pi-tui (emoji, variation selectors, and ANSI are n
 
 it("L1: every subcommand appears in the README usage table, and wipe/reset are documented as legacy names for clear", () => {
 	// Fail-closed extraction: a missing/renamed constant or an empty list throws here instead of vacuously passing.
-	const subcommands = readStewardSubcommands(join(ROOT, "src"));
+	const subcommands = readOrdonSubcommands(join(ROOT, "src"));
 	expect(subcommands.length, "SUBCOMMANDS must not shrink below the current value").toBeGreaterThanOrEqual(27);
 	// The dispatch registry must stay identical to the help table's SSOT (a drift means a command that dispatches but
 	// has no help entry, or a help entry that does not dispatch).
 	expect([...subcommands].sort(), "SUBCOMMANDS (dispatch) must equal SUBCOMMAND_LIST (help registry)").toEqual([...SUBCOMMAND_LIST].sort());
 	const readme = readFileSync(join(ROOT, "README.md"), "utf8");
-	const missing = subcommands.filter((sub) => !readme.includes(`/steward ${sub}`));
+	const missing = subcommands.filter((sub) => !readme.includes(`/ordon ${sub}`));
 	expect(missing, `README is missing these subcommands: ${missing.join(", ")}`).toEqual([]);
-	expect(readme.includes("/steward wipe") && /legacy name/i.test(readme), "wipe/reset must be marked as legacy names for clear").toBeTruthy();
+	expect(readme.includes("/ordon wipe") && /legacy name/i.test(readme), "wipe/reset must be marked as legacy names for clear").toBeTruthy();
 });
 
 it("L4: every with*Lock call site passes a synchronous callback (fail-closed registry + AST scan)", () => {
@@ -103,8 +103,8 @@ it("L4: every with*Lock call site passes a synchronous callback (fail-closed reg
 
 describe("runtime-version introspection", () => {
 	it("reports packaged non-git installs cleanly with zero drift noise", () => {
-		const pkgDir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rt-pkg-")));
-		writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "pi-steward", version: "1.2.3" }), "utf8");
+		const pkgDir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rt-pkg-")));
+		writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "ordon", version: "1.2.3" }), "utf8");
 
 		const id = captureLoadedRuntimeIdentity({ extensionRoot: pkgDir, loadedFrom: "dist" });
 		expect(id.packageVersion).toBe("1.2.3");
@@ -128,7 +128,7 @@ describe("runtime-version introspection", () => {
 		const repoDir = freshTemplateRepo("runtime-version", {
 			branch: "master",
 			files: {
-				"package.json": JSON.stringify({ name: "pi-steward", version: "0.9.0" }),
+				"package.json": JSON.stringify({ name: "ordon", version: "0.9.0" }),
 				"a.ts": "export const a = 1;\n",
 			},
 			userEmail: "test@example.com",

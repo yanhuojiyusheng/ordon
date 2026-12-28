@@ -1,6 +1,6 @@
 import type { RackPool, RackProcess } from "../../src/rack/host.ts";
 import type { MemberContextBlock, RackEvent } from "../../src/rack/rack-protocol.ts";
-import type { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 
 /** Fields rewritten in the fake-timer fixture (`ms`/`_idleTimeout` are Node internals, `cleared` is recorded by the fixture itself). */
@@ -63,4 +63,4 @@ export type RuntimeInternals = {
 	delivery: DeliveryController;
 };
 
-export const runtimeState = (rt: StewardRuntime): RuntimeInternals => rt as unknown as RuntimeInternals;
+export const runtimeState = (rt: OrdonRuntime): RuntimeInternals => rt as unknown as RuntimeInternals;

@@ -12,7 +12,7 @@ import { reportFile } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { loadTeam } from "../../src/team/team.ts";
 import { buildMemberState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, TaskStore } from "../../src/workflow/task-store.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -774,7 +774,7 @@ it("task-ledger-persist/L1-Unstarted old submit must not mistakenly clear new ro
 		},
 	]);
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-unstarted-guard",
 			deliverToBoss: () => {},
@@ -890,7 +890,7 @@ it("task-ledger-persist/L2-reconcilePublishedRuns must not prematurely push unfi
 	writeFileSync(r1, "# stale/manual report\n", "utf8");
 	writeFileSync(r2, "# other session report\n", "utf8");
 	const rt = runtimeInternals(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: fixture.dir,
 			sessionId: "sess-a",
 			deliverToBoss: () => {},

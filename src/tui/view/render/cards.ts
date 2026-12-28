@@ -5,7 +5,7 @@ import type { BorderStyle, Canvas, CellStyle } from "../canvas.js";
 import type { CardPlacement, ViewLayout } from "../layout.js";
 import { formatCost, formatDuration, formatShortDuration, messageKindLabel } from "../messages.js";
 import { renderSparkline, type ViewPalette } from "../palette.js";
-import { fill, LIST_SEP, pickLang, type StewardLanguage, TXT } from "../text.js";
+import { fill, LIST_SEP, pickLang, type OrdonLanguage, TXT } from "../text.js";
 import type { CardBubble, DepartmentView, MemberView, ViewSnapshot } from "../types.js";
 import { latestMemberLine, memberDuration, pickStateIcon, recentMemberLines, wrapDisplayLines } from "./shared.js";
 import type { RenderState } from "./types.js";
@@ -19,13 +19,13 @@ function drawCardMessageOverlay(
 	h: number,
 	bubble: CardBubble,
 	palette: ViewPalette,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): void {
 	if (h <= 0 || w <= 0) return;
 	const msgVis = palette.messageVisual(bubble.msg.kind, bubble.msg.ok);
 	const bodyText = bubble.text ?? bubble.msg.detail ?? bubble.msg.summary;
 	const kindText = messageKindLabel(bubble.msg.kind, bubble.msg.ok, lang);
-	// The system message source label already carries `⚙`; drop one when it duplicates the type icon (`⚙ from steward` rather than `⚙ from ⚙ steward`).
+	// The system message source label already carries `⚙`; drop one when it duplicates the type icon (`⚙ from ordon` rather than `⚙ from ⚙ ordon`).
 	const fromLabel = bubble.msg.fromLabel.startsWith(`${msgVis.headChar} `)
 		? bubble.msg.fromLabel.slice(msgVis.headChar.length + 1)
 		: bubble.msg.fromLabel;
@@ -64,11 +64,11 @@ export function drawTopNodes(
 		canvas.drawText(userNode.x, userNode.y, fill(lang, TXT.node.youParen, {}), style, userNode.w, false, palette.ascii);
 	}
 
-	// Top-right "⚙ steward" system node (dedicated system color).
+	// Top-right "⚙ ordon" system node (dedicated system color).
 	if (mode !== "list" && systemNode.w >= 4) {
 		const sysActive = glowingIds.has("system") || flashingIds.has("system");
 		const style = palette.systemStyle({ bold: true, inverse: sysActive });
-		const label = systemNode.w >= 10 ? `${palette.icons.system} steward` : `${palette.icons.system} sys`;
+		const label = systemNode.w >= 10 ? `${palette.icons.system} ordon` : `${palette.icons.system} sys`;
 		canvas.drawText(systemNode.x, systemNode.y, label, style, systemNode.w, true, palette.ascii);
 	}
 
@@ -337,7 +337,7 @@ function drawVacancyCard(
 	card: CardPlacement,
 	palette: ViewPalette,
 	allDeptNames: readonly string[],
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): void {
 	const style = palette.deptStyle(card.deptName, allDeptNames, { dim: true });
 	const { x, y, w, h } = card.rect;

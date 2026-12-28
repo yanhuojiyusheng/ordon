@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import * as teamModule from "../../src/team/team.ts";
 import { ensureDirs, fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -21,15 +21,15 @@ import {
 } from "node:path";
 
 it("suspend: firing stops live work, archives the scene, and returns the archive path and recall window", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const aborts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async (name) => {
 		aborts.push(name);
 	};
@@ -61,8 +61,8 @@ it("suspend: firing stops live work, archives the scene, and returns the archive
 });
 
 it("suspend: the 30-minute window uses real time; past it the member leaves and recall is refused", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus2-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus2-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "" }]);
@@ -97,9 +97,9 @@ it("suspend: the 30-minute window uses real time; past it the member leaves and 
 });
 
 it("suspend: recall is refused while an active member holds the same codename, and the disk state stays untouched", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus-dupcode-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus-dupcode-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "" }]);
@@ -109,7 +109,7 @@ it("suspend: recall is refused while an active member holds the same codename, a
 	// Disk state left behind by an older version that bypassed the new-hire check: someone with the same codename is already on duty (the new-hire side already blocks it, so the state is built directly here).
 	team.members.w2 = { ...snapshot, name: "w2", generation: 1, sessionFile: join(paths.members, "w2", "session.jsonl") };
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	const denied = await runtime.recall("w1");
 	expect(!denied.ok, "a codename clash must refuse the recall").toBeTruthy();
@@ -125,9 +125,9 @@ it("suspend: recall is refused while an active member holds the same codename, a
 });
 
 it("suspend: recall is refused while the same scope already holds another explorer, and succeeds once that explorer leaves", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus-explorer-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus-explorer-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	// Two scopes, each with an explorer that is fired and then replaced by a freshly hired explorer of the same scope.
@@ -146,7 +146,7 @@ it("suspend: recall is refused while the same scope already holds another explor
 		{ name: "d2", codename: "Iris", role: "explorer", department: "" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	// Multiple standing explorers per department/tier are allowed, so recalling fired explorers alongside replacements succeeds.
 	const okDept = await runtime.recall("e1");
@@ -162,9 +162,9 @@ it("suspend: recall is refused while the same scope already holds another explor
 });
 
 it("suspend: dissolving a Chinese-named department suspends the whole batch and returns the archive path; a department-wide recall restores the manager", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus3-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus3-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -179,7 +179,7 @@ it("suspend: dissolving a Chinese-named department suspends the whole batch and 
 	alignDepartments(team);
 	saveTeam(paths, team);
 	const aborted: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async (name) => {
 		aborted.push(name);
 	};
@@ -211,9 +211,9 @@ it("suspend: dissolving a Chinese-named department suspends the whole batch and 
 });
 
 it("suspend: after department dissolution, recalling a plain member alone leaves it boss-direct and does not recreate an empty department", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus3b-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus3b-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -226,7 +226,7 @@ it("suspend: after department dissolution, recalling a plain member alone leaves
 	);
 	alignDepartments(team);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	const dissolved = await runtime.suspendDepartment("docs", "project pivot");
 	expect(dissolved.ok, dissolved.message).toBeTruthy();
@@ -248,9 +248,9 @@ it("suspend: after department dissolution, recalling a plain member alone leaves
 });
 
 it("suspend: a recalled manager automatically takes over the handovers from its absence, with no extra appointment step", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus3c-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus3c-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -263,7 +263,7 @@ it("suspend: a recalled manager automatically takes over the handovers from its 
 	);
 	alignDepartments(team);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	const inserted: { name: string; text: string }[] = [];
 	runtime.pool.insert = async (name, text) => {
@@ -286,9 +286,9 @@ it("suspend: a recalled manager automatically takes over the handovers from its 
 });
 
 it("suspend: recall only checks the active hard cap (no new approval round) and refuses outright when over it", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus4-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus4-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(
@@ -300,7 +300,7 @@ it("suspend: recall only checks the active hard cap (no new approval round) and 
 		],
 	);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.pool.abort = async () => {};
 	await runtime.fire(["w2"]);
 	// Pin the hard cap to 1: one person is on duty now, so recalling a second must be refused.
@@ -314,9 +314,9 @@ it("suspend: recall only checks the active hard cap (no new approval round) and 
 });
 
 it("suspend: after a restart an expired suspension leaves automatically (start() cleans up by real time)", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-sus5-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-sus5-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Abe", role: "worker", department: "" }]);
@@ -327,7 +327,7 @@ it("suspend: after a restart an expired suspension leaves automatically (start()
 	teamModule.addRecall(team, member!, "fire", { now: Date.now() - 40 * 60 * 1000 });
 	saveTeam(paths, team);
 	expect(loadTeam(paths).recalls?.length, "first confirm the record is on disk").toBe(1);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
 	expect(!runtime.recalls().some((r) => r.name === "w1"), "the expired record should be cleaned up").toBeTruthy();
 	expect(loadTeam(paths).recalls, "the cleanup result must be persisted").toBe(undefined);

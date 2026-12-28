@@ -42,7 +42,7 @@ function legacyRowLedger(taskId: string, target: string): string {
 
 /** Replace the team's members directory with a symlink pointing at an outside directory. */
 function escapeMembersRoot(members: string): string {
-	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "steward-members-escape-")));
+	const victim = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-members-escape-")));
 	writeFileSync(join(victim, "keep.txt"), "must survive\n");
 	rmSync(members, { recursive: true, force: true });
 	symlinkSync(victim, members);

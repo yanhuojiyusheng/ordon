@@ -7,13 +7,13 @@ export const WORKTREE_STASH_BLOCK_REASON =
 
 export const WORKTREE_DEP_INSTALL_BLOCK_REASON =
 	"Isolated worktrees must not run package-manager commands that install or rewrite dependencies (e.g. `pnpm install`/`pnpm add`/`npm install`/`yarn add`/`bun install`): " +
-	"steward already maps a shared symlink view `node_modules` when creating the worktree (not a read-only mount, so never write into it); just run the project's test/check commands or local toolchain binaries (e.g. `./node_modules/.bin/*`) directly. " +
+	"ordon already maps a shared symlink view `node_modules` when creating the worktree (not a read-only mount, so never write into it); just run the project's test/check commands or local toolchain binaries (e.g. `./node_modules/.bin/*`) directly. " +
 	"If dependencies genuinely must be added, removed, or `node_modules` rebuilt, call `report({ kind: \"blocker\", ... })` so your superior handles it in the main repository.";
 
 export const WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON =
 	"Do not symlink the whole main-repo `node_modules` (or `.pnpm`) directory into the current worktree or a `/tmp` verification directory (e.g. `ln -s .../node_modules ...`): " +
 	"the package manager follows such directory symlinks and rewrites the main repo's `.pnpm/node_modules` hoisted links, so removing the temp directory strands every main-repo dependency. " +
-	"steward already maps a shared symlink view `node_modules` when creating the worktree — just use the current directory; if you need a read-only verification directory under `/tmp`, symlink each package individually (skipping `.pnpm` and `.pnpm-workspace-state-v1.json`) or reference it via `NODE_PATH`.";
+	"ordon already maps a shared symlink view `node_modules` when creating the worktree — just use the current directory; if you need a read-only verification directory under `/tmp`, symlink each package individually (skipping `.pnpm` and `.pnpm-workspace-state-v1.json`) or reference it via `NODE_PATH`.";
 
 export const WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON =
 	"Do not write or edit files under `node_modules` inside an isolated worktree: its entries are shared symlinks into the main repository (not a kernel read-only mount), so writes go straight through and pollute main-repo dependencies." +
@@ -28,12 +28,12 @@ export const MANAGER_ROOT_WRITE_BLOCK_REASON =
 	"to change files, first call `worktree({ action: \"init\" })` to create the department main branch and enter the department worktree, or delegate the change to a `worker`.";
 
 export const READONLY_TASK_WRITE_BLOCK_REASON =
-	"This task is a read-only analysis ticket (readOnly: true); repository files must not be modified (only temporary design notes or verification artifacts under `<projectRoot>/.pi/steward/tmp/` are allowed; relative `.pi/steward/tmp/*` in `write`/`edit` auto-maps there)." +
+	"This task is a read-only analysis ticket (readOnly: true); repository files must not be modified (only temporary design notes or verification artifacts under `<projectRoot>/.pi/ordon/tmp/` are allowed; relative `.pi/ordon/tmp/*` in `write`/`edit` auto-maps there)." +
 	"If repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 export const READONLY_TASK_BASH_BLOCK_REASON =
 	"This task is a read-only analysis ticket (readOnly: true); shell commands that write or modify repository files are blocked." +
-	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `<projectRoot>/.pi/steward/tmp/` (or `$STEWARD_TMP_DIR` in sandboxed bash); if repository code must change, explain it to the dispatcher and ask for a normal write task.";
+	"Use read-only query commands (e.g. `git log`/`git diff`/`rg`/`cat`/`ls`); to persist a design note, `write` it under `<projectRoot>/.pi/ordon/tmp/` (or `$ORDON_TMP_DIR` in sandboxed bash); if repository code must change, explain it to the dispatcher and ask for a normal write task.";
 
 export const READONLY_ROLE_BASH_BLOCK_REASON =
 	"Read-only member roles (`reviewer` / `explorer`) cannot run mutating shell commands when the kernel read-only sandbox is unavailable or disabled. " +
@@ -44,7 +44,7 @@ export const MANAGER_ROOT_BASH_BLOCK_REASON =
 	"First call `worktree({ action: \"init\" })` to enter the department worktree, delegate edits to a `worker`, or use read-only inspection commands.";
 
 export const WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON =
-	"Inside an isolated worktree, mutating shell/git commands must not target the main repository root or another worktree (including department worktrees under `.pi/steward/.../departments/*/worktree`). " +
+	"Inside an isolated worktree, mutating shell/git commands must not target the main repository root or another worktree (including department worktrees under `.pi/ordon/.../departments/*/worktree`). " +
 	"Only read-only inspection (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) is allowed across worktrees; make all changes inside your own current worktree and let your superior merge via the `worktree` tool.";
 
 export const WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON =
@@ -52,7 +52,7 @@ export const WORKTREE_SHARED_GIT_COMMONDIR_BLOCK_REASON =
 	"Read-only inspection (`git status`/`diff`/`log`/`branch -a`/`tag -l`/`worktree list`/`config --get`) and local edits inside your own worktree remain allowed.";
 
 export const WORKTREE_SANDBOX_GIT_COMMIT_BLOCK_REASON =
-	'Direct `git add` / `git commit` (and other history-writing git commands) cannot write to shared `.git/objects` or `.git/refs` inside an isolated worktree sandbox. Use `worktree({ action: "commit", message: "...", files?: [...] })` to create host-proxied commits safely on your branch (or simply call `deliver` and let Steward auto-checkpoint and merge your changes).';
+	'Direct `git add` / `git commit` (and other history-writing git commands) cannot write to shared `.git/objects` or `.git/refs` inside an isolated worktree sandbox. Use `worktree({ action: "commit", message: "...", files?: [...] })` to create host-proxied commits safely on your branch (or simply call `deliver` and let Ordon auto-checkpoint and merge your changes).';
 
 export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
 	"This isolated worktree is frozen after your delivery so downstream reviewers/steps see an immutable tree: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked. " +
@@ -93,24 +93,24 @@ export const DEFAULT_READONLY_BASH_TIMEOUT_SECONDS = 180;
 
 export const DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS = 300;
 
-export const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
+export const ORDON_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?ordon(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
 
-export const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;
+export const ORDON_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;
 
-export const STEWARD_TASK_WORKTREE_ID_RE = /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:members\/[^/]+\/)?worktrees\/([^/]+)$/;
+export const ORDON_TASK_WORKTREE_ID_RE = /(?:^|\/)\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/(?:members\/[^/]+\/)?worktrees\/([^/]+)$/;
 
-export const OWN_MEMBER_WORKTREE_RE = /^(.*\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/members\/[^/]+\/worktrees)\/[^/]+$/;
+export const OWN_MEMBER_WORKTREE_RE = /^(.*\/\.(?:pi\/)?ordon(?:\/teams\/[^/]+)?\/members\/[^/]+\/worktrees)\/[^/]+$/;
 
 export const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
 
 export const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
 
-// Steward tmp/patches allowances are anchored to the repo root: `.pi/steward/tmp/**`, `.pi/steward/patches/**`,
-// `.pi/steward/teams/<team>/tmp/**`, `.pi/steward/teams/<team>/patches/**` (and the legacy `.steward/**` spelling).
-// A nested look-alike inside source trees (`src/x/.pi/steward/tmp/...`) is never a legitimate team artifact path.
-export const STEWARD_ROOT_TMP_RE = /^\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
+// Ordon tmp/patches allowances are anchored to the repo root: `.pi/ordon/tmp/**`, `.pi/ordon/patches/**`,
+// `.pi/ordon/teams/<team>/tmp/**`, `.pi/ordon/teams/<team>/patches/**` (and the legacy `.ordon/**` spelling).
+// A nested look-alike inside source trees (`src/x/.pi/ordon/tmp/...`) is never a legitimate team artifact path.
+export const ORDON_ROOT_TMP_RE = /^\.(?:pi\/)?ordon\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
 
-export const STEWARD_ROOT_ARTIFACT_RE = /^\.(?:pi\/)?steward\/(?:(?:patches|tmp)|teams\/[^/]+\/(?:patches|tmp))(?:\/|$)/;
+export const ORDON_ROOT_ARTIFACT_RE = /^\.(?:pi\/)?ordon\/(?:(?:patches|tmp)|teams\/[^/]+\/(?:patches|tmp))(?:\/|$)/;
 
 /** Format an actionable block message when a member tries to `write`/`edit` a repository file outside the task's declared `writeScope`. */
 export function formatWriteScopeBlockReason(relPath: string, writeScope: readonly WriteScopeEntry[]): string {
@@ -118,7 +118,7 @@ export function formatWriteScopeBlockReason(relPath: string, writeScope: readonl
 	const preview = formatted.length <= 6 ? formatted.join(", ") : `${formatted.slice(0, 6).join(", ")} (+${formatted.length - 6} more)`;
 	return (
 		`Write blocked: \`${relPath}\` is outside this task's declared \`writeScope\` (${preview}). ` +
-		`Only files matching \`writeScope\` (plus temporary notes under \`.pi/steward/tmp/\`) may be edited for this task. ` +
+		`Only files matching \`writeScope\` (plus temporary notes under \`.pi/ordon/tmp/\`) may be edited for this task. ` +
 		`If editing \`${relPath}\` is genuinely required, call \`report({ kind: "blocker", ... })\` explaining why so your superior can expand \`writeScope\` via \`update_wf\`.`
 	);
 }

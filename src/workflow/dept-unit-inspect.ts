@@ -19,8 +19,8 @@ const GIT_MAX_BUFFER = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
 /** Upper bound for the base-side landed-evidence scans (fork point..baseHead; never an unbounded full-history walk). */
 const BASE_LANDED_SCAN_LIMIT = 200;
-export const STEWARD_UNIT_TRAILER = "Steward-Unit";
-const STEWARD_UNIT_LINE_RE = /^Steward-Unit:\s*(\S+)\s*$/gim;
+export const ORDON_UNIT_TRAILER = "Ordon-Unit";
+const ORDON_UNIT_LINE_RE = /^Ordon-Unit:\s*(\S+)\s*$/gim;
 const WF_ID_RE = /\b(wf-[0-9a-f]{6,})\b/i;
 
 export interface UnitGitResult {
@@ -65,12 +65,12 @@ export function gitTrim(cwd: string, args: readonly string[]): string | undefine
 
 export function extractUnitTrailers(text: string): string[] {
 	const ids: string[] = [];
-	STEWARD_UNIT_LINE_RE.lastIndex = 0;
-	let match = STEWARD_UNIT_LINE_RE.exec(text);
+	ORDON_UNIT_LINE_RE.lastIndex = 0;
+	let match = ORDON_UNIT_LINE_RE.exec(text);
 	while (match) {
 		const id = match[1]?.trim();
 		if (id) ids.push(id);
-		match = STEWARD_UNIT_LINE_RE.exec(text);
+		match = ORDON_UNIT_LINE_RE.exec(text);
 	}
 	return ids;
 }
@@ -458,9 +458,9 @@ export function parseNumstatZ(stdout: string): { files: number; added: number; d
 	return { files, added, deleted, touchedFiles: [...new Set(touchedFiles)] };
 }
 
-function stripDefaultStewardSubject(subject: string): string {
+function stripDefaultOrdonSubject(subject: string): string {
 	const cleaned = subject.trim();
-	const m = /^steward(?:\([^)]+\))?:\s*(?:merge\s+)?(.*)$/i.exec(cleaned);
+	const m = /^ordon(?:\([^)]+\))?:\s*(?:merge\s+)?(.*)$/i.exec(cleaned);
 	return (m?.[1]?.trim() || cleaned).trim();
 }
 
@@ -469,7 +469,7 @@ export type DeliveryEvidenceConfidence = "confirmed" | "inferred" | "pending" | 
 export type DeliveryEvidenceSource =
 	| "landing-receipt"
 	| "branch-landing-receipt"
-	| "steward-unit-trailer"
+	| "ordon-unit-trailer"
 	| "git-patch-id"
 	| "git-patch-id-moved"
 	| "git-log"
@@ -739,7 +739,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 
 		const wfId = rawUnitId.startsWith("wf-") ? rawUnitId : undefined;
 		const hist = wfId ? wfHistory?.get(wfId) : undefined;
-		const title = redactCommandSecrets(hist?.name?.trim() || stripDefaultStewardSubject(subject));
+		const title = redactCommandSecrets(hist?.name?.trim() || stripDefaultOrdonSubject(subject));
 		const contributors = hist?.contributors ? [...hist.contributors] : [];
 
 		const numstatRes = runGit(targetDir, ["diff", "--numstat", "-z", parent1, sha, "--", ...PROJECT_PATHS]);
@@ -773,7 +773,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 				landed = true;
 				evidence = {
 					confidence: "confirmed",
-					source: "steward-unit-trailer",
+					source: "ordon-unit-trailer",
 					commit: trailerTarget,
 					verified: true,
 				};

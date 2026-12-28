@@ -12,7 +12,7 @@ import {
 	resolveDepartmentManagerTarget,
 } from "../../src/team/department.js";
 import { ensureDirs, loadTeam } from "../../src/team/team.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 
 /**
  * Department-name normalization: `departmentOf()` trims the member-side department,
@@ -25,9 +25,9 @@ afterEach(() => {
 });
 
 function rawTeamFile(raw: unknown) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-dept-name-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-dept-name-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
 	return paths;

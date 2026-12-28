@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { statusFile, stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import { statusFile, ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, getStatus, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
@@ -10,10 +10,10 @@ import { StatusTracker } from "../../src/workflow/status.ts";
 describe("status-tool-update-persist", () => {
 	const dirs: string[] = [];
 
-	function freshTracker(tag: string): { file: string; paths: StewardPaths; tracker: StatusTracker } {
-		const dir = mkdtempSync(join(tmpdir(), `steward-heartbeat-${tag}-`));
+	function freshTracker(tag: string): { file: string; paths: OrdonPaths; tracker: StatusTracker } {
+		const dir = mkdtempSync(join(tmpdir(), `ordon-heartbeat-${tag}-`));
 		dirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
@@ -80,10 +80,10 @@ describe("status-tool-update-persist", () => {
 describe("status-waiting-prior-run", () => {
 	const dirs: string[] = [];
 
-	function freshTracker(tag: string): { paths: StewardPaths; tracker: StatusTracker } {
-		const dir = mkdtempSync(join(tmpdir(), `steward-waiting-prior-${tag}-`));
+	function freshTracker(tag: string): { paths: OrdonPaths; tracker: StatusTracker } {
+		const dir = mkdtempSync(join(tmpdir(), `ordon-waiting-prior-${tag}-`));
 		dirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);

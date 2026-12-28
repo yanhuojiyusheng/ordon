@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { compileWorkflowGraph } from "../../src/workflow/graph-compiler.ts";
 import type { GraphNodeInput, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { flushPendingLoopReentries, newEffects, routeCompletion } from "../../src/workflow/graph/transitions.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 describe("loop-reentry-branch-reset", () => {
@@ -19,7 +19,7 @@ describe("loop-reentry-branch-reset", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -32,8 +32,8 @@ describe("loop-reentry-branch-reset", () => {
 	}
 
 	interface Harness {
-		paths: ReturnType<typeof stewardPaths>;
-		rt: StewardRuntime;
+		paths: ReturnType<typeof ordonPaths>;
+		rt: OrdonRuntime;
 		runPrompts: Array<{ member: string; prompt: string }>;
 		deliverAs: (
 			memberName: string,
@@ -49,7 +49,7 @@ describe("loop-reentry-branch-reset", () => {
 		members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
 	): Harness {
 		const dir = initGitRepo(prefix);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(
@@ -61,7 +61,7 @@ describe("loop-reentry-branch-reset", () => {
 
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -127,7 +127,7 @@ describe("loop-reentry-branch-reset", () => {
 
 	describe("loop re-entry resets completed downstream branch nodes", () => {
 		it("re-activates a parallel side branch that already passed in the previous round", async () => {
-			const h = makeHarness("steward-loop-branch-reset-", [
+			const h = makeHarness("ordon-loop-branch-reset-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "w2", codename: "Bob", role: "worker" },
 				{ name: "r1", codename: "Cid", role: "reviewer" },
@@ -178,7 +178,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("resets a whole downstream chain reachable from the loop body so its edge tokens fire cleanly", async () => {
-			const h = makeHarness("steward-loop-chain-reset-", [
+			const h = makeHarness("ordon-loop-chain-reset-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Cid", role: "reviewer" },
 				{ name: "r2", codename: "Dan", role: "reviewer" },
@@ -224,7 +224,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("shares one loopGroup budget across set-arrow back-edges (charging 1 run on merged parallel failures) and resumes cleanly via extendCycles", async () => {
-			const h = makeHarness("steward-shared-loop-group-", [
+			const h = makeHarness("ordon-shared-loop-group-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -293,7 +293,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("preempts running parallel loop siblings immediately when failFast is set on a back-edge", async () => {
-			const h = makeHarness("steward-failfast-backedge-", [
+			const h = makeHarness("ordon-failfast-backedge-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -346,7 +346,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("picks the loop header as entry node when reviewers are declared before the writer (order-independent back-edge classification)", async () => {
-			const h = makeHarness("steward-loop-entry-reviewers-first-", [
+			const h = makeHarness("ordon-loop-entry-reviewers-first-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -408,7 +408,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("never starts at a downstream node declared first inside a cycle-only component", async () => {
-			const h = makeHarness("steward-loop-entry-downstream-first-", [
+			const h = makeHarness("ordon-loop-entry-downstream-first-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -450,7 +450,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("keeps source-SCC entry stable across definition round-trip and preserves declaration order for unmarked loops", async () => {
-			const h = makeHarness("steward-loop-entry-roundtrip-", [
+			const h = makeHarness("ordon-loop-entry-roundtrip-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -504,7 +504,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("charges a shared loopGroup once per forward fan-out failure instead of once per sibling edge", async () => {
-			const h = makeHarness("steward-loopgroup-fanout-", [
+			const h = makeHarness("ordon-loopgroup-fanout-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 			]);
@@ -545,7 +545,7 @@ describe("loop-reentry-branch-reset", () => {
 		it("caps MAX_TOTAL_LOOP_RUNS across parallel back-edges without overshooting on a combined charge", async () => {
 			const reviewerIds = ["s1", "s2", "s3", "s4", "s5", "s6", "s7"];
 			const h = makeHarness(
-				"steward-round-ceiling-",
+				"ordon-round-ceiling-",
 				reviewerIds.map((id, i) => ({ name: id, codename: `Rev${i + 1}`, role: "reviewer" as const })),
 			);
 			const nodes: Record<string, GraphNodeInput> = {
@@ -593,7 +593,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("recomputes a stale exhausted pending entry after a running extendCycles (non-grouped)", async () => {
-			const h = makeHarness("steward-pending-extend-", [
+			const h = makeHarness("ordon-pending-extend-", [
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
 			]);
@@ -652,7 +652,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("recomputes a stale exhausted pending entry after a running extendCycles on a shared loopGroup budget", async () => {
-			const h = makeHarness("steward-pending-extend-group-", [
+			const h = makeHarness("ordon-pending-extend-group-", [
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
 			]);
@@ -704,7 +704,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("keeps unextended exhausted pending edges blocked on a partial running extendCycles", async () => {
-			const h = makeHarness("steward-pending-extend-partial-", [
+			const h = makeHarness("ordon-pending-extend-partial-", [
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
 			]);
@@ -754,7 +754,7 @@ describe("loop-reentry-branch-reset", () => {
 		});
 
 		it("keeps the truly exhausted pending edge, merged feedback and budget on a failFast partial exhaustion", async () => {
-			const h = makeHarness("steward-failfast-partial-", [
+			const h = makeHarness("ordon-failfast-partial-", [
 				{ name: "w1", codename: "Ada", role: "worker" },
 				{ name: "r1", codename: "Mira", role: "reviewer" },
 				{ name: "r2", codename: "Felix", role: "reviewer" },
@@ -835,7 +835,7 @@ describe("loop-reentry-cancel-failure", () => {
 	 */
 
 	function initGitRepo(prefix: string): string {
-		return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+		return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n", "b.ts": "export const b = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 	}
 
 	async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -848,8 +848,8 @@ describe("loop-reentry-cancel-failure", () => {
 	}
 
 	it("fails closed when loop re-entry cannot cancel the in-flight old task and keeps it cancelable", async () => {
-		const dir = initGitRepo("steward-loop-reentry-cancel-refused-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-loop-reentry-cancel-refused-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -862,7 +862,7 @@ describe("loop-reentry-cancel-failure", () => {
 
 		const runPrompts: Array<{ member: string; prompt: string }> = [];
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0, useConfigNotifyCoalesce: false });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

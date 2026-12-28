@@ -11,7 +11,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock } from "../../../src/project/lock.ts";
-import { stewardPaths } from "../../../src/project/paths.ts";
+import { ordonPaths } from "../../../src/project/paths.ts";
 import { mergeTaskBrief } from "../../../src/workflow/brief.ts";
 import {
 	readTaskLedger,
@@ -22,7 +22,7 @@ const [root, taskId, mode, readyFile, doneFile] = process.argv.slice(2);
 if (!root || !taskId || !mode || !readyFile || !doneFile)
 	throw new Error("missing arguments");
 
-const paths = stewardPaths(root);
+const paths = ordonPaths(root);
 const release = acquireProjectLock(
 	join(paths.locks, "state.sqlite"),
 	"exclusive",

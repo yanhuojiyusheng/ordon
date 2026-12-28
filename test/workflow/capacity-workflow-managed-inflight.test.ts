@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import {
 	buildCapacityFooter,
@@ -24,9 +24,9 @@ afterEach(() => {
 });
 
 function freshBossTeam(tag: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-${tag}-`));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);

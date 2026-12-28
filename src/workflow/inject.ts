@@ -1,5 +1,5 @@
 /**
- * Dynamic `[STEWARD ACTIVE]` status block for boss and members (modelled on pi-goal-x compact-v2).
+ * Dynamic `[ORDON ACTIVE]` status block for boss and members (modelled on pi-goal-x compact-v2).
  *
  * Design principles:
  * 1. **Uniform `[SECTION]` segments**: only bracketed headers split the block, never XML tags - fewer tokens and a consistent look.
@@ -13,9 +13,9 @@ import {
 	memberDirName,
 	notesFile,
 	SessionFileEscapeError,
-	STEWARD_DIR,
+	ORDON_DIR,
 	taskBodyHint,
-	type StewardPaths,
+	type OrdonPaths,
 } from "../project/paths.js";
 import {
 	ancestorManagersOf,
@@ -30,7 +30,7 @@ import {
 	siblingManagersOf,
 } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
-import { DEFAULT_CONFIG, type Member, type MemberStatus, type StewardConfig, type Team } from "../team/types.js";
+import { DEFAULT_CONFIG, type Member, type MemberStatus, type OrdonConfig, type Team } from "../team/types.js";
 import { BOARD_PREVIEW_CHARS, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "./board-edit.js";
 import { resolveTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
@@ -40,11 +40,11 @@ import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-p
 /**
  * Subset of team paths needed to point the status block at files.
  *
- * The state directory of a named team lives under `.pi/steward/teams/<name>/`, and members often start work inside an isolated worktree:
- * hardcoding the default team's `.pi/steward/...` would make `read` open another team's board/notes, or a path that does not exist at all.
+ * The state directory of a named team lives under `.pi/ordon/teams/<name>/`, and members often start work inside an isolated worktree:
+ * hardcoding the default team's `.pi/ordon/...` would make `read` open another team's board/notes, or a path that does not exist at all.
  * So every pointer uses the current team's derived path; only call sites without `paths` fall back to the old default-team wording.
  */
-export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "members"> & Partial<Pick<StewardPaths, "boards">>;
+export type StatePaths = Pick<OrdonPaths, "root" | "projectRoot" | "board" | "members"> & Partial<Pick<OrdonPaths, "boards">>;
 
 /** One active workflow-scoped board entry (auto-cleared when its workflow settles). */
 export interface WorkflowBoardEntry {
@@ -54,7 +54,7 @@ export interface WorkflowBoardEntry {
 
 /* Team snapshot shown in the block. */
 export interface InjectInput {
-	spanConfig?: Pick<StewardConfig, "directSpanRemindThreshold" | "maxDepartmentDepth"> | undefined;
+	spanConfig?: Pick<OrdonConfig, "directSpanRemindThreshold" | "maxDepartmentDepth"> | undefined;
 	task?: string;
  /* Compatibility field: no longer rendered into `[TEAM]`; in-flight tasks are fetched on demand via `get_wf()`. */
 	tasks?: Map<string, string>;
@@ -65,7 +65,7 @@ export interface InjectInput {
 	statuses: MemberStatus[];
 	/**
   * State directory layout of the current team: truncation pointers need the real team path (named teams live under `teams/<name>/`)
-  * instead of a hardcoded default-team `.pi/steward/`. Falls back to the old default-team wording when omitted.
+  * instead of a hardcoded default-team `.pi/ordon/`. Falls back to the old default-team wording when omitted.
 	 */
 	paths?: StatePaths;
 	board?: string;
@@ -100,7 +100,7 @@ export interface InjectInput {
 }
 
 /* The block plus the scope it belongs to (`scope` changes re-anchor immediately, `lazyScope` changes ride along and fall back to the 33-round rule). */
-export interface StewardState {
+export interface OrdonState {
 	state: string;
 	scope: string;
 	lazyScope?: string;
@@ -461,7 +461,7 @@ function formatBossTeam(team: Team, { direct, secondTier, allVisible }: LeaderVi
 /**
  * Builds boss's status block for this round; returning undefined means "nothing to say this round, do not inject".
  */
-export function buildStewardState(input: InjectInput): StewardState | undefined {
+export function buildOrdonState(input: InjectInput): OrdonState | undefined {
 	const { team } = input;
 	const members = Object.values(team.members);
 	const stalled = (input.stalls ?? []).filter(Boolean);
@@ -488,7 +488,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (!tasksFault && input.finished && bossTasks.length === 0) {
 		return {
-			state: "[STEWARD WRAPPING UP]\nThe current root task is settled and wrapped up. Create a new task only when the user raises a new requirement.",
+			state: "[ORDON WRAPPING UP]\nThe current root task is settled and wrapped up. Create a new task only when the user raises a new requirement.",
 			scope,
 			lazyScope: "finished",
 		};
@@ -528,7 +528,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		if (input.pausedTasks) detailParts.push(`${input.pausedTasks} in-flight tasks`);
 		const detail = detailParts.length ? ` (saved the state of ${detailParts.join(", ")}; idle members stay idle)` : " (idle members stay idle)";
 		const reason = input.pausedReason?.trim() ? `, reason: ${input.pausedReason.trim()}` : "";
-		next.unshift(`Team work is paused${detail}${reason}. New task assignment and wait are suspended until resume; call resume or type /steward resume to continue.`);
+		next.unshift(`Team work is paused${detail}${reason}. New task assignment and wait are suspended until resume; call resume or type /ordon resume to continue.`);
 	}
 
 	const lines: string[] = [];
@@ -539,7 +539,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		...(tasksFault ? ["ledger=corrupt"] : []),
 		...(input.paused ? ["paused=yes"] : []),
 	];
-	lines.push(`[STEWARD ACTIVE ${flags.join(" ")}]`);
+	lines.push(`[ORDON ACTIVE ${flags.join(" ")}]`);
 
 	if (members.length > 0) {
 		lines.push(`[TEAM]\n${formatBossTeam(team, visible)}`);
@@ -727,13 +727,13 @@ function shortHash(text: string): string {
 /**
  * Pointer path telling where the full content of a truncated piece lives.
  *
- * The state directory of a named team lives under `.pi/steward/teams/<name>/`, and members often start work inside an isolated worktree:
- * hardcoding the default team's `.pi/steward/...` would make `read` open another team's board/notes, or a path that does not exist at all.
+ * The state directory of a named team lives under `.pi/ordon/teams/<name>/`, and members often start work inside an isolated worktree:
+ * hardcoding the default team's `.pi/ordon/...` would make `read` open another team's board/notes, or a path that does not exist at all.
  * With `paths` available, always give the current team's real absolute path (openable from inside the worktree too); without `paths`
  * (pure text-assembly call sites) fall back to the default team's old relative path.
  */
 function boardHintPath(paths: StatePaths | undefined): string {
-	return paths ? paths.board : `${STEWARD_DIR}/board.md`;
+	return paths ? paths.board : `${ORDON_DIR}/board.md`;
 }
 
 function notesHintPath(
@@ -742,7 +742,7 @@ function notesHintPath(
 	generation = 1,
 	recordedSessionFile?: string,
 ): string | undefined {
-	if (!paths) return `${STEWARD_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
+	if (!paths) return `${ORDON_DIR}/members/${memberDirName(memberName, generation)}/notes.md`;
 	// Read-side degradation: the pointer only saves a `read` call, so an escaped member directory drops the pointer instead
 	// of failing the whole member context injection. The path layer still refuses every actual read/write of that file.
 	try {
@@ -766,8 +766,8 @@ function taskBodyHintPath(
 }
 
 /* Compatibility with old call sites: the block text alone. */
-export function buildStewardContext(input: InjectInput): string {
-	return buildStewardState(input)?.state ?? "";
+export function buildOrdonContext(input: InjectInput): string {
+	return buildOrdonState(input)?.state ?? "";
 }
 
 /**
@@ -941,9 +941,9 @@ function formatMemberTasks(
 }
 
 /**
- * Builds the `[STEWARD ACTIVE]` dynamic status block for a non-boss member (pure `[SECTION]` + a Current/Next cursor).
+ * Builds the `[ORDON ACTIVE]` dynamic status block for a non-boss member (pure `[SECTION]` + a Current/Next cursor).
  */
-export function buildMemberState(input: MemberInjectInput): StewardState {
+export function buildMemberState(input: MemberInjectInput): OrdonState {
 	const { member, team } = input;
 	const dept = (member.department ?? "").trim();
 	const tasksFault = input.tasksReadFault === true;
@@ -970,7 +970,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		...(!tasksFault && queuedCount > 0 ? [`queued=${queuedCount}`] : []),
 		...(!tasksFault && reviewCount > 0 ? [`review=${reviewCount}`] : []),
 	];
-	const lines: string[] = [`[STEWARD ACTIVE ${headerFlags.join(" ")}]`];
+	const lines: string[] = [`[ORDON ACTIVE ${headerFlags.join(" ")}]`];
 
 	const { peers, siblingDirects, otherManagers, ancestors, directReports, secondTier } = visibleTeamMembersFor(member, team);
 	const visibleMap = new Map<string, Member>();

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { statusFile, stewardPaths } from "../../src/project/paths.ts";
+import { statusFile, ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, setStatus } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
@@ -10,9 +10,9 @@ import { StatusTracker } from "../../src/workflow/status.ts";
 const dirs: string[] = [];
 
 function freshPaths(tag: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-stale-tool-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-stale-tool-${tag}-`));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);

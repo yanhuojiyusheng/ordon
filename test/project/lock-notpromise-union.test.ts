@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { tryFileLock, withFileLock, withStateLock, type NotPromise } from "../../src/project/lock.ts";
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import { tryTraceLock } from "../../src/workflow/token-trace.ts";
 import type { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
 import type { WorktreeRecord } from "../../src/workflow/worktree.ts";
@@ -45,7 +45,7 @@ it("lock-notpromise-union/A2: lock, worktree-reuse and token-trace boundaries re
 	// Never called: invoking an async case would really run outside the lock.
 	const compileOnly = (
 		lockFile: string,
-		paths: StewardPaths,
+		paths: OrdonPaths,
 		coord: WorktreeCoordinator,
 		record: WorktreeRecord,
 		traceFile: string,
@@ -71,7 +71,7 @@ it("lock-notpromise-union/A2: lock, worktree-reuse and token-trace boundaries re
 });
 
 it("lock-notpromise-union/A3: the token-trace lock still runs a sync callback and returns its value directly", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-trace-notpromise-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-trace-notpromise-"));
 	try {
 		const traceFile = join(dir, "token-trace.jsonl");
 		expect(tryTraceLock(traceFile, {}, () => 42), "a sync run must return its value, not a `{ value }` wrapper").toBe(42);

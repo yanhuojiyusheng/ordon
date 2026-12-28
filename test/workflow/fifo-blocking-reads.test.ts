@@ -121,7 +121,7 @@ describe("FIFO-safe state-file reads", () => {
 			assignerLabel: "boss",
 			text: "goal",
 			state: "pending_review",
-			reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+			reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 			createdAt: Date.now(),
 			generation: 1,
 		};

@@ -56,7 +56,7 @@ function persistManagerReceipt(host: RuntimeHost, member: Member, payload: strin
 	if (!department) return false;
 	return host.queueHandover(
 		department,
-		{ kind: "receipt", from: "steward", to: member.name, text: payload },
+		{ kind: "receipt", from: "ordon", to: member.name, text: payload },
 		{ silent },
 	);
 }
@@ -64,7 +64,7 @@ function persistManagerReceipt(host: RuntimeHost, member: Member, payload: strin
 export async function replyToManagerForHost(host: RuntimeHost, actor: MemberIdentity, text: string): Promise<void> {
 	const member = host.reload().members[actor.name];
 	if (!member || host.stopped || host.stoppingMembers.has(actor.name) || member.generation !== actor.generation) return;
-	const payload = messageFrom("steward", text);
+	const payload = messageFrom("ordon", text);
 	if (host.pausedTarget(member.name)) {
 		const saved = persistManagerReceipt(host, member, payload, true);
 		if (!saved) {
@@ -74,7 +74,7 @@ export async function replyToManagerForHost(host: RuntimeHost, actor: MemberIden
 				member.name,
 				{
 					kind: "receipt",
-					from: "steward",
+					from: "ordon",
 					text: payload,
 					...(member.department?.trim() ? { department: member.department.trim() } : {}),
 				},

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { RackPool, RackProcess } from "../../src/rack/host.ts";
 import {
 	getDiskMemberWfChangesBaseline,
@@ -57,8 +57,8 @@ describe("member-tasks-history-resilience", () => {
 
 	/** Build a minimal team directory with only the ledger and the history log (without team.json the authorization helpers fall back to an empty set). */
 	function buildLedgerDir(historyLines: readonly string[]): { root: string; cleanup: () => void } {
-		const dir = mkdtempSync(join(tmpdir(), "steward-history-resilience-"));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), "ordon-history-resilience-"));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [CHILD] }), "utf8");
 		mkdirSync(join(paths.root, "logs"), { recursive: true });
@@ -141,8 +141,8 @@ describe("rack-history-parent-normalization", () => {
 	};
 
 	function buildLedgerDir(tag: string, historyTaskId: string): { root: string; cleanup: () => void } {
-		const dir = mkdtempSync(join(tmpdir(), `steward-history-parent-${tag}-`));
-		const paths = stewardPaths(dir);
+		const dir = mkdtempSync(join(tmpdir(), `ordon-history-parent-${tag}-`));
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		writeFileSync(paths.tasks, JSON.stringify({ version: 2, tasks: [CHILD] }), "utf8");
 		mkdirSync(join(paths.root, "logs"), { recursive: true });
@@ -318,7 +318,7 @@ describe("task-readonly-sync", () => {
 	 * field when false, so the next write task stayed blocked by a stale read-only guard.
 	 */
 	it("task-readonly-sync: ensureMember replays the latest false state after a lost push, so the next write task is not blocked", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-readonly-sync-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-readonly-sync-")));
 		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
 		const pushes: Array<{ member: string; readOnly: boolean }> = [];
 		let failNextFalse = false;
@@ -369,7 +369,7 @@ describe("task-readonly-sync", () => {
 	});
 
 	it("task-readonly-sync: the spawn/rebind frame always carries an explicit readOnlyTask flag, including false", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-readonly-frame-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-readonly-frame-")));
 		const rack = new RackProcess("rack-frame", dir);
 		const spawnFrame = (rack as unknown as { spawnFrame(name: string): Record<string, unknown> }).spawnFrame.bind(rack);
 		try {
@@ -390,13 +390,13 @@ describe("task-readonly-sync", () => {
 describe("member-tasks-async-worker-and-rpc-timeout", () => {
 	it("routes Git-probing get_wf queries to the worker thread, syncs changes baseline back, and raises MEMBER_RPC_TIMEOUT_MS to 120s", async () => {
 		expect(MEMBER_RPC_TIMEOUT_MS).toBe(120_000);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "changes" })).toBe(false);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "profiles" })).toBe(false);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "capabilities" })).toBe(false);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", format: "definition", taskId: "wf-1" })).toBe(false);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", section: "ready" })).toBe(true);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", include: ["integration"] })).toBe(true);
-		expect(shouldOffloadMemberTaskQuery({ stewardRoot: "/tmp/s", memberName: "m1", role: "manager", taskId: "wf-1" })).toBe(true);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", section: "changes" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", section: "profiles" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", section: "capabilities" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", format: "definition", taskId: "wf-1" })).toBe(false);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", section: "ready" })).toBe(true);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", include: ["integration"] })).toBe(true);
+		expect(shouldOffloadMemberTaskQuery({ ordonRoot: "/tmp/s", memberName: "m1", role: "manager", taskId: "wf-1" })).toBe(true);
 
 		const { paths } = freshProject("member-tasks-async-worker");
 		resetDiskMemberWfChangesBaseline(paths.root, "m1");
@@ -412,7 +412,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			};
 			writeFileSync(paths.team, JSON.stringify(team, null, 2), "utf8");
 			const text = await readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "all",
@@ -428,7 +428,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			).toBeTruthy();
 
 			const delta = await readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "changes",
@@ -514,7 +514,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			// 1) Initialize baseline B1 with wf-1 via `section: "all"`.
 			writeFileSync(paths.workflows, makeWfLedger(["wf-1"]), "utf8");
 			await readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "all",
@@ -525,7 +525,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 
 			// 2) Non-baseline queries (`wfId`, `section: "ready"`) must report `baselineUpdated !== true` and omit `nextChangesBaseline`.
 			const wfIdRun = runMemberTasksRequest({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				taskId: "wf-1",
@@ -536,7 +536,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			expect(wfIdRun.nextChangesBaseline).toBeUndefined();
 
 			const readyRun = runMemberTasksRequest({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "ready",
@@ -550,14 +550,14 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			//    slow off-thread `wfId` MUST NOT overwrite B2 back to B1!
 			writeFileSync(paths.workflows, makeWfLedger(["wf-1", "wf-2"]), "utf8");
 			const inflightWfId = readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				taskId: "wf-1",
 				format: "json",
 			});
 			const inlineChanges = await readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "changes",
@@ -570,7 +570,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 			// 4) Compaction / branch-switch reset (`resetDiskMemberWfChangesBaseline(undefined, "m1")`) while off-thread `section: "all"` is in flight
 			//    must drop the stale-epoch baseline write-back so baseline stays cleared!
 			const inflightAll = readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "all",
@@ -582,7 +582,7 @@ describe("member-tasks-async-worker-and-rpc-timeout", () => {
 
 			// 5) Shutdown `disposeMemberTasksWorker()` fails fast with `MemberTasksWorkerDisposedError` instead of falling back synchronously.
 			const inflightDispose = readMemberTasksAsync({
-				stewardRoot: paths.root,
+				ordonRoot: paths.root,
 				memberName: "m1",
 				role: "manager",
 				section: "all",
@@ -620,20 +620,20 @@ parentPort.on("message", (msg) => {
 			// 1) Launch a wedged head request (`wf-hang`) with a 120ms timeout + a sibling request (`wf-fast`) behind it.
 			//    Queue limit 2 rejects a 3rd concurrent request immediately with MemberTasksWorkerQueueFullError!
 			const wedgedPromise = readMemberTasksAsync(
-				{ stewardRoot: paths.root, memberName: "m1", role: "manager", taskId: "wf-hang" },
+				{ ordonRoot: paths.root, memberName: "m1", role: "manager", taskId: "wf-hang" },
 				{ timeoutMs: 120, maxPendingJobs: 2, workerUrl },
 			);
 			const expectWedgedTimeout = expect(wedgedPromise).rejects.toBeInstanceOf(MemberTasksWorkerTimeoutError);
 
 			const siblingPromise = readMemberTasksAsync(
-				{ stewardRoot: paths.root, memberName: "m2", role: "manager", taskId: "wf-fast" },
+				{ ordonRoot: paths.root, memberName: "m2", role: "manager", taskId: "wf-fast" },
 				{ timeoutMs: 5_000, maxPendingJobs: 2, workerUrl },
 			);
 			expect(pendingMemberTasksWorkerJobs()).toBe(2);
 
 			await expect(
 				readMemberTasksAsync(
-					{ stewardRoot: paths.root, memberName: "m3", role: "manager", taskId: "wf-overflow" },
+					{ ordonRoot: paths.root, memberName: "m3", role: "manager", taskId: "wf-overflow" },
 					{ timeoutMs: 5_000, maxPendingJobs: 2, workerUrl },
 				),
 			).rejects.toBeInstanceOf(MemberTasksWorkerQueueFullError);

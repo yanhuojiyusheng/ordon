@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import type { MemberStatus } from "../../src/team/types.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, setStatus } from "../../src/team/team.ts";
@@ -36,8 +36,8 @@ const NOTE_CASES: Array<[label: string, note: string]> = [
 ];
 
 function freshTracker(tag: string, seed?: MemberStatus): { dir: string; tracker: StatusTracker } {
-	const dir = mkdtempSync(join(tmpdir(), `steward-note-${tag}-`));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), `ordon-note-${tag}-`));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
@@ -113,7 +113,7 @@ it("status-note producers switched to English: markPaused/markDead/interrupt dow
 	const stops = freshTracker("stop");
 	try {
 		const tracker = stops.tracker;
-		const paths = stewardPaths(stops.dir);
+		const paths = ordonPaths(stops.dir);
 		for (const stale of [LEGACY_NOTE_PAUSED, LEGACY_NOTE_INTERRUPTED, LEGACY_NOTE_DEAD, NOTE_PAUSED, NOTE_INTERRUPTED, NOTE_DEAD]) {
 			setStatus(paths, { name: "w1", state: "interrupted", lastEventAt: Date.now(), note: stale });
 			tracker.drop("w1");

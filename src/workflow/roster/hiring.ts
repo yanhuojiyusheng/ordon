@@ -65,7 +65,7 @@ export async function hireForHost(
 		ok: false,
 		status: "pending",
 		requestId: staged.id,
-		message: `Hire request submitted, waiting for user approval (request ID ${staged.id}). Saved at ${host.paths.approval}; reopen the approval box with /steward status; the result comes back to your session once the user decides.`,
+		message: `Hire request submitted, waiting for user approval (request ID ${staged.id}). Saved at ${host.paths.approval}; reopen the approval box with /ordon status; the result comes back to your session once the user decides.`,
 		members: [],
 	};
 	if (options?.nonBlockingApproval) {
@@ -124,7 +124,7 @@ function stageHire(
 	inputs: HireInput[],
 	applicant?: HireApplicant,
 ): HireResult | HireRequest {
-	if (host.stopped) return { ok: false, status: "error", message: "steward is closed", members: [] };
+	if (host.stopped) return { ok: false, status: "error", message: "ordon is closed", members: [] };
 	host.reload();
 	if (inputs.length === 0) return { ok: false, status: "error", message: "hire needs at least one member", members: [] };
 	const existing = host.pendingHireBlock();
@@ -282,7 +282,7 @@ export async function approveHireForHost(
 			host.reload();
 			const request = pendingApprovalForHost(host);
 			if (!request || (requestId && request.id !== requestId)) {
-				return { ok: false, status: "error", message: "This hire request is no longer pending; use /steward status to check the latest state.", members: [] };
+				return { ok: false, status: "error", message: "This hire request is no longer pending; use /ordon status to check the latest state.", members: [] };
 			}
 			applicant = request.applicant;
 			const permission = request.applicant && managedHireBlock(host, request.applicant, request.members);
@@ -308,7 +308,7 @@ export function rejectHireForHost(
 		result = withStateLock(host.paths, () => {
 			const request = pendingApprovalForHost(host);
 			if (!request || (requestId && request.id !== requestId)) {
-				return { ok: false, message: "This hire request is no longer pending; use /steward status to check the latest state." };
+				return { ok: false, message: "This hire request is no longer pending; use /ordon status to check the latest state." };
 			}
 			rejectRequest(host, request, note, "user");
 			return { ok: true, message: `Rejected ${request.id}: ${note}. No members from this batch were added.` };
@@ -601,7 +601,7 @@ export function applyDirectSpanCheck(
 
 /**
  * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire and still has ungrouped direct members or oversized standing direct pools,
- * deliver a span reminder to that model as the steward system.
+ * deliver a span reminder to that model as the ordon system.
  */
 function notifyDirectSpanOverflow(
 	host: RuntimeHost,
@@ -637,7 +637,7 @@ function notifyDirectSpanOverflow(
 			messageKind: "system",
 			summary: `Direct span ${thresholdLabel} (${span.spanCount}); suggest department${span.ungrouped.length > 0 ? " or pool" : ""} grouping`,
 		});
-		host.deliverBossDirect(messageFrom("steward", prompt), true);
+		host.deliverBossDirect(messageFrom("ordon", prompt), true);
 		return;
 	}
 	const actorMember = host.team.members[actor];
@@ -660,5 +660,5 @@ function notifyDirectSpanOverflow(
 		department: actorDept,
 		summary: `Direct span of "${actorDept}" ${thresholdLabel} (${span.spanCount}); suggest sub-department${span.ungrouped.length > 0 ? " or pool" : ""} grouping`,
 	});
-	void host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
+	void host.pool.insert(actor, messageFrom("ordon", prompt), undefined, "steer").catch(() => {});
 }

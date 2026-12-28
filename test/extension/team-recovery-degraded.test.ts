@@ -1,8 +1,8 @@
 /**
  * Recovery lanes for unreadable team state.
  *
- * Two failures used to make recovery impossible: one corrupt team broke `/steward team list` for every team, and a corrupt roster/config made the
- * `/steward` handler throw before it could dispatch `team delete|use|clear` — the very commands that fix the broken state. These cases pin the
+ * Two failures used to make recovery impossible: one corrupt team broke `/ordon team list` for every team, and a corrupt roster/config made the
+ * `/ordon` handler throw before it could dispatch `team delete|use|clear` — the very commands that fix the broken state. These cases pin the
  * tolerant listing and the recovery-class allowlist (the degraded runtime itself is exercised for real: empty roster, no roster/config read).
  */
 
@@ -11,16 +11,16 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleTeamCommand } from "../../src/extension/commands.js";
-import stewardExtension, { isRecoveryTeamCommand } from "../../src/extension/steward.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import ordonExtension, { isRecoveryTeamCommand } from "../../src/extension/ordon.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { saveApproval } from "../../src/team/approval.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { makeCmdDeps } from "./helpers/make-command-deps.js";
 
 /** Create a team directory with a valid empty roster. */
-function validTeam(dir: string, name: string): ReturnType<typeof stewardPaths> {
-	const paths = stewardPaths(dir, name);
+function validTeam(dir: string, name: string): ReturnType<typeof ordonPaths> {
+	const paths = ordonPaths(dir, name);
 	mkdirSync(paths.root, { recursive: true });
 	saveTeam(paths, loadTeam(paths));
 	return paths;
@@ -28,7 +28,7 @@ function validTeam(dir: string, name: string): ReturnType<typeof stewardPaths> {
 
 describe("corrupt-state recovery: one broken team never sinks the list and recovery subcommands stay reachable", () => {
 	it("team list keeps listing the healthy teams and marks the broken ones with `!` plus the reason", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-list-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-list-"));
 		try {
 			validTeam(dir, "alpha");
 			const brokenJson = validTeam(dir, "brokenjson");
@@ -70,7 +70,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("the top-level wipe/reset aliases reach the recovery lane on a corrupt roster and keep the confirm flow", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-wipe-alias-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-wipe-alias-"));
 		const broken = validTeam(dir, "default");
 		writeFileSync(broken.team, "{ broken roster", "utf8");
 
@@ -81,7 +81,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 				if (event === "session_shutdown") shutdownHandler = fn;
 			},
 			registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
-				if (name === "steward") commandHandler = def.handler;
+				if (name === "ordon") commandHandler = def.handler;
 			},
 			registerTool: () => {},
 			registerShortcut: () => {},
@@ -92,7 +92,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			sendMessage: () => {},
 			sendUserMessage: () => {},
 		};
-		stewardExtension(pi as never);
+		ordonExtension(pi as never);
 
 		const notifications: string[] = [];
 		let confirmed = false;
@@ -122,13 +122,13 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 		};
 
 		try {
-			// `/steward reset` must reach the confirm prompt instead of throwing TeamError on corrupt team.json; declining keeps the state intact.
+			// `/ordon reset` must reach the confirm prompt instead of throwing TeamError on corrupt team.json; declining keeps the state intact.
 			await expect(commandHandler!("reset", ctx)).resolves.toBeUndefined();
 			expect(confirmCalls, "reset must ask for confirmation before wiping").toBe(1);
 			expect(notifications.join("\n")).toContain("Cancelled; nothing was deleted");
 			expect(existsSync(broken.team), "declining the confirmation must keep the broken roster untouched").toBe(true);
 
-			// `/steward wipe` confirms and clears the corrupt team through the recovery runtime.
+			// `/ordon wipe` confirms and clears the corrupt team through the recovery runtime.
 			notifications.length = 0;
 			confirmed = true;
 			await expect(commandHandler!("wipe", ctx)).resolves.toBeUndefined();
@@ -142,15 +142,15 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("a corrupt team.json/config.json still builds the recovery runtime with an empty roster and default config, while the normal runtime throws", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-runtime-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-runtime-"));
 		try {
 			const paths = validTeam(dir, "default");
 			writeFileSync(paths.team, "{ broken roster", "utf8");
 			writeFileSync(paths.config, "{ broken config", "utf8");
 
-			expect(() => new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }), "the normal runtime must keep failing closed").toThrow();
+			expect(() => new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }), "the normal runtime must keep failing closed").toThrow();
 
-			const recovery = new StewardRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
+			const recovery = new OrdonRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
 			try {
 				expect(Object.keys(recovery.team.members), "recovery mode must never resurrect a half-parsed roster").toEqual([]);
 				expect(recovery.team.departments).toEqual([]);
@@ -164,7 +164,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("a pending approval plus a corrupt roster still constructs the recovery runtime and runs team list, writing nothing into the broken team dir", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-approval-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-approval-"));
 		try {
 			const paths = validTeam(dir, "default");
 			// A pending hire approval is the state whose reconciliation reloads `team.json` under the state lock — the path the reviewer crashed on.
@@ -182,7 +182,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			const before = readdirSync(paths.root).sort();
 
 			// Old code rethrew TeamError from `reconcileApproval`'s lock body here, so the whole recovery lane was unreachable with a pending approval.
-			const runtime = new StewardRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
+			const runtime = new OrdonRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
 			try {
 				const after = readdirSync(paths.root).sort();
 				expect(after, "recovery must not scaffold directories or create an empty board.md inside the broken team").toEqual(before);
@@ -203,12 +203,12 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("the recovery runtime keeps team use/delete/clear reachable on a corrupt roster", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-commands-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-commands-"));
 		try {
 			const alpha = validTeam(dir, "alpha");
 			const broken = validTeam(dir, "brokenjson");
 			writeFileSync(broken.team, "{ broken roster", "utf8");
-			const runtime = new StewardRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
+			const runtime = new OrdonRuntime({ cwd: dir, teamName: "default", recovery: true, deliverToBoss: () => {} });
 			const deps = { ...makeCmdDeps(dir).deps, runtime };
 			const notes: string[] = [];
 			const notify = deps.ctx.ui.notify.bind(deps.ctx.ui);
@@ -234,7 +234,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("running a recovery command never binds session ui permanently to the stopped empty-roster recovery runtime", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-ui-rebind-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-ui-rebind-"));
 		const broken = validTeam(dir, "default");
 		writeFileSync(broken.team, "{ broken roster", "utf8");
 
@@ -245,7 +245,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 				if (event === "session_shutdown") shutdownHandler = fn;
 			},
 			registerCommand: (name: string, def: { handler: (args: string, ctx: unknown) => Promise<void> }) => {
-				if (name === "steward") commandHandler = def.handler;
+				if (name === "ordon") commandHandler = def.handler;
 			},
 			registerTool: () => {},
 			registerShortcut: () => {},
@@ -256,7 +256,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			sendMessage: () => {},
 			sendUserMessage: () => {},
 		};
-		stewardExtension(pi as never);
+		ordonExtension(pi as never);
 
 		const footerLines: string[] = [];
 		const notifications: string[] = [];
@@ -294,7 +294,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			await commandHandler!("team list", ctx);
 			expect(notifications.join("\n")).toContain("invalid JSON in team.json");
 
-			// 2) Manually repair team.json with a real member, then start steward mode without switching teams.
+			// 2) Manually repair team.json with a real member, then start ordon mode without switching teams.
 			rmSync(broken.team, { force: true });
 			const repaired = loadTeam(broken);
 			hireMembers(repaired, broken, [{ name: "w1", codename: "Ash", role: "worker", department: "" }]);
@@ -313,7 +313,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 	});
 
 	it("cold session_start and bare 'continue' degrade cleanly on a corrupt tasks.json instead of throwing out of hooks", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-recovery-corrupt-ledger-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-recovery-corrupt-ledger-"));
 		const paths = validTeam(dir, "default");
 		writeFileSync(paths.tasks, "{ corrupt ledger json", "utf8");
 
@@ -332,7 +332,7 @@ describe("corrupt-state recovery: one broken team never sinks the list and recov
 			sendMessage: () => {},
 			sendUserMessage: () => {},
 		};
-		stewardExtension(pi as never);
+		ordonExtension(pi as never);
 
 		const notifications: Array<{ text: string; level?: string }> = [];
 		const ctx = {

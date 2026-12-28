@@ -9,7 +9,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.ts";
@@ -21,7 +21,7 @@ import {
 	readWorkflowLedger,
 } from "../../src/workflow/graph-store.ts";
 import { resumeRunningWorkflowGatesForHost } from "../../src/workflow/graph-engine.js";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 const fsHook = vi.hoisted(() => ({
@@ -65,7 +65,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -79,7 +79,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 function makeHarness(prefix: string) {
 	const dir = initGitRepo(prefix);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -88,7 +88,7 @@ function makeHarness(prefix: string) {
 	const running = new Set<string>();
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -183,7 +183,7 @@ function historyRecordOf(
 
 describe("workflow terminal state / archive atomicity and startup reconciliation", () => {
 	it("auto-complete: a failed history append keeps the completed row, and resume reconciles it exactly once", async () => {
-		const h = makeHarness("steward-archive-auto-complete-");
+		const h = makeHarness("ordon-archive-auto-complete-");
 		let wfId = "";
 		let finishedAt = 0;
 		fsHook.failAppendsFor = h.paths.workflowHistory;
@@ -215,7 +215,7 @@ describe("workflow terminal state / archive atomicity and startup reconciliation
 	});
 
 	it("finish_wf done: a failed archive keeps the completed row and retrying finish_wf archives it without duplicating", async () => {
-		const h = makeHarness("steward-archive-finish-done-");
+		const h = makeHarness("ordon-archive-finish-done-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Clean step", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -254,7 +254,7 @@ describe("workflow terminal state / archive atomicity and startup reconciliation
 	});
 
 	it("a partial archive (history written, ledger row not deleted) is reconciled without duplicating the history line", async () => {
-		const h = makeHarness("steward-archive-partial-");
+		const h = makeHarness("ordon-archive-partial-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Clean step", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -292,7 +292,7 @@ describe("workflow terminal state / archive atomicity and startup reconciliation
 	});
 
 	it("finish_wf cancelled: a failed archive keeps the cancelled row and resume reconciles it with the original reason", async () => {
-		const h = makeHarness("steward-archive-cancel-");
+		const h = makeHarness("ordon-archive-cancel-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Cancel me", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -321,7 +321,7 @@ describe("workflow terminal state / archive atomicity and startup reconciliation
 	});
 
 	it("reconcile demotes a crash-left cancelled row whose worktree is still present instead of archiving it uncleaned", async () => {
-		const h = makeHarness("steward-archive-cancel-worktree-");
+		const h = makeHarness("ordon-archive-cancel-worktree-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -368,7 +368,7 @@ const fakeHooks = {} as unknown as Parameters<typeof resumeRunningWorkflowGatesF
 
 describe("terminal-leftover archive guards and startup lock resilience", () => {
 	it("finish_wf(cancelled) demotes a crash-left cancelled leftover with a live worktree instead of archiving it", async () => {
-		const h = makeHarness("steward-archive-terminal-blocked-");
+		const h = makeHarness("ordon-archive-terminal-blocked-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -397,7 +397,7 @@ describe("terminal-leftover archive guards and startup lock resilience", () => {
 	});
 
 	it("reconcile does not throw when the state lock is busy: warns, keeps the leftover row, and a later resume retries", async () => {
-		const h = makeHarness("steward-archive-reconcile-demote-lock-");
+		const h = makeHarness("ordon-archive-reconcile-demote-lock-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
 		expect(created.ok, created.message).toBe(true);
 		const wfId = created.wfId!;
@@ -423,7 +423,7 @@ describe("terminal-leftover archive guards and startup lock resilience", () => {
 	});
 
 	it("reconcile archives a completed leftover under a busy lock without throwing, keeping it for the next resume", async () => {
-		const h = makeHarness("steward-archive-reconcile-archive-lock-");
+		const h = makeHarness("ordon-archive-reconcile-archive-lock-");
 		fsHook.failAppendsFor = h.paths.workflowHistory;
 		let wfId = "";
 		try {

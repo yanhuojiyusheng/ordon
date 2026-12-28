@@ -8,7 +8,7 @@
 
 import { expect, it } from "vitest";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
@@ -46,7 +46,7 @@ it("plan RPC: a same-name rehire inside the ledger lock refuses the plan write o
 	seedLedger(fixture.paths, [
 		{ taskId: "t-plan", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "active goal" },
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-rpc", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-rpc", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 
@@ -72,7 +72,7 @@ it("updatePlan: a rehire already on disk is refused by the lock-free generation 
 	seedLedger(fixture.paths, [
 		{ taskId: "t-plan", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "active goal" },
 	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-lockfree", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-lockfree", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 
@@ -91,7 +91,7 @@ it("plan RPC: the rehired generation still writes its plan normally", async () =
 		{ taskId: "t-plan", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "active goal" },
 	]);
 	rehireOnDisk(fixture.paths, "w1");
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-current", deliverToBoss: () => {} }));
+	const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-gen-plan-current", deliverToBoss: () => {} }));
 	stubPool(rt);
 	rt.tasks.reloadAssignedTasks();
 

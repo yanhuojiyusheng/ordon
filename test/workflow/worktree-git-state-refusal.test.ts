@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import {
 	baseCommitOf,
@@ -20,11 +20,11 @@ const refusedReason = (result: { readonly ok: boolean; readonly reason?: string 
 	return result.reason;
 };
 
-it("worktree: a branch whose history contains nested Steward state commits is likewise refused automatic merging", () => {
+it("worktree: a branch whose history contains nested Ordon state commits is likewise refused automatic merging", () => {
 	const dir = freshRepo("wt-nested-history");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-nested-history" });
-		const file = "pkg/a/.pi/steward/team.json";
+		const file = "pkg/a/.pi/ordon/team.json";
 		mkdirSync(join(record.path, file, ".."), { recursive: true });
 		writeFileSync(join(record.path, file), "nested state fixture\n");
 		wt.git(record.path, ["add", "--", file], false);
@@ -33,7 +33,7 @@ it("worktree: a branch whose history contains nested Steward state commits is li
 		const result = wt.mergeWorktree(record);
 		expect(!result.ok, `nested state commits should be stopped by the history guard too: ${JSON.stringify(result)}`).toBeTruthy();
 		const resultReason = refusedReason(result, "the merge should be refused");
-		expect(resultReason.includes("touch Steward state"), `the refusal reason must name the state commits: ${resultReason}`).toBeTruthy();
+		expect(resultReason.includes("touch Ordon state"), `the refusal reason must name the state commits: ${resultReason}`).toBeTruthy();
 		expect(wt.git(dir, ["rev-parse", "HEAD"]).stdout, "after the refusal the main branch stays as it was").toBe(baseCommitOf(record, "task branch baseline"));
 		expect(existsSync(record.path), "keep the working tree for handling").toBeTruthy();
 	} finally {
@@ -448,7 +448,7 @@ it("worktree: a sequencer inside a linked worktree is recognised too", () => {
 	}
 });
 
-it("worktree: on this conflict honestly state that the isolation directory already committed the steward commit", () => {
+it("worktree: on this conflict honestly state that the isolation directory already committed the ordon commit", () => {
 	const dir = freshRepo("wt-iso-commit");
 	try {
 		const record = wt.createWorktree({ root: dir, taskId: "t-iso" });
@@ -462,14 +462,14 @@ it("worktree: on this conflict honestly state that the isolation directory alrea
 		const merged = wt.mergeWorktree(record);
 		expect(!merged.ok, `a conflict should report a failure: ${JSON.stringify(merged)}`).toBeTruthy();
 	const mergedReason = refusedReason(merged, "the merge should be refused");
-		expect(mergedReason.includes("the changes were committed in the isolation directory as steward: t-iso (not merged)"), `the wording must honestly say it was committed: ${mergedReason}`).toBeTruthy();
+		expect(mergedReason.includes("the changes were committed in the isolation directory as ordon: t-iso (not merged)"), `the wording must honestly say it was committed: ${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("nothing was changed in the isolation directory"), `it must not say 'the isolation directory was not touched' any more: ${mergedReason}`).toBeTruthy();
 		expect(!mergedReason.includes("no new commit was created"), `this time a new commit was really created: ${mergedReason}`).toBeTruthy();
 		const after = wt.git(record.path, ["rev-parse", "HEAD"]).stdout;
 		expect(after, "the isolation branch should gain one commit").not.toBe(before);
 		expect(wt.git(record.path, ["rev-list", "--count", `${before}..HEAD`]).stdout, "the isolation branch should gain exactly one commit").toBe("1");
 		const subject = wt.git(record.path, ["log", "-1", "--format=%s"]).stdout;
-		expect(subject, `the commit subject should be steward: t-iso: ${subject}`).toBe("steward: t-iso");
+		expect(subject, `the commit subject should be ordon: t-iso: ${subject}`).toBe("ordon: t-iso");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -544,7 +544,7 @@ it("worktree: refuse to merge into the wrong branch; retrying the tree build kee
 					[
 						"#!/bin/sh",
 						stripTypesProbeCommand("lockfree.probe.ts", [
-							join(stewardPaths(lockfreeDir).locks, "state.sqlite"),
+							join(ordonPaths(lockfreeDir).locks, "state.sqlite"),
 							probeOut,
 						]),
 						"exit 0",

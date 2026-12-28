@@ -1,6 +1,6 @@
 import * as __load2 from "../../src/project/config.js";
 import * as __load17 from "../../src/project/paths.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import * as __load3 from "../../src/prompts/roles.js";
 import { rolePrompt } from "../../src/prompts/roles.js";
 import * as __load13 from "../../src/rack/member-tasks.js";
@@ -21,7 +21,7 @@ import * as __load11 from "../../src/tools/member/report.js";
 import * as __load6 from "../../src/workflow/handover.js";
 import * as __load7 from "../../src/workflow/inject.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
-import { StewardRuntime, upOf as upOfLike } from "../../src/workflow/runtime.js";
+import { OrdonRuntime, upOf as upOfLike } from "../../src/workflow/runtime.js";
 import * as __load18 from "../../src/workflow/suspend.js";
 import * as __load12 from "../../src/workflow/task-store.js";
 import type { Department, Member, Team } from "../../src/team/types.js";
@@ -147,7 +147,7 @@ export const memberOf = (team: Team, name: string): Member => {
 	if (!member) throw new Error(`no member named ${name} in the roster`);
 	return member;
 };
-export const __ctx = { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam };
+export const __ctx = { OrdonRuntime, freshProject, hireMembers, loadTeam, saveTeam };
 
 import {
 	mkdtempSync,
@@ -181,9 +181,9 @@ export {
 	__load17,
 	__load18,
 	runtimeModule,
-	StewardRuntime,
+	OrdonRuntime,
 	upOfLike,
-	stewardPaths,
+	ordonPaths,
 	rolePrompt,
 	applyHire,
 	authorize,

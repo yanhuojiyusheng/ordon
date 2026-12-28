@@ -97,14 +97,14 @@ export function claimWorktree(path: string): boolean {
 			// Reclaim must take over atomically — rename to an exclusive name carrying its own pid; only the successful rename may delete the remains and reclaim.
 			const seized = `${claim}.stale.${process.pid}.${attempt}`;
 			// Unit tests use it to widen the "judged to act" window so this race is reproducible (see the delay cases in worktree.mjs).
-			const delayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_DELAY_MS ?? 0);
+			const delayMs = Number(process.env.PI_ORDON_TEST_CLAIM_DELAY_MS ?? 0);
 			if (delayMs > 0) {
 				// Test handshake: write the "judged stale, not yet seized" signal, then wait for the parent process to confirm the file before seizing.
 				// Signalling and then sleeping for a fixed duration makes the parent miss the window when paused or under load, and the case misjudges.
 				// Without a confirmation-file env var it falls back to the old "fixed window" behavior (production paths are unaffected).
 				pauseAtTestGate(
-					"PI_STEWARD_TEST_CLAIM_SIGNAL_FILE",
-					"PI_STEWARD_TEST_CLAIM_ACK_FILE",
+					"PI_ORDON_TEST_CLAIM_SIGNAL_FILE",
+					"PI_ORDON_TEST_CLAIM_ACK_FILE",
 					delayMs,
 				);
 			}
@@ -119,12 +119,12 @@ export function claimWorktree(path: string): boolean {
 			// otherwise someone's live placeholder would be deleted and both processes enter `git worktree add`.
 			if (!sameClaim(seized, judged)) {
 				// Unit tests widen the window from "renamed" to "put back" so a third party can re-claim (see worktree.mjs).
-				const restoreDelayMs = Number(process.env.PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS ?? 0);
+				const restoreDelayMs = Number(process.env.PI_ORDON_TEST_CLAIM_RESTORE_DELAY_MS ?? 0);
 				if (restoreDelayMs > 0) {
 					// The second window also uses the handshake: first report "moved, not yet returned", then wait for the parent to set up the third party's placeholder.
 					pauseAtTestGate(
-						"PI_STEWARD_TEST_CLAIM_RESTORE_SIGNAL_FILE",
-						"PI_STEWARD_TEST_CLAIM_RESTORE_ACK_FILE",
+						"PI_ORDON_TEST_CLAIM_RESTORE_SIGNAL_FILE",
+						"PI_ORDON_TEST_CLAIM_RESTORE_ACK_FILE",
 						restoreDelayMs,
 					);
 				}

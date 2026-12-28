@@ -479,7 +479,7 @@ function commandHeadIndex(
 	return idx;
 }
 
-export const DYNAMIC_EXECUTABLE_GIT_ENV_VALUE = "\u0000steward-dynamic-executable-git-env";
+export const DYNAMIC_EXECUTABLE_GIT_ENV_VALUE = "\u0000ordon-dynamic-executable-git-env";
 
 interface ParsedEnvAssignmentWord {
 	name: string;
@@ -672,8 +672,8 @@ function joinShellWords(words: readonly ShellWord[]): string {
 	return words
 		.map((word) => {
 			const quoted = `'${word.text.replace(/'/g, "'\\''")}'`;
-			if (word.basenameExpanded) return `${quoted}$__STEWARD_EXPANDED__`;
-			if (word.expanded) return `$__STEWARD_EXPANDED__${quoted}`;
+			if (word.basenameExpanded) return `${quoted}$__ORDON_EXPANDED__`;
+			if (word.expanded) return `$__ORDON_EXPANDED__${quoted}`;
 			return quoted;
 		})
 		.join(" ");
@@ -697,15 +697,15 @@ interface ShellInspectState {
 	gitAliasOverlay: GitAliasOverlay;
 }
 
-export const UNRESOLVED_PATH = "/__steward_unresolved_path__";
+export const UNRESOLVED_PATH = "/__ordon_unresolved_path__";
 
 export function resolveExpansionValue(raw: string, ctx: ShellVarContext): string | undefined {
-	const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(raw);
+	const sub = /^\$\{__ORDON_SUB_(\d+)__\}$/.exec(raw);
 	if (sub) {
 		const inner = ctx.substitutions[Number(sub[1])];
 		if (inner === undefined) return undefined;
 		// `TMP=$(mktemp)` is a common legitimate scratch-file pattern; resolve it to an out-of-repo temp path.
-		if (/^\s*mktemp(?:\s+(?:-{1,2}[A-Za-z0-9_=-]+))*\s*$/.test(inner)) return "/tmp/__steward_mktemp__";
+		if (/^\s*mktemp(?:\s+(?:-{1,2}[A-Za-z0-9_=-]+))*\s*$/.test(inner)) return "/tmp/__ordon_mktemp__";
 		return undefined;
 	}
 	const variable = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(raw);
@@ -758,7 +758,7 @@ function resolveEvalWordText(
 			out += value;
 			continue;
 		}
-		const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+		const sub = /^\$\{__ORDON_SUB_(\d+)__\}$/.exec(expansion.raw);
 		if (!sub) return undefined;
 		const inner = ctx.substitutions[Number(sub[1])];
 		const inferred = inner !== undefined ? inferSimpleCommandSubstitutionOutput(inner) : undefined;
@@ -780,7 +780,7 @@ function nestedShellPayload(tokens: string[], words: readonly ShellWord[], start
 		.join(" ");
 }
 
-/** Restore raw expansion markers (`${__STEWARD_SUB_N__}` / `$VAR`) so a nested payload can be inspected again. */
+/** Restore raw expansion markers (`${__ORDON_SUB_N__}` / `$VAR`) so a nested payload can be inspected again. */
 function restoreShellWordExpansions(word: ShellWord | undefined, fallback: string): string {
 	if (!word?.expanded || !word.expansions || word.expansions.length === 0) return fallback;
 	let out = "";
@@ -952,8 +952,8 @@ export function inspectShellCommand(
 		const segment = segments[segIndex]!;
 		// Command substitutions in this segment execute before the segment's command and before any following segment
 		// (e.g. `echo $(git config alias.q stash) && git q`). Inspect them now so same-command alias writes land in order.
-		if (depth < 4 && substitutions.length > 0 && segment.includes("__STEWARD_SUB_")) {
-			const subRe = /\$\{__STEWARD_SUB_(\d+)__\}/g;
+		if (depth < 4 && substitutions.length > 0 && segment.includes("__ORDON_SUB_")) {
+			const subRe = /\$\{__ORDON_SUB_(\d+)__\}/g;
 			for (const match of segment.matchAll(subRe)) {
 				const subIdx = Number(match[1]);
 				if (handledSubstitutions.has(subIdx)) continue;
@@ -1057,7 +1057,7 @@ export function inspectShellCommand(
 				for (let i = 0; i < rest.length; i++) {
 					const word = raw?.[i];
 					for (const expansion of word?.expansions ?? []) {
-						const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+						const sub = /^\$\{__ORDON_SUB_(\d+)__\}$/.exec(expansion.raw);
 						if (!sub) continue;
 						const idx = Number(sub[1]);
 						if (handledSubstitutions.has(idx)) continue;

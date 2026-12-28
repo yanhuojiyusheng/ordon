@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import { stripMessageZh } from "../../src/workflow/message-zh.ts";
@@ -19,8 +19,8 @@ function expectBilingual(
 }
 
 it("Batch 3: department creation, member moves, appointments, department suspend and recall receipts are English-only; messageZh keeps the Chinese original verbatim and the model side strips it", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-zh-roster-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-zh-roster-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -29,7 +29,7 @@ it("Batch 3: department creation, member moves, appointments, department suspend
 		{ name: "w2", codename: "Max", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const rt = new runtimeModule.StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const created = await rt.createDepartment("研发部", "m1", { members: ["w1"] });
 		expect(created.ok, `department creation should succeed: ${created.message}`).toBe(true);

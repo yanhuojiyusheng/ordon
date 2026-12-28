@@ -7,7 +7,7 @@ import { createFireTool } from "../../src/tools/member/fire.ts";
 import { createReportTool } from "../../src/tools/member/report.ts";
 import { DELIVERABLE_MAX_CHARS } from "../../src/workflow/deliverable.ts";
 import type { DeliverEvent, ReportEvent } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 describe("member-fire", () => {
@@ -25,7 +25,7 @@ describe("member-fire", () => {
 			{ name: "w1", codename: "Ash", role: "worker", department: "fix", manager: "m_fix" },
 		]);
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-member-fire-empty", deliverToBoss: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-member-fire-empty", deliverToBoss: () => {} });
 		trackRuntime(rt);
 		const before = rt.assignedTasksOf("w1").length;
 

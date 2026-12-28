@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { readDiskWorkflows } from "../../src/rack/member-tasks.ts";
 import { readWorkflowLedger, WorkflowLedgerCorruptError } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
 function workflowRecord(overrides: Record<string, unknown> = {}) {
@@ -58,7 +58,7 @@ it("workflow ledger filters invalid roundsHistory entries and keeps valid ones w
 	const loaded = readWorkflowLedger(fixture.paths).workflows["wf-sanitize"];
 	expect(loaded?.roundsHistory, "invalid round archives must be filtered out").toEqual([validRound]);
 
-	const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
 	trackRuntime(rt);
 	try {
 		const text = rt.getWfText("boss", { wfId: "wf-sanitize" });
@@ -136,7 +136,7 @@ it("workflow ledger validates node optional fields and member readDiskWorkflows 
 	expect(disk["wf-sanitize"]?.nodes.step?.gateResults).toEqual([{ command: "pnpm test", ok: true, durationMs: 12 }]);
 	expect(disk["wf-sanitize"]?.roundsHistory).toEqual([validRound]);
 
-	const rt = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
 	trackRuntime(rt);
 	try {
 		const text = rt.getWfText("boss", { wfId: "wf-sanitize" });

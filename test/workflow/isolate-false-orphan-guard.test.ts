@@ -2,17 +2,17 @@ import { execFileSync } from "node:child_process";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { normalizeDispatchSpecLenient } from "../../src/workflow/task-deps.js";
 import { newPendingTaskForHost } from "../../src/workflow/tasks/dispatch.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -38,7 +38,7 @@ function initRepo(): string {
 }
 
 function makeStubbedRuntime(dir: string) {
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -99,7 +99,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 8_000): Promise<voi
 describe("P0 isolate:false orphan worktree guard & settlement invariant", () => {
 	it("Layer 1: refuses unsafe isolate:false for parallel writable batches, pool targets, department members, active worktrees, and rework on existing wf worktrees", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -223,7 +223,7 @@ describe("P0 isolate:false orphan worktree guard & settlement invariant", () => 
 
 	it("Layer 2: preserves explicit isolate:false in pending tasks & dispatchSpec without swallowing false to undefined", () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
@@ -245,7 +245,7 @@ describe("P0 isolate:false orphan worktree guard & settlement invariant", () => 
 
 	it("Layer 3: defensive settlement invariant refuses to auto-archive a workflow if a step unexpectedly holds a live worktree", async () => {
 		const dir = initRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);

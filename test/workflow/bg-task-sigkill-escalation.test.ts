@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { BgTaskManager } from "../../src/workflow/bg-tasks.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 
@@ -53,8 +53,8 @@ function killGroup(pid: number): void {
 }
 
 it("bg_task cancel SIGKILLs a SIGTERM-ignoring descendant after the close fallback settles", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-descendant-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-bg-sigkill-descendant-")));
+	const paths = ordonPaths(dir);
 	const manager = new BgTaskManager(paths, () => {});
 	const leaderPidFile = join(dir, "leader.pid");
 	const descendantPidFile = join(dir, "descendant.pid");
@@ -93,8 +93,8 @@ it("bg_task cancel SIGKILLs a SIGTERM-ignoring descendant after the close fallba
 });
 
 it("bg_task timeout SIGKILLs a process group that ignores SIGTERM without exiting", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-timeout-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-bg-sigkill-timeout-")));
+	const paths = ordonPaths(dir);
 	const manager = new BgTaskManager(paths, () => {});
 	const pidFile = join(dir, "leader.pid");
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -126,8 +126,8 @@ it("bg_task timeout SIGKILLs a process group that ignores SIGTERM without exitin
 });
 
 it("bg_task cancel drops the SIGKILL escalation once the process group exits on SIGTERM", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-sigkill-clean-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-bg-sigkill-clean-")));
+	const paths = ordonPaths(dir);
 	const manager = new BgTaskManager(paths, () => {});
 	const pidFile = join(dir, "leader.pid");
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

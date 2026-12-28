@@ -28,7 +28,7 @@ async function until(predicate: () => boolean, timeoutMs: number, stepMs = 20): 
  * only drive receipt/`wait-settled`/`release-dir` frames, which must not start a turn in the first place.
  */
 async function bootMember(tag: string) {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-rack-subprocess-${tag}-`)));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-rack-subprocess-${tag}-`)));
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir);
 	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -62,7 +62,7 @@ it("rack-subprocess: say appends a receipt into a real child's session without s
 		expect(before.busy, `a freshly spawned member must be idle: ${JSON.stringify(before)}`).toBe(false);
 		expect(before.messages, "a fresh session starts empty").toBe(0);
 
-		const appended = await rack.send({ type: "say", name: "w1", text: "[steward-receipt] subprocess say body" }, 15_000);
+		const appended = await rack.send({ type: "say", name: "w1", text: "[ordon-receipt] subprocess say body" }, 15_000);
 		// The child only reports `appended` after it appended a custom message: a receipt never enters the user-message ranges, so no
 		// user/assistant turn is added and the JSONL still starts only once a real conversation exists (the live agent state now
 		// carries the single custom message through Pi's sendCustomMessage, so `messages` counts it while `busy` stays false).
@@ -74,7 +74,7 @@ it("rack-subprocess: say appends a receipt into a real child's session without s
 
 		// Aborting an idle member must ack without tearing the session down: the next receipt still lands in the same live session.
 		await pool.abort("w1");
-		const afterAbort = await rack.send({ type: "say", name: "w1", text: "[steward-receipt] after idle abort" }, 15_000);
+		const afterAbort = await rack.send({ type: "say", name: "w1", text: "[ordon-receipt] after idle abort" }, 15_000);
 		expect(afterAbort.appended, "an idle abort must not dispose the session").toBe(true);
 	} finally {
 		await close();
@@ -104,7 +104,7 @@ it("rack-subprocess: wait-settled on an idle member acknowledges at once and emi
 it("rack-subprocess: release-dir detaches a real child's session so a later status finds no member, and the pool closes the process", async () => {
 	const { pool, rack, close } = await bootMember("release-dir");
 	try {
-		const workdir = join(trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-subprocess-workdir-"))), "wt");
+		const workdir = join(trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-subprocess-workdir-"))), "wt");
 		mkdirSync(workdir, { recursive: true });
 		await pool.setMemberDir("w1", workdir);
 		// Returning the member to the main directory goes through the rack's `release-dir`, which disposes the session and detaches it.
@@ -115,7 +115,7 @@ it("rack-subprocess: release-dir detaches a real child's session so a later stat
 			"the released session must really be gone inside the child process",
 		).rejects.toThrow("unknown session: w1");
 		// `spawn: false` must not resurrect a released member: it is a silent no-op instead of a spawn.
-		await pool.say("w1", "[steward-receipt] after release", { spawn: false });
+		await pool.say("w1", "[ordon-receipt] after release", { spawn: false });
 		expect(rackState(rack).child?.exitCode, "the released member must not spawn a second child").toBe(null);
 	} finally {
 		await close();
@@ -125,16 +125,16 @@ it("rack-subprocess: release-dir detaches a real child's session so a later stat
 it("rack-subprocess: SIGTERM releases the live session's worktree checkout lock and exits 0, a second SIGTERM changing nothing", async () => {
 	const { pool, rack, close } = await bootMember("sigterm");
 	// A real git worktree: `spawnSession` opens the checkout lock only when `<cwd>/.git` really exists, so a plain directory would pass the check vacuously.
-	const repo = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-subprocess-sigterm-repo-")));
+	const repo = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-subprocess-sigterm-repo-")));
 	const git = (...args: string[]) =>
 		spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo, encoding: "utf8" });
 	expect(git("init", "-q", "-b", "main").status, "the temporary repo must init").toBe(0);
 	expect(git("commit", "-q", "--allow-empty", "-m", "init").status, "the temporary repo needs one commit").toBe(0);
 	const worktree = join(repo, "wt");
-	expect(git("worktree", "add", "-q", "-b", "steward/sigterm", worktree).status, "the isolated worktree must build").toBe(0);
+	expect(git("worktree", "add", "-q", "-b", "ordon/sigterm", worktree).status, "the isolated worktree must build").toBe(0);
 	// The rack opens the checkout lock as SQLite, so the file must really be a database or the child's `new DatabaseSync` fails.
 	const lockFile = join(
-		trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-subprocess-sigterm-lock-"))),
+		trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-subprocess-sigterm-lock-"))),
 		"worktree-t-sigterm.sqlite",
 	);
 	new DatabaseSync(lockFile).close();

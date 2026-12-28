@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
-import * as __load3 from "../../src/extension/steward.ts";
-import { runStewardCommand } from "../../src/index.ts";
+import * as __load3 from "../../src/extension/ordon.ts";
+import { runOrdonCommand } from "../../src/index.ts";
 import * as __load5 from "../../src/project/paths.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	BOSS_PROMPT,
 	applyDirectSpanThreshold,
@@ -20,7 +20,7 @@ import { createHireTool as createMemberHireTool } from "../../src/tools/member/h
 import { createMemberPlanTool } from "../../src/tools/member/plan.ts";
 import * as __load4 from "../../src/workflow/inject.ts";
 import * as __load2 from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import { hireApproved } from "../helpers/team-factory.ts";
 import type { Member, Team } from "../../src/team/types.ts";
@@ -58,8 +58,8 @@ import {
 
 // ---------------------------------------------------------------- prompts: unified role prompt plus optional project supplement
 it("prompts: boss built-in prompt focuses on team control; optional custom boss.md only supplements and never overrides built-in rules", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-boss-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-prompt-boss-"));
+	const paths = ordonPaths(dir);
 	const baseline = buildBossPrompt(paths);
 	expect(baseline, "without a custom boss.md it should return the unified BOSS_PROMPT directly, with no extra default persona section").toBe(BOSS_PROMPT);
 	expect(baseline.includes("create_wf") && baseline.includes("update_wf") && baseline.includes("`plan`"), "default boss prompt should contain the core control primitives").toBeTruthy();
@@ -73,8 +73,8 @@ it("prompts: boss built-in prompt focuses on team control; optional custom boss.
 });
 
 it("prompts: members use the unified role prompt, appending a supplement only when agents/<role|name>.md exists and never duplicating it", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-role-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-prompt-role-"));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -155,9 +155,9 @@ it("prompts: members use the unified role prompt, appending a supplement only wh
 
 it("prompts: all roles and boss templates have no leftover placeholders; key delivery headers and receipt-summary rules align", async () => {
 	const { summarizeReceipt } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-all-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-prompt-all-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const boss = buildBossPrompt(paths);
 		expect(!/\{\{[^}]+\}\}/.test(boss), "boss prompt should contain no unexpanded placeholders").toBeTruthy();
 		for (const keyword of ["create_wf", "update_wf", "`plan`", "wait()", "worktree", "finish_wf", "get_wf"]) {
@@ -185,7 +185,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		for (const name of ["m1", "w1", "r1", "e1"]) {
 			const prompt = rolePrompt(team, team.members[name]!, paths);
 			expect(!/\{\{[^}]+\}\}/.test(prompt), `${name} prompt should contain no unexpanded placeholders`).toBeTruthy();
-			expect(prompt.includes("[STEWARD ACTIVE]"), `${name} prompt should explain the dynamic [STEWARD ACTIVE] state block`).toBeTruthy();
+			expect(prompt.includes("[ORDON ACTIVE]"), `${name} prompt should explain the dynamic [ORDON ACTIVE] state block`).toBeTruthy();
 			expect(prompt.includes('kind: "progress"'), `${name} prompt should stress proactive progress reporting on milestones`).toBeTruthy();
 			expect(prompt.includes("deliver"), `${name} prompt should explain the deliver submission/acceptance flow`).toBeTruthy();
 			expect(!prompt.includes('kind: "done"') && !prompt.includes('kind="done"'), `${name} prompt must not instruct calling retired report(kind="done")`).toBeTruthy();
@@ -237,8 +237,8 @@ it("prompts: backtick-wrapped keys in templates (`Summary:`) are also extracted 
 });
 
 it("prompts: hiring with a persona persists it to agents/<name>.md and writes it into the member prompt; writes are atomic and read failures fall back to defaults", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-prompt-hire-"));
-	const runtime = new StewardRuntime({
+	const dir = mkdtempSync(join(tmpdir(), "ordon-prompt-hire-"));
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 				deliverToBoss: () => {},
 		onChange: () => {},
@@ -254,7 +254,7 @@ it("prompts: hiring with a persona persists it to agents/<name>.md and writes it
 	]);
 	expect(res.ok, `hire should succeed: ${res.message}`).toBeTruthy();
 	const file = join(runtime.paths.agents, "r1.md");
-	expect(existsSync(file), "persona should be persisted to .pi/steward/agents/r1.md").toBeTruthy();
+	expect(existsSync(file), "persona should be persisted to .pi/ordon/agents/r1.md").toBeTruthy();
 	expect(readFileSync(file, "utf8").trim(), "persisted content should match the supplied persona").toBe("Focus on concurrency races and missed error handling.");
 	const entry = bound.find((b) => b.name === "r1");
 	expect(entry && entry.prompt.includes("Focus on concurrency races and missed error handling."), "the prompt passed to bindRole should carry the member persona").toBeTruthy();
@@ -292,7 +292,7 @@ it("request ownership: conclusions for the same request id return to their respe
 		{ name: "m2", role: "manager", department: "two" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const replies: Array<{ name: string; text: string }> = [];
 	runtime.pool.insert = (async (name: string, text: string) => {
 		replies.push({ name, text });
@@ -320,7 +320,7 @@ it("fire: a late task settlement writes no report and sends no receipt", async (
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => {
 		receipts.push(text);
 		} });
 	const running = deferred();
@@ -360,7 +360,7 @@ it("stop: cancel running and queued tasks by member or everyone, keeping session
 	});
 	const roster = JSON.stringify(stripTiming(loadTeam(paths)));
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: (text) => {
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: (text) => {
 		receipts.push(text);
 		} });
 	const aborts: string[] = [];
@@ -378,13 +378,13 @@ it("stop: cancel running and queued tasks by member or everyone, keeping session
 		});
 	}) as unknown as typeof runtime.pool.runTask;
 	const command = (args: string) =>
-		runStewardCommand(args, {
+		runOrdonCommand(args, {
 			runtime,
 			ui: { enter() {}, refresh() {} },
 			ctx: { cwd: dir, ui: { notify: (text: string, level: string) => {
 			notices.push({ text, level });
 		} } },
-		} as unknown as Parameters<typeof runStewardCommand>[1]);
+		} as unknown as Parameters<typeof runOrdonCommand>[1]);
 	try {
 		runtime.start();
 		runtime.focusOn("w1");
@@ -431,11 +431,11 @@ it("stop: cancel running and queued tasks by member or everyone, keeping session
 	}
 });
 
-it("prompts: boss keeps stable resident org axioms across /steward start, /steward <task>, and roster growth while empty-team guidance flows through tail [NOW]", async () => {
+it("prompts: boss keeps stable resident org axioms across /ordon start, /ordon <task>, and roster growth while empty-team guidance flows through tail [NOW]", async () => {
 	const { default: install } = __load3;
-	const { buildStewardState } = __load4;
-	const dir = mkdtempSync(join(tmpdir(), "steward-staffing-hook-"));
-	const paths = stewardPaths(dir);
+	const { buildOrdonState } = __load4;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-staffing-hook-"));
+	const paths = ordonPaths(dir);
 	type BeforeResult = { message?: { customType?: string; display?: boolean; content: string }; systemPrompt?: string };
 	type BeforeEv = { messageType: string; prompt: string; systemPromptOptions: { sections: Record<string, string> } };
 	type BeforeStart = (ev: BeforeEv, ctx: unknown) => Promise<BeforeResult | undefined>;
@@ -481,35 +481,35 @@ it("prompts: boss keeps stable resident org axioms across /steward start, /stewa
 		const sessionStart = handlers.get("session_start") as unknown as LifecycleHook;
 		const sessionShutdown = handlers.get("session_shutdown") as unknown as LifecycleHook;
 		const beforeStart = handlers.get("before_agent_start") as unknown as BeforeStart;
-		const stewardCommand = commands.get("steward")!;
+		const ordonCommand = commands.get("ordon")!;
 		await sessionStart({ reason: "startup" }, ctx);
 
-		// 1) /steward start with no task: resident boss prompt already carries full org axioms; no side-channel message
-		await stewardCommand.handler("start", ctx);
+		// 1) /ordon start with no task: resident boss prompt already carries full org axioms; no side-channel message
+		await ordonCommand.handler("start", ctx);
 		const idleEv: BeforeEv = { messageType: "user", prompt: "[from user]\njust chatting", systemPromptOptions: { sections: {} } };
 		const idleRes = await beforeStart(idleEv, ctx);
 		expect(!idleRes?.message, `should not inject a separate staffing message: ${JSON.stringify(idleRes)}`).toBeTruthy();
-		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toBe(BOSS_PROMPT);
-		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toContain("Before hiring or dispatching");
-		expect(idleEv.systemPromptOptions.sections["steward-boss"]).toContain("Reuse capacity independently of topology");
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toBe(BOSS_PROMPT);
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Before hiring or dispatching");
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Reuse capacity independently of topology");
 
-		// Empty-team state block includes [NOW] guidance even when entered via `/steward start` (without an initial taskText)
-		const emptyStartState = buildStewardState({ team: loadTeam(paths), statuses: [] });
-		expect(emptyStartState?.state).toContain("[STEWARD ACTIVE team=0]");
+		// Empty-team state block includes [NOW] guidance even when entered via `/ordon start` (without an initial taskText)
+		const emptyStartState = buildOrdonState({ team: loadTeam(paths), statuses: [] });
+		expect(emptyStartState?.state).toContain("[ORDON ACTIVE team=0]");
 		expect(emptyStartState?.state).toContain("[NOW]");
 		expect(emptyStartState?.state).toContain("The team is currently empty");
 		expect(emptyStartState?.state).toContain("one hire batch");
 
-		// 2) Empty team + /steward <task>: identical system prompt section (prefix-cache safe) and no hidden staffing message
+		// 2) Empty team + /ordon <task>: identical system prompt section (prefix-cache safe) and no hidden staffing message
 		sentUser.length = 0;
-		await stewardCommand.handler("fix a complex race condition", ctx);
+		await ordonCommand.handler("fix a complex race condition", ctx);
 		expect(sentUser.at(-1), `the user message bubble should stay clean: ${sentUser.at(-1)}`).toBe("[from user]\nfix a complex race condition");
 
 		const turn1Ev: BeforeEv = { messageType: "user", prompt: "[from user]\nfix a complex race condition", systemPromptOptions: { sections: {} } };
 		const turn1Res = await beforeStart(turn1Ev, ctx);
-		expect(!turn1Res?.message, `must not inject retired one-shot steward-staffing message: ${JSON.stringify(turn1Res)}`).toBeTruthy();
+		expect(!turn1Res?.message, `must not inject retired one-shot ordon-staffing message: ${JSON.stringify(turn1Res)}`).toBeTruthy();
 		expect(turn1Res?.systemPrompt, "should not force-override systemPrompt and thereby break the prefix cache").toBe(undefined);
-		expect(turn1Ev.systemPromptOptions.sections["steward-boss"]).toBe(idleEv.systemPromptOptions.sections["steward-boss"]);
+		expect(turn1Ev.systemPromptOptions.sections["ordon-boss"]).toBe(idleEv.systemPromptOptions.sections["ordon-boss"]);
 
 		// 3) After members join (0 -> N): system prompt section stays byte-identical (prefix-cache preserved), while [TEAM] appears at the tail and empty [NOW] disappears
 		const team = loadTeam(paths);
@@ -520,13 +520,13 @@ it("prompts: boss keeps stable resident org axioms across /steward start, /stewa
 		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
 		saveTeam(paths, team);
 
-		await stewardCommand.handler("add export feature", ctx);
+		await ordonCommand.handler("add export feature", ctx);
 		const existingEv: BeforeEv = { messageType: "user", prompt: "[from user]\nadd export feature", systemPromptOptions: { sections: {} } };
 		const existingRes = await beforeStart(existingEv, ctx);
 		expect(!existingRes?.message).toBeTruthy();
-		expect(existingEv.systemPromptOptions.sections["steward-boss"]).toBe(BOSS_PROMPT);
+		expect(existingEv.systemPromptOptions.sections["ordon-boss"]).toBe(BOSS_PROMPT);
 
-		const populatedState = buildStewardState({ team, statuses: [] });
+		const populatedState = buildOrdonState({ team, statuses: [] });
 		expect(populatedState?.state).toContain("[TEAM]");
 		expect(populatedState?.state).not.toContain("The team is currently empty");
 
@@ -556,11 +556,11 @@ it("state block: paragraph-marker indentation handles Unicode whitespace and the
 it("persona: a failed rename only cleans up the tmp it exclusively created, preserving the placeholder target and pre-existing sentinel", async () => {
 	const { join } = await import("node:path");
 	const { tmpdir } = await import("node:os");
-	const { stewardPaths } = __load5;
+	const { ordonPaths } = __load5;
 	const { writeMemberPersona } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-persona-atomic-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-persona-atomic-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.agents, { recursive: true });
 		const file = join(paths.agents, "w1.md");
 		// Aim the target at a dir: renaming a file onto a dir always fails, so the failure is reproducible.
@@ -645,7 +645,7 @@ it("M13: an adjacent flag must not be swallowed by the previous valueless sensit
 
 it("M13: receipts, tracker and timeline.jsonl from failed task settlement are all redacted and never leak CLI secrets", async () => {
 	const { summarizeReceipt } = __load2;
-	const secret = "sk-stewardleaktest987654321";
+	const secret = "sk-ordonleaktest987654321";
 	const rawErr = `curl --token ${secret} --password=plainpass99 failed`;
 	const summary = summarizeReceipt("", rawErr, "t-m13-receipt", "t-m13-receipt.md");
 	expect(!summary.includes(secret) && !summary.includes("plainpass99"), `summarizeReceipt must not leak secrets from the failure reason: ${summary}`).toBeTruthy();
@@ -656,7 +656,7 @@ it("M13: receipts, tracker and timeline.jsonl from failed task settlement are al
 	saveTeam(paths, team);
 	const receipts: string[] = [];
 	const vizEvents: Array<{ kind?: string; messageKind?: string; taskId?: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-m13-settle",
 		deliverToBoss: (text) => {
@@ -747,7 +747,7 @@ it("prompts & docs: deliver freeze wording names new round/settlement (never tal
 
 	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
 	const subcommands = design.split("\n").find((line) => line.includes("Subcommands:")) ?? "";
-	expect(subcommands, "DESIGN.md must document the /steward subcommands line").toContain("Subcommands:");
+	expect(subcommands, "DESIGN.md must document the /ordon subcommands line").toContain("Subcommands:");
 	expect(subcommands, "DESIGN.md subcommands must list profile").toContain("`profile`");
 	expect(subcommands, "DESIGN.md subcommands must list settings").toContain("`settings`");
 });

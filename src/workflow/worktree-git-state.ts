@@ -16,7 +16,7 @@ import { shellJoin } from "./readonly.ts";
 import { readRegularFileSync } from "./report.ts";
 
 /**
- * Project paths taking part in merge/diff/status: all paths minus Steward state directories.
+ * Project paths taking part in merge/diff/status: all paths minus Ordon state directories.
  * Uses file-level `:(top,exclude,glob)` patterns rather than `literal` so ignored top-level
  * `.pi/` directories never fail `git add -A` while nested state directories at any depth are also excluded.
  */
@@ -74,8 +74,8 @@ export function splitNul(text: string): string[] {
 export const GIT_DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
 export const GIT_DEFAULT_TIMEOUT_MS = 60_000;
 
-const STEWARD_MANAGED_WORKTREE_ROOT_RE =
-	/^(.*)[\\/]\.pi[\\/]steward[\\/](?:teams[\\/][^\\/]+[\\/])?(?:worktrees|members[\\/][^\\/]+[\\/]worktrees)[\\/][^\\/]+$/;
+const ORDON_MANAGED_WORKTREE_ROOT_RE =
+	/^(.*)[\\/]\.pi[\\/]ordon[\\/](?:teams[\\/][^\\/]+[\\/])?(?:worktrees|members[\\/][^\\/]+[\\/]worktrees)[\\/][^\\/]+$/;
 const WORKTREE_GITDIR_LINE_RE = /^gitdir:\s*(.+?)\s*$/m;
 
 function isPathInsideDir(root: string, candidate: string): boolean {
@@ -88,8 +88,8 @@ function isPathInsideDir(root: string, candidate: string): boolean {
  * `<gitDir>/commondir` pointer have not been tampered with (e.g. redirected to an attacker-controlled
  * fake gitdir inside the writable worktree before host-side git commands run).
  *
- * Main repositories (regular `.git/` directory outside Steward worktree paths) and non-git directories
- * pass cleanly; any symlinked `.git`, spoofed `.git/` inside a Steward worktree path, or broken
+ * Main repositories (regular `.git/` directory outside Ordon worktree paths) and non-git directories
+ * pass cleanly; any symlinked `.git`, spoofed `.git/` inside a Ordon worktree path, or broken
  * bidirectional `gitdir`/`commondir` pointer fails closed.
  */
 export function verifyLinkedWorktreeGitIntegrity(
@@ -107,7 +107,7 @@ export function verifyLinkedWorktreeGitIntegrity(
 		return { ok: true };
 	}
 
-	const managedMatch = STEWARD_MANAGED_WORKTREE_ROOT_RE.exec(realDir);
+	const managedMatch = ORDON_MANAGED_WORKTREE_ROOT_RE.exec(realDir);
 	const inferredRoot = expectedProjectRoot ?? managedMatch?.[1];
 	const isManagedRoot = Boolean(expectedProjectRoot || managedMatch);
 	const dotGit = join(realDir, ".git");
@@ -340,7 +340,7 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 }
 
 /**
- * Report dirty project files (excluding Steward state directories) via `-z` porcelain status.
+ * Report dirty project files (excluding Ordon state directories) via `-z` porcelain status.
  */
 export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
 	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
@@ -531,7 +531,7 @@ export function pendingReason(
 			? `this merge hit conflicts; the state was kept${markedEn}`
 			: `the merge did not finish; Git left the state behind${markedEn}`;
 		const headlineZh = state.conflicting.length ? `本次合并产生冲突，已保留现场${markedZh}` : `合并未完成，Git 已留下现场${markedZh}`;
-		const isoLabel = isolation?.message || `steward: ${isolation?.taskId ?? ""}`;
+		const isoLabel = isolation?.message || `ordon: ${isolation?.taskId ?? ""}`;
 		const isoNoteEn = isolation
 			? isolation.committed
 				? `the changes were committed in the isolation directory as ${isoLabel} (not merged)`

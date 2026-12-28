@@ -1,6 +1,6 @@
 import type { ConfigPatch, ConfigScope } from "../../project/config.js";
-import type { StewardLanguage } from "../../i18n/index.js";
-import type { MemberRole, StewardConfig } from "../../team/types.js";
+import type { OrdonLanguage } from "../../i18n/index.js";
+import type { MemberRole, OrdonConfig } from "../../team/types.js";
 
 export const ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
 export const NON_MANAGER_ROLES: readonly Exclude<MemberRole, "manager">[] = ["worker", "reviewer", "explorer"];
@@ -11,7 +11,7 @@ export const LEVEL_KEY_RE = /^[1-9]\d*$/;
 export const PANEL_MAX_ENUMERATED_DEPTH = 6;
 
 /** Bound only the synchronous per-level settings walks, leaving the configured value itself untouched. */
-export function enumeratedDepartmentDepth(cfg: StewardConfig): number {
+export function enumeratedDepartmentDepth(cfg: OrdonConfig): number {
 	const raw = Number.isFinite(cfg.maxDepartmentDepth) ? Math.floor(cfg.maxDepartmentDepth) : 1;
 	return Math.max(1, Math.min(PANEL_MAX_ENUMERATED_DEPTH, raw));
 }
@@ -35,14 +35,14 @@ export interface AvailableSkillOption {
 export interface SettingsApplyResult {
 	ok: boolean;
 	message: string;
-	config?: StewardConfig;
+	config?: OrdonConfig;
 }
 
-export interface StewardSettingsBridge {
-	getConfig(): StewardConfig;
+export interface OrdonSettingsBridge {
+	getConfig(): OrdonConfig;
 	getAvailableScopes(): readonly ConfigScope[];
 	getInitialScope(): ConfigScope;
-	describeScope(scope: ConfigScope, lang?: StewardLanguage): string;
+	describeScope(scope: ConfigScope, lang?: OrdonLanguage): string;
 	getAvailableModels(): readonly AvailableModelOption[];
 	getAvailableSkills?(): readonly AvailableSkillOption[];
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;

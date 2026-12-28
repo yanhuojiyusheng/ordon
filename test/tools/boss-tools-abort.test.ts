@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { createHireTool } from "../../src/tools/boss/hire.js";
 import { createTalkTool } from "../../src/tools/boss/talk.js";
-import type { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 /**
  * Issue #4 (reviewer round 4, observations O1/O2): `hire` and `dept` used to call `signal.throwIfAborted()` at the top of
@@ -24,7 +24,7 @@ const call = async (tool: unknown, params: unknown, signal: AbortSignal): Promis
 const idleRuntime = {
 	config: { language: "en" },
 	hireBlock: () => undefined,
-} as unknown as StewardRuntime;
+} as unknown as OrdonRuntime;
 const getRuntime = () => idleRuntime;
 
 const expectCancelled = (result: ToolResult, toolName: string): void => {

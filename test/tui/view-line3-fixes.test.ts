@@ -11,7 +11,7 @@ import { buildCostGoalRows, buildCostSnapshot, renderCostView } from "../../src/
 import * as uiModule from "../../src/tui/ui.js";
 import {
 	DeliverableContentCache,
-	StewardViewComponent,
+	OrdonViewComponent,
 	ViewFeed,
 	createPalette,
 	readTaskDeliverableFile,
@@ -129,22 +129,22 @@ it("cost view: the goal detail modal stays fully inside a narrow 20-29 column ca
 });
 
 it("panel: the narrow boss-focus failure bar keeps the fill after the core message", () => {
-	const { StewardPanel } = uiModule;
-	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
+	const { OrdonPanel } = uiModule;
+	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof OrdonPanel>[1];
 	const runtime = {
 		lines: () => {
 			throw new Error("broken team state");
 		},
 		focus: undefined,
-	} as unknown as ConstructorParameters<typeof StewardPanel>[0];
-	const panel = new StewardPanel(runtime, theme, () => false, () => "en");
+	} as unknown as ConstructorParameters<typeof OrdonPanel>[0];
+	const panel = new OrdonPanel(runtime, theme, () => false, () => "en");
 	for (let width = 42; width <= 59; width += 1) {
 		const line = panel.render(width)[0] ?? "";
 		const plain = stripTerminalSequences(line);
 		expect(visibleWidth(line), `failure bar must fit ${width} columns`).toBeLessThanOrEqual(width);
 		if (plain.includes("team data read failed")) {
 			expect(
-				plain.includes("── steward · team data read failed"),
+				plain.includes("── ordon · team data read failed"),
 				`at ${width} columns no fill seam may sit before the core message, actual: ${JSON.stringify(plain)}`,
 			).toBe(true);
 		}
@@ -314,7 +314,7 @@ it("BUG-25: artifact lookup honors an explicit runtime teamRoot instead of drift
 		terminal: { rows: 36, columns: 100 },
 		requestRender: () => {},
 	} as unknown as TUI;
-	const comp = new StewardViewComponent(
+	const comp = new OrdonViewComponent(
 		fakeTui,
 		fakeTheme("dark"),
 		feed,
@@ -358,8 +358,8 @@ it("M13: focus panel redacts streaming text, preview and current tool secrets fr
 	expect(status?.preview?.text ?? "").not.toContain("appKey12345");
 	expect(status?.preview?.text ?? "").toContain("[REDACTED]");
 
-	const { StewardPanel } = uiModule;
-	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof StewardPanel>[1];
+	const { OrdonPanel } = uiModule;
+	const theme = { fg: (_c: unknown, t: string) => t } as unknown as ConstructorParameters<typeof OrdonPanel>[1];
 	const row = {
 		name: "w1",
 		codename: "Alex",
@@ -372,8 +372,8 @@ it("M13: focus panel redacts streaming text, preview and current tool secrets fr
 		preview: status?.preview,
 	};
 	const panelOf = (target: typeof row) =>
-		new StewardPanel(
-			{ lines: () => [target], focus: "w1" } as unknown as ConstructorParameters<typeof StewardPanel>[0],
+		new OrdonPanel(
+			{ lines: () => [target], focus: "w1" } as unknown as ConstructorParameters<typeof OrdonPanel>[0],
 			theme,
 			() => false,
 			() => "en",

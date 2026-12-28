@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
@@ -21,12 +21,12 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -49,7 +49,7 @@ afterEach(async () => {
 function buildTeamFixture(prefix: string) {
 	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -308,7 +308,7 @@ it("phase-aware Trigger R and Trigger BG: alerts on long/silent reviews and sile
 it("runtime E2E: stamps phase timestamps across start, progress, deliver, reviewOf, get_task Timeline, and task-history", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "phase-rt-e2e-"));
 	tmpDirs.push(dir);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-phase-e2e",
 		idleCoalesceMs: 0,

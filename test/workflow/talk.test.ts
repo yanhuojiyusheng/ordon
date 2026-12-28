@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 
 function seedPendingReview(rt: TestRuntime, record: Partial<AssignedTaskRecord> & { taskId: string }): void {
@@ -23,9 +23,9 @@ function seedPendingReview(rt: TestRuntime, record: Partial<AssignedTaskRecord> 
 }
 
 async function withTalkRuntime(run: (rt: TestRuntime, inserts: Array<{ name: string; text: string }>) => Promise<void>): Promise<void> {
-	const dir = mkdtempSync(join(tmpdir(), "steward-talk-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-talk-"));
 	buildSampleTeam(dir);
-	const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-talk", deliverToBoss: () => {} }));
+	const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-talk", deliverToBoss: () => {} }));
 	const inserts: Array<{ name: string; text: string }> = [];
 	rt.pool.insert = async (name, text) => {
 		inserts.push({ name, text });

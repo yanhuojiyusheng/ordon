@@ -173,7 +173,7 @@ describe("e2e-tui-contract", () => {
 	def ledger(rows):
 	    work = tempfile.mkdtemp(prefix="e2e-title-")
 	    try:
-	        path = os.path.join(work, ".pi/steward/teams/default/tasks.json")
+	        path = os.path.join(work, ".pi/ordon/teams/default/tasks.json")
 	        os.makedirs(os.path.dirname(path), exist_ok=True)
 	        with open(path, "w", encoding="utf-8") as fh:
 	            json.dump({"version": 2, "tasks": rows}, fh, ensure_ascii=False)
@@ -234,7 +234,7 @@ describe("e2e-tui-cost-format", () => {
 			env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
 		});
 
-	// Drives the real `/steward cost` row matcher against the shapes production renders:
+	// Drives the real `/ordon cost` row matcher against the shapes production renders:
 	// `fmtTok` (src/tui/cost/render-format.ts:36-67) compacts at >= 10k (`45.7k`, `1.23M`, `2.5B`, `1.00T`) and the
 	// row ends with the `fmtUsd` cost column (`$1.23`), so the wait regex and the assertion must both see both columns.
 	const probe = `
@@ -262,7 +262,7 @@ describe("e2e-tui-cost-format", () => {
 	}))
 	`;
 
-	describe("e2e-tui.py /steward cost row contract", () => {
+	describe("e2e-tui.py /ordon cost row contract", () => {
 		let out: {
 			hits: Record<string, { who: string; tok: string; cost: string } | null>;
 			old_rejects_compact: boolean;
@@ -378,14 +378,14 @@ describe("e2e-tui-members-count", () => {
 	spec.loader.exec_module(mod)
 
 	lines = {
-	    "en_none": "── steward · talking to boss [1/3] · no members · 1 running ──── esc interrupt ─",
-	    "en_singular": "── steward · talking to boss [1/3] · 1 member · 1 running ──── esc interrupt ─",
-	    "en_plural": "── steward · talking to boss [1/3] · 3 members · 1 running ──── esc interrupt ─",
-	    "en_joint_singular": "├─ steward · talking to Quinn · 1 member · 0 running ──── esc exit ─",
-	    "zh_plural": "── steward · \u5bf9\u8bdd\u5bf9\u8c61 boss [1/3] · 3 \u4eba · 1 \u8fd0\u884c ──── esc \u4e2d\u65ad ─",
-	    "zh_singular": "── steward · \u5bf9\u8bdd\u5bf9\u8c61 boss [1/3] · 1 \u4eba · 1 \u8fd0\u884c ──── esc \u4e2d\u65ad ─",
+	    "en_none": "── ordon · talking to boss [1/3] · no members · 1 running ──── esc interrupt ─",
+	    "en_singular": "── ordon · talking to boss [1/3] · 1 member · 1 running ──── esc interrupt ─",
+	    "en_plural": "── ordon · talking to boss [1/3] · 3 members · 1 running ──── esc interrupt ─",
+	    "en_joint_singular": "├─ ordon · talking to Quinn · 1 member · 0 running ──── esc exit ─",
+	    "zh_plural": "── ordon · \u5bf9\u8bdd\u5bf9\u8c61 boss [1/3] · 3 \u4eba · 1 \u8fd0\u884c ──── esc \u4e2d\u65ad ─",
+	    "zh_singular": "── ordon · \u5bf9\u8bdd\u5bf9\u8c61 boss [1/3] · 1 \u4eba · 1 \u8fd0\u884c ──── esc \u4e2d\u65ad ─",
 	    "member_in_body": "Quinn finished 1 member",
-	    "no_counter": "── steward · talking to boss [1/3] · 1 running ──── esc interrupt ─",
+	    "no_counter": "── ordon · talking to boss [1/3] · 1 running ──── esc interrupt ─",
 	}
 	print(json.dumps({
 	    key: {
@@ -447,7 +447,7 @@ describe("e2e-tui-panel-window", () => {
 	def frame(fill, body_rows=None):
 	    rows = body_rows or ["▸ the sentence being written"] + ["  finished line"] * 6 + ["│"]
 	    lines = [HEADER, *[f"│ {row}" if not row.startswith("│") else row for row in rows]]
-	    bar = "├─ steward · talking to Quinn · 1 member · 1 running " + "─" * fill + " esc interrupt ─"
+	    bar = "├─ ordon · talking to Quinn · 1 member · 1 running " + "─" * fill + " esc interrupt ─"
 	    return "\\n".join([*lines, bar])
 
 	body_with_dashes = ["▸ before " + "─" * 24 + " after", *["  filler"] * 7]
@@ -455,13 +455,13 @@ describe("e2e-tui-panel-window", () => {
 	    HEADER,
 	    "┃ ▸ legacy rails row",
 	    "┃ another",
-	    "├─ steward · talking to Quinn · 1 member · 1 running " + "─" * 15 + " esc interrupt ─",
+	    "├─ ordon · talking to Quinn · 1 member · 1 running " + "─" * 15 + " esc interrupt ─",
 	])
 	no_bar = "\\n".join([HEADER, "│ ▸ text without a status bar"])
 	zh_bar = "\\n".join([
 	    HEADER,
 	    *["│   row" for _ in range(8)],
-	    "\u251c\u2500 steward · \u5bf9\u8bdd\u5bf9\u8c61 Quinn · 1 \u4eba · 1 \u8fd0\u884c " + "─" * 15 + " esc \u4e2d\u65ad ─",
+	    "\u251c\u2500 ordon · \u5bf9\u8bdd\u5bf9\u8c61 Quinn · 1 \u4eba · 1 \u8fd0\u884c " + "─" * 15 + " esc \u4e2d\u65ad ─",
 	])
 
 	print(json.dumps({

@@ -110,31 +110,31 @@ describe("FIFO-safe rack reads", () => {
 		if (!hasMkfifo()) return ctx.skip("mkfifo is not available");
 		const repo = mkdtempSync(join(tmpdir(), "fifo-rack-config-"));
 		created.push(repo);
-		const stewardRoot = join(repo, ".pi/steward/teams/t1");
-		const config = join(stewardRoot, "config.json");
-		mkdirSync(stewardRoot, { recursive: true });
+		const ordonRoot = join(repo, ".pi/ordon/teams/t1");
+		const config = join(ordonRoot, "config.json");
+		mkdirSync(ordonRoot, { recursive: true });
 		writeFileSync(config, JSON.stringify({ language: "zh", waitTimeoutMs: 123_000 }), "utf8");
-		expect(memberLanguageOf(stewardRoot), "a regular team config still applies").toBe("zh");
-		expect(memberWaitTimeoutMsOf(stewardRoot), "a regular team config still applies").toBe(123_000);
+		expect(memberLanguageOf(ordonRoot), "a regular team config still applies").toBe("zh");
+		expect(memberWaitTimeoutMsOf(ordonRoot), "a regular team config still applies").toBe(123_000);
 
 		installFifo(config);
-		const previous = process.env.PI_STEWARD_GLOBAL_CONFIG;
-		process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+		const previous = process.env.PI_ORDON_GLOBAL_CONFIG;
+		process.env.PI_ORDON_GLOBAL_CONFIG = "none";
 		try {
 			const start = performance.now();
-			expect(memberLanguageOf(stewardRoot), "a FIFO config falls back to the en default").toBe("en");
-			expect(memberWaitTimeoutMsOf(stewardRoot), "a FIFO config falls back to the 60 minute default").toBe(3_600_000);
+			expect(memberLanguageOf(ordonRoot), "a FIFO config falls back to the en default").toBe("en");
+			expect(memberWaitTimeoutMsOf(ordonRoot), "a FIFO config falls back to the 60 minute default").toBe(3_600_000);
 			expect(elapsedMs(start), "memberLanguageOf/memberWaitTimeoutMsOf must not block on the FIFO").toBeLessThan(1_000);
 		} finally {
-			if (previous === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-			else process.env.PI_STEWARD_GLOBAL_CONFIG = previous;
+			if (previous === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+			else process.env.PI_ORDON_GLOBAL_CONFIG = previous;
 		}
 	});
 
 	it("worktree index and claim reads never block on a FIFO", (ctx) => {
 		if (!hasMkfifo()) return ctx.skip("mkfifo is not available");
 		const dir = freshGitRepo("wt");
-		const state = join(dir, ".pi/steward/teams/default");
+		const state = join(dir, ".pi/ordon/teams/default");
 		const indexDir = join(state, "worktree-index");
 		const indexFile = join(indexDir, "t-idx.json");
 		mkdirSync(indexDir, { recursive: true });

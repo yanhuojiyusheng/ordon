@@ -35,7 +35,7 @@ describe("non-interactive member bash hardening (anti-hang)", () => {
 		expect(custom.input.command).toBe(once);
 
 		// Write worker gets non-interactive env + 300s default timeout without closing stdin on active write worktree.
-		const wtCwd = `${repoRoot}/.pi/steward/teams/default/worktrees/wf-1`;
+		const wtCwd = `${repoRoot}/.pi/ordon/teams/default/worktrees/wf-1`;
 		const workerPolicy = deriveExecutionPolicy({
 			actor: { kind: "member", name: "w1", role: "worker", generation: 1 },
 			cwd: wtCwd,

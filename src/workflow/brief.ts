@@ -300,7 +300,7 @@ export interface TaskBrief {
 	verify?: string;
 	/** When true, a write task is force-assigned an isolated git worktree so interleaved dispatch does not wait for the main-dir writer. */
 	isolate?: boolean;
-	/** When true, declare a read-only analysis task: skip worktree isolation and the main write lock, and apply the read-only guard at runtime (only `.pi/steward/tmp/` may be written). Mutually exclusive with `isolate: true`. */
+	/** When true, declare a read-only analysis task: skip worktree isolation and the main write lock, and apply the read-only guard at runtime (only `.pi/ordon/tmp/` may be written). Mutually exclusive with `isolate: true`. */
 	readOnly?: boolean;
 	/** When true (explorer only), run a clean-room independent acceptance pass: forces `readOnly: true`, forbids `reviewOf`/`followUpOf`/`isolate`/`writeScope`, and auto-injects the root task's original requirement and acceptance criteria without prior review verdicts or fix suggestions. */
 	independent?: boolean;
@@ -378,7 +378,7 @@ export interface WriteScopeOverlap {
 }
 
 const GLOB_CHAR_RE = /[*?[]/;
-const STEWARD_TMP_PATH_RE = /^\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
+const ORDON_TMP_PATH_RE = /^\.(?:pi\/)?ordon\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
 const FORMATTED_SYMBOLS_RE = /^(.*?)\s+\[symbols:\s*([^\]]+)\]\s*$/;
 
 interface ParsedWriteScope {
@@ -932,15 +932,15 @@ export function matchesScopePattern(filePathRaw: string, patternRaw: WriteScopeE
 	return dp[0]![0]!;
 }
 
-/** Whether a concrete repo-relative file path is covered by at least one entry in `writeScope` (or sits under `.pi/steward/tmp/`). */
+/** Whether a concrete repo-relative file path is covered by at least one entry in `writeScope` (or sits under `.pi/ordon/tmp/`). */
 export function matchesWriteScope(filePathRaw: string, writeScope: readonly WriteScopeEntry[]): boolean {
 	const file = normalizeLiteralPath(filePathRaw);
 	if (!file) return false;
-	if (STEWARD_TMP_PATH_RE.test(file)) return true;
+	if (ORDON_TMP_PATH_RE.test(file)) return true;
 	return writeScope.some((pattern) => matchesScopePattern(file, pattern));
 }
 
-/** Return the subset of repo-relative touched files that fall outside `writeScope` (always exempting `.pi/steward/tmp/**`). */
+/** Return the subset of repo-relative touched files that fall outside `writeScope` (always exempting `.pi/ordon/tmp/**`). */
 export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope: readonly WriteScopeEntry[]): string[] {
 	if (writeScope.length === 0 || touchedFiles.length === 0) return [];
 	const out: string[] = [];
@@ -1042,7 +1042,7 @@ export function findWriteScopeOverlaps(
 		const touched = (scope.touchedFiles ?? [])
 			.filter((p): p is string => typeof p === "string")
 			.map(normalizeScopePath)
-			.filter((p) => Boolean(p) && !STEWARD_TMP_PATH_RE.test(p));
+			.filter((p) => Boolean(p) && !ORDON_TMP_PATH_RE.test(p));
 		for (const candidate of incoming) {
 			const candParsed = parseWriteScopeEntry(candidate);
 			if (!candParsed) continue;
@@ -1164,12 +1164,12 @@ const BRIEF_FIELD_HEAD_SOURCE = "- (files|writeScope|context|boundaries|verify):
 const BRIEF_FIELD_HEAD_RE = new RegExp(`^${BRIEF_FIELD_HEAD_SOURCE}`);
 
 /** Legacy section markers, with the same bracket whitespace tolerance as `BRIEF_TAIL_START_RE`. */
-const BRIEF_LEGACY_SECTION_SOURCE = String.raw`\[\s*(?:派活契约|Task brief)\]|<steward-map>`;
+const BRIEF_LEGACY_SECTION_SOURCE = String.raw`\[\s*(?:派活契约|Task brief)\]|<ordon-map>`;
 const BRIEF_LEGACY_SECTION_HEAD_RE = new RegExp(`^(?:${BRIEF_LEGACY_SECTION_SOURCE})`);
 
 /**
  * Contract-section start markers: new-format field lines and old-format section markers (the Chinese contract marker /
- * `[Task brief]` / `<steward-map>`). A leading newline is required, so line 0 always counts as body — the goal always
+ * `[Task brief]` / `<ordon-map>`). A leading newline is required, so line 0 always counts as body — the goal always
  * keeps at least one line; otherwise `update_task` would eat the whole body as contract.
  * Exported because the fact summary (`facts.ts` normalizeGoal) must cut the goal at exactly the same marker; a copied
  * literal would drift as soon as this format changes.
@@ -1218,7 +1218,7 @@ function decodeBriefContinuationLines(value: string): string {
 }
 
 /**
- * Assemble `goal` plus non-empty optional contract fields into a compact ticket body (no `<steward-map>` symbol table
+ * Assemble `goal` plus non-empty optional contract fields into a compact ticket body (no `<ordon-map>` symbol table
  * appended anymore). Goal continuation lines that look like contract fields are escaped so parsing never truncates the
  * goal; with no effective optional field only that escaping is applied, keeping ordinary goals byte-for-byte unchanged.
  */

@@ -4,10 +4,10 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { alignDepartments, directReportsOf, departmentBy, departmentOf } from "../../src/team/department.js";
 import { ensureDirs, loadTeam } from "../../src/team/team.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import type { Member, Team } from "../../src/team/types.js";
 import { upOf } from "../../src/prompts/roles.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 /**
  * Roster anomalies around departments must never leave a member unreachable:
@@ -22,9 +22,9 @@ afterEach(() => {
 });
 
 function rawTeamFile(raw: unknown) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-roster-anomaly-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-roster-anomaly-"));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
 	return paths;
@@ -92,7 +92,7 @@ it("a vacant department with one manager-role member is not silently seated; a w
 it("the runtime forwards roster warnings to onWarning so the anomaly is visible", () => {
 	const paths = rawTeamFile({ members: { w1: member("w1", "worker", "ghost") }, departments: [] });
 	const seen: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: paths.projectRoot,
 		deliverToBoss: () => {},
 		onChange: () => {},

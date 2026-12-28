@@ -17,12 +17,12 @@ const MAX_WAIT_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Returns the effective fallback wait in seconds:
- * 1. `PI_STEWARD_WAIT_SECONDS` environment override when set (used by tests);
- * 2. `configuredMs` from `StewardConfig.waitTimeoutMs` (when finite and >= 1000 ms);
+ * 1. `PI_ORDON_WAIT_SECONDS` environment override when set (used by tests);
+ * 2. `configuredMs` from `OrdonConfig.waitTimeoutMs` (when finite and >= 1000 ms);
  * 3. `DEFAULT_WAIT_SECONDS` (3600s = 60m).
  */
 export function resolveWaitSeconds(configuredMs?: number): number {
-	const override = Number(process.env.PI_STEWARD_WAIT_SECONDS);
+	const override = Number(process.env.PI_ORDON_WAIT_SECONDS);
 	if (Number.isFinite(override) && override > 0) return override;
 	if (typeof configuredMs === "number" && Number.isFinite(configuredMs) && configuredMs >= MIN_WAIT_TIMEOUT_MS) {
 		return Math.min(configuredMs, MAX_WAIT_TIMEOUT_MS) / 1_000;
@@ -209,23 +209,23 @@ export function formatBarrierBatch(
 	let header: string;
 	switch (options.reason) {
 		case "completed":
-			header = `[steward batch receipt] all ${options.total} awaited tasks completed (merged ${collected.length} receipts):`;
+			header = `[ordon batch receipt] all ${options.total} awaited tasks completed (merged ${collected.length} receipts):`;
 			break;
 		case "matched":
-			header = `[steward wait wake] awaited event arrived (delivering ${collected.length} receipts including buffered updates):`;
+			header = `[ordon wait wake] awaited event arrived (delivering ${collected.length} receipts including buffered updates):`;
 			break;
 		case "urgent":
-			header = `[steward batch receipt · early wake] urgent alert received; delivering the ${collected.length} buffered receipts${pendingNote}:`;
+			header = `[ordon batch receipt · early wake] urgent alert received; delivering the ${collected.length} buffered receipts${pendingNote}:`;
 			break;
 		case "timeout":
 			header = options.remaining?.length
-				? `[steward wait timeout] collected ${collected.length}/${options.total} receipts${pendingNote}. Handle/verify what has arrived first; keep waiting or follow up on the rest as needed:`
+				? `[ordon wait timeout] collected ${collected.length}/${options.total} receipts${pendingNote}. Handle/verify what has arrived first; keep waiting or follow up on the rest as needed:`
 				: options.total > 0
-					? `[steward wait timeout] collected ${collected.length}/${options.total} receipts; check current progress and continue:`
-					: `[steward wait timeout] delivering ${collected.length} buffered update(s); check current progress and continue:`;
+					? `[ordon wait timeout] collected ${collected.length}/${options.total} receipts; check current progress and continue:`
+					: `[ordon wait timeout] delivering ${collected.length} buffered update(s); check current progress and continue:`;
 			break;
 		case "interrupted":
-			header = `[steward batch receipt] wait ended early; delivering the ${collected.length} buffered receipts${pendingNote}:`;
+			header = `[ordon batch receipt] wait ended early; delivering the ${collected.length} buffered receipts${pendingNote}:`;
 			break;
 	}
 	return body ? `${header}\n\n${body}` : header;
@@ -484,20 +484,20 @@ export class WaitBarrierManager {
 				const isBg = id.startsWith("bg-");
 				entry.collected.push({
 					taskId: id,
-					from: "steward",
+					from: "ordon",
 					// A closeout notice is a routine, closeout-style receipt: recording the urgency here keeps every collected item's urgency defined, so a
 					// sibling urgent alert releasing this batch can never upgrade this notice into a steer.
 					urgent: false,
 					text:
 						kind === "done"
 							? isBg
-								? `[steward] background task ${id} completed.`
-								: `[steward] task ${id} settled and accepted.`
+								? `[ordon] background task ${id} completed.`
+								: `[ordon] task ${id} settled and accepted.`
 							: kind === "transferred"
-								? `[steward] task ${id} handed over to the new manager after an org change.`
+								? `[ordon] task ${id} handed over to the new manager after an org change.`
 								: isBg
-									? `[steward] background task ${id} cancelled.`
-									: `[steward] task ${id} stopped/cancelled.`,
+									? `[ordon] background task ${id} cancelled.`
+									: `[ordon] task ${id} stopped/cancelled.`,
 				});
 			}
 			if (!touched || entry.remaining.size > 0) continue;

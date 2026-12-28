@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { buildSampleTeam, deferred, initGitRepo, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 import * as __load3 from "../../src/team/types.ts";
 import * as __load2 from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load1 from "../../src/workflow/task-journal.ts";
 import * as __load0 from "../../src/workflow/task-store.ts";
 
@@ -13,7 +13,7 @@ import { join } from "node:path";
 it("TaskStore: the unified tasks.json (v2) merges and migrates legacy assigned-tasks.json + v1 tasks.json and cleans up the old files", async () => {
 	const { readTaskLedger, writeTaskLedger, TaskStore } = __load0;
 	const { readTasks } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-taskstore-migrate-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-taskstore-migrate-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		// Simulate the old dual ledger: v1 tasks.json holds t-run's in-flight snapshot, assigned-tasks.json holds t-run + the settled pending-review t-review.
@@ -100,10 +100,10 @@ it("TaskStore: the unified tasks.json (v2) merges and migrates legacy assigned-t
 
 it("task-model/finish-wait-dequeue-metrics: finish_task(done) during the first task's wait exits proactively; the queued new task enters its own worktree and records full metrics (guards against 46ms/0-token metrics being swallowed)", async () => {
 	const { readTaskMetrics } = __load2;
-	const dir = initGitRepo("steward-finish-wait-metrics-");
+	const dir = initGitRepo("ordon-finish-wait-metrics-");
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-finish-wait-metrics", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-finish-wait-metrics", deliverToBoss: () => {} }));
 		let phase = "t1-initial";
 		let abortCount = 0;
 		const inserts: Array<{ name: string; text: string }> = [];
@@ -225,10 +225,10 @@ it("task-model/concurrent-nonwrite-metrics-conservation: a non-writing role carr
 	const { ZERO_USAGE } = __load3;
 	const { readTaskMetrics } = __load2;
 	// A) B reports done and is removed from pending before A, then the supervisor finish_tasks each: B must not record 0 and the A+B total is conserved.
-	const dir1 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-1-"));
+	const dir1 = mkdtempSync(join(tmpdir(), "ordon-concurrent-metrics-1-"));
 	try {
 		const { paths } = buildSampleTeam(dir1);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir1, sessionId: "sess-cm-1", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir1, sessionId: "sess-cm-1", deliverToBoss: () => {} }));
 		let usage = { input: 1000, output: 200, cacheRead: 3000, cacheWrite: 0, total: 4200 };
 		let cost = 0.01;
 		const enteredA = deferred<void>();
@@ -278,10 +278,10 @@ it("task-model/concurrent-nonwrite-metrics-conservation: a non-writing role carr
 	}
 
 	// B) After the main task A is finish_task'd early, B keeps consuming inside the same shared turn (like Lin Xiu a657+aeda), and the later usage must go 100% to B.
-	const dir2 = mkdtempSync(join(tmpdir(), "steward-concurrent-metrics-2-"));
+	const dir2 = mkdtempSync(join(tmpdir(), "ordon-concurrent-metrics-2-"));
 	try {
 		const { paths } = buildSampleTeam(dir2);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir2, sessionId: "sess-cm-2", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir2, sessionId: "sess-cm-2", deliverToBoss: () => {} }));
 		let usage = { ...ZERO_USAGE };
 		let cost = 0;
 		const enteredA = deferred<void>();
@@ -334,10 +334,10 @@ it("task-model/worker-queued-early-finish-and-report-metrics: a writer with a qu
 	const { ZERO_USAGE } = __load3;
 	const { readTaskMetrics } = __load2;
 	// Scene 1: worker already report(done)'d t1 and is running while t2 queues, then the supervisor calls finish_task(t1, done) -> abort the old turn at once, t2 runs normally and gets accounted.
-	const dir1 = initGitRepo("steward-worker-finish-running-");
+	const dir1 = initGitRepo("ordon-worker-finish-running-");
 	try {
 		const { paths } = buildSampleTeam(dir1);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir1, sessionId: "sess-wf-1", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir1, sessionId: "sess-wf-1", deliverToBoss: () => {} }));
 		let usage = { ...ZERO_USAGE };
 		let cost = 0;
 		let abortCalls = 0;
@@ -397,10 +397,10 @@ it("task-model/worker-queued-early-finish-and-report-metrics: a writer with a qu
 
 	// Scene 2: after report(done) on t1 the member finished the queued t2 and called report(done, t2) before exiting,
 	//         so t2's early-exit dequeue path must still record the real 500k increment into metrics.jsonl (no more 0).
-	const dir2 = mkdtempSync(join(tmpdir(), "steward-worker-steal-queue-"));
+	const dir2 = mkdtempSync(join(tmpdir(), "ordon-worker-steal-queue-"));
 	try {
 		const { paths } = buildSampleTeam(dir2);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir2, sessionId: "sess-wf-2", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir2, sessionId: "sess-wf-2", deliverToBoss: () => {} }));
 		let usage = { ...ZERO_USAGE };
 		let cost = 0;
 		const t1Entered = deferred<void>();
@@ -453,13 +453,13 @@ it("task-model/worker-queued-early-finish-and-report-metrics: a writer with a qu
 it("task-model/boss-metrics: finishing Boss root tasks writes incremental role=boss rows into metrics.jsonl without double-counting", async () => {
 	const { ZERO_USAGE } = __load3;
 	const { readTaskMetrics, summarizeTaskMetrics } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-metrics-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-metrics-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		let bossUsage = { ...ZERO_USAGE };
 		let bossCost = 0;
 		const rt: TestRuntime = rtOf(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-boss-metrics",
 				deliverToBoss: () => {},

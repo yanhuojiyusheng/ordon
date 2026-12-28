@@ -1,4 +1,4 @@
-import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { ZERO_USAGE, type Role } from "../../team/types.js";
 import {
 	buildTeamActivity,
@@ -48,7 +48,7 @@ export function tabIndexForDigit(data: string, tabs: readonly { num: string }[] 
 	return tabs.findIndex((tab) => tab.num === data);
 }
 
-export function sortKeyLabel(key: CostSortKey, lang: StewardLanguage = "en"): string {
+export function sortKeyLabel(key: CostSortKey, lang: OrdonLanguage = "en"): string {
 	switch (key) {
 		case "total":
 			return pickLang(lang, { en: "Total tok", zh: "总Token" });
@@ -71,7 +71,7 @@ export function nextSortKey(current: CostSortKey): CostSortKey {
 }
 
 /**
- * Parse the sub-arguments of `/steward cost`:
+ * Parse the sub-arguments of `/ordon cost`:
  * - `--plain` / `-p` / `plain` / `text` -> plain-text notify output (works without a window, and for E2E text checks)
  * - `detail` / `--detail` / `-d` -> jump straight to the `agents` tab in the window, expand details in plain mode
  * - `overview` / `team` / `agents` / `goals` / `diag` / `turns` (or `1`..`6`, plus legacy aliases `tools`/`cache`/`bili`) -> initial tab
@@ -850,8 +850,8 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	return { rows, rootCount: allRoots.length };
 }
 
-/** Render the plain-text "cost attributed by top-level goal" tree (used by `/steward cost goals --plain` and `--plain -d`). */
-export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardLanguage = "en"): string[] {
+/** Render the plain-text "cost attributed by top-level goal" tree (used by `/ordon cost goals --plain` and `--plain -d`). */
+export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: OrdonLanguage = "en"): string[] {
 	if (rows.length === 0) return [];
 	const lines = [pickLang(lang, { en: "Cost by goal (task tree):", zh: "按大目标汇总（任务树）：" })];
 	for (const row of rows) {
@@ -881,7 +881,7 @@ export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardL
 						zh: `共 ${row.treeTasks} 项（完工 ${row.treeDone}${row.treeLive > 0 ? `/在途 ${row.treeLive}` : ""}）  ${timePart}  ${row.treeTokens} tok  $${row.treeCost.toFixed(4)}`,
 					})
 				: `${timePart}  ${row.ownTokens} tok  $${row.ownCost.toFixed(4)}`;
-		// Task titles, targets and statuses are model-authored and this plain tree is spliced straight into `/steward cost --detail`
+		// Task titles, targets and statuses are model-authored and this plain tree is spliced straight into `/ordon cost --detail`
 		// notify text, so each dynamic value is sanitized before it is joined into the line.
 		lines.push(
 			`  ${row.branchPrefix}${sanitizeCellText(statusMark)} ${sanitizeCellText(row.title)} (${sanitizeCellText(row.targetLabel)})  ${metricsText}`,
@@ -890,8 +890,8 @@ export function renderGoalTreePlain(rows: readonly CostGoalRow[], lang: StewardL
 	return lines;
 }
 
-/** Render a concise plain-text team-efficiency section appended to `/steward cost --plain`. */
-export function renderActivityPlain(activity: TeamActivitySnapshot, lang: StewardLanguage = "en"): string[] {
+/** Render a concise plain-text team-efficiency section appended to `/ordon cost --plain`. */
+export function renderActivityPlain(activity: TeamActivitySnapshot, lang: OrdonLanguage = "en"): string[] {
 	if (!activity.hasTimeline) return [];
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
 	const pct = (v: number | undefined): string => (v === undefined ? "-" : `${Math.round(v * 100)}%`);
@@ -953,7 +953,7 @@ export function renderActivityPlain(activity: TeamActivitySnapshot, lang: Stewar
 	return lines;
 }
 
-export function bossSchedulingCategoryLabel(key: BossSchedulingCategoryKey, lang: StewardLanguage = "en"): string {
+export function bossSchedulingCategoryLabel(key: BossSchedulingCategoryKey, lang: OrdonLanguage = "en"): string {
 	switch (key) {
 		case "planning":
 			return pickLang(lang, { en: "Task planning", zh: "任务规划" });
@@ -994,7 +994,7 @@ function fmtCompactUsd(cost: number): string {
 	return `$${cost.toFixed(4)}`;
 }
 
-export function formatWorkflowTimeBreakdown(wf: WorkflowCostSummaryRow, lang: StewardLanguage = "en"): string {
+export function formatWorkflowTimeBreakdown(wf: WorkflowCostSummaryRow, lang: OrdonLanguage = "en"): string {
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
 	const parts: string[] = [];
 	if (wf.queueMs > 0) parts.push(t(`queue ${formatDuration(wf.queueMs)}`, `排队 ${formatDuration(wf.queueMs)}`));
@@ -1026,8 +1026,8 @@ export function formatWorkflowTimeBreakdown(wf: WorkflowCostSummaryRow, lang: St
 	return parts.join(" · ");
 }
 
-/** Render objective per-member execution facts for `/steward cost --plain -d`. */
-export function renderMemberFactsPlain(agents: readonly CostAgentRow[], lang: StewardLanguage = "en"): string[] {
+/** Render objective per-member execution facts for `/ordon cost --plain -d`. */
+export function renderMemberFactsPlain(agents: readonly CostAgentRow[], lang: OrdonLanguage = "en"): string[] {
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
 	const rows = agents.filter(
 		(a) =>
@@ -1062,8 +1062,8 @@ export function renderMemberFactsPlain(agents: readonly CostAgentRow[], lang: St
 	return lines;
 }
 
-/** Render a concise plain-text Boss scheduling cost breakdown & objective orchestration diagnostics appended to `/steward cost --plain`. */
-export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang: StewardLanguage = "en"): string[] {
+/** Render a concise plain-text Boss scheduling cost breakdown & objective orchestration diagnostics appended to `/ordon cost --plain`. */
+export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang: OrdonLanguage = "en"): string[] {
 	const { kpis, orchestration: orch } = analysis;
 	const hasOrch = Boolean(
 		orch &&

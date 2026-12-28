@@ -4,11 +4,11 @@ import { clipDisplay, displayWidth } from "../../src/workflow/status.ts";
 
 /** Build an Error with a multi-line stack, mimicking a real read failure's `error.stack`. */
 const stackedError = () => {
-	const err = new Error("loadHandover failed: /repo/.pi/steward/teams/1205/handover.json parse failed");
+	const err = new Error("loadHandover failed: /repo/.pi/ordon/teams/1205/handover.json parse failed");
 	err.stack = [
 		`${err.name}: ${err.message}`,
 		"    at loadHandover (/repo/src/team/handover.ts:42:11)",
-		"    at StewardViewComponent.render (/repo/src/tui/view/view.ts:298:9)",
+		"    at OrdonViewComponent.render (/repo/src/tui/view/view.ts:298:9)",
 		"    at Timeout._onTimeout (/repo/node_modules/@earendil-works/pi-tui/dist/index.js:1:1)",
 	].join("\n");
 	return err;
@@ -34,7 +34,7 @@ describe("fault: error summaries and error screen", () => {
 		expect(text, `should be a single name: message line, actual ${text}`).toBe(`Error: ${stackedError().message}`);
 		expect(!/\n/.test(text) && !text.includes("at loadHandover"), `stack frames must not enter the summary: ${text}`).toBeTruthy();
 		// Keep the original message (including absolute paths) for troubleshooting; no redaction here.
-		expect(text.includes("/repo/.pi/steward/teams/1205/handover.json"), `should keep the original message: ${text}`).toBeTruthy();
+		expect(text.includes("/repo/.pi/ordon/teams/1205/handover.json"), `should keep the original message: ${text}`).toBeTruthy();
 		// The summary itself must be text that is safe to write straight into a cell.
 		expect(!text.includes("\u001b") && !text.includes("\t"), `summary must not contain control characters: ${text}`).toBeTruthy();
 	});
@@ -97,11 +97,11 @@ describe("fault: error summaries and error screen", () => {
 	});
 
 	it("fault: the error screen fills the terminal, centers title/reason, and never overflows", () => {
-		const lines = errorScreenLines(80, 24, "steward view failed to read team data · press Esc to close", "reason: boom");
+		const lines = errorScreenLines(80, 24, "ordon view failed to read team data · press Esc to close", "reason: boom");
 		expect(lines.length, `line count should equal terminal height, actual ${lines.length}`).toBe(24);
 		expect(lines.every((line) => displayWidth(line) <= 80), "every line must stay within terminal width").toBe(true);
 		const text = lines.join("\n");
-		expect(text.includes("steward view failed to read team data") && text.includes("reason: boom"), "title and reason should both be visible").toBe(true);
+		expect(text.includes("ordon view failed to read team data") && text.includes("reason: boom"), "title and reason should both be visible").toBe(true);
 		// Degenerate input must not throw: 0/negative width and height, an over-wide title, a reason containing control characters.
 		const degenerate = errorScreenLines(0, 0, "title", "re\ta\son\u0007");
 		expect(degenerate.length, "zero width/height should keep at least 1 line").toBe(1);
@@ -112,14 +112,14 @@ describe("fault: error summaries and error screen", () => {
 
 	it("fault: a single-row error screen keeps the title (the reason is the part that gives way)", () => {
 		// `height=1` used to place the reason into row 0 and pushed the title off-screen: the user saw the detail without what failed.
-		const oneRow = errorScreenLines(40, 1, "steward view failed", "reason: boom");
+		const oneRow = errorScreenLines(40, 1, "ordon view failed", "reason: boom");
 		expect(oneRow.length, "line count should equal terminal height").toBe(1);
-		expect(oneRow[0]?.includes("steward view failed"), `the title must survive height=1: ${oneRow[0]}`).toBe(true);
+		expect(oneRow[0]?.includes("ordon view failed"), `the title must survive height=1: ${oneRow[0]}`).toBe(true);
 		expect(oneRow[0]?.includes("reason: boom"), "one row cannot show both; the reason gives way").toBe(false);
 		// With two rows both still fit, so the normal title/reason pairing must not regress.
-		const twoRows = errorScreenLines(40, 2, "steward view failed", "reason: boom");
+		const twoRows = errorScreenLines(40, 2, "ordon view failed", "reason: boom");
 		expect(twoRows.length).toBe(2);
-		expect(twoRows.some((line) => line.includes("steward view failed")), `title on two rows: ${twoRows.join("|")}`).toBe(true);
+		expect(twoRows.some((line) => line.includes("ordon view failed")), `title on two rows: ${twoRows.join("|")}`).toBe(true);
 		expect(twoRows.some((line) => line.includes("reason: boom")), `reason on two rows: ${twoRows.join("|")}`).toBe(true);
 	});
 });

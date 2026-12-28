@@ -1,13 +1,13 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { WorktreeEvent } from "../../src/workflow/runtime-types.ts";
 import { renderAwaitingSettlementWorkflowsBlock } from "../../src/workflow/settlement-summary.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
@@ -85,15 +85,15 @@ function makeWorkflowRecord(
 }
 
 function seedWorkflow(dir: string, wf: GraphWorkflowRecord): void {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	mutateWorkflowLedger(paths, (ledger, markDirty) => {
 		ledger.workflows[wf.id] = wf;
 		markDirty();
 	});
 }
 
-function createBootstrappedRuntime(dir: string): StewardRuntime {
-	const paths = stewardPaths(dir);
+function createBootstrappedRuntime(dir: string): OrdonRuntime {
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -103,7 +103,7 @@ function createBootstrappedRuntime(dir: string): StewardRuntime {
 		{ name: "m2", role: "manager", department: "ops" },
 	]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(rt);
 	return rt;
 }

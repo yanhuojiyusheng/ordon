@@ -32,11 +32,11 @@ jobs:
         id: e2e
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          PI_CODING_AGENT_DIR: ${{ runner.temp }}/pi-steward-agent
-          STEWARD_E2E_CLEANUP: '1'
+          PI_CODING_AGENT_DIR: ${{ runner.temp }}/ordon-agent
+          ORDON_E2E_CLEANUP: '1'
           # 每次运行（含重跑）用全新的证据目录：同一个 runner.temp 上的旧副本不会被
           # 本轮当成证据上传，清理失败时也不会把上一轮的残留留在上传路径里。
-          STEWARD_E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}
+          ORDON_E2E_ARTIFACTS: ${{ runner.temp }}/e2e-artifacts/${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           if [[ -z "$OPENAI_API_KEY" ]]; then
             echo '::notice::Set the OPENAI_API_KEY repository secret to enable the release TUI E2E test.'

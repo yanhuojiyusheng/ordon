@@ -6,9 +6,9 @@ python3 scripts/probe-switch.py [--keep DIR] [--budget seconds]
 python3 scripts/probe-switch.py --self-test   # offline fixture: starts no pi / touches no model
 
 What it does:
-1. run `pi -ne -e <repo>` inside tmux, send `/steward <task>`, and wait for the first hire batch to
+1. run `pi -ne -e <repo>` inside tmux, send `/ordon <task>`, and wait for the first hire batch to
 join the roster directly (within maxTeamSize, no approval dialog);
-2. wait for the mode switch and for `N running` in the status bar, then run `/steward switch <member>`;
+2. wait for the mode switch and for `N running` in the status bar, then run `/ordon switch <member>`;
 3. capture the screen every 0.3 seconds afterwards, keep the **first frame whose focus window shows
 `▸ `**, and keep observing for a few more seconds to compare whether that row keeps growing
 (= really streaming, not frozen).
@@ -45,7 +45,7 @@ from probe_screen import (
 )
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSION = f"steward-probe-{uuid.uuid4().hex[:10]}"
+SESSION = f"ordon-probe-{uuid.uuid4().hex[:10]}"
 TASK = "fix the typo in the README"
 LONG_PROMPT = "In one long unbroken stretch of prose describe what you just did to the README, at least 200 characters, no periods question marks or exclamation marks, and no line breaks: say it all in one go."
 
@@ -126,7 +126,7 @@ def main() -> int:
     if args.keep:
         parent = os.path.abspath(os.path.expanduser(args.keep))
         os.makedirs(parent, exist_ok=True)
-    cwd = tempfile.mkdtemp(prefix="steward-probe-", dir=parent)
+    cwd = tempfile.mkdtemp(prefix="ordon-probe-", dir=parent)
     with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# demo\n\nrecieve the message\n")
     print(f"working directory: {cwd}")
@@ -144,7 +144,7 @@ def main() -> int:
 
     try:
         nap(deadline, 9)
-        tm("send-keys", "-t", SESSION, f"/steward {TASK}", "C-m")
+        tm("send-keys", "-t", SESSION, f"/ordon {TASK}", "C-m")
 
         # The current flow has no approval dialog: the first hire batch enters the roster directly, so watch the roster on disk.
         ok, _ = wait_stage("direct hire enters the roster", lambda _: direct_hire_admitted(read_members(cwd)), 120, 0.5)
@@ -153,7 +153,7 @@ def main() -> int:
             return 2
         print(f"direct hire: OK ({sorted(read_members(cwd))})")
 
-        ok, text = wait_stage("enter steward mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
+        ok, text = wait_stage("enter ordon mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
         if not ok:
             return 2
 
@@ -169,7 +169,7 @@ def main() -> int:
             return 2
         target = names[0]
 
-        tm("send-keys", "-t", SESSION, f"/steward switch {target}", "C-m")
+        tm("send-keys", "-t", SESSION, f"/ordon switch {target}", "C-m")
         nap(deadline, 2)
         ok, _ = wait_stage("switch to that member", lambda t: panel_window(t) is not None, 20, 0.5)
         if not ok:

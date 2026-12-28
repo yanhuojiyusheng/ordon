@@ -64,11 +64,11 @@ it("settings/i18n: effective-config summary follows cfg.language and defaults to
 	);
 	const enSummary = formatSettingsSummary(DEFAULT_CONFIG, "/tmp/config.json");
 	expect(zhSummary, "zh summary keeps the Chinese header verbatim").toContain(
-		"Steward 当前生效配置（默认写入：/tmp/config.json）",
+		"Ordon 当前生效配置（默认写入：/tmp/config.json）",
 	);
 	expect(zhSummary).toContain("zh (中文)");
 	expect(enSummary, "defaults to English when language is unset").toContain(
-		"Steward Active Settings (default write target: /tmp/config.json)",
+		"Ordon Active Settings (default write target: /tmp/config.json)",
 	);
 	expect(enSummary).toContain("en (English)");
 	expect(enSummary.includes("当前生效配置"), "en summary must not retain the Chinese header").toBe(

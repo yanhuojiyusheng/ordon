@@ -1,7 +1,7 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, mergeTeam, saveTeam } from "../../src/team/team.ts";
@@ -11,7 +11,7 @@ import { createHireTool as createMemberHireTool } from "../../src/tools/member/h
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import {
 	handlePoolActionForHost,
@@ -22,7 +22,7 @@ import { validateTaskDependencyLinks } from "../../src/workflow/tasks/dispatch.t
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -38,7 +38,7 @@ afterEach(async () => {
 });
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-$/, ""), {
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-$/, ""), {
 		branch: "master",
 		files: { "app.ts": "export const v = 1;\n" },
 		userEmail: "test@example.com",
@@ -65,8 +65,8 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<b
 }
 
 it("pool homogeneity & preflight validation: rejects managers/explorers, cross-role, cross-dept, name collisions, and temp mismatch without orphan hires", async () => {
-	const dir = initGitRepo("steward-pool-validate-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-validate-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -80,7 +80,7 @@ it("pool homogeneity & preflight validation: rejects managers/explorers, cross-r
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -232,8 +232,8 @@ it("pool homogeneity & preflight validation: rejects managers/explorers, cross-r
 });
 
 it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] chip, and pool add auto-claim", async () => {
-	const dir = initGitRepo("steward-pool-queue-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-queue-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -244,7 +244,7 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -348,8 +348,8 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 });
 
 it("update_task refreshes waitingPool dispatchSpec so claim uses the latest contract", async () => {
-	const dir = initGitRepo("steward-pool-update-spec-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-update-spec-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -357,7 +357,7 @@ it("update_task refreshes waitingPool dispatchSpec so claim uses the latest cont
 		{ name: "w2", codename: "W2", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onWarning: () => {},
@@ -450,14 +450,14 @@ it("update_task refreshes waitingPool dispatchSpec so claim uses the latest cont
 });
 
 it("update_task on a waitingPool task never addresses the pool: pseudo-target as a member session", async () => {
-	const dir = initGitRepo("steward-pool-update-notice-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-update-notice-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const viz: Array<{ kind: string; to?: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onWarning: () => {},
@@ -519,8 +519,8 @@ it("update_task on a waitingPool task never addresses the pool: pseudo-target as
 });
 
 it("busy-pool enqueue validates parentTaskId existence and ownership before writing a waiting row", async () => {
-	const dir = initGitRepo("steward-pool-parent-lineage-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-parent-lineage-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -534,7 +534,7 @@ it("busy-pool enqueue validates parentTaskId existence and ownership before writ
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -596,8 +596,8 @@ it("busy-pool enqueue validates parentTaskId existence and ownership before writ
 });
 
 it("pool remove refuses clearing the last member while waitingPool tasks remain", async () => {
-	const dir = initGitRepo("steward-pool-remove-wait-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-remove-wait-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -605,7 +605,7 @@ it("pool remove refuses clearing the last member while waitingPool tasks remain"
 		{ name: "w2", codename: "W2", role: "worker", department: "" },
 	]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -674,8 +674,8 @@ it("pool dissolve and temporary sweep re-check waitingPool tasks inside the stat
 	});
 
 	// 1) Dissolve: the in-memory task snapshot is stale/empty, but the ledger on disk has a waitingPool task.
-	const dir1 = initGitRepo("steward-pool-dissolve-lock-");
-	const paths1 = stewardPaths(dir1);
+	const dir1 = initGitRepo("ordon-pool-dissolve-lock-");
+	const paths1 = ordonPaths(dir1);
 	ensureDirs(paths1);
 	const team1 = loadTeam(paths1);
 	hireMembers(team1, paths1, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
@@ -703,8 +703,8 @@ it("pool dissolve and temporary sweep re-check waitingPool tasks inside the stat
 	expect(poolBy(loadTeam(paths1), "fixers")).toBeDefined();
 
 	// 2) Temporary sweep: same stale in-memory snapshot, ledger still contains a waitingPool task.
-	const dir2 = initGitRepo("steward-pool-sweep-lock-");
-	const paths2 = stewardPaths(dir2);
+	const dir2 = initGitRepo("ordon-pool-sweep-lock-");
+	const paths2 = ordonPaths(dir2);
 	ensureDirs(paths2);
 	const team2 = loadTeam(paths2);
 	hireMembers(team2, paths2, [{ name: "tw1", codename: "TW1", role: "worker", department: "" }]);
@@ -751,8 +751,8 @@ it("pool dissolve and temporary sweep re-check waitingPool tasks inside the stat
 });
 
 it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has no members", async () => {
-	const dir = initGitRepo("steward-pool-drain-warn-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-drain-warn-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -761,7 +761,7 @@ it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has
 	]);
 	saveTeam(paths, team);
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -822,8 +822,8 @@ it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has
 });
 
 it("pool waiting path validates and derives reviewOf/followUpOf and normalizes acceptance/contextMode", async () => {
-	const dir = initGitRepo("steward-pool-linkage-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-linkage-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -834,7 +834,7 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -969,8 +969,8 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 });
 
 it("waitingPool reviewOf claims and delivers review verdict onto the subject task", async () => {
-	const dir = initGitRepo("steward-pool-review-link-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-review-link-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -980,7 +980,7 @@ it("waitingPool reviewOf claims and delivers review verdict onto the subject tas
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1069,13 +1069,13 @@ it("waitingPool reviewOf claims and delivers review verdict onto the subject tas
 });
 
 it("temporary pool auto-dissolves once all tasks settle and tombstone prevents stale merge resurrection", async () => {
-	const dir = initGitRepo("steward-pool-temp-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-temp-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	saveTeam(paths, loadTeam(paths));
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1120,8 +1120,8 @@ it("temporary pool auto-dissolves once all tasks settle and tombstone prevents s
 });
 
 it("pool waiting queue validates dependsOn (unknown, cross-scope, cycle) before enqueue", async () => {
-	const dir = initGitRepo("steward-pool-deps-validate-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-validate-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1136,7 +1136,7 @@ it("pool waiting queue validates dependsOn (unknown, cross-scope, cycle) before 
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1225,8 +1225,8 @@ it("pool waiting queue validates dependsOn (unknown, cross-scope, cycle) before 
 });
 
 it("pool waiting task with unmet dependsOn is not claimed until upstream gate is satisfied", async () => {
-	const dir = initGitRepo("steward-pool-deps-gate-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-gate-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1236,7 +1236,7 @@ it("pool waiting task with unmet dependsOn is not claimed until upstream gate is
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1328,8 +1328,8 @@ it("pool waiting task with unmet dependsOn is not claimed until upstream gate is
 });
 
 it("direct-member upstream deliver wakes a dependency-gated pool waiting row", async () => {
-	const dir = initGitRepo("steward-pool-deps-direct-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-direct-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1339,7 +1339,7 @@ it("direct-member upstream deliver wakes a dependency-gated pool waiting row", a
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1415,8 +1415,8 @@ it("direct-member upstream deliver wakes a dependency-gated pool waiting row", a
 });
 
 it("cross-pool upstream deliver wakes a dependency-gated pool waiting row in another pool", async () => {
-	const dir = initGitRepo("steward-pool-deps-cross-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-cross-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1426,7 +1426,7 @@ it("cross-pool upstream deliver wakes a dependency-gated pool waiting row in ano
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1498,8 +1498,8 @@ it("cross-pool upstream deliver wakes a dependency-gated pool waiting row in ano
 });
 
 it("merged dependency satisfied by worktree merge wakes a pool waiting row", async () => {
-	const dir = initGitRepo("steward-pool-deps-merge-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-merge-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1509,7 +1509,7 @@ it("merged dependency satisfied by worktree merge wakes a pool waiting row", asy
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1584,8 +1584,8 @@ it("merged dependency satisfied by worktree merge wakes a pool waiting row", asy
 });
 
 it("blocked upstream persists dependencyBlock and notifies the assigner for a pool waiting row", async () => {
-	const dir = initGitRepo("steward-pool-deps-blocked-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-deps-blocked-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1596,7 +1596,7 @@ it("blocked upstream persists dependencyBlock and notifies the assigner for a po
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-pool-deps-blocked",
 		idleCoalesceMs: 0,
@@ -1661,8 +1661,8 @@ it("blocked upstream persists dependencyBlock and notifies the assigner for a po
 });
 
 it("sitting department manager manages department-scoped pool via member RPC with strict tier isolation", async () => {
-	const dir = initGitRepo("steward-pool-mgr-rpc-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-mgr-rpc-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1677,7 +1677,7 @@ it("sitting department manager manages department-scoped pool via member RPC wit
 	saveTeam(paths, team);
 
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1729,13 +1729,13 @@ it("sitting department manager manages department-scoped pool via member RPC wit
 });
 
 it("finish_task(cancelled) on a waitingPool task settles without InvalidNameError on the pool target", async () => {
-	const dir = initGitRepo("steward-pool-cancel-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-cancel-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -1771,8 +1771,8 @@ it("finish_task(cancelled) on a waitingPool task settles without InvalidNameErro
 });
 
 it("pool VizEvents emit two-hop dispatcher -> pool -> member for immediate claims, queue -> pool on busy, and pool -> member on drain", async () => {
-	const dir = initGitRepo("steward-pool-viz-relay-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-pool-viz-relay-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
@@ -1789,7 +1789,7 @@ it("pool VizEvents emit two-hop dispatcher -> pool -> member for immediate claim
 		taskId?: string;
 	};
 	const viz: MsgEvent[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		onWarning: () => {},

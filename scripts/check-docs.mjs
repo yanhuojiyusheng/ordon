@@ -172,7 +172,7 @@ const assert = (cond, message) => {
 const readme = read("README.md");
 const design = read("docs/DESIGN.md");
 const pkg = JSON.parse(read("package.json"));
-const index = read("src/extension/steward.ts");
+const index = read("src/extension/ordon.ts");
 
 // H1 / L1: read-only is a convention, not a sandbox; that must be spelled out along with consequences and advice.
 check("H1: README states “read-only is a convention, not a sandbox” and lists the consequences", () => {
@@ -315,11 +315,11 @@ check("Core docs: v3 primitives only (no retired v1 tools) and hire never expose
 	);
 });
 
-// L1: package.json is the single source of truth for version; steward.ts reads it dynamically and READMEs stay synced.
-check("L1: README version matches package.json / src/extension/steward.ts", () => {
+// L1: package.json is the single source of truth for version; ordon.ts reads it dynamically and READMEs stay synced.
+check("L1: README version matches package.json / src/extension/ordon.ts", () => {
 	assert(
 		!/export\s+const\s+VERSION\s*=\s*["']/.test(index) && /package\.json/.test(index),
-		"src/extension/steward.ts must read VERSION dynamically from package.json instead of hardcoding a literal",
+		"src/extension/ordon.ts must read VERSION dynamically from package.json instead of hardcoding a literal",
 	);
 	assert(
 		typeof pkg.scripts?.version === "string" &&
@@ -468,7 +468,7 @@ check("Gate counter: it.skip / it.skipIf / it.todo and commented-out or quoted i
 // M6/M7: roster concurrency semantics must be documented, otherwise nobody knows why revision/tombstones still exist.
 check("M6/M7: README explains the roster concurrency semantics (revision / tombstones)", () => {
 	for (const word of ["revision", "tombstones"]) {
-		assert(readme.includes(word), `README's .pi/steward layout must mention ${word}`);
+		assert(readme.includes(word), `README's .pi/ordon layout must mention ${word}`);
 	}
 	const team = read("src/team/team.ts");
 	assert(team.includes("export function mergeTeam"), "team.ts must have mergeTeam (the M6 merge entry)");
@@ -482,7 +482,7 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 		["`Task` contracts / `Plan` self-drive", /`Task`[^\n]*contracts[^\n]*`Plan`[^\n]*self-drive/i],
 		["shouldWarnSelfEdit", /shouldWarnSelfEdit/],
 		["parallel writes: one checkout per task", /Parallel writes:[^\n]*one checkout per task/i],
-		["/steward worktree", /\/steward worktree/],
+		["/ordon worktree", /\/ordon worktree/],
 		["conflicts keep the scene", /Conflicts keep the scene/i],
 	]) {
 		assert(pattern.test(readme), `README must mention “${label}”`);
@@ -499,15 +499,15 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 	// if docs promise the bypass, the code must really have a verdict and the hook must really use it.
 	const readonly = read("src/workflow/readonly.ts");
 	assert(readonly.includes("export function isReadOnlyCommand"), "readonly.ts must have isReadOnlyCommand");
-	const steward = read("src/extension/steward.ts");
+	const ordon = read("src/extension/ordon.ts");
 	const runtimeSrc = readRuntimeBundle();
 	// The hook verdict is extracted into `draftToolGate()` (exported for unit tests): it must go through shellGate
 	// and must not keep a "run the allowlist directly" bypass.
-	assert(/export function draftToolGate/.test(steward), "the tool_call verdict must be extracted into draftToolGate() to be testable");
-	assert(/draftToolGate\(record, \{[\s\S]{0,300}shellGate: \(command\) => runtime\?\.shellGate\(command,/.test(steward), "the hook must hand the shell to shellGate (the sandbox) for judging");
+	assert(/export function draftToolGate/.test(ordon), "the tool_call verdict must be extracted into draftToolGate() to be testable");
+	assert(/draftToolGate\(record, \{[\s\S]{0,300}shellGate: \(command\) => runtime\?\.shellGate\(command,/.test(ordon), "the hook must hand the shell to shellGate (the sandbox) for judging");
 	// An audit caught this: it read `args`, while the pi 1.6 event field is `input`, so every draft-phase bash was blocked.
-	assert(/export function toolCallArgs\(record: ToolCallRecord\)/.test(steward), "event arguments must be read through toolCallArgs() (input first, args as fallback)");
-	assert(/const record: ToolCallRecord = event;/.test(steward), "the hook must not cast the event with `as` (a renamed field has to fail compilation)");
+	assert(/export function toolCallArgs\(record: ToolCallRecord\)/.test(ordon), "event arguments must be read through toolCallArgs() (input first, args as fallback)");
+	assert(/const record: ToolCallRecord = event;/.test(ordon), "the hook must not cast the event with `as` (a renamed field has to fail compilation)");
 	assert(/shellGate\(command: string \| undefined, sandbox = sandboxAvailable\(this\.cwd\)\)/.test(runtimeSrc), "the shellGate signature must match");
 	assert(!/if \(isReadOnlyCommand\(command\)\) return \{ allow: true \};\n\t\tif \(!sandbox\)/.test(runtimeSrc), "shellGate must not treat the allowlist as a fast path (the allowlist only degrades when there is no sandbox)");
 	// Injection-block examples and the default-delegation wording: neither README nor DESIGN may still show <team>/<next> or the old XML/talk gate.
@@ -569,12 +569,12 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 });
 
 // M4/M10: the Task + Plan decoupling and the inspection entry must be explained in docs.
-check("M4/M10: README states the “Task contract decoupled from Plan self-drive” and the “/steward plan” entry", () => {
+check("M4/M10: README states the “Task contract decoupled from Plan self-drive” and the “/ordon plan” entry", () => {
 	assert(
 		/`Task`[^\n]*contracts[^\n]*`Plan`[^\n]*self-drive[^\n]*decoupled/i.test(readme),
 		"README must state the Task/Plan decoupling",
 	);
-	assert(readme.includes("/steward plan"), "README must give the /steward plan inspection entry");
+	assert(readme.includes("/ordon plan"), "README must give the /ordon plan inspection entry");
 	assert(readme.includes("update_wf"), "README must explain that update_wf amends an open workflow's contract in place");
 	assert(/zero re-anchor/i.test(readme), "README must state the plan zero-re-anchor / cache-preserving red line");
 });
@@ -599,15 +599,15 @@ check("M12: README spells out the attach, delivery and switch behaviour", () => 
 	for (const [label, pattern] of [
 		["attach no longer clears the task title", /attach no longer clears the task title/i],
 		["a bad argument never leaves half a word", /never a half-written config/i],
-		["/steward switch 1", /\/steward switch 1/],
+		["/ordon switch 1", /\/ordon switch 1/],
 		["codename lookup", /codename or internal name works too/i],
 		["duplicate codenames are an error", /Duplicate codenames are an error/i],
 	]) {
 		assert(pattern.test(readme), `README must mention “${label}”`);
 	}
-	const index = read("src/extension/steward.ts");
-	assert(index.includes("export function parseStewardCommand"), "steward.ts must have parseStewardCommand (subcommand parsing testable on its own)");
-	assert(index.includes("export async function runStewardCommand"), "steward.ts must have runStewardCommand (shared by production and unit tests)");
+	const index = read("src/extension/ordon.ts");
+	assert(index.includes("export function parseOrdonCommand"), "ordon.ts must have parseOrdonCommand (subcommand parsing testable on its own)");
+	assert(index.includes("export async function runOrdonCommand"), "ordon.ts must have runOrdonCommand (shared by production and unit tests)");
 	assert(index.includes("const want = restText.trim();"), "delivery must use the parsed restText, not some character of the raw command");
 });
 
@@ -660,8 +660,8 @@ check("M14: the README approval notes match the real behaviour of approval.ts / 
 	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime must enlist directly when approval is not needed");
 	const dialog = read("src/tui/dialog.ts");
 	assert(dialog.includes("ctx.ui.select(title, [approve, refuse], { signal })"), "the hire dialog must distinguish approve, reject and postpone, without a time limit");
-	const steward = read("src/extension/steward.ts");
-	assert(!/case "(?:approve|reject)":/.test(steward), "approve and reject must be collected by the hire dialog");
+	const ordon = read("src/extension/ordon.ts");
+	assert(!/case "(?:approve|reject)":/.test(ordon), "approve and reject must be collected by the hire dialog");
 	assert(!hire.includes("needsApproval: true"), "hire.ts must not require approval for hires within maxTeamSize");
 });
 
@@ -673,7 +673,7 @@ check("Departments: README / DESIGN / prompts state the department-creation rule
 	const boss = read("src/prompts/boss.md");
 	const orgAxioms = read("src/prompts/org-axioms.md");
 	for (const [label, text] of [["README", readme], ["DESIGN", design]]) {
-		assert(text.includes("/steward dept"), `${label} must document /steward dept usage`);
+		assert(text.includes("/ordon dept"), `${label} must document /ordon dept usage`);
 		assert(
 			text.includes("直属 boss") || text.includes("boss 直属") || /direct(?:ly)? (?:to|under)(?: the)? boss/i.test(text),
 			`${label} must document the “direct to the boss” membership`,
@@ -689,7 +689,7 @@ check("Departments: README / DESIGN / prompts state the department-creation rule
 
 // Naming rule: departments are standing headcount, so samples must use functional names. The old help used to
 // demo "core / eng / cache / AI Infra", teaching people to create departments after source directories; this pins
-// "the department names in samples" as contract: /steward help and README's --部门/--dept arguments, the dept
+// "the department names in samples" as contract: /ordon help and README's --部门/--dept arguments, the dept
 // new|move|lead|suspend positions and the quoted samples in dept details must contain a Chinese functional word
 // and no technical term / source-directory word.
 check("Departments: every department-name sample in help and README is a functional name (no technical terms / source dirs)", () => {
@@ -787,8 +787,8 @@ check("Handover: docs state that messages persist while the manager seat is vaca
 check("UI: no full-screen frame, no footer takeover; the status line states the counterpart, headcount and running count", () => {
 	const tui = read("src/tui/ui.ts");
 	const frame = read("src/tui/frame.ts");
-	assert(!/class StewardFooter/.test(tui), "StewardFooter is gone: taking over the footer would cover pi's native footer");
-	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "the Steward panel only sits above the editor");
+	assert(!/class OrdonFooter/.test(tui), "OrdonFooter is gone: taking over the footer would cover pi's native footer");
+	assert(!/ui\.setFooter\(/.test(tui) && !/ui\.setStatus\(/.test(tui), "the Ordon panel only sits above the editor");
 	assert(!/tui\.showOverlay\(/.test(frame), "the full-screen overlay is gone (top bar / side rules)");
 	assert(/export function segLine\(/.test(frame) && /segLine\(/.test(tui), "the status bar must be laid out by display columns through frame.ts segLine()");
 	assert(/NARROW_COLUMNS/.test(tui) && /MAX_PANEL_ROWS/.test(tui), "the narrow-terminal width and the plan-box row cap must be defined");
@@ -823,7 +823,7 @@ check("Furlough/recall: archived content, the 30-minute window and the merge-wri
 		"DESIGN must have a furlough/recall section",
 	);
 	assert(design.includes("revived") && design.includes("dissolvedDep"), "DESIGN must spell out the reverse markers of merged writes");
-	assert(readme.includes("/steward recall"), "README must document the recall command");
+	assert(readme.includes("/ordon recall"), "README must document the recall command");
 	assert(/30 分钟|within 30 minutes/i.test(readme), "README must document the 30-minute window");
 	assert(readme.includes("archive/"), "README must document the archive directory");
 });
@@ -891,8 +891,8 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 			`${label}'s plan-box row cap must match MAX_PANEL_ROWS`,
 		);
 		assert(
-			/plan box/i.test(text) && text.includes("/steward status"),
-			`${label} must state that the panel shows the boss plan box and the full roster lives in /steward status`,
+			/plan box/i.test(text) && text.includes("/ordon status"),
+			`${label} must state that the panel shows the boss plan box and the full roster lives in /ordon status`,
 		);
 	}
 	const orgAxioms = read("src/prompts/org-axioms.md");
@@ -911,7 +911,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager prompts must state that dispatch and rework use create_wf");
 	assert(bossRules.includes("finish_wf") && managerRules.includes("finish_wf"), "the boss and manager prompts must state that settlement uses finish_wf");
 	assert(!bossRules.includes("rework_task") && !managerRules.includes("rework_task"), "the boss and manager prompts must not keep the retired rework_task tool");
-	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts must no longer auto-inject steward-map");
+	assert(!read("src/workflow/brief.ts").includes("</ordon-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts must no longer auto-inject ordon-map");
 	const bossTalk = read("src/tools/boss/talk.ts");
 	const memberTalk = read("src/tools/member/talk.ts");
 	const orgSchemas = read("src/tools/org-tool-schemas.ts");
@@ -1041,8 +1041,8 @@ check("view: the five task-panel tabs in the key table match the README plan ent
 		.split("\n")
 		.filter(
 			(line) =>
-				!line.trimStart().startsWith("| `/steward plan` |") &&
-				(line.includes("/steward plan") || (line.includes("/steward view") && line.includes("`p`"))),
+				!line.trimStart().startsWith("| `/ordon plan` |") &&
+				(line.includes("/ordon plan") || (line.includes("/ordon view") && line.includes("`p`"))),
 		);
 	assert(planLines.length > 0, "README must keep the plan entry documented");
 	for (const line of planLines) {
@@ -1340,16 +1340,16 @@ check("Anti-drift: unified wf primitives, member sync RPC, direct-command gate, 
 	assert(worktreeSrc.includes('"--squash"') && worktreeSrc.includes("SQUASH_MSG"), "worktree.ts must support --squash merges and SQUASH_MSG conflict detection");
 });
 
-// The repo map really lives at the state root `paths.root/map.md` (default team `.pi/steward/`, named team `teams/<name>/`):
-// hardcoding `.pi/steward/map.md` sends members to the wrong file inside a named team, so this pins the rule.
-check("Repo map: docs must point at the state root `<paths.root>/map.md` and must not hardcode `.pi/steward/map.md`", () => {
+// The repo map really lives at the state root `paths.root/map.md` (default team `.pi/ordon/`, named team `teams/<name>/`):
+// hardcoding `.pi/ordon/map.md` sends members to the wrong file inside a named team, so this pins the rule.
+check("Repo map: docs must point at the state root `<paths.root>/map.md` and must not hardcode `.pi/ordon/map.md`", () => {
 	const promptFiles = readdirSync(join(root, "src/prompts"), { withFileTypes: true })
 		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
 		.map((entry) => `src/prompts/${entry.name}`);
 	for (const file of ["README.md", "docs/DESIGN.md", ...promptFiles]) {
 		assert(
-			!read(file).includes("`.pi/steward/map.md`"),
-			`${file} still hardcodes the repo map as \`.pi/steward/map.md\` (it lives under the state root paths.root; a named team uses teams/<name>/)`,
+			!read(file).includes("`.pi/ordon/map.md`"),
+			`${file} still hardcodes the repo map as \`.pi/ordon/map.md\` (it lives under the state root paths.root; a named team uses teams/<name>/)`,
 		);
 	}
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
@@ -1357,8 +1357,8 @@ check("Repo map: docs must point at the state root `<paths.root>/map.md` and mus
 	}
 });
 
-// Team-scoped state lives under `.pi/steward/teams/<name>/` (default `teams/default/`), so docs and prompts that
-// spell `.pi/steward/agents|members|logs|board.md|tasks.json|...` without the team prefix send readers of a named
+// Team-scoped state lives under `.pi/ordon/teams/<name>/` (default `teams/default/`), so docs and prompts that
+// spell `.pi/ordon/agents|members|logs|board.md|tasks.json|...` without the team prefix send readers of a named
 // team to the wrong file. Project-wide exceptions stay legal: the shared config, `active-team`, `tmp/`, the global
 // crash log and the project-level `agents/boss.md` fallback. Member deliverables additionally need `members/<dir>/`.
 check("Team state: docs, module docs, root AGENTS and prompts must not hardcode team-scoped paths at the project root", () => {
@@ -1388,7 +1388,7 @@ check("Team state: docs, module docs, root AGENTS and prompts must not hardcode 
 	for (const file of files) {
 		const text = isAbsolute(file) ? readFileSync(file, "utf8") : read(file);
 		for (const hit of teamStatePathHits(text)) {
-			assert(false, `${file}:${hit} hardcodes team-scoped state at the project root; use .pi/steward/teams/<name>/...`);
+			assert(false, `${file}:${hit} hardcodes team-scoped state at the project root; use .pi/ordon/teams/<name>/...`);
 		}
 	}
 	for (const file of ["README.md", "README.zh-CN.md", "src/prompts/member.md"]) {
@@ -1476,7 +1476,7 @@ check("Repository: no tracked file may keep unresolved conflict markers (workflo
 // The fixture's git operations only touch the throwaway repo's index (init/add/update-index), never commit: no
 // dependency on user hooks, signing or identity config.
 check("Repository: conflict-marker gate self-test (a synthetic git repo hits workflow/config/test fixtures; setext, inline, 8-char runs, non-regular files and untracked files stay clean)", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-conflict-selftest-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-conflict-selftest-"));
 	try {
 		const write = (file, lines) => {
 			const abs = join(dir, file);
@@ -2004,9 +2004,9 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/extension/pause-target.test.ts",
 		"test/extension/reload-and-input.test.ts",
 		"test/extension/repo-map.test.ts",
-		"test/extension/steward-bilingual.test.ts",
+		"test/extension/ordon-bilingual.test.ts",
 		"test/extension/team-recovery-degraded.test.ts",
-		"test/extension/steward-command-ux.test.ts",
+		"test/extension/ordon-command-ux.test.ts",
 		"test/extension/worktree-commands.test.ts",
 		"test/extension/worktree-probe-reporting.test.ts",
 		"test/i18n/pick-lang.test.ts",
@@ -2450,7 +2450,7 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 
 // Contract check for user-facing tool parameters and runtime display labels across README.md, README.zh-CN.md, and docs/DESIGN.md
 // so newer capabilities (`preview`, `format: "json"|"definition"`, linear worktree preview/merge, `[ORG]`, Allocation vs Execution,
-// `AWAITING SETTLEMENT`, and `/steward cost` orchestration diagnostics) do not silently drift from live code.
+// `AWAITING SETTLEMENT`, and `/ordon cost` orchestration diagnostics) do not silently drift from live code.
 check("README & docs: user-facing tool signatures and key display labels stay aligned with live runtime", () => {
 	const readmeZh = read("README.zh-CN.md");
 	const designDoc = read("docs/DESIGN.md");
@@ -2481,8 +2481,8 @@ check("README & docs: user-facing tool signatures and key display labels stay al
 		assert(docText.includes("[ORG]"), `${label} must document the Tier-2 [ORG] overview tree`);
 		assert(docText.includes("Allocation") && docText.includes("Execution"), `${label} must document the Allocation vs Execution distinction`);
 		assert(
-			docText.includes("/steward cost") && (docText.includes("orchestration") || docText.includes("编排流转")),
-			`${label} must document /steward cost orchestration diagnostics`,
+			docText.includes("/ordon cost") && (docText.includes("orchestration") || docText.includes("编排流转")),
+			`${label} must document /ordon cost orchestration diagnostics`,
 		);
 	}
 

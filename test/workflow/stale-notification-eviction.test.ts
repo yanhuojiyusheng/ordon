@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
+import { bossBufferOwnerFile, ordonPaths } from "../../src/project/paths.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -23,7 +23,7 @@ import {
 	type QueuedFollowUp,
 } from "../../src/workflow/followup-batch.ts";
 import { push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 
 const tmpDirs: string[] = [];
@@ -145,9 +145,9 @@ it("notification guard: validates deliver, progress, blocker, stall, talk, and s
 });
 
 it("boss queues: finish_task eagerly evicts stale deliver notifications, skips empty wakes, and keeps live siblings + fresh [Capacity]", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-boss-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-boss-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -158,7 +158,7 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-stale-boss",
 		idleCoalesceMs: 0,
@@ -270,9 +270,9 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 });
 
 it("persisted boss-buffer and restart: stale queued receipt is dropped on replay and acknowledged on disk without resurrecting", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-persist-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-persist-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -280,7 +280,7 @@ it("persisted boss-buffer and restart: stale queued receipt is dropped on replay
 
 	const sessionId = "sess-stale-persist";
 	const bossMsgs1: string[] = [];
-	const rt1 = new StewardRuntime({
+	const rt1 = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		idleCoalesceMs: 0,
@@ -326,7 +326,7 @@ it("persisted boss-buffer and restart: stale queued receipt is dropped on replay
 
 	// New runtime restarts with the same sessionId and hydrates the persisted boss buffer
 	const bossMsgs2: string[] = [];
-	const rt2 = new StewardRuntime({
+	const rt2 = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		idleCoalesceMs: 0,
@@ -349,9 +349,9 @@ it("persisted boss-buffer and restart: stale queued receipt is dropped on replay
 });
 
 it("rework and talk semantics: rework evicts stale v1 deliver while talk and auto-closed explorer notices survive task closure", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-rework-talk-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-rework-talk-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -361,7 +361,7 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-rework-talk",
 		idleCoalesceMs: 0,
@@ -430,9 +430,9 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 });
 
 it("wait barrier & manager queues & handover replay: stale receipts are pruned everywhere while live siblings deliver cleanly", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-mgr-barrier-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-mgr-barrier-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -445,7 +445,7 @@ it("wait barrier & manager queues & handover replay: stale receipts are pruned e
 
 	const bossPayloads: string[] = [];
 	const memberInserts: { member: string; text: string }[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-stale-mgr-barrier",
 		idleCoalesceMs: 0,
@@ -621,16 +621,16 @@ it("narrow bg_complete eviction strips only the acknowledged bg part from a merg
 });
 
 it("evicting an acknowledged bg_complete in a merged batch does not settle the sibling deliver receipt marker", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-stale-bg-merged-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-stale-bg-merged-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-stale-bg-merged",
 		idleCoalesceMs: 0,
@@ -724,9 +724,9 @@ it("evicting an acknowledged bg_complete in a merged batch does not settle the s
 });
 
 it("capacity & tail-alert coalescing: merges multi-task awaiting_acceptance into one alert and enforces 5-minute owner cooldown", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-coalesce-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-coalesce-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [

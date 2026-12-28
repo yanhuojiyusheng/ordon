@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { applyHire } from "../../src/team/authz.ts";
 import { departmentBy, appointManager } from "../../src/team/department.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 /**
@@ -60,7 +60,7 @@ it("hire: an explicit manager hire still seats the lead and appointManager demot
 it("hire: a runtime hire reports the unseated manager as a warning and keeps the seat empty on disk", async () => {
 	const { dir, paths } = vacantDepartment("hire-vacant-runtime");
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {}, onWarning: (message) => void warnings.push(message) });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {}, onWarning: (message) => void warnings.push(message) });
 	try {
 		const result = await runtime.hire([{ name: "w2", codename: "Newbie", role: "worker", department: "d" }]);
 		expect(result.ok, `the approval-free hire should be admitted: ${result.message}`).toBeTruthy();

@@ -145,4 +145,4 @@ export {
 	type WfPaneState,
 } from "./wf-pane.js";
 export { buildViewWorkflows, WF_HISTORY_LIMIT, wfProgress, type RawWorkflows } from "./wf-snapshot.js";
-export { emptyScreen, StewardViewComponent, StewardViewController, type ViewHostBridge } from "./view.js";
+export { emptyScreen, OrdonViewComponent, OrdonViewController, type ViewHostBridge } from "./view.js";

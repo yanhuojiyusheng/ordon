@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { pickLang, type BilingualText, type StewardLanguage } from "../../src/i18n/index.js";
+import { pickLang, type BilingualText, type OrdonLanguage } from "../../src/i18n/index.js";
 
 const SAMPLE: BilingualText = { en: "Manager", zh: "主管" };
 
@@ -13,6 +13,6 @@ it("pickLang: en yields English, zh yields Chinese", () => {
 });
 
 it("pickLang: language union only contains en/zh", () => {
-	const langs: StewardLanguage[] = ["en", "zh"];
+	const langs: OrdonLanguage[] = ["en", "zh"];
 	expect(langs.map((lang) => pickLang(lang, SAMPLE))).toEqual(["Manager", "主管"]);
 });

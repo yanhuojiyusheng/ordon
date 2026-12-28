@@ -18,13 +18,13 @@
 
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { authorize } from "../../src/team/authz.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createWfForHost, onWorkflowTaskDeliveredForHost } from "../../src/workflow/graph-engine.js";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, TaskStore } from "../../src/workflow/task-store.js";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
@@ -33,7 +33,7 @@ function freshRepo(tag: string): string {
 }
 
 function setupOptionATeam(dir: string) {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	team.departments.push(
@@ -89,7 +89,7 @@ function makeAwaitingWf(
 
 function stubRuntime(dir: string, sessionId: string) {
 	const delivered: Array<{ route: string; text: string }> = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId,
 		idleCoalesceMs: 0,

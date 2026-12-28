@@ -1,5 +1,5 @@
 import type { NotPromise } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type {
 	HireDepartmentExistingMove,
@@ -15,7 +15,7 @@ import type {
 	Member,
 	MemberUsage,
 	Role,
-	StewardConfig,
+	OrdonConfig,
 	Team,
 	ThinkingLevel,
 } from "../team/types.js";
@@ -131,7 +131,7 @@ export type SendTalkResult =
 import type { BossFault } from "./boss-fault.js";
 
 export interface PauseWorkOptions {
-	/** Pause boss alongside the team (e.g. manual `/steward pause` while boss is active, or boss interruption auto-pause). */
+	/** Pause boss alongside the team (e.g. manual `/ordon pause` while boss is active, or boss interruption auto-pause). */
 	pauseBoss?: boolean;
 	/** Structured foreground boss fault recorded when auto-pausing due to an abnormal boss interruption. */
 	bossFault?: BossFault;
@@ -144,7 +144,7 @@ export interface PauseResult {
 	/** Whether boss itself was included in this pause. */
 	bossPaused?: boolean;
 	message: string;
-	/** The Chinese counterpart of `message` for the human-facing `/steward pause` echo; the model side only ever reads `message`. */
+	/** The Chinese counterpart of `message` for the human-facing `/ordon pause` echo; the model side only ever reads `message`. */
 	messageZh?: string;
 }
 
@@ -155,7 +155,7 @@ export interface ResumeResult {
 	/** Whether boss had been paused (or held an active fault) before this resume. */
 	bossResumed?: boolean;
 	message: string;
-	/** The Chinese counterpart of `message` for the human-facing `/steward resume` echo; the model side only ever reads `message`. */
+	/** The Chinese counterpart of `message` for the human-facing `/ordon resume` echo; the model side only ever reads `message`. */
 	messageZh?: string;
 }
 
@@ -264,9 +264,9 @@ export interface ReloadWaitState {
 	barriers: import("./wait-barrier.js").WaitBarrierSnapshot[];
 }
 
-export interface StewardRuntimeOptions {
+export interface OrdonRuntimeOptions {
 	cwd: string;
-	/** /** Team name to load (defaults to reading `PI_STEWARD_TEAM` / `active-team` / `"default"`). */
+	/** /** Team name to load (defaults to reading `PI_ORDON_TEAM` / `active-team` / `"default"`). */
 	teamName?: string;
 	/** /** Persisted foreground Pi session. Tasks from one-off sessions live in-process only. */
 	sessionId?: string;
@@ -303,7 +303,7 @@ export interface StewardRuntimeOptions {
 	defaultModel?: { model?: string; thinkingLevel?: ThinkingLevel };
 	/**
 	 * Recovery mode: build with an empty roster and the default config instead of reading `team.json` / the project config.
-	 * Only the recovery-class `/steward team list|use|delete|clear` handler constructs such a runtime, precisely when the on-disk roster or
+	 * Only the recovery-class `/ordon team list|use|delete|clear` handler constructs such a runtime, precisely when the on-disk roster or
 	 * config is what broke; every other command and every tool still goes through `ensureRuntime`, which rethrows, so writes stay fail-closed.
 	 */
 	recovery?: boolean;
@@ -351,7 +351,7 @@ export function hasVisibleText(text: string): boolean {
 	return text.replace(INVISIBLE, "").trim().length > 0;
 }
 
-/** /** Set of StewardRuntime instances still alive in this process, so same-process `worktreeClaim` liveness checks can tell stopped instances apart. */
+/** /** Set of OrdonRuntime instances still alive in this process, so same-process `worktreeClaim` liveness checks can tell stopped instances apart. */
 const activeRuntimeInstances = new Set<string>();
 
 export function registerRuntimeInstance(instanceId: string): void {
@@ -368,16 +368,16 @@ export function isRuntimeInstanceActive(instanceId: string): boolean {
 
 
 /**
- * * Controlled context shared by the runtime sub-controllers (Roster / Delivery / Tasks) and the `StewardRuntime` shell.
+ * * Controlled context shared by the runtime sub-controllers (Roster / Delivery / Tasks) and the `OrdonRuntime` shell.
  *
 *
- * * Single source of truth: all mutable state still lives on the `StewardRuntime` instance and is read and written through strongly typed host interfaces.
+ * * Single source of truth: all mutable state still lives on the `OrdonRuntime` instance and is read and written through strongly typed host interfaces.
  */
 export interface RuntimeHost {
 	readonly instanceId: string;
 	readonly cwd: string;
-	readonly paths: StewardPaths;
-	readonly config: StewardConfig;
+	readonly paths: OrdonPaths;
+	readonly config: OrdonConfig;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
 	readonly worktrees: WorktreeCoordinator;
@@ -386,7 +386,7 @@ export interface RuntimeHost {
 	readonly followUpBatcher: FollowUpBatcher;
 	readonly steerBatcher: SteerBatcher;
 	readonly usageTracker: TaskUsageTracker;
-	readonly options: StewardRuntimeOptions;
+	readonly options: OrdonRuntimeOptions;
 
 	readonly pending: Map<string, QueuedTask>;
 	readonly concurrentTasks: Set<string>;

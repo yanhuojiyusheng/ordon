@@ -1812,7 +1812,7 @@ function resolveToolDirectoryWordValue(
 			pos = expansion.offset;
 			continue;
 		}
-		const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+		const sub = /^\$\{__ORDON_SUB_(\d+)__\}$/.exec(expansion.raw);
 		if (sub) {
 			const inner = ctx.substitutions[Number(sub[1])];
 			if (inner !== undefined && /^\s*pwd(?:\s+-[LP])*\s*$/.test(inner)) {

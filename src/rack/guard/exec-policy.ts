@@ -66,7 +66,7 @@ export interface ExecutionPolicyInput {
 	actor: ExecutionActor;
 	cwd: string;
 	repoRoot?: string;
-	/** Active team name used to scope `.pi/steward/sandbox-cache/<team>/<member>` cleanly across teams. */
+	/** Active team name used to scope `.pi/ordon/sandbox-cache/<team>/<member>` cleanly across teams. */
 	teamName?: string;
 	/** Explicit worktree-lock / isolation-directory flag known by the host/session (e.g. Rack `worktreeLock`, bg_task bound to a worktree). */
 	hasWorktreeLock?: boolean;

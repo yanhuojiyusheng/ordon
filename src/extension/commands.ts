@@ -18,29 +18,29 @@ import {
 	normalizeTeamName,
 	projectSandboxCacheDir,
 	projectTmpDir,
-	stewardPaths,
+	ordonPaths,
 	teamExists,
-	wipeStewardState,
+	wipeOrdonState,
 	worktreeArtifacts,
 	writeActiveTeam,
 } from "../project/paths.js";
 import { withFileLock } from "../project/lock.js";
 import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 import { clearProjectSandboxCacheDir, clearProjectTmpDir } from "../project/tmp-cleanup.js";
-import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
 import { loadTeam, writeJsonAtomic } from "../team/team.js";
-import { DEFAULT_CONFIG, type Role, type StewardConfig } from "../team/types.js";
+import { DEFAULT_CONFIG, type Role, type OrdonConfig } from "../team/types.js";
 import { withDialogGuard } from "../tui/dialog.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import {
 	formatSettingsSummary,
-	openStewardSettingsDialog,
+	openOrdonSettingsDialog,
 	parseSettingCliAssignment,
 	scopeShortLabel,
 	type AvailableModelOption,
 	type AvailableSkillOption,
-	type StewardSettingsBridge,
+	type OrdonSettingsBridge,
 } from "../tui/settings.js";
 import type { MessageZh } from "../workflow/message-zh.js";
 
@@ -52,7 +52,7 @@ import type { MessageZh } from "../workflow/message-zh.js";
 export function sanitizeNotifyText(text: string): string {
 	return text
 		.split("\n")
-		// Tab is indentation (`/steward worktree show` prints diff lines with tabs, so "column 2 of the line" must stay decidable after
+		// Tab is indentation (`/ordon worktree show` prints diff lines with tabs, so "column 2 of the line" must stay decidable after
 		// the text reaches the plain-text sink): `replaceControlCharacters` would flatten it to a single space, so expand it to two
 		// spaces first and sanitize the expanded line. Two is the width `\t` occupies for the ASCII diff indentation we forward.
 		.map((line) => sanitizeCellText(line.replaceAll("\t", "  ")))
@@ -60,10 +60,10 @@ export function sanitizeNotifyText(text: string): string {
 }
 
 /** The extension's single notify choke point: every `ctx.ui.notify` call goes through here (see `sanitizeNotifyText`). */
-function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "warning" | "error" = "info"): void {
+function notify(ctx: OrdonCommandDeps["ctx"], text: string, level: "info" | "warning" | "error" = "info"): void {
 	ctx.ui.notify(sanitizeNotifyText(text), level);
 }
-import type { StewardRuntime } from "../workflow/runtime.js";
+import type { OrdonRuntime } from "../workflow/runtime.js";
 import {
 	formatEnvironmentReadinessReport,
 	inspectEnvironmentReadiness,
@@ -82,15 +82,15 @@ import {
 	resolveMergeTarget,
 	type WorktreeProbeFailure,
 } from "../workflow/worktree.js";
-import type { StewardCommandDeps } from "./steward.js";
+import type { OrdonCommandDeps } from "./ordon.js";
 
 /** Command-layer copy: one variant per current UI language; the zh side keeps its existing Chinese verbatim and en is the default. */
-function tr(lang: StewardLanguage, en: string, zh: string): string {
+function tr(lang: OrdonLanguage, en: string, zh: string): string {
 	return pickLang(lang, { en, zh });
 }
 
 /** One failure per line, keeping the subject prefix so a probe failure is attributable instead of looking like a generic cleanup error. */
-function formatProbeFailureDetails(lang: StewardLanguage, failures: WorktreeProbeFailure[]): string {
+function formatProbeFailureDetails(lang: OrdonLanguage, failures: WorktreeProbeFailure[]): string {
 	return failures
 		.map((failure) => tr(
 			lang,
@@ -102,25 +102,25 @@ function formatProbeFailureDetails(lang: StewardLanguage, failures: WorktreeProb
 
 /** Command echo copy: when the backend receipt carries `messageZh` (the human-facing Chinese source), the zh UI echoes it verbatim; en (or a receipt without it) echoes `message`.
  * `messageZh` may only be read on the command path: the tool `execute()` path already strips it via `stripMessageZh`. */
-function humanText(lang: StewardLanguage, res: { message: string } & MessageZh): string {
+function humanText(lang: OrdonLanguage, res: { message: string } & MessageZh): string {
 	return pickLang(lang, { en: res.message, zh: res.messageZh ?? res.message });
 }
 
 /** Current UI language (en when unset); computed per call so hot switches apply immediately, never cached. */
-function langOf(deps: StewardCommandDeps): StewardLanguage {
+function langOf(deps: OrdonCommandDeps): OrdonLanguage {
 	// A fixture may have no config field at all (command-path-only tests), so fullConfigOf cannot be fed directly.
-	const cfg: { language?: StewardLanguage } | undefined = deps.runtime.config;
+	const cfg: { language?: OrdonLanguage } | undefined = deps.runtime.config;
 	return cfg?.language === "zh" ? "zh" : "en";
 }
 
-/** Usage text for `/steward hire`: **the single copy**, shared by the command entry and the argument errors (do not write it again in steward.ts). */
+/** Usage text for `/ordon hire`: **the single copy**, shared by the command entry and the argument errors (do not write it again in ordon.ts). */
 const HIRE_USAGE_ZH =
-	'用法：/steward hire <name>[:codename] ... [--部门 d | --部门 "带空格的名称"]（成员参数一律写在 --部门 之前：裸写与等号形式都不认后面的游离词；带空格的部门名请用引号）';
+	'用法：/ordon hire <name>[:codename] ... [--部门 d | --部门 "带空格的名称"]（成员参数一律写在 --部门 之前：裸写与等号形式都不认后面的游离词；带空格的部门名请用引号）';
 
 /** hire usage (bilingual). CLI paths always pass the current language explicitly. */
-export function hireUsage(lang: StewardLanguage = "en"): string {
+export function hireUsage(lang: OrdonLanguage = "en"): string {
 	return pickLang(lang, {
-		en: 'Usage: /steward hire <name>[:codename] ... [--dept d | --dept "name with spaces"] (member args go before --dept: bare and `=` forms reject any trailing word; quote department names that contain spaces)',
+		en: 'Usage: /ordon hire <name>[:codename] ... [--dept d | --dept "name with spaces"] (member args go before --dept: bare and `=` forms reject any trailing word; quote department names that contain spaces)',
 		zh: HIRE_USAGE_ZH,
 	});
 }
@@ -145,7 +145,7 @@ export class DeptArgsError extends Error {
 /**
  * Reads one possibly space-bearing department name from `args[start]` (read-only, writing no state).
  *
- * `parseStewardCommand()` splits on whitespace and **does not strip quotes for the user**, so a quoted two-word name
+ * `parseOrdonCommand()` splits on whitespace and **does not strip quotes for the user**, so a quoted two-word name
  * arrives as two tokens (an opening quote glued to the first word and a closing quote glued to the second). This joins
  * the tokens back under the quotes; the bare spelling takes only this one token (department commands carry further
  * arguments in the same segment, so it must not over-consume).
@@ -157,7 +157,7 @@ function readQuotedToken(
 	flag: string,
 	args: readonly string[],
 	start: number,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	kind: "department" | "member",
 ): { value: string; next: number; quoted: boolean } {
 	const head = args[start] ?? "";
@@ -190,7 +190,7 @@ export function readQuotedDeptName(
 	flag: string,
 	args: readonly string[],
 	start: number,
-	lang: StewardLanguage = "zh",
+	lang: OrdonLanguage = "zh",
 ): { value: string; next: number; quoted: boolean } {
 	return readQuotedToken(flag, args, start, lang, "department");
 }
@@ -200,7 +200,7 @@ export function readQuotedMemberName(
 	flag: string,
 	args: readonly string[],
 	start: number,
-	lang: StewardLanguage = "zh",
+	lang: OrdonLanguage = "zh",
 ): { value: string; next: number; quoted: boolean } {
 	return readQuotedToken(flag, args, start, lang, "member");
 }
@@ -240,10 +240,10 @@ export interface QuotedArgToken {
 
 /**
  * Split `raw` into whitespace-separated tokens while honoring matching single/double quotes that may span tokens
- * (`"Ada Lovelace"` arrives from parseStewardCommand as `'"Ada' 'Lovelace"'`). `start`/`end` are character offsets in `raw`
+ * (`"Ada Lovelace"` arrives from parseOrdonCommand as `'"Ada' 'Lovelace"'`). `start`/`end` are character offsets in `raw`
  * so callers can keep free-text instructions verbatim. Unclosed quotes or trailing junk after a closing quote throw MemberArgsError.
  */
-export function scanQuotedArgs(raw: string, lang: StewardLanguage = "en"): QuotedArgToken[] {
+export function scanQuotedArgs(raw: string, lang: OrdonLanguage = "en"): QuotedArgToken[] {
 	const tokens: QuotedArgToken[] = [];
 	let i = 0;
 	while (i < raw.length) {
@@ -321,7 +321,7 @@ function findSpaceContainingMemberRow(rows: readonly MemberArgRosterRow[], text:
 /** Unwrap one fully quoted argument (e.g. `"Ada Lovelace"`), leaving unquoted text untouched. */
 export function unquoteSingleArg(
 	raw: string,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { ok: true; value: string; quoted: boolean } | { ok: false; message: string } {
 	const trimmed = raw.trim();
 	if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return { ok: true, value: trimmed, quoted: false };
@@ -360,7 +360,7 @@ export function findAmbiguousMemberSpan(
 }
 
 /** Refusal copy for an unquoted member argument that could be one space-containing codename or several arguments. */
-export function ambiguousMemberArgsMessage(lang: StewardLanguage, text: string, member: MemberArgRosterRow): string {
+export function ambiguousMemberArgsMessage(lang: OrdonLanguage, text: string, member: MemberArgRosterRow): string {
 	const who = `${member.codename}(${member.name})`;
 	return tr(
 		lang,
@@ -369,11 +369,11 @@ export function ambiguousMemberArgsMessage(lang: StewardLanguage, text: string, 
 	);
 }
 
-/** Parse `/steward fire` arguments with quote support and ambiguity refusal; flags stay for the caller's flag check. */
+/** Parse `/ordon fire` arguments with quote support and ambiguity refusal; flags stay for the caller's flag check. */
 export function parseFireArgs(
 	raw: string,
 	rows: readonly MemberArgRosterRow[],
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { ok: true; names: string[]; flags: string[] } | { ok: false; message: string } {
 	let tokens: QuotedArgToken[];
 	try {
@@ -391,11 +391,11 @@ export function parseFireArgs(
 	return { ok: true, names: tokens.map((token) => resolveMemberIdentifier(rows, token.value)), flags: [] };
 }
 
-/** Parse `/steward compact <target> [instructions]`: only the first target and unquoted prefix are parsed; instructions stay verbatim free text. */
+/** Parse `/ordon compact <target> [instructions]`: only the first target and unquoted prefix are parsed; instructions stay verbatim free text. */
 export function parseCompactTargetArgs(
 	raw: string,
 	rows: readonly MemberArgRosterRow[],
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { ok: true; target: string; instructions?: string } | { ok: false; message: string } {
 	const input = raw.trimStart();
 	if (!input) return { ok: true, target: "" };
@@ -467,7 +467,7 @@ const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
  * `undefined` means `--dept` was not given (not a whole-department recall).
  * Tokens before the flag are rejected (`recall w1 --dept docs`): dropping them would recall the whole department instead of `w1`.
  */
-export function parseRecallDepartment(rest: readonly string[], lang: StewardLanguage = "zh"): string | undefined {
+export function parseRecallDepartment(rest: readonly string[], lang: OrdonLanguage = "zh"): string | undefined {
 	let index = -1;
 	let inline: string | undefined;
 	for (let i = 0; i < rest.length; i++) {
@@ -522,10 +522,10 @@ export function parseRecallDepartment(rest: readonly string[], lang: StewardLang
 }
 
 /**
- * Parses `/steward hire w1:rock w2:may --dept docs`.
+ * Parses `/ordon hire w1:rock w2:may --dept docs`.
  *
  * Department names may contain spaces (`assertDepartmentName()` only rejects empty / newline / tab / >24 chars), but the
- * `/steward` path splits arguments on whitespace (`parseStewardCommand()` uses `text.split(/\s+/)`), so the `Infra` in
+ * `/ordon` path splits arguments on whitespace (`parseOrdonCommand()` uses `text.split(/\s+/)`), so the `Infra` in
  * `--dept AI Infra` cannot be told apart from "second half of the name" vs "next member" — the old implementation hired
  * it into the roster (the P1 ghost-member bug, `Infra` / `extra`).
  *
@@ -541,7 +541,7 @@ export function parseRecallDepartment(rest: readonly string[], lang: StewardLang
  */
 export function parseHireArgs(
 	args: string[],
-	lang: StewardLanguage = "zh",
+	lang: OrdonLanguage = "zh",
 ): Array<{ name: string; codename?: string; role: Role; department?: string }> {
 	const DASH = /^(?:--部门|--dept)$/;
 	const INLINE = /^(?:--部门|--dept)=(.*)$/;
@@ -571,7 +571,7 @@ export function parseHireArgs(
 		if (head.startsWith("-") && !(head[0] === '"' || head[0] === "'")) {
 			throw new HireArgsError(tr(lang, `${flag} needs a department name (not another option)`, `${flag} 后面要写部门名（不是另一个选项）`));
 		}
-		// Quoted form: parseStewardCommand does not strip quotes for the user, so the quote characters stay inside the token,
+		// Quoted form: parseOrdonCommand does not strip quotes for the user, so the quote characters stay inside the token,
 		// and this joins the whole name back under the quotes — the only command-line spelling that may contain spaces.
 		const quote = head[0] === '"' || head[0] === "'" ? head[0] : "";
 		if (quote) {
@@ -673,10 +673,10 @@ export function parseHireArgs(
 }
 
 export function renderRoster(
-	rows: ReturnType<StewardRuntime["lines"]>,
+	rows: ReturnType<OrdonRuntime["lines"]>,
 	focus?: string,
 	departments?: ReadonlyArray<{ name: string; parent?: string; depth?: number; temporary?: boolean }>,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string[] {
 	const metaByDept = new Map((departments ?? []).map((d) => [d.name, d]));
 	const hasHierarchy = Boolean(departments?.some((d) => (d.depth ?? 1) > 1 || Boolean(d.parent)));
@@ -706,7 +706,7 @@ export function renderRoster(
 const PARENT_FLAG = /^(?:--parent|--父部门)$/;
 const PARENT_INLINE = /^(?:--parent|--父部门)=([\s\S]*)$/;
 
-export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleDeptCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	const action = rest[0] ?? "";
@@ -727,8 +727,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			const leadText = d.vacancy
 				? tr(
 					lang,
-					`(manager vacancy; fill it with /steward dept lead ${name} <member>)`,
-					`（部长空缺，用 /steward dept lead ${name} <成员> 补任）`,
+					`(manager vacancy; fill it with /ordon dept lead ${name} <member>)`,
+					`（部长空缺，用 /ordon dept lead ${name} <成员> 补任）`,
 				)
 				: tr(lang, `manager ${manager}`, `部长 ${manager}`);
 			const sep = pickLang(lang, { en: ", ", zh: "、" });
@@ -749,8 +749,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	if (action === "move") {
 		const usage = tr(
 			lang,
-			'Usage: /steward dept move <dept|direct> <member...> (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept move "AI Infra" "Ada Lovelace")',
-			'用法：/steward dept move <部门名|direct> <成员名...>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept move "AI Infra" "Ada Lovelace"）',
+			'Usage: /ordon dept move <dept|direct> <member...> (quote department names or member codenames that contain spaces, or use the internal member id: /ordon dept move "AI Infra" "Ada Lovelace")',
+			'用法：/ordon dept move <部门名|direct> <成员名...>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/ordon dept move "AI Infra" "Ada Lovelace"）',
 		);
 		let target: string;
 		let memberEntries: Array<{ value: string; quoted: boolean }>;
@@ -799,8 +799,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	if (action === "suspend") {
 		const usage = tr(
 			lang,
-			'Usage: /steward dept suspend <dept> [note] (quote department names that contain spaces: /steward dept suspend "AI Infra" [note])',
-			'用法：/steward dept suspend <部门名> [说明]（带空格的部门名请用引号：/steward dept suspend "AI Infra" [说明]）',
+			'Usage: /ordon dept suspend <dept> [note] (quote department names that contain spaces: /ordon dept suspend "AI Infra" [note])',
+			'用法：/ordon dept suspend <部门名> [说明]（带空格的部门名请用引号：/ordon dept suspend "AI Infra" [说明]）',
 		);
 		// Space-bearing department names require quotes: a bare second word cannot be told apart from a note vs the name's tail;
 		// the old implementation took only the first token, so `dept suspend AI Infra` looked for a department named `AI`
@@ -862,13 +862,13 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		const usage = action === "new"
 			? tr(
 				lang,
-				'Usage: /steward dept new <dept> <member> [--parent <parent dept>] (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept new "AI Infra" "Ada Lovelace")',
-				'用法：/steward dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept new "AI Infra" "Ada Lovelace"）',
+				'Usage: /ordon dept new <dept> <member> [--parent <parent dept>] (quote department names or member codenames that contain spaces, or use the internal member id: /ordon dept new "AI Infra" "Ada Lovelace")',
+				'用法：/ordon dept new <部门名> <成员名> [--parent <父部门>]（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/ordon dept new "AI Infra" "Ada Lovelace"）',
 			)
 			: tr(
 				lang,
-				'Usage: /steward dept lead <dept> <member> (quote department names or member codenames that contain spaces, or use the internal member id: /steward dept lead "AI Infra" "Ada Lovelace")',
-				'用法：/steward dept lead <部门名> <成员名>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/steward dept lead "AI Infra" "Ada Lovelace"）',
+				'Usage: /ordon dept lead <dept> <member> (quote department names or member codenames that contain spaces, or use the internal member id: /ordon dept lead "AI Infra" "Ada Lovelace")',
+				'用法：/ordon dept lead <部门名> <成员名>（带空格的部门名或成员代号请用引号，也可直接写内部成员 ID：/ordon dept lead "AI Infra" "Ada Lovelace"）',
 			);
 		let name: string;
 		let who: string | undefined;
@@ -941,8 +941,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 		notify(ctx,
 			tr(
 				lang,
-				"The CLI has no `dept dissolve`: to put a whole live department on temporary leave use /steward dept suspend <dept> [note] (30-minute recall; a department with no members is permanently dissolved instead). Empty-shell dissolution is also available model-side: the boss/manager `dept({ action: \"dissolve\" })` tool retires a department that has no members and no sub-departments.",
-				"CLI 没有 `dept dissolve`：整部门暂离用 /steward dept suspend <部门名> [说明]（30 分钟内可召回；没有成员的部门会直接解散、不可召回）。空壳部门解散也可在模型侧用 `dept({ action: \"dissolve\" })` 工具安全解散无成员、无子部门的空部门。",
+				"The CLI has no `dept dissolve`: to put a whole live department on temporary leave use /ordon dept suspend <dept> [note] (30-minute recall; a department with no members is permanently dissolved instead). Empty-shell dissolution is also available model-side: the boss/manager `dept({ action: \"dissolve\" })` tool retires a department that has no members and no sub-departments.",
+				"CLI 没有 `dept dissolve`：整部门暂离用 /ordon dept suspend <部门名> [说明]（30 分钟内可召回；没有成员的部门会直接解散、不可召回）。空壳部门解散也可在模型侧用 `dept({ action: \"dissolve\" })` 工具安全解散无成员、无子部门的空部门。",
 			),
 			"warning",
 		);
@@ -958,13 +958,13 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 	);
 }
 
-export async function handleRecallCommand(rest: string[], restText: string, deps: StewardCommandDeps): Promise<void> {
+export async function handleRecallCommand(rest: string[], restText: string, deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	const deptUsage = tr(
 		lang,
-		'Usage: /steward recall --dept <dept> (quote department names that contain spaces: /steward recall --dept "AI Infra"; --dept="AI Infra" also works)',
-		"用法：/steward recall --dept <部门名>（带空格的部门名请用引号：/steward recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）",
+		'Usage: /ordon recall --dept <dept> (quote department names that contain spaces: /ordon recall --dept "AI Infra"; --dept="AI Infra" also works)',
+		"用法：/ordon recall --dept <部门名>（带空格的部门名请用引号：/ordon recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）",
 	);
 	let deptName: string | undefined;
 	try {
@@ -1028,7 +1028,7 @@ export async function handleRecallCommand(rest: string[], restText: string, deps
 	notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 }
 
-export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): void {
+export function handleDeliveryCommand(want: string, deps: OrdonCommandDeps): void {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	if (want !== "auto" && want !== "steer" && want !== "queue") {
@@ -1036,8 +1036,8 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 		notify(ctx,
 			tr(
 				lang,
-				`${bad}current delivery mode: ${runtime.config.bossDelivery} (usage: /steward delivery auto|steer|queue)`,
-				`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/steward delivery auto|steer|queue）`,
+				`${bad}current delivery mode: ${runtime.config.bossDelivery} (usage: /ordon delivery auto|steer|queue)`,
+				`${bad}当前回执方式：${runtime.config.bossDelivery}（用法：/ordon delivery auto|steer|queue）`,
 			),
 			"info",
 		);
@@ -1045,10 +1045,10 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	}
 	const path = runtime.paths.config;
 	let outcome: { ok: true } | { ok: false; message: string };
-	// Concurrency: `/steward settings` patches the same file through `patchConfigFile`, which takes `configLockPath`.
+	// Concurrency: `/ordon settings` patches the same file through `patchConfigFile`, which takes `configLockPath`.
 	// This read → merge → write must take the very same lock, otherwise a delivery write made from a stale read silently
 	// drops a config patch that landed in between (and vice versa). The whole read-validate-merge-write runs inside the
-	// lock; `configLockPath` keeps state-dir config locks under `.pi/steward-locks/`, outside wipeable state.
+	// lock; `configLockPath` keeps state-dir config locks under `.pi/ordon-locks/`, outside wipeable state.
 	try {
 		outcome = withFileLock(configLockPath(path), () => {
 			let raw: Record<string, unknown> = {};
@@ -1111,7 +1111,7 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	);
 }
 
-function collectAvailableModels(ctx: StewardCommandDeps["ctx"]): AvailableModelOption[] {
+function collectAvailableModels(ctx: OrdonCommandDeps["ctx"]): AvailableModelOption[] {
 	const registry = ctx.modelRegistry as
 		| {
 				getAvailable?: () => readonly { provider?: unknown; id?: unknown }[];
@@ -1167,7 +1167,7 @@ export function collectAvailableSkills(
 	return out;
 }
 
-function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): StewardConfig {
+function fullConfigOf(partial: OrdonCommandDeps["runtime"]["config"]): OrdonConfig {
 	return {
 		...DEFAULT_CONFIG,
 		...partial,
@@ -1183,7 +1183,7 @@ function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): Steward
 	};
 }
 
-export async function handleSettingsCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const isNamedTeam = (runtime.paths.teamName ?? DEFAULT_TEAM) !== DEFAULT_TEAM;
 	const availableScopes: ConfigScope[] = isNamedTeam ? ["team", "project", "global"] : ["project", "team", "global"];
@@ -1255,7 +1255,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 			}
 		}
 		const [keyRaw = "", ...valParts] = positional;
-		// `parseStewardCommand()` splits on whitespace without stripping quotes, so a value written as `"zh"` (or a
+		// `parseOrdonCommand()` splits on whitespace without stripping quotes, so a value written as `"zh"` (or a
 		// multi-word quoted value split across tokens) arrives with its outer quote characters: strip only a matching
 		// whole-value wrapper and hand every other form to the existing parser unchanged.
 		const parsed = parseSettingCliAssignment(keyRaw, stripMatchingQuotes(valParts.join(" ")), currentLang());
@@ -1272,14 +1272,14 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 		const lang = currentLang();
 		notify(ctx,
 			lang === "zh"
-				? "用法：/steward settings（交互面板）| /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]"
-				: "Usage: /steward settings (interactive) | /steward settings --plain | /steward settings set <key> <value> [--global|--project|--team]",
+				? "用法：/ordon settings（交互面板）| /ordon settings --plain | /ordon settings set <key> <value> [--global|--project|--team]"
+				: "Usage: /ordon settings (interactive) | /ordon settings --plain | /ordon settings set <key> <value> [--global|--project|--team]",
 			"warning",
 		);
 		return;
 	}
 
-	const bridge: StewardSettingsBridge = {
+	const bridge: OrdonSettingsBridge = {
 		getConfig: () => fullConfigOf(runtime.config),
 		getAvailableScopes: () => availableScopes,
 		getInitialScope: () => defaultScope,
@@ -1300,7 +1300,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 		},
 	};
 
-	const opened = await openStewardSettingsDialog(ctx as unknown as Parameters<typeof openStewardSettingsDialog>[0], bridge);
+	const opened = await openOrdonSettingsDialog(ctx as unknown as Parameters<typeof openOrdonSettingsDialog>[0], bridge);
 	if (!opened) {
 		const path = resolveConfigScopePath(runtime.paths, defaultScope);
 		const text = formatSettingsSummary(fullConfigOf(runtime.config), path);
@@ -1317,13 +1317,13 @@ function formatBytesCompact(bytes: number): string {
 }
 
 /**
- * `/steward clear`: scratch-file & optional sandbox toolchain-cache cleanup (touches no team state).
- * - default / `--tmp` / `tmp`: empties `.pi/steward/tmp/` only (preserves warm build caches).
- * - `--cache` / `cache`: empties `.pi/steward/sandbox-cache/` (Cargo/Gradle/Go/uv/mypy/pip/npm caches).
- * - `--all` / `all` (or `--tmp --cache`): empties both `.pi/steward/tmp/` and `.pi/steward/sandbox-cache/`.
- * Clearing team state is owned by `/steward team clear [name] [--force]`.
+ * `/ordon clear`: scratch-file & optional sandbox toolchain-cache cleanup (touches no team state).
+ * - default / `--tmp` / `tmp`: empties `.pi/ordon/tmp/` only (preserves warm build caches).
+ * - `--cache` / `cache`: empties `.pi/ordon/sandbox-cache/` (Cargo/Gradle/Go/uv/mypy/pip/npm caches).
+ * - `--all` / `all` (or `--tmp --cache`): empties both `.pi/ordon/tmp/` and `.pi/ordon/sandbox-cache/`.
+ * Clearing team state is owned by `/ordon team clear [name] [--force]`.
  */
-export function handleClearCommand(rest: string[], deps: StewardCommandDeps): void {
+export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void {
 	const { ctx } = deps;
 	const lang = langOf(deps);
 	let cleanTmp = false;
@@ -1343,8 +1343,8 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 		notify(ctx,
 			tr(
 				lang,
-				"/steward clear only cleans .pi/steward/tmp/ (default/--tmp) or .pi/steward/sandbox-cache/ (--cache / --all), touching no team data; to wipe a team use /steward team clear [name] [--force]",
-				"/steward clear 仅用于清理 .pi/steward/tmp/（默认/--tmp）或 .pi/steward/sandbox-cache/（--cache / --all），不碰任何团队数据；如需清空团队请用 /steward team clear [名称] [--force]",
+				"/ordon clear only cleans .pi/ordon/tmp/ (default/--tmp) or .pi/ordon/sandbox-cache/ (--cache / --all), touching no team data; to wipe a team use /ordon team clear [name] [--force]",
+				"/ordon clear 仅用于清理 .pi/ordon/tmp/（默认/--tmp）或 .pi/ordon/sandbox-cache/（--cache / --all），不碰任何团队数据；如需清空团队请用 /ordon team clear [名称] [--force]",
 			),
 			"warning",
 		);
@@ -1427,7 +1427,7 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 }
 
 /** Wipes all state and logs of the given team (the currently active team by default) and never project-level config or other teams. */
-export async function handleTeamClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleTeamClearCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	// Only `--force` / `-f` are flags: a team literally named `force` is a valid target name.
@@ -1453,7 +1453,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		}
 	}
 	const isCurrent = teamName === currentTeam;
-	const root = stewardPaths(ctx.cwd, teamName).root;
+	const root = ordonPaths(ctx.cwd, teamName).root;
 	const hasOtherTeams = listTeamNames(ctx.cwd).some((name) => name !== teamName);
 	if (!existsSync(root)) {
 		notify(ctx, tr(lang, `Nothing to clear (${root} does not exist)`, `没有可清的状态（${root} 不存在）`), "info");
@@ -1466,7 +1466,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			: "";
 		return `${head.join("\n")}${more}`;
 	};
-	const clearCmdHint = teamName === currentTeam ? "/steward team clear --force" : `/steward team clear ${teamName} --force`;
+	const clearCmdHint = teamName === currentTeam ? "/ordon team clear --force" : `/ordon team clear ${teamName} --force`;
 	const retainWorktrees = () => {
 		if (force) return false;
 		const artifacts = worktreeArtifacts(ctx.cwd, teamName);
@@ -1474,8 +1474,8 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 		notify(ctx,
 			tr(
 				lang,
-				`Isolated worktrees awaiting review (${artifacts.length} total):\n${previewArtifacts(artifacts)}\n\nInspect them with /steward worktree list, drop them in bulk with /steward worktree drop --all, or force-clean them together with ${clearCmdHint}.`,
-				`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /steward worktree list 查看、/steward worktree drop --all 批量丢弃，或直接用 ${clearCmdHint} 连同隔离目录一并强制清理。`,
+				`Isolated worktrees awaiting review (${artifacts.length} total):\n${previewArtifacts(artifacts)}\n\nInspect them with /ordon worktree list, drop them in bulk with /ordon worktree drop --all, or force-clean them together with ${clearCmdHint}.`,
+				`有待验收的隔离目录（共 ${artifacts.length} 项）：\n${previewArtifacts(artifacts)}\n\n可先用 /ordon worktree list 查看、/ordon worktree drop --all 批量丢弃，或直接用 ${clearCmdHint} 连同隔离目录一并强制清理。`,
 			),
 			"warning",
 		);
@@ -1536,7 +1536,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 					droppedNote = tr(lang, ` (including ${dropped.dropped} isolated worktree/index item(s))`, `（含 ${dropped.dropped} 项隔离目录/索引）`);
 				}
 			}
-			const { removed } = wipeStewardState(ctx.cwd, teamName);
+			const { removed } = wipeOrdonState(ctx.cwd, teamName);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 			deps.writePlanEntry?.({ teamName, task: undefined, bossPlan: null });
@@ -1554,7 +1554,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			notify(ctx, tr(lang, `Cleanup failed: ${(error as Error).message}`, `清理失败：${(error as Error).message}`), "error");
 		} finally {
 			// `stopAndWait()` has already marked the RackPool closed; if a later discard failure or throw returned early,
-			// the runtime would stay pinned to a closed pool (every later /steward command throws rack pool is closed).
+			// the runtime would stay pinned to a closed pool (every later /ordon command throws rack pool is closed).
 			// Reset must run unconditionally: the next command rebuilds the runtime and rack pool on demand.
 			deps.resetAll();
 		}
@@ -1610,7 +1610,7 @@ ${formatProbeFailureDetails(lang, listed.probeFailures)}`,
 				droppedNote = tr(lang, ` (including ${records.length} isolated worktree(s))`, `（含 ${records.length} 项隔离目录）`);
 			}
 		}
-		const { removed } = wipeStewardState(ctx.cwd, teamName);
+		const { removed } = wipeOrdonState(ctx.cwd, teamName);
 		const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 		const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
 		deps.writePlanEntry?.({ teamName, task: undefined, bossPlan: null });
@@ -1631,7 +1631,7 @@ ${formatProbeFailureDetails(lang, listed.probeFailures)}`,
 
 function formatTeamBranchCleanupNote(
 	res: ReturnType<typeof pruneTeamOrphanBranches>,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	const prunedCount = res.prunedMerged.length + res.prunedSquashed.length + res.prunedForced.length;
 	const parts: string[] = [];
@@ -1643,28 +1643,28 @@ function formatTeamBranchCleanupNote(
 
 const TEAM_USAGE_ZH = [
 	"用法：",
-	"  /steward team                             列出全部团队（* 表示当前激活）",
-	"  /steward team create <名称> [--stay]      新建独立团队并立即切换（加 --stay 仅创建不切换）",
-	"  /steward team use <名称>                  切换到指定团队（自动暂停原团队运行中任务）",
-	"  /steward team clear [名称] [--force]      清空指定团队（默认当前团队）状态与日志（--force 强删隔离目录）",
-	"  /steward team delete <名称> [--force]     删除命名团队（不可删 default；--force 强删隔离目录）",
+	"  /ordon team                             列出全部团队（* 表示当前激活）",
+	"  /ordon team create <名称> [--stay]      新建独立团队并立即切换（加 --stay 仅创建不切换）",
+	"  /ordon team use <名称>                  切换到指定团队（自动暂停原团队运行中任务）",
+	"  /ordon team clear [名称] [--force]      清空指定团队（默认当前团队）状态与日志（--force 强删隔离目录）",
+	"  /ordon team delete <名称> [--force]     删除命名团队（不可删 default；--force 强删隔离目录）",
 ].join("\n");
 
 const TEAM_USAGE_EN = [
 	"Usage:",
-	"  /steward team                             list all teams (* marks the active one)",
-	"  /steward team create <name> [--stay]      create a separate team and switch to it (--stay only creates)",
-	"  /steward team use <name>                  switch to a team (pauses the previous team's running tasks)",
-	"  /steward team clear [name] [--force]      wipe a team (default: current) state and logs (--force drops isolated worktrees)",
-	"  /steward team delete <name> [--force]     delete a named team (default is undeletable; --force drops isolated worktrees)",
+	"  /ordon team                             list all teams (* marks the active one)",
+	"  /ordon team create <name> [--stay]      create a separate team and switch to it (--stay only creates)",
+	"  /ordon team use <name>                  switch to a team (pauses the previous team's running tasks)",
+	"  /ordon team clear [name] [--force]      wipe a team (default: current) state and logs (--force drops isolated worktrees)",
+	"  /ordon team delete <name> [--force]     delete a named team (default is undeletable; --force drops isolated worktrees)",
 ].join("\n");
 
 /** team usage (bilingual); the zh side keeps the existing Chinese verbatim. */
-function teamUsage(lang: StewardLanguage): string {
+function teamUsage(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: TEAM_USAGE_EN, zh: TEAM_USAGE_ZH });
 }
 
-/** Parse the tail of a `/steward team` subcommand: only `flags` are accepted options and at most one positional team name may appear.
+/** Parse the tail of a `/ordon team` subcommand: only `flags` are accepted options and at most one positional team name may appear.
  * Returns the first rejected token (an unknown option or a surplus word) so the caller refuses rather than silently dropping it and
  * creating/switching to/deleting a different team than the user typed. */
 function parseTeamSubcommandArgs(args: readonly string[], flags: readonly string[]): { name?: string; unexpected?: string } {
@@ -1677,19 +1677,19 @@ function parseTeamSubcommandArgs(args: readonly string[], flags: readonly string
 	return name === undefined ? {} : { name };
 }
 
-/** Rejection copy for an unexpected `/steward team` token, followed by the subcommand usage block. */
-function teamArgsError(lang: StewardLanguage, subcommand: string, allowed: readonly string[], unexpected: string): string {
+/** Rejection copy for an unexpected `/ordon team` token, followed by the subcommand usage block. */
+function teamArgsError(lang: OrdonLanguage, subcommand: string, allowed: readonly string[], unexpected: string): string {
 	const allowedNote = allowed.length > 0
 		? tr(lang, ` (accepted option(s): ${allowed.join(", ")})`, `（可用选项：${allowed.join("、")}）`)
 		: "";
 	return `${tr(
 		lang,
-		`Unexpected argument "${unexpected}" for /steward team ${subcommand}${allowedNote}: only one team name is accepted`,
-		`/steward team ${subcommand} 收到多余参数「${unexpected}」${allowedNote}：只能指定一个团队名称`,
+		`Unexpected argument "${unexpected}" for /ordon team ${subcommand}${allowedNote}: only one team name is accepted`,
+		`/ordon team ${subcommand} 收到多余参数「${unexpected}」${allowedNote}：只能指定一个团队名称`,
 	)}\n${teamUsage(lang)}`;
 }
 
-function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLanguage = "en"): string {
+function teamLogSummary(paths: ReturnType<typeof ordonPaths>, lang: OrdonLanguage = "en"): string {
 	let bytes = 0;
 	let files = 0;
 	for (const file of [paths.metrics, paths.taskHistory, paths.timeline, paths.tokenTrace]) {
@@ -1706,7 +1706,7 @@ function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLan
 	return tr(lang, `${files} log file(s) (${kb})`, `${files} 份日志 (${kb})`);
 }
 
-export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleTeamCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	const action = (rest[0] ?? "list").trim().toLowerCase();
@@ -1715,7 +1715,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 	if (!rest[0] || action === "list" || action === "ls") {
 		const names = listTeamNames(ctx.cwd);
 		const lines = names.map((name) => {
-			const paths = stewardPaths(ctx.cwd, name);
+			const paths = ordonPaths(ctx.cwd, name);
 			const mark = name === current ? "*" : " ";
 			// One unreadable team must never hide the others: the broken entry is marked `!` with its reason and every other team keeps listing.
 			// This is the listing a user needs *before* they can delete/clear the bad team, so it must not throw on corrupt `team.json` or a corrupt task ledger.
@@ -1736,8 +1736,8 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 				"",
 				tr(
 					lang,
-					"Tip: /steward team create <name> | use <name> | clear [name] | delete <name>",
-					"提示：/steward team create <名称> | use <名称> | clear [名称] | delete <名称>",
+					"Tip: /ordon team create <name> | use <name> | clear [name] | delete <name>",
+					"提示：/ordon team create <名称> | use <名称> | clear [名称] | delete <名称>",
 				),
 			].join("\n"),
 			"info",
@@ -1765,14 +1765,14 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			return;
 		}
 		let createdName: string;
-		let createdPaths: ReturnType<typeof stewardPaths>;
+		let createdPaths: ReturnType<typeof ordonPaths>;
 		let seedSource: TeamConfigSeedSource;
 		let seedGlobalError: { path: string; message: string } | undefined;
 		try {
 			// Validate team name & project config BEFORE creating the team directory so corrupt project config
 			// fails cleanly without leaving an empty orphan directory behind.
 			const candidateName = assertNamedTeam(rawName);
-			const candidatePaths = stewardPaths(ctx.cwd, candidateName);
+			const candidatePaths = ordonPaths(ctx.cwd, candidateName);
 			resolveNewTeamSeedConfig(candidatePaths);
 			createdPaths = createTeamDir(ctx.cwd, rawName);
 			createdName = createdPaths.teamName;
@@ -1869,7 +1869,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 		}
 		if (!teamExists(ctx.cwd, target)) {
 			notify(ctx,
-			tr(lang, `Team "${target}" does not exist; create it with /steward team create ${target}`, `团队「${target}」不存在，可先用 /steward team create ${target} 创建`),
+			tr(lang, `Team "${target}" does not exist; create it with /ordon team create ${target}`, `团队「${target}」不存在，可先用 /ordon team create ${target} 创建`),
 			"warning",
 		);
 			return;
@@ -1904,8 +1904,8 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			notify(ctx,
 				tr(
 					lang,
-					`${(error as Error).message} (to wipe default use /steward team clear default)`,
-					`${(error as Error).message}（如需清空 default 请用 /steward team clear default）`,
+					`${(error as Error).message} (to wipe default use /ordon team clear default)`,
+					`${(error as Error).message}（如需清空 default 请用 /ordon team clear default）`,
 				),
 				"error",
 			);
@@ -1927,7 +1927,7 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 			);
 			return;
 		}
-		const paths = stewardPaths(ctx.cwd, target);
+		const paths = ordonPaths(ctx.cwd, target);
 		const ok = await withDialogGuard(() =>
 			ctx.ui.confirm(
 				force && artifacts.length > 0
@@ -2047,7 +2047,7 @@ function stripMatchingQuotes(value: string): string {
 	return value.trim();
 }
 
-export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
+export function parseWorktreeMergeArgs(args: readonly string[], lang: OrdonLanguage = "zh"): {
 	taskId?: string;
 	strategy?: "squash" | "no-ff";
 	message?: string;
@@ -2067,7 +2067,7 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 	// Flag tokens (including the `--message=` form): when they follow `-m`, the commit message is missing and must not be read as message text.
 	const isOptionToken = (value: string): boolean =>
 		value === "--squash" || value === "--no-ff" || value === "-m" || value === "--message" || value.startsWith("--message=");
-	// `parseStewardCommand` splits on whitespace without stripping quotes, so a quoted multi-word value arrives as several
+	// `parseOrdonCommand` splits on whitespace without stripping quotes, so a quoted multi-word value arrives as several
 	// tokens; join them until the closing quote. Inside an open quote every token is message text, even one spelled like a flag.
 	const joinQuoted = (first: string, startIndex: number): { raw: string; endIndex: number } | { unclosed: string } => {
 		let raw = first;
@@ -2150,7 +2150,7 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 	};
 }
 
-export function parseWorktreeDropArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
+export function parseWorktreeDropArgs(args: readonly string[], lang: OrdonLanguage = "zh"): {
 	taskId?: string;
 	all?: boolean;
 	force: boolean;
@@ -2202,7 +2202,7 @@ export function parseWorktreeDropArgs(args: readonly string[], lang: StewardLang
 	return { taskId, all, force };
 }
 
-export function parseWorktreeShowArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
+export function parseWorktreeShowArgs(args: readonly string[], lang: OrdonLanguage = "zh"): {
 	taskId?: string;
 	error?: string;
 } {
@@ -2231,19 +2231,19 @@ export function parseWorktreeShowArgs(args: readonly string[], lang: StewardLang
 	return taskId ? { taskId } : {};
 }
 
-export function parseWorktreeListArgs(args: readonly string[], lang: StewardLanguage = "zh"): { error?: string } {
+export function parseWorktreeListArgs(args: readonly string[], lang: OrdonLanguage = "zh"): { error?: string } {
 	const extra = args[0];
 	if (extra === undefined) return {};
 	return {
 		error: tr(
 			lang,
-			`Usage: /steward worktree list takes no arguments; unexpected argument: ${extra}`,
-			`用法：/steward worktree list 不接受任何参数；收到多余参数：${extra}`,
+			`Usage: /ordon worktree list takes no arguments; unexpected argument: ${extra}`,
+			`用法：/ordon worktree list 不接受任何参数；收到多余参数：${extra}`,
 		),
 	};
 }
 
-export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLanguage = "zh"): {
+export function parseWorktreePruneArgs(args: readonly string[], lang: OrdonLanguage = "zh"): {
 	allTeams: boolean;
 	includeSquashed: boolean;
 	dryRun: boolean;
@@ -2271,8 +2271,8 @@ export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLan
 			dryRun,
 			error: tr(
 				lang,
-				`Usage: /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]; unknown option: ${token}`,
-				`用法：/steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；不认识的选项：${token}`,
+				`Usage: /ordon worktree prune [--all-teams] [--include-squashed] [--dry-run]; unknown option: ${token}`,
+				`用法：/ordon worktree prune [--all-teams] [--include-squashed] [--dry-run]；不认识的选项：${token}`,
 			),
 		};
 	}
@@ -2280,13 +2280,13 @@ export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLan
 }
 
 function workflowOwnershipBlockReason(
-	runtime: StewardCommandDeps["runtime"],
+	runtime: OrdonCommandDeps["runtime"],
 	taskId: string,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string | undefined {
-	// StewardCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back
-	// to joining `workflows.json` under the team state root `raw.root` (never pass `raw.root` as projectRoot to stewardPaths).
-	const raw = runtime.paths as (StewardCommandDeps["runtime"]["paths"] & { workflows?: string }) | undefined;
+	// OrdonCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back
+	// to joining `workflows.json` under the team state root `raw.root` (never pass `raw.root` as projectRoot to ordonPaths).
+	const raw = runtime.paths as (OrdonCommandDeps["runtime"]["paths"] & { workflows?: string }) | undefined;
 	const paths: { workflows: string } | undefined =
 		typeof raw?.workflows === "string"
 			? { workflows: raw.workflows }
@@ -2296,7 +2296,7 @@ function workflowOwnershipBlockReason(
 	return workflowWorktreeOwnershipBlockReason(paths, taskId, lang);
 }
 
-export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleWorktreeCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	const action = rest[0];
@@ -2347,8 +2347,8 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 					}),
 					tr(
 						lang,
-						"Tip: handle one with /steward worktree show|merge|drop <taskId>; safely clean stale entries with /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]; discard in bulk with /steward worktree drop --all",
-						"提示：单条处理用 /steward worktree show|merge|drop <taskId>；安全清理失效项用 /steward worktree prune [--all-teams] [--include-squashed] [--dry-run]；批量丢弃用 /steward worktree drop --all",
+						"Tip: handle one with /ordon worktree show|merge|drop <taskId>; safely clean stale entries with /ordon worktree prune [--all-teams] [--include-squashed] [--dry-run]; discard in bulk with /ordon worktree drop --all",
+						"提示：单条处理用 /ordon worktree show|merge|drop <taskId>；安全清理失效项用 /ordon worktree prune [--all-teams] [--include-squashed] [--dry-run]；批量丢弃用 /ordon worktree drop --all",
 					),
 				].join("\n"),
 			"info",
@@ -2407,8 +2407,8 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 				tr(lang, "Discard all isolated worktrees", "批量丢弃隔离目录"),
 				tr(
 					lang,
-					`This force-discards all ${count} isolated worktree/index item(s) and steward/* temp branches; unmerged changes will be lost. Continue?`,
-					`将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`,
+					`This force-discards all ${count} isolated worktree/index item(s) and ordon/* temp branches; unmerged changes will be lost. Continue?`,
+					`将强制丢弃全部 ${count} 项隔离目录/索引及 ordon/* 临时分支，未合并的改动会丢失。确认继续？`,
 				),
 			),
 		);
@@ -2427,13 +2427,13 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			action === "merge"
 				? tr(
 					lang,
-					'Usage: /steward worktree merge <taskId> [--squash|--no-ff] [-m "message"] (a task id is still required when only -m is given)',
-					'用法：/steward worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）',
+					'Usage: /ordon worktree merge <taskId> [--squash|--no-ff] [-m "message"] (a task id is still required when only -m is given)',
+					'用法：/ordon worktree merge <taskId> [--squash|--no-ff] [-m "提交说明"]（只写 -m 说明时仍需任务编号）',
 				)
 				: tr(
 					lang,
-					"Usage: /steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
-					"用法：/steward worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+					"Usage: /ordon worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
+					"用法：/ordon worktree list | show <taskId> | merge <taskId> | drop [--force] <taskId> | drop --all | prune",
 				),
 			"warning",
 		);
@@ -2519,7 +2519,7 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 	);
 }
 
-export function handleSwitchCommand(restText: string, deps: StewardCommandDeps): void {
+export function handleSwitchCommand(restText: string, deps: OrdonCommandDeps): void {
 	const { runtime, ui, ctx } = deps;
 	const lang = langOf(deps);
 	const parsedWant = unquoteSingleArg(restText, lang);
@@ -2538,7 +2538,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 			[
 				tr(lang, `Talking to: ${who}`, `对话对象：${who}`),
 				...body,
-				tr(lang, "Usage: /steward switch <number|codename|name|boss>", "用法：/steward switch <编号|代号|name|boss>"),
+				tr(lang, "Usage: /ordon switch <number|codename|name|boss>", "用法：/ordon switch <编号|代号|name|boss>"),
 			].join("\n"),
 			"info",
 		);
@@ -2565,7 +2565,7 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 			notify(ctx,
 				exact
 					? tr(lang, `No such member: ${sanitizeCellText(exactName)}`, `没有这个成员：${sanitizeCellText(exactName)}`)
-					: tr(lang, `No member with number ${want}; run /steward status to see the current numbers.`, `没有编号 ${want} 的成员，用 /steward status 查看当前编号。`),
+					: tr(lang, `No member with number ${want}; run /ordon status to see the current numbers.`, `没有编号 ${want} 的成员，用 /ordon status 查看当前编号。`),
 				"error",
 			);
 			return;
@@ -2585,20 +2585,20 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 			? tr(lang, "Back to boss: your input now goes straight to the boss", "回到 boss：之后输入直接给老板")
 			: tr(
 				lang,
-				`You are now talking directly to ${sanitizeCellText(result.who)}; boss keeps collecting reports in the background. /steward switch boss goes back to the boss`,
-				`现在直接和 ${sanitizeCellText(result.who)} 说话；boss 仍在后台收报告。/steward switch boss 回到老板`,
+				`You are now talking directly to ${sanitizeCellText(result.who)}; boss keeps collecting reports in the background. /ordon switch boss goes back to the boss`,
+				`现在直接和 ${sanitizeCellText(result.who)} 说话；boss 仍在后台收报告。/ordon switch boss 回到老板`,
 			),
 		"info",
 	);
 }
 
 /**
- * `/steward doctor [--env | --preview | --fix]` and `/steward reconcile [--apply]`:
+ * `/ordon doctor [--env | --preview | --fix]` and `/ordon reconcile [--apply]`:
  * - `--env` / `env`: read-only local environment readiness check only (Node, TS runtime, Git/worktree, config, runtime version, role models, sandbox).
  * - Default (no flags or `--preview` / `--dry-run`): read-only environment readiness check + cross-ledger consistency preview (zero disk writes).
  * - `--fix` / `--apply` (or `fix` / `apply`): idempotently execute safe deterministic state repairs (never auto-modifies environment or user config).
  */
-export async function handleDoctorCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
+export async function handleDoctorCommand(rest: string[], deps: OrdonCommandDeps): Promise<void> {
 	const { ctx, runtime } = deps;
 	const lang = langOf(deps);
 	let apply = false;
@@ -2622,8 +2622,8 @@ export async function handleDoctorCommand(rest: string[], deps: StewardCommandDe
 			ctx,
 			tr(
 				lang,
-				`Unknown option(s) for /steward doctor: ${extra.join(", ")}. Usage: /steward doctor [--env | --preview | --fix] (or /steward reconcile [--apply])`,
-				`/steward doctor 未知参数：${extra.join("、")}。用法：/steward doctor [--env | --preview | --fix]（或 /steward reconcile [--apply]）`,
+				`Unknown option(s) for /ordon doctor: ${extra.join(", ")}. Usage: /ordon doctor [--env | --preview | --fix] (or /ordon reconcile [--apply])`,
+				`/ordon doctor 未知参数：${extra.join("、")}。用法：/ordon doctor [--env | --preview | --fix]（或 /ordon reconcile [--apply]）`,
 			),
 			"warning",
 		);
@@ -2647,7 +2647,7 @@ export async function handleDoctorCommand(rest: string[], deps: StewardCommandDe
 			return runtime.inspectEnvironment();
 		}
 		if (ctx.cwd) {
-			return inspectEnvironmentReadiness(stewardPaths(ctx.cwd));
+			return inspectEnvironmentReadiness(ordonPaths(ctx.cwd));
 		}
 		return undefined;
 	};

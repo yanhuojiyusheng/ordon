@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { redactCommandSecrets, renderReport, summarizeReceipt } from "../../src/workflow/report.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals } from "./_ledger-fixture.ts";
@@ -638,7 +638,7 @@ describe("report-redaction-headers", () => {
 						assignerLabel: "boss",
 						text: "verify redaction sinks",
 						state: "active",
-						reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+						reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 						createdAt: Date.now(),
 						generation: 1,
 					},
@@ -646,7 +646,7 @@ describe("report-redaction-headers", () => {
 			]),
 		);
 		const bossInbox: string[] = [];
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-redact-sinks",
 			idleCoalesceMs: 0,

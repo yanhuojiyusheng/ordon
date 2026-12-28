@@ -5,23 +5,23 @@ import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectAvailableSkills } from "../../src/extension/commands.js";
 import { loadConfig, mergeRawConfigs, patchConfigFile, type ConfigPatch, type ConfigScope } from "../../src/project/config.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import {
 	ALL_LOADED_SKILLS_WILDCARD,
 	filterMemberSkills,
 	resolveMemberSkillsConfig,
 	type ModelResolutionTeamLike,
 } from "../../src/rack/model-spec.js";
-import { DEFAULT_CONFIG, type StewardConfig } from "../../src/team/types.js";
+import { DEFAULT_CONFIG, type OrdonConfig } from "../../src/team/types.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
 	formatSettingsSummary,
 	parseSettingCliAssignment,
-	StewardSettingsComponent,
+	OrdonSettingsComponent,
 	type AvailableSkillOption,
-	type StewardSettingsBridge,
+	type OrdonSettingsBridge,
 } from "../../src/tui/settings.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const tempDirs: string[] = [];
 function mkTemp(prefix: string): string {
@@ -111,11 +111,11 @@ describe("member skill isolation and per-tier resolution", () => {
 	});
 
 	it("merges roleSkills and managerSkills across global → project → team config layers", () => {
-		const dir = mkTemp("steward-skills-cfg-");
+		const dir = mkTemp("ordon-skills-cfg-");
 		const globalCfg = join(dir, "global-config.json");
 		const projectDir = join(dir, "repo");
 		mkdirSync(projectDir, { recursive: true });
-		const paths = stewardPaths(projectDir, "alpha");
+		const paths = ordonPaths(projectDir, "alpha");
 
 		patchConfigFile(globalCfg, {
 			roleSkills: { worker: ["ponytail", "systematic-debugging"], reviewer: ["verification-before-completion"] },
@@ -154,7 +154,7 @@ describe("member skill isolation and per-tier resolution", () => {
 	});
 
 	it("real DefaultResourceLoader blocks initial and extension-discovered skills when disabled, and exposes only allowlisted ones", async () => {
-		const dir = mkTemp("steward-loader-skills-");
+		const dir = mkTemp("ordon-loader-skills-");
 		const cwd = join(dir, "repo");
 		const agentDir = join(dir, "agent");
 		const extSkillsDir = join(dir, "ext-skills");
@@ -213,7 +213,7 @@ describe("member skill isolation and per-tier resolution", () => {
 describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 	it("collectAvailableSkills extracts only Pi-loaded skill commands with source labels", () => {
 		const skills = collectAvailableSkills([
-			{ name: "steward", description: "Steward cmd", source: "extension" },
+			{ name: "ordon", description: "Ordon cmd", source: "extension" },
 			{ name: "review", description: "Prompt template", source: "prompt" },
 			{
 				name: "skill:pi-subagents",
@@ -287,7 +287,7 @@ describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 			{ name: "ponytail", description: "Smallest change", source: "user" },
 			{ name: "systematic-debugging", description: "Root-cause debugging", source: "user" },
 		];
-		let cfg: StewardConfig = { ...DEFAULT_CONFIG, maxDepartmentDepth: 2 };
+		let cfg: OrdonConfig = { ...DEFAULT_CONFIG, maxDepartmentDepth: 2 };
 		const patches: ConfigPatch[] = [];
 
 		const applyLocalPatch = (patch: ConfigPatch): void => {
@@ -310,7 +310,7 @@ describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 			}
 		};
 
-		const bridge: StewardSettingsBridge = {
+		const bridge: OrdonSettingsBridge = {
 			getConfig: () => cfg,
 			getAvailableScopes: () => ["project", "global"] as const,
 			getInitialScope: () => "project",
@@ -323,7 +323,7 @@ describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 			},
 		};
 
-		const ui = new StewardSettingsComponent(bridge, undefined, () => {});
+		const ui = new OrdonSettingsComponent(bridge, undefined, () => {});
 		// Filter directly to "Role & Manager Skills"
 		for (const ch of "skills") ui.handleInput(ch);
 		expect(ui.render(100).join("\n")).toContain("Role & Manager Skills");
@@ -378,9 +378,9 @@ describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 		expect(patches.length).toBeGreaterThanOrEqual(4);
 	});
 
-	it("StewardRuntime.updateConfig hot-updates member skill bindings without disrupting unaffected roles", async () => {
-		const dir = mkTemp("steward-skills-runtime-");
-		const paths = stewardPaths(dir);
+	it("OrdonRuntime.updateConfig hot-updates member skill bindings without disrupting unaffected roles", async () => {
+		const dir = mkTemp("ordon-skills-runtime-");
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "w1", role: "worker", department: "" },
@@ -388,7 +388,7 @@ describe("settings skill discovery, CLI parsing, and TUI multi-select", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		try {
 			rt.start();
 			const res = rt.updateConfig(

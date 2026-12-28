@@ -384,7 +384,7 @@ export function syncWorktree(
 				? {}
 				: {
 						autoCheckpoint: true,
-						checkpointMessage: `steward(${taskId}/pre-sync): checkpoint before sync`,
+						checkpointMessage: `ordon(${taskId}/pre-sync): checkpoint before sync`,
 					}),
 		});
 		const baseLabel = synced.fromBranch ?? current.base;
@@ -646,7 +646,7 @@ export function realignDepartmentWorktree(
 }
 
 /**
- * Create an explicit host-proxied commit inside a Steward-managed worktree (`wf-*`, `dept-*`, or `scratch-*`).
+ * Create an explicit host-proxied commit inside a Ordon-managed worktree (`wf-*`, `dept-*`, or `scratch-*`).
  * Takes a shared checkout lock (compatible with the calling member's resident lock while blocking concurrent
  * merge/drop) and an exclusive per-worktree git lock, then rebinds matching verification entries when the
  * working-tree content fingerprint did not change.

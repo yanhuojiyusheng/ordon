@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig, mergeRawConfigs, patchConfigFile, pickConfig } from "../../src/project/config.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { rackSpawnEnv } from "../../src/rack/host.ts";
 
 const tmpDirs: string[] = [];
@@ -31,8 +31,8 @@ describe("rack.env config mechanism", () => {
 					env: {
 						RTK_DISABLED: "1",
 						PYTHONDONTWRITEBYTECODE: null,
-						PI_STEWARD_IN_RACK: "0",
-						PI_STEWARD_HOST_SDK: "/tmp/evil.js",
+						PI_ORDON_IN_RACK: "0",
+						PI_ORDON_HOST_SDK: "/tmp/evil.js",
 						"BAD-KEY": "nope",
 						BAD_VAL: 123,
 						NUL_VAL: "a\0b",
@@ -60,25 +60,25 @@ describe("rack.env config mechanism", () => {
 				RTK_DISABLED: "1",
 				CUSTOM_FLAG: "yes",
 				HOST_SHIM: null,
-				PI_STEWARD_IN_RACK: "0",
-				PI_STEWARD_HOST_SDK: null,
+				PI_ORDON_IN_RACK: "0",
+				PI_ORDON_HOST_SDK: null,
 				"INVALID=KEY": "x",
 			},
 		});
 		expect(env.RTK_DISABLED).toBe("1");
 		expect(env.CUSTOM_FLAG).toBe("yes");
 		expect(env.HOST_SHIM).toBeUndefined();
-		expect(env.PI_STEWARD_IN_RACK).toBe("1");
+		expect(env.PI_ORDON_IN_RACK).toBe("1");
 		expect(env["INVALID=KEY"]).toBeUndefined();
 	});
 
 	it("persists and reloads rack.env cleanly through patchConfigFile and loadConfig", () => {
-		const dir = mkdtempSync(join(tmpdir(), "steward-rack-env-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-rack-env-"));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		writeFileSync(join(dir, ".gitignore"), ".pi/\n", "utf8");
 		patchConfigFile(paths.config, {
-			rack: { env: { RTK_DISABLED: "1", HOST_SHIM: null, PI_STEWARD_IN_RACK: "0" } },
+			rack: { env: { RTK_DISABLED: "1", HOST_SHIM: null, PI_ORDON_IN_RACK: "0" } },
 		});
 		const loaded = loadConfig(paths, join(dir, "no-global.json"));
 		expect(loaded.rack?.env).toEqual({

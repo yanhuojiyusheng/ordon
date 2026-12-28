@@ -1,4 +1,4 @@
-import type { StewardLanguage } from "../../i18n/index.ts";
+import type { OrdonLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
 import type { GetWfDetailLevel, GetWfIncludeItem } from "../wf-schema.ts";
 import { createMemberBgTaskTool } from "./bg-task.ts";
@@ -39,7 +39,7 @@ export function createMemberTools(
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 	callHost?: CallHostRpc,
-	getLanguage?: () => StewardLanguage,
+	getLanguage?: () => OrdonLanguage,
 	/** Called with the committed task id after a deliver really went through: the rack seals the closing turn on it (RPC and event paths alike) and returns whether this turn should terminate immediately. */
 	onDelivered?: (taskId: string) => boolean | void,
 	getWaitTimeoutMs?: () => number | undefined,

@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
-const originalCrashLog = process.env.PI_STEWARD_CRASH_LOG;
+const runtimes: OrdonRuntime[] = [];
+const originalCrashLog = process.env.PI_ORDON_CRASH_LOG;
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -23,22 +23,22 @@ afterEach(async () => {
 	while (tmpDirs.length > 0) {
 		rmSync(tmpDirs.pop()!, { recursive: true, force: true });
 	}
-	if (originalCrashLog === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-	else process.env.PI_STEWARD_CRASH_LOG = originalCrashLog;
+	if (originalCrashLog === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+	else process.env.PI_ORDON_CRASH_LOG = originalCrashLog;
 });
 
 function setup(warnings: string[]) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cb-boundary-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cb-boundary-"));
 	tmpDirs.push(dir);
 	const crashLog = join(dir, "crash.log");
-	process.env.PI_STEWARD_CRASH_LOG = crashLog;
-	const paths = stewardPaths(dir);
+	process.env.PI_ORDON_CRASH_LOG = crashLog;
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-cb-boundary",
 		deliverToBoss: () => {},

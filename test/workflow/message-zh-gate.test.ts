@@ -2,15 +2,15 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { createDeptTool } from "../../src/tools/boss/dept.ts";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.ts";
-import type { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
-// Gate: `messageZh` is the Chinese original read by the `/steward` command path; the model may only see the English `message`.
+// Gate: `messageZh` is the Chinese original read by the `/ordon` command path; the model may only see the English `message`.
 // Here the runtime is stubbed so every receipt carries `messageZh`, then the boss-side dept / worktree tools are run,
 // asserting that the whole JSON returned to the model contains neither the `messageZh` key nor that Chinese original.
 const ZH = "已把 2 名成员调到研发部（中文原文样例）";
 const receipt = (extra: Record<string, unknown> = {}) => ({ ok: true, message: "English receipt.", messageZh: ZH, ...extra });
 
-function stubRuntime(): StewardRuntime {
+function stubRuntime(): OrdonRuntime {
 	const stub = {
 		blockedFromEditing: () => undefined,
 		team: undefined,
@@ -22,7 +22,7 @@ function stubRuntime(): StewardRuntime {
 		settleWorktree: async () => receipt(),
 		pruneWorktrees: () => receipt({ prunedIds: [], prunedBranches: [], keptOrphanBranches: [] }),
 	};
-	return stub as unknown as StewardRuntime;
+	return stub as unknown as OrdonRuntime;
 }
 
 const ctx = { cwd: "/tmp/message-zh-gate", hasUI: false, ui: { notify: () => {} } } as unknown as ExtensionContext;

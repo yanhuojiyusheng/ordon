@@ -3,13 +3,13 @@ import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import { DEFAULT_CONFIG } from "../../team/types.js";
 import { appendCompactCapacityLine } from "../../workflow/capacity.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 import { bossHireParametersSchema, flattenHireParams, hireToolDocs } from "../hire-schema.js";
 
 type HireDetails = {
 	ok: boolean;
-	status: Awaited<ReturnType<StewardRuntime["hire"]>>["status"] | "blocked";
+	status: Awaited<ReturnType<OrdonRuntime["hire"]>>["status"] | "blocked";
 	requestId?: string;
 	members: Array<{ name: string; codename: string }>;
 };
@@ -20,7 +20,7 @@ const APPROVAL_SUMMARIES = {
 } as const;
 
 export function createHireTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossHireParametersSchema, HireDetails> {
 	const docs = hireToolDocs("boss");
 	return {

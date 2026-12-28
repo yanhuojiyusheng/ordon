@@ -163,7 +163,7 @@ it("worktree: an over-age claim is re-checked against /proc for PID reuse, and a
 
 it("worktree: prune skips EACCES claims while still reclaiming directory wrecks, without aborting the whole round (R-24)", async () => {
 	const dir = freshRepo("wt-prune-unreadable");
-	const worktrees = join(dir, ".pi/steward/teams/default/worktrees");
+	const worktrees = join(dir, ".pi/ordon/teams/default/worktrees");
 	const denied = join(worktrees, "t-denied.claim");
 	try {
 		mkdirSync(worktrees, { recursive: true });

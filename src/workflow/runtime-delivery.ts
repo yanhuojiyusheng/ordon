@@ -1091,7 +1091,7 @@ export class DeliveryController {
 				} else {
 					// A verified notice settles at the manager sink; a withheld notice keeps its marker for a later verified pass.
 					this.deliverReceipt(route, text, {
-						from: "steward",
+						from: "ordon",
 						taskId: rec.taskId,
 						settlesTask: true,
 						deferrable: true,
@@ -1106,7 +1106,7 @@ export class DeliveryController {
 				this.host.onWarning(`pending receipt for task ${rec.taskId} not recovered (${reason}); marker kept`);
 				// The notice names why the body is withheld but never carries untrusted bytes or the ledger path itself; the marker stays set, so a later
 				// lifecycle event can recover the real body once the file verifies.
-				const text = `[deliver v${version} from ${rec.target}] (task ${rec.taskId}) (receipt recovered after an interrupted session; the committed deliverable could not be verified: ${reason})\n\n[steward] The submitted body is withheld until the committed deliverable verifies; the notification marker stays set.\n\n${acceptance}`;
+				const text = `[deliver v${version} from ${rec.target}] (task ${rec.taskId}) (receipt recovered after an interrupted session; the committed deliverable could not be verified: ${reason})\n\n[ordon] The submitted body is withheld until the committed deliverable verifies; the notification marker stays set.\n\n${acceptance}`;
 				announceRecovery(text);
 			};
 			if (!rec.deliverablePath) {
@@ -1660,7 +1660,7 @@ export class DeliveryController {
 		if (!bossBarrier || (!hasEventFilter && !urgent && !opts.settlesTask && !opts.deferrable)) {
 			return this.deliverBossDirect(text, urgent, meta);
 		}
-		const receipt: BufferedReceipt = { from: "steward", text, urgent };
+		const receipt: BufferedReceipt = { from: "ordon", text, urgent };
 		if (opts.taskId) receipt.taskId = opts.taskId;
 		if (opts.settlesTask !== undefined) receipt.settlesTask = opts.settlesTask;
 		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;

@@ -7,7 +7,7 @@
  * - Disjoint connected components compile into independent `wf-*` pipelines that return immediately without
  *   waiting on slower siblings.
  * - Any pipeline with >=1 write node lazily allocates ONE team-level worktree at `<state>/worktrees/<wfId>`
- *   (branch `steward/<wfId>`). Sequential write nodes share it with local checkpoint commits and incremental
+ *   (branch `ordon/<wfId>`). Sequential write nodes share it with local checkpoint commits and incremental
  *   `writeScope` verification; `finish_wf({ wfId, merge: true })` squashes the branch into one clean commit.
  * - Every member step task auto-closes on `deliver` (preserving deliverables, history, metrics, and member
  *   profiles). Pure read-only pipelines auto-complete with zero `finish_wf` calls; write pipelines enter

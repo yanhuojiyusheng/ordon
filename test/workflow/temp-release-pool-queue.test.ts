@@ -5,17 +5,17 @@ import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
 import { poolBy } from "../../src/team/pool.ts";
 import { loadTeam } from "../../src/team/team.ts";
-import { resolveSafeStewardCacheDir } from "../../src/workflow/readonly.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { resolveSafeOrdonCacheDir } from "../../src/workflow/readonly.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(`temp-${tag}`, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(`temp-${tag}`, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n.pi/\n", "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
-function makeRuntime(dir: string): StewardRuntime {
-	const rt = new StewardRuntime({
+function makeRuntime(dir: string): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-temp-${Date.now().toString(36)}`,
 		idleCoalesceMs: 0,
@@ -46,7 +46,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 }
 
 /** Gate `runTask` turns for the given members so pool queue states are deterministic. */
-function installGatedRunner(rt: StewardRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
+function installGatedRunner(rt: OrdonRuntime, gatedMembers: ReadonlySet<string>): Map<string, () => void> {
 	const gates = new Map<string, () => void>();
 	rt.pool.runTask = async (member) => {
 		if (!gatedMembers.has(member)) return { status: "done", text: "done" };
@@ -451,8 +451,8 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		expect(hired.ok, hired.message).toBe(true);
 
 		// Populate sandbox-cache for both the active team (`default`) and a sibling team (`perf`) with the same member name.
-		const ownCache = resolveSafeStewardCacheDir(dir, "temp_cache_w", rt.paths.teamName)!;
-		const otherTeamCache = resolveSafeStewardCacheDir(dir, "temp_cache_w", "perf")!;
+		const ownCache = resolveSafeOrdonCacheDir(dir, "temp_cache_w", rt.paths.teamName)!;
+		const otherTeamCache = resolveSafeOrdonCacheDir(dir, "temp_cache_w", "perf")!;
 		mkdirSync(join(ownCache, "cargo-target"), { recursive: true });
 		writeFileSync(join(ownCache, "cargo-target", "artifact.bin"), "heavy-cache");
 		mkdirSync(join(otherTeamCache, "cargo-target"), { recursive: true });

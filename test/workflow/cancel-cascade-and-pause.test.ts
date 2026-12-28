@@ -2,7 +2,7 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { saveTeam } from "../../src/team/team.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistoryAll } from "../../src/workflow/task-history.ts";
 import { readTasks } from "../../src/workflow/task-journal.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -10,7 +10,7 @@ import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { deferred, initGitRepo, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 
 function buildNestedHierarchy(dir: string) {
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-cascade", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-cancel-cascade", deliverToBoss: () => {} });
 	const paths = rt.paths;
 	const nowIso = new Date().toISOString();
 	const sf = (name: string) => join(paths.root, "members", name, "session.jsonl");
@@ -73,7 +73,7 @@ function stubPool(rt: TestRuntime) {
 }
 
 it("cancel-cascade/paused-resume: cancelling a parent task while paused cascades to all descendants and resumeWork does not revive zombie subtasks", async () => {
-	const dir = initGitRepo("steward-cancel-cascade-pause-");
+	const dir = initGitRepo("ordon-cancel-cascade-pause-");
 	try {
 		const { rt, paths } = buildNestedHierarchy(dir);
 		const pool = stubPool(rt);
@@ -127,7 +127,7 @@ it("cancel-cascade/paused-resume: cancelling a parent task while paused cascades
 });
 
 it("cancel-cascade/manager-subtree-and-batch: manager cancelling a sub-manager cascades to grandchildren, batch cancel deduplicates, and cascade:false opts out", async () => {
-	const dir = initGitRepo("steward-cancel-cascade-mgr-");
+	const dir = initGitRepo("ordon-cancel-cascade-mgr-");
 	try {
 		const { rt, paths } = buildNestedHierarchy(dir);
 		const pool = stubPool(rt);
@@ -168,7 +168,7 @@ it("cancel-cascade/manager-subtree-and-batch: manager cancelling a sub-manager c
 });
 
 it("cancel-cascade/fail-closed-history: unreadable task-history blocks cascading cancel before removing the parent", async () => {
-	const dir = initGitRepo("steward-cancel-cascade-failclosed-");
+	const dir = initGitRepo("ordon-cancel-cascade-failclosed-");
 	try {
 		const { rt, paths } = buildNestedHierarchy(dir);
 		stubPool(rt);
@@ -197,10 +197,10 @@ it("cancel-cascade/fail-closed-history: unreadable task-history blocks cascading
 });
 
 it("workflow-resume/shared-worktree-and-prepare-failure: pause/resume restores shared wf-* worktrees and cleanly blocks nodes when worktree vanishes", async () => {
-	const dir = initGitRepo("steward-wf-resume-shared-wt-");
+	const dir = initGitRepo("ordon-wf-resume-shared-wt-");
 	try {
 		const warnings: string[] = [];
-		const rtRaw = new StewardRuntime({
+		const rtRaw = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-wf-resume-shared-wt",
 			deliverToBoss: () => {},

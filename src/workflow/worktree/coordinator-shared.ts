@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { StewardPaths } from "../../project/paths.js";
+import type { OrdonPaths } from "../../project/paths.js";
 import type { RackPool } from "../../rack/host.js";
 import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
@@ -29,7 +29,7 @@ import type { IntegrationPreviewResult } from "../worktree-integration-preview.j
  * step's in-progress files under this step's checkpoint message.
  */
 export function workflowStepAwaitingDelivery(
-	host: { paths: Pick<StewardPaths, "workflows"> },
+	host: { paths: Pick<OrdonPaths, "workflows"> },
 	workflowId: string | undefined,
 	workflowNodeId: string | undefined,
 	taskId: string,
@@ -55,7 +55,7 @@ export function checkpointSharedWorktreeForStep(input: {
 	host: {
 		worktreeOf(taskId: string): WorktreeRecord | undefined;
 		onWarning(message: string): void;
-		paths?: Pick<StewardPaths, "workflows" | "locks"> & Partial<Pick<StewardPaths, "root">>;
+		paths?: Pick<OrdonPaths, "workflows" | "locks"> & Partial<Pick<OrdonPaths, "root">>;
 	};
 	worktreeId: string | undefined;
 	workflowId: string | undefined;
@@ -73,7 +73,7 @@ export function checkpointSharedWorktreeForStep(input: {
 	const preDigest = computeWorktreeContentDigest(sharedWt.path);
 	const cp = checkpointWorktreeCommit(
 		sharedWt.path,
-		`steward(${workflowId ?? worktreeId}/${workflowNodeId ?? taskId ?? "step"}): ${senderName} checkpoint`,
+		`ordon(${workflowId ?? worktreeId}/${workflowNodeId ?? taskId ?? "step"}): ${senderName} checkpoint`,
 	);
 	if (!cp.ok) {
 		host.onWarning(`Workflow ${workflowId ?? worktreeId} step checkpoint commit failed: ${cp.reason}`);
@@ -108,7 +108,7 @@ export function checkpointSharedWorktreeForStep(input: {
  * reporting CONFLICT PENDING). Workflow ids without a `baseSync` are ignored; a ledger write failure only warns.
  */
 export function refreshWorkflowBaseSyncAfterMergeCompletion(
-	paths: Pick<StewardPaths, "workflows" | "locks">,
+	paths: Pick<OrdonPaths, "workflows" | "locks">,
 	workflowIds: readonly string[],
 	head: string | undefined,
 	onWarning: (message: string) => void,
@@ -167,7 +167,7 @@ export interface SyncWorktreeOptions {
 	abort?: boolean;
 }
 
-/** Result of `WorktreeCoordinator.syncWorktree` / `StewardRuntime.syncWorktree`. */
+/** Result of `WorktreeCoordinator.syncWorktree` / `OrdonRuntime.syncWorktree`. */
 export interface SyncWorktreeResult {
 	ok: boolean;
 	alreadyUpToDate?: boolean;
@@ -183,7 +183,7 @@ export interface SyncWorktreeResult {
 	messageZh?: string;
 }
 
-/** Result of `WorktreeCoordinator.commitWorktree` / `StewardRuntime.commitWorktree`. */
+/** Result of `WorktreeCoordinator.commitWorktree` / `OrdonRuntime.commitWorktree`. */
 export interface CommitWorktreeResult {
 	ok: boolean;
 	taskId?: string;
@@ -214,7 +214,7 @@ export interface CoordinatorBinding {
 
 export interface CoordinatorState {
 	readonly cwd: string;
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	readonly pool: RackPool;
 	readonly writers: Map<string, string>;
 	readonly boundWorktrees: Map<string, CoordinatorBinding>;
@@ -444,8 +444,8 @@ export function discardDeliveryRefusal(record: WorktreeRecord): BilingualMessage
 					? `无法确认交付状态（${delivery.reasonZh}）`
 					: `隔离目录仍有未合入有效内容（${delivery.reasonZh}）`;
 	return {
-		en: `refusing to drop ${record.taskId}: ${whyEn}. Check it with worktree show first; to really discard it, boss must pass force: true (or run /steward worktree drop ${record.taskId} --force).`,
-		zh: `拒绝丢弃 ${record.taskId}：${whyZh}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /steward worktree drop ${record.taskId} --force）强制丢弃。`,
+		en: `refusing to drop ${record.taskId}: ${whyEn}. Check it with worktree show first; to really discard it, boss must pass force: true (or run /ordon worktree drop ${record.taskId} --force).`,
+		zh: `拒绝丢弃 ${record.taskId}：${whyZh}。请先用 worktree show 核对；确认废弃需由 boss 传 force: true（或 /ordon worktree drop ${record.taskId} --force）强制丢弃。`,
 	};
 }
 

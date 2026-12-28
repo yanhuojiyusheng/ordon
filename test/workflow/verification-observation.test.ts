@@ -3,15 +3,15 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function initGitRepo(prefix: string): string {
-	return freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
+	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -24,8 +24,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 }
 
 it("workflow node verification is recorded under the step taskId and cleared with it", async () => {
-	const dir = initGitRepo("steward-wf-verify-key-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wf-verify-key-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
@@ -33,7 +33,7 @@ it("workflow node verification is recorded under the step taskId and cleared wit
 
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
 	const boundDirs = new Map<string, string>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-wf-verify-key",
 		idleCoalesceMs: 0,
@@ -115,15 +115,15 @@ function gitIn(dir: string, ...args: string[]): string {
 }
 
 it("worktree show reports stale provenance for a workflow step verification after the pipeline tree changes", async () => {
-	const dir = initGitRepo("steward-wf-verify-stale-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wf-verify-stale-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "[REDACTED]",
 		idleCoalesceMs: 0,

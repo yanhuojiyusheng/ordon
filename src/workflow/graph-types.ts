@@ -84,7 +84,7 @@ export interface GraphNodeAttempt {
  */
 export interface GraphWorkspaceRef {
 	kind: "pipeline" | "department" | "root";
-	/** Worktree id (`wf-*` or `dept-*`) when backed by a managed Steward worktree. */
+	/** Worktree id (`wf-*` or `dept-*`) when backed by a managed Ordon worktree. */
 	worktreeId?: string;
 	/** Canonical filesystem directory path of the workspace. */
 	path: string;

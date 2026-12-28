@@ -1,4 +1,4 @@
-import type { StewardConfig, Team } from "./types.js";
+import type { OrdonConfig, Team } from "./types.js";
 
 /** Verdict for one hire request. */
 export interface HireVerdict {
@@ -48,7 +48,7 @@ export function approvalBatchThreshold(current: number, growthApprovalThreshold:
  */
 export function evaluateHire(
 	team: Team,
-	config: StewardConfig,
+	config: OrdonConfig,
 	batch = 1,
 	options?: { temporaryCount?: number },
 ): HireVerdict {

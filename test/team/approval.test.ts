@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
-import * as __load0 from "../../src/extension/steward.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import * as __load0 from "../../src/extension/ordon.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import * as __load1 from "../../src/team/approval.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { spawnProbe } from "../helpers/child-probe.ts";
 
@@ -52,7 +52,7 @@ afterEach(() => {
 /** Seed a legacy pending approval request on disk (new hires within maxTeamSize are admitted directly). */
 let seededCounter = 0;
 function seedPending(
-	paths: ReturnType<typeof stewardPaths>,
+	paths: ReturnType<typeof ordonPaths>,
 	members: __load1.HireRequestMember[],
 	opts: Partial<Pick<__load1.HireRequest, "id" | "first" | "reason" | "requestedAt">> = {},
 ): __load1.HireRequest {
@@ -71,11 +71,11 @@ function seedPending(
 }
 
 it("Gate: while an empty team is pending approval or unfinished subordinate tasks remain, the Boss root task finish_task(done) is blocked", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-fin-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-fin-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const missing = await runtime.finishTask("boss", "t-missing", { outcome: "done" });
 	expect(!missing.ok, "a non-existent root task must not be closed").toBeTruthy();
 	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
@@ -91,8 +91,8 @@ it("Gate: while an empty team is pending approval or unfinished subordinate task
 });
 
 it("Approval: a corrupt file is reported, its bytes are backed up, and a later hire replaces it with a fresh request", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-corrupt-"));
-	const paths = stewardPaths(dir);
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-corrupt-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const corrupt = '{"kind":"hire","status":"pending",';
 	writeFileSync(paths.approval, corrupt);
@@ -119,7 +119,7 @@ it("Approval: a corrupt file is reported, its bytes are backed up, and a later h
 			warn.mockRestore();
 		}
 
-		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			seedPending(paths, [{ name: "after-corrupt", role: "worker", department: "" }]);
 			expect(runtime.pendingApproval()?.members[0]?.name, "a fresh request replaces the corrupt file and carries the new member").toBe("after-corrupt");
@@ -136,12 +136,12 @@ it("Approval: a corrupt file is reported, its bytes are backed up, and a later h
 });
 
 it("Approval: the first batch is persisted and still pending after a restart", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-a-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const seeded = seedPending(paths, [{ name: "a1", codename: "Sam", role: "worker", department: "" }]);
-	const first = new StewardRuntime({
+	const first = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 	});
@@ -188,8 +188,8 @@ it("Approval: the first batch is persisted and still pending after a restart", a
 });
 
 it("Approval: cross-process submission and decision are serialized on the same batch", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-process-"));
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-process-"));
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { paths } = runtime;
 	async function compete(action: string, contender: () => Promise<void>) {
 		const ready = join(paths.root, `${action}-ready`);
@@ -234,11 +234,11 @@ it("Approval: cross-process submission and decision are serialized on the same b
 });
 
 it("Approval: legacy requests without version converge by name + hire time, and member field changes no longer stay pending forever", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-legacy-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	seedPending(paths, [{ name: "legacy1", codename: "Sam", role: "worker", department: "docs" }]);
 	expect(runtime.pendingApproval(), "the legacy batch should start pending approval").toBeTruthy();
 	// Simulate a pre-upgrade old request: no version and no hireRequestId; the member is already on the roster, but codename/role/department were changed later.
@@ -251,7 +251,7 @@ it("Approval: legacy requests without version converge by name + hire time, and 
 	team.members.legacy1!.department = "quality";
 	saveTeam(paths, team);
 	writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
-	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	expect(restarted.pendingApproval(), "a legacy request should converge once the roster and hire time match; it must not stay pending forever").toBe(undefined);
 	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "after convergence approved should be persisted").toBe("approved");
 	runtime.stop();
@@ -260,11 +260,11 @@ it("Approval: legacy requests without version converge by name + hire time, and 
 });
 
 it("Approval: reconciling a legacy request does not mistake a same-name member re-hired into a new batch for this batch already admitted", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-rehire-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-legacy-rehire-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	let restarted;
 	try {
 		seedPending(paths, [{ name: "rehire", codename: "Rex", role: "worker", department: "docs" }]);
@@ -278,7 +278,7 @@ it("Approval: reconciling a legacy request does not mistake a same-name member r
 		team.members.rehire!.hireRequestId = "hire-other-batch";
 		saveTeam(paths, team);
 		writeFileSync(paths.approval, JSON.stringify(legacy, null, 2));
-		restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const pending = restarted.pendingApproval();
 		expect(pending, "a same-name member re-admitted elsewhere must not make the legacy request converge to approved").not.toBe(undefined);
 		expect(pending!.id === legacy.id && pending!.status === "pending", `this batch should still be pending: ${JSON.stringify(pending)}`).toBeTruthy();
@@ -291,11 +291,11 @@ it("Approval: reconciling a legacy request does not mistake a same-name member r
 });
 
 it("Approval: changes another instance makes to the approval file are visible on disk read; a request with no department is approved as direct to boss", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-appr2-"));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-appr2-"));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const a = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	seedPending(paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	expect(a.pendingApproval(), "the seeded batch should be pending on disk").toBeTruthy();
 	// Hand-edit the approval file to approved (simulating another instance or the user approving it): the old implementation only read the in-memory cache and hung forever.
@@ -303,7 +303,7 @@ it("Approval: changes another instance makes to the approval file are visible on
 	file.status = "approved";
 	file.decidedAt = Date.now();
 	writeFileSync(paths.approval, JSON.stringify(file, null, 2));
-	const b = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const b = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	expect(b.pendingApproval(), "the disk says approved, so this instance must not still see a pending request").toBe(undefined);
 	expect(!/pending request opens the approval panel/i.test(b.firstBatchBlock() ?? ""), "after approval the pending-approval panel must not be mentioned again (but an empty roster still requires hiring)").toBeTruthy();
 	// When the persisted request has no department, approving falls back to "directly under boss" and must not be rejected wholesale by general.
@@ -311,7 +311,7 @@ it("Approval: changes another instance makes to the approval file are visible on
 	for (const member of bare.members) delete member.department;
 	bare.status = "pending";
 	writeFileSync(paths.approval, JSON.stringify(bare, null, 2));
-	const c = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const c = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const approved = await c.approveHire();
 	expect(approved.ok, `a request with no department should be approvable: ${approved.message}`).toBeTruthy();
 	expect(loadTeam(paths).members.w1!.department, "no department = direct to boss").toBe("");
@@ -323,8 +323,8 @@ it("Approval: changes another instance makes to the approval file are visible on
 });
 
 it("Approval: recheck the first-batch flag against the current roster and restore the approved terminal state", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-approval-first-"));
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const dir = mkdtempSync(join(tmpdir(), "ordon-approval-first-"));
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { paths } = runtime;
 	try {
 		seedPending(paths, [{ name: "candidate", role: "worker", department: "" }]);
@@ -353,10 +353,10 @@ it("Approval: recheck the first-batch flag against the current roster and restor
 });
 
 it("Approval: after a rejection, implementation and dispatch stay blocked and the team stays empty", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-approval-b-")));
-	const paths = stewardPaths(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-approval-b-")));
+	const paths = ordonPaths(dir);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	runtime.start();
 	runtime.setTask("tidy up the repo docs");
 	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
@@ -393,10 +393,10 @@ it("Approval: after a rejection, implementation and dispatch stay blocked and th
 });
 
 it("Approval: after approval and admission the boss can personally execute any step of the plan", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-approval-c-")));
-	const paths = stewardPaths(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => runtime.lines() });
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-approval-c-")));
+	const paths = ordonPaths(dir);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => runtime.lines() });
 	runtime.start();
 	runtime.setTask("tidy up the repo docs");
 	await runtime.createTask("boss", "tidy up the repo docs");
@@ -407,7 +407,7 @@ it("Approval: after approval and admission the boss can personally execute any s
 	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "a UI refresh must not overwrite this approval's terminal state").toBe("approved");
 	// Simulate exiting right after the roster was written but before the approval terminal state was written.
 	writeFileSync(paths.approval, JSON.stringify(request));
-	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	expect(!restarted.pendingApproval() && restarted.lastRequest?.status === "approved" && restarted.lastRequest.first, "the approved terminal state and first-batch flag are restored from the admitted first batch").toBeTruthy();
 	restarted.stop();
 	// After registration: file writes are no longer blocked, and the "acting without a plan" reminder no longer lights up.

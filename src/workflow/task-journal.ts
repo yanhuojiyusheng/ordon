@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { acquireProjectLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, memberPathInside, reportFile, reportFileIfInside, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, memberPathInside, reportFile, reportFileIfInside, type OrdonPaths } from "../project/paths.js";
 import {
 	readTaskLedger,
 	readTaskLedgerState,
@@ -98,7 +98,7 @@ export function reportStatKey(path: string): string {
  * needed); anything newer means this round already reported and must not be restored as in flight by `resumeTasks`.
  */
 /** Verify that a persisted `reportPath` still resolves strictly inside the team's `members/`, `deliverables/`, or legacy `reports/` roots. */
-function isContainedReportPath(paths: StewardPaths, candidate: string): boolean {
+function isContainedReportPath(paths: OrdonPaths, candidate: string): boolean {
 	if (memberPathInside(paths, candidate)) return true;
 	if (memberPathInside({ root: paths.root, members: join(paths.root, "deliverables") }, candidate)) return true;
 	if (memberPathInside({ root: paths.root, members: join(paths.root, "reports") }, candidate)) return true;
@@ -106,7 +106,7 @@ function isContainedReportPath(paths: StewardPaths, candidate: string): boolean 
 }
 
 function resolveReadableReportPath(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	persistedPath: string | undefined,
 	taskId: string,
 	target?: string,
@@ -119,7 +119,7 @@ function resolveReadableReportPath(
 }
 
 export function isTaskReportSettled(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	task: Pick<
 		StoredTask,
 		"taskId" | "reworkPrompt" | "reworkWorktree" | "priorReportKey" | "acceptedAt" | "started"
@@ -160,7 +160,7 @@ export function isTaskReportSettled(
  * `resumeTasks` redo one report-writing round; it cannot be treated as delivered.
  */
 export function isDeliveredAwaitingReview(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	rec: Pick<UnifiedTaskRecord, "state" | "reportedDone" | "taskId"> &
 		Partial<Pick<UnifiedTaskRecord, "reportPath" | "target" | "generation">>,
 ): boolean {
@@ -197,7 +197,7 @@ function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 	};
 }
 
-export function readTasks(paths: StewardPaths, options: { onWarning?: (message: string) => void } = {}): StoredTask[] {
+export function readTasks(paths: OrdonPaths, options: { onWarning?: (message: string) => void } = {}): StoredTask[] {
 	const ledger = readTaskLedger(paths);
 	const out: StoredTask[] = [];
 	for (const rec of ledger.values()) {
@@ -236,7 +236,7 @@ export function clearTaskRun(rec: Pick<UnifiedTaskRecord, "run" | "worktreeClaim
 	return changed;
 }
 
-export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
+export function updateTasks(paths: OrdonPaths, update: (tasks: StoredTask[]) => StoredTask[]): void {
 	withStateLock(paths, () => {
   // Read-then-write inside one lock: hand the credentials read from the old pack plus the migrated list to the write side;
   // only after a complete merge may the old pack be cleaned up, and deleted rows never get a fresh marker.
@@ -320,7 +320,7 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 }
 
 /* A foreground session can only be taken over by one Pi instance. Released once the rack has exited. */
-export function lockTaskSession(paths: StewardPaths, sessionId: string): () => void {
+export function lockTaskSession(paths: OrdonPaths, sessionId: string): () => void {
 	const key = createHash("sha256").update(sessionId).digest("hex");
 	return acquireProjectLock(join(paths.locks, `session-${key}.sqlite`), "exclusive");
 }

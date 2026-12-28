@@ -2,7 +2,7 @@
 import { rmSync, } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
@@ -11,11 +11,11 @@ import { parseWriteScopeShorthand } from "../../src/tools/wf-schema.js";
 import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
 import { createMemberUpdateWfTool } from "../../src/tools/member/update-wf.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const cleanupDirs: string[] = [];
-const activeRuntimes: StewardRuntime[] = [];
+const activeRuntimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of activeRuntimes.splice(0)) {
@@ -40,7 +40,7 @@ function setupGitRuntime(prefix: string, staff: Array<{ name: string; codename: 
 	cleanupDirs.push(dir);
 
 	const bossAnnouncements: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			bossAnnouncements.push(text);
@@ -49,10 +49,10 @@ function setupGitRuntime(prefix: string, staff: Array<{ name: string; codename: 
 	activeRuntimes.push(rt);
 	hireMembers(
 		rt.team,
-		stewardPaths(dir),
+		ordonPaths(dir),
 		staff.map((s) => ({ ...s, department: s.department ?? "" })),
 	);
-	saveTeam(stewardPaths(dir), rt.team);
+	saveTeam(ordonPaths(dir), rt.team);
 	return { dir, rt, bossAnnouncements };
 }
 
@@ -86,8 +86,8 @@ describe("wf shorthand parsers", () => {
 });
 
 describe("create_wf & update_wf runtime behavior", () => {
-	it("rewrites relative .pi/steward/... files to main-repo absolute paths on isolated workflow tasks", async () => {
-		const { dir, rt } = setupGitRuntime("isolated-steward-paths", [
+	it("rewrites relative .pi/ordon/... files to main-repo absolute paths on isolated workflow tasks", async () => {
+		const { dir, rt } = setupGitRuntime("isolated-ordon-paths", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 		let capturedState = "";
@@ -103,7 +103,7 @@ describe("create_wf & update_wf runtime behavior", () => {
 			{
 				target: "w1",
 				goal: "Read spec and update app",
-				files: [".pi/steward/tmp/spec.md:12", "src/app.ts:1"],
+				files: [".pi/ordon/tmp/spec.md:12", "src/app.ts:1"],
 			},
 			undefined,
 			undefined,
@@ -112,7 +112,7 @@ describe("create_wf & update_wf runtime behavior", () => {
 		expect(res.isError).toBeFalsy();
 		await rt.settlePending(3_000);
 
-		const absSpec = `${resolve(dir, ".pi/steward/tmp/spec.md")}:12`;
+		const absSpec = `${resolve(dir, ".pi/ordon/tmp/spec.md")}:12`;
 		expect(capturedState).toContain(absSpec);
 		expect(capturedState).toContain("src/app.ts:1");
 	});
@@ -191,7 +191,7 @@ describe("create_wf & update_wf runtime behavior", () => {
 			{} as never,
 		);
 		const wfId = (created.details as { wfId: string }).wfId;
-		const stepTaskId = readWorkflowLedger(stewardPaths(dir)).workflows[wfId]!.nodes.step!.taskId!;
+		const stepTaskId = readWorkflowLedger(ordonPaths(dir)).workflows[wfId]!.nodes.step!.taskId!;
 		const updated = await updateTool.execute(
 			"u-upd",
 			{ wfId, writeScope: ["src/team/", "src/app.ts#v"] },

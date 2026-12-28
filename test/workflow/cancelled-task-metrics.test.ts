@@ -6,7 +6,7 @@ import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE, type Member, type MemberUsage } from "../../src/team/types.ts";
 import { buildCostGoalRows, buildCostSnapshot } from "../../src/tui/cost/model.ts";
 import { readTaskMetrics, renderCostReport, summarizeTaskMetrics } from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { appendTokenTrace, type TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -64,10 +64,10 @@ function makeTurnTrace(input: {
 }
 
 it("cancelled-metrics/manager-round: cancelling an in-flight manager round records its full usage as cancelled", async () => {
-	const dir = initGitRepo("steward-cancel-reworked-mgr-");
+	const dir = initGitRepo("ordon-cancel-reworked-mgr-");
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-mgr", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-cancel-mgr", deliverToBoss: () => {} }));
 		let usage: MemberUsage = { ...ZERO_USAGE };
 		let cost = 0;
 		const r3Entered = deferred<void>();
@@ -148,10 +148,10 @@ it("cancelled-metrics/manager-round: cancelling an in-flight manager round recor
 });
 
 it("cancelled-metrics/concurrent-manager-tasks: cancelling multiple concurrent manager tasks one by one conserves 100% of accumulated usage", async () => {
-	const dir = initGitRepo("steward-cancel-concurrent-mgr-");
+	const dir = initGitRepo("ordon-cancel-concurrent-mgr-");
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-conc", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-cancel-conc", deliverToBoss: () => {} }));
 		let usage: MemberUsage = { ...ZERO_USAGE };
 		let cost = 0;
 		const entered = deferred<void>();
@@ -203,10 +203,10 @@ it("cancelled-metrics/concurrent-manager-tasks: cancelling multiple concurrent m
 });
 
 it("cancelled-metrics/reported-and-zero-guards: cancelling a reported-but-unsettled task books its usage as cancelled, while zero-usage queued or already-settled tasks write no phantom row", async () => {
-	const dir = initGitRepo("steward-cancel-guards-");
+	const dir = initGitRepo("ordon-cancel-guards-");
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-guards", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-cancel-guards", deliverToBoss: () => {} }));
 		let usage: MemberUsage = { ...ZERO_USAGE };
 		let cost = 0;
 		const entered = deferred<void>();
@@ -281,7 +281,7 @@ it("cancelled-metrics/reported-and-zero-guards: cancelling a reported-but-unsett
 it("cancelled-metrics/crash-rehydrated-suspended: cancelling a crash-recovered task without resuming records pre-crash usage and active duration as cancelled", async () => {
 	const { dir, paths } = freshProject("cancel-crash-rehydrated");
 	try {
-		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		await hireApproved(rt1, [{ name: "lead", codename: "Lead", role: "manager", department: "eng" }]);
 		rt1.stop();
 
@@ -347,7 +347,7 @@ it("cancelled-metrics/crash-rehydrated-suspended: cancelling a crash-recovered t
 			}),
 		);
 
-		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
 			const cancelled = await rt2.finishTask("boss", taskId, { outcome: "cancelled", summary: "abort after crash" });
 			expect(cancelled.ok, cancelled.message).toBe(true);
@@ -370,10 +370,10 @@ it("cancelled-metrics/crash-rehydrated-suspended: cancelling a crash-recovered t
 
 it("cancelled-metrics/stop-and-fire-inflight: stopWork and fire record in-flight unreported task usage as cancelled", async () => {
 	const runCase = async (action: "stop" | "fire") => {
-		const dir = mkdtempSync(join(tmpdir(), `steward-${action}-inflight-metric-`));
+		const dir = mkdtempSync(join(tmpdir(), `ordon-${action}-inflight-metric-`));
 		try {
 			const { paths } = buildSampleTeam(dir);
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: `sess-${action}-inflight`, deliverToBoss: () => {}, onWarning: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, sessionId: `sess-${action}-inflight`, deliverToBoss: () => {}, onWarning: () => {} }));
 			let usage: MemberUsage = { ...ZERO_USAGE };
 			let cost = 0;
 			const entered = deferred<void>();
@@ -418,13 +418,13 @@ it("cancelled-metrics/stop-and-fire-inflight: stopWork and fire record in-flight
 });
 
 it("cancelled-metrics/boss-root-task: cancelling a boss root task records its incremental usage as cancelled", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-boss-cancel-metric-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-boss-cancel-metric-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
 		let bossUsage: MemberUsage = { input: 10_000, output: 1_000, cacheRead: 90_000, cacheWrite: 0, total: 101_000 };
 		let bossCost = 0.04;
 		const rt: TestRuntime = rtOf(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-boss-cancel",
 				deliverToBoss: () => {},

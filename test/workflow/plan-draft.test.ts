@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { formatPlanReceipt, normalizeStoredPlan, planCounts, renderPlanMarkdownSection, renderPlanTreeLines, validatePlanInput } from "../../src/workflow/task-plan.js";
 import type { PlanStep, TaskPlanSnapshot } from "../../src/workflow/task-plan.js";
 import { freshProject, trackRuntime } from "../helpers/fixture.js";
@@ -176,7 +176,7 @@ it("Plan model: Codex-style minimal hardening — completed/alias normalization,
 	expect(!duplicate.ok && /duplicate/.test(duplicate.message), `duplicate steps with the same name after prefix stripping must be rejected: ${JSON.stringify(duplicate)}`).toBeTruthy();
 
 	const { dir } = freshProject("plan-idempotent");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
 	await runtime.createTask("boss", "verify idempotent update");
 	const first = runtime.updatePlan("boss", {
@@ -254,7 +254,7 @@ it("Plan model: prefix normalization is idempotent — stacked prefixes collapse
 
 it("empty-team bootstrap gate: self-created root task/plan/hire pass, while dispatching to members/talk is hard-blocked before the first batch is hired", async () => {
 	const { dir } = freshProject("empty-team-gate");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
 	expect(/still empty|first batch/.test(runtime.blockedByDraft() ?? ""), "before a root task exists the gate must also block file edits and dispatching, so create_task cannot be bypassed").toBeTruthy();
 	runtime.setTask("fix a typo in the README");

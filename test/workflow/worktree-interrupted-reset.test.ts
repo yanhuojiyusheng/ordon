@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import * as __load0 from "../../src/extension/steward.ts";
+import * as __load0 from "../../src/extension/ordon.ts";
 import * as __load2 from "../../src/project/lock.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { RackPool } from "../../src/rack/host.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -18,7 +18,7 @@ import { join } from "node:path";
 
 
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 it("worktree: when the isolated directory is stuck in an unfinished merge/rebase it refuses to auto-merge and gives the cleanup command", () => {
 	const dir = freshRepo("wt-inner-pending");
@@ -62,8 +62,8 @@ it("worktree: when the isolated directory is stuck in an unfinished merge/rebase
 });
 
 it("worktree: preview all changes, restore the index on restart and protect the cleanup scene", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const { runStewardCommand } = __load0;
+	const { OrdonRuntime } = runtimeModule;
+	const { runOrdonCommand } = __load0;
 	const dir = freshRepo("wt-restart");
 	let runtime;
 	try {
@@ -75,14 +75,14 @@ it("worktree: preview all changes, restore the index on restart and protect the 
 		wt.git(record.path, ["add", "second.txt"], false);
 		writeFileSync(join(record.path, "README.md"), "working marker\n");
 		writeFileSync(join(record.path, "fourth.txt"), `untracked marker\n${"long".repeat(6000)}\n`);
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			expect(runtime.worktreeOf("t-preview")?.base, "after restart the original baseline should be found by task number").toBe("main");
 		const preview = runtime.inspectWorktree("t-preview");
 		for (const content of ["committed marker", "staged marker", "working marker", "untracked marker", "preview truncated"]) {
 				expect(preview.diff?.includes(content), `the preview should show ${content}`).toBeTruthy();
 		}
 		let reset = false;
-		await runStewardCommand("clear", {
+		await runOrdonCommand("clear", {
 			runtime,
 			ui: { enter: () => {}, attach: () => {}, exit: () => {}, refresh: () => {} },
 			ctx: { cwd: dir, ui: { notify: () => {}, confirm: async () => true } },
@@ -101,16 +101,16 @@ it("worktree: preview all changes, restore the index on restart and protect the 
 });
 
 it("worktree: the runtime isolates only for parallel writes, while serial work and non-git scenes both fall back to the main directory", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-runtime");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 			{ name: "w1", codename: "Abe", role: "worker", department: "docs" },
 			{ name: "w2", codename: "Bo", role: "worker", department: "docs" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	// The first writing task: not isolated (no other writing task at this point).
 		expect(!internals(runtime).isolateFor("t-solo", "w1").isolation, "a single writer should not be isolated").toBeTruthy();
 	// Simulate another writing task in flight: dispatching now isolates.
@@ -126,7 +126,7 @@ it("worktree: the runtime isolates only for parallel writes, while serial work a
 		expect(dropped.ok && runtime.worktreeList().length === 0, `after dropping it should be cleaned up: ${dropped.message}`).toBeTruthy();
 	// A non-git repo: fall back to the main dir without erroring.
 	const plain = freshRepo("wt-runtime-plain", false);
-	const plainRuntime = new StewardRuntime({ cwd: plain, deliverToBoss: () => {}, onChange: () => {} });
+	const plainRuntime = new OrdonRuntime({ cwd: plain, deliverToBoss: () => {}, onChange: () => {} });
 	plainRuntime.writers.set("t-other", "w1");
 	const fallback = internals(plainRuntime).isolateFor("t-plain", "w1");
 		expect(!fallback.isolation && /not a git repository/.test(fallback.reason), `a non-git repo should fall back: ${fallback.reason}`).toBeTruthy();
@@ -137,16 +137,16 @@ it("worktree: the runtime isolates only for parallel writes, while serial work a
 });
 
 it("worktree: during a parallel write the member is really placed in the isolated directory and returned to the main directory afterwards", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-wire");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 			{ name: "w1", codename: "Abe", role: "worker", department: "docs" },
 			{ name: "w2", codename: "Bo", role: "worker", department: "docs" },
 	]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const seen: Array<{ name: string; dir: string | undefined }> = [];
 	runtime.pool.runTask = async (name: string) => {
 		seen.push({ name, dir: runtime.pool.memberDir(name) });
@@ -175,12 +175,12 @@ it("worktree: during a parallel write the member is really placed in the isolate
 
 it("worktree: a failed member-directory reset still keeps the task result and the isolation lock", async () => {
 	const dir = freshRepo("wt-reset-failure");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const receipts: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text) => {
 			receipts.push(text);
@@ -214,7 +214,7 @@ it("worktree: releaseMemberDir only treats \"the process has exited\" as confirm
 	const freshDir = join(dir, "..", `wt-release-member-dir-new-${process.pid}`);
 	mkdirSync(checkout, { recursive: true });
 	mkdirSync(freshDir, { recursive: true });
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: stewardPaths(dir).members });
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: ordonPaths(dir).members });
 	// The signature of RackPool.releaseMemberDir is `{confirmed, reason?} | void` (void means the registration verdict was never reached),
 	// and the case asserts on the return value itself, so void blows up here as an implementation error instead of letting the assertion look green without running.
 	const releaseMemberDir = async (member: string, expectedDir?: string) => {
@@ -279,11 +279,11 @@ it("worktree: releaseMemberDir only treats \"the process has exited\" as confirm
 
 it("worktree: a real RuntimeHost refuses to reset an unconfirmed member before starting", async () => {
 	const dir = freshRepo("wt-start-block");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	let runs = 0;
 	try {
 		runtime.writers.set("other-writer", "w2");
@@ -311,7 +311,7 @@ it("worktree: interleaved reset failures and new bindings only release their own
 	const { WorktreeCoordinator } = __load1;
 	const { acquireProjectLock, ProjectBusyError } = __load2;
 	const dir = freshRepo("wt-release-interleave");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -378,7 +378,7 @@ it("worktree: an in-memory binding with no pool registration is reset through it
 	const { WorktreeCoordinator } = __load1;
 	const { acquireProjectLock, ProjectBusyError } = __load2;
 	const dir = freshRepo("wt-release-unregistered");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -420,7 +420,7 @@ it("worktree: a lock that sits in both the displaced and the orphaned bucket is 
 	const { WorktreeCoordinator } = __load1;
 	const { acquireProjectLock, ProjectBusyError } = __load2;
 	const dir = freshRepo("wt-release-double-close");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -463,7 +463,7 @@ it("worktree: a second rebind does not drop the first displaced lock from the st
 	const { WorktreeCoordinator } = __load1;
 	const { acquireProjectLock, ProjectBusyError } = __load2;
 	const dir = freshRepo("wt-release-displaced-overwrite");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);

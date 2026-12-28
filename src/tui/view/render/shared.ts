@@ -3,7 +3,7 @@ import type { TaskPlanSnapshot } from "../../../workflow/task-plan.js";
 import type { Canvas, CellStyle } from "../canvas.js";
 import { formatDuration, formatShortDuration, isMessageRelated } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
-import { labelPrefix, pickLang, type StewardLanguage, TXT, type ViewLabelKey } from "../text.js";
+import { labelPrefix, pickLang, type OrdonLanguage, TXT, type ViewLabelKey } from "../text.js";
 import type {
 	MemberView,
 	ViewFilter,
@@ -67,7 +67,7 @@ export function wrapLabeledLines(
 	labelKey: ViewLabelKey | undefined,
 	text: string,
 	innerW: number,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 	ascii: boolean,
 ): LabeledLine[] {
 	const prefix = labelKey ? labelPrefix(lang, labelKey) : "";
@@ -75,7 +75,7 @@ export function wrapLabeledLines(
 	return lines.map((line, idx) => (idx === 0 && labelKey ? { labelKey, text: line } : { text: line }));
 }
 
-export function phaseLabel(phase: string, lang: StewardLanguage = "en"): string {
+export function phaseLabel(phase: string, lang: OrdonLanguage = "en"): string {
 	switch (phase) {
 		case "drafting":
 			return pickLang(lang, TXT.draft.drafting);
@@ -251,7 +251,7 @@ export function wrapLogLine(text: string, width: number, maxRows = DETAIL_EXPAND
 export function inFlightStateVisual(
 	item: ViewTaskItem,
 	palette: ViewPalette,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { icon: string; label: string; style: CellStyle } {
 	if (item.state === "active") {
 		return {
@@ -273,7 +273,7 @@ export function inFlightStateVisual(
 export function historyOutcomeVisual(
 	item: ViewTaskHistoryItem,
 	palette: ViewPalette,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { icon: string; label: string; style: CellStyle } {
 	if (item.outcome === "done") {
 		return {
@@ -325,7 +325,7 @@ export function drawPlanStepRow(
 	}
 }
 
-export function planItemsOf(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): ViewTaskItem[] {
+export function planItemsOf(snapshot: ViewSnapshot, lang: OrdonLanguage = "en"): ViewTaskItem[] {
 	const items = snapshot.tasks.filter((t) => Boolean(t.plan?.steps.length));
 	if (snapshot.boss.plan?.steps.length && !items.some((t) => t.target === "boss")) {
 		items.unshift({

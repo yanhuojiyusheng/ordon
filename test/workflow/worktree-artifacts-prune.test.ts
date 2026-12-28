@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import * as __load0 from "../../src/extension/steward.ts";
+import * as __load0 from "../../src/extension/ordon.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as __load3 from "../../src/workflow/task-journal.ts";
@@ -13,7 +13,7 @@ import {
 	lastMessage,
 	spawnBusyLockProbe,
 	sseReply,
-	stewardCommandDeps,
+	ordonCommandDeps,
 	startStubModel,
 	waitForChildFile,
 } from "./_worktree-fixture.ts";
@@ -23,10 +23,10 @@ import { dirname, join } from "node:path";
 
 
 import * as __load1 from "../../src/project/paths.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 
 import * as runtimeModule from "../../src/workflow/runtime.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 /** A ledger row (the Map value of `writeTaskLedger`). */
 type LedgerRow = UnifiedTaskRecord;
@@ -115,7 +115,7 @@ it("worktree: on detecting ignored deliverables the isolated directory and branc
 		writeFileSync(join(dir, ".gitignore"), "dist/\n*.log\nnode_modules/\n");
 		wt.git(dir, ["add", ".gitignore"], false);
 		wt.git(dir, ["commit", "-m", "ignore rules"], false);
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const record = wt.createWorktree({ root: dir, taskId: "t-keep" });
 		// tracked changes are merged as before; ignored deliverables never make it into the commit and must stay on disk.
 		writeFileSync(join(record.path, "README.md"), "edited in isolation\n");
@@ -159,7 +159,7 @@ it("worktree: with only ignored deliverables and no tracked changes the scene is
 		writeFileSync(join(dir, ".gitignore"), "dist/\n*.log\nnode_modules/\n");
 		wt.git(dir, ["add", ".gitignore"], false);
 		wt.git(dir, ["commit", "-m", "ignore rules"], false);
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const record = wt.createWorktree({ root: dir, taskId: "t-keep-only" });
 		mkdirSync(join(record.path, "dist"), { recursive: true });
 		writeFileSync(join(record.path, "dist/report.txt"), "report only\n");
@@ -203,7 +203,7 @@ it("worktree: a failed deliverable detection must not be treated as 'no delivera
 		writeFileSync(join(dir, ".gitignore"), "dist/\nnode_modules/\n");
 		wt.git(dir, ["add", ".gitignore"], false);
 		wt.git(dir, ["commit", "-m", "ignore rules"], false);
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const record = wt.createWorktree({ root: dir, taskId: "t-detect-fail" });
 		writeFileSync(join(record.path, "README.md"), "done\n");
 		mkdirSync(join(record.path, "dist"), { recursive: true });
@@ -232,60 +232,60 @@ it("worktree: a failed deliverable detection must not be treated as 'no delivera
 	}
 });
 
-it("worktree: orphan isolated directories are detectable and can be discarded in bulk; /steward team clear --force forcibly clears isolated directories along with paused tasks", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const { runStewardCommand } = __load0;
+it("worktree: orphan isolated directories are detectable and can be discarded in bulk; /ordon team clear --force forcibly clears isolated directories along with paused tasks", async () => {
+	const { OrdonRuntime } = runtimeModule;
+	const { runOrdonCommand } = __load0;
 	const { worktreeArtifacts } = __load1;
 	const dir = freshRepo("wt-clear-force");
 	let runtime;
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		// 1) Create one normal worktree + one orphan git worktree on a non-standard branch name (no index) + one unregistered leftover dir + one corrupt index file.
 		const normal = wt.createWorktree({ root: dir, taskId: "t-normal" });
 		const orphanPath = join(paths.root, "worktrees", "t-orphan-dir");
-		wt.git(dir, ["worktree", "add", "-b", "steward/cleanup-fail", orphanPath, "HEAD"], false);
+		wt.git(dir, ["worktree", "add", "-b", "ordon/cleanup-fail", orphanPath, "HEAD"], false);
 		const staleDir = join(paths.root, "worktrees", "t-unregistered");
 		mkdirSync(staleDir, { recursive: true });
 		writeFileSync(join(staleDir, "junk.txt"), "leftover\n");
 		writeFileSync(join(paths.root, "worktree-index", "corrupt.json"), "{broken json");
-		// Also create a non-steward/ user branch in the main repo to confirm that a forced cleanup never touches it by mistake.
+		// Also create a non-ordon/ user branch in the main repo to confirm that a forced cleanup never touches it by mistake.
 		wt.git(dir, ["branch", "user-feature"], false);
 
-		runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		const listed = runtime.worktreeList();
 		expect(listed.some((r) => r.taskId === "t-normal"), "a normal worktree should be listed").toBeTruthy();
-		expect(listed.some((r) => r.taskId === "t-orphan-dir" && r.branch === "steward/cleanup-fail"), `a orphan worktree on a non-standard branch should be found: ${JSON.stringify(listed)}`).toBeTruthy();
+		expect(listed.some((r) => r.taskId === "t-orphan-dir" && r.branch === "ordon/cleanup-fail"), `a orphan worktree on a non-standard branch should be found: ${JSON.stringify(listed)}`).toBeTruthy();
 		expect(listed.some((r) => r.taskId === "t-unregistered"), `an unregistered leftover directory should be found: ${JSON.stringify(listed)}`).toBeTruthy();
 
-		// 2) `/steward team clear` without --force still refuses deletion and hints at drop --all and team clear --force.
+		// 2) `/ordon team clear` without --force still refuses deletion and hints at drop --all and team clear --force.
 		const notes: string[] = [];
 		let reset = false;
-		await runStewardCommand(
+		await runOrdonCommand(
 			"team clear",
-			stewardCommandDeps({ dir, runtime, notes, resetAll: () => { reset = true; } }),
+			ordonCommandDeps({ dir, runtime, notes, resetAll: () => { reset = true; } }),
 		);
 		expect(!reset && existsSync(normal.path) && existsSync(orphanPath), "a normal team clear must not delete directories awaiting acceptance").toBeTruthy();
-		expect(notes.at(-1)?.includes("/steward worktree drop --all") && notes.at(-1)?.includes("/steward team clear --force"), `a normal team clear should point to the bulk-discard and forcible-clean-up commands: ${notes.at(-1)}`).toBeTruthy();
+		expect(notes.at(-1)?.includes("/ordon worktree drop --all") && notes.at(-1)?.includes("/ordon team clear --force"), `a normal team clear should point to the bulk-discard and forcible-clean-up commands: ${notes.at(-1)}`).toBeTruthy();
 
-		// 3) `/steward worktree drop --all` cleans every isolated dir, steward/* branch, leftover dir and corrupt index in one go.
+		// 3) `/ordon worktree drop --all` cleans every isolated dir, ordon/* branch, leftover dir and corrupt index in one go.
 		notes.length = 0;
-		await runStewardCommand("worktree drop --all", stewardCommandDeps({ dir, runtime, notes }));
+		await runOrdonCommand("worktree drop --all", ordonCommandDeps({ dir, runtime, notes }));
 		expect(worktreeArtifacts(dir).length, `after drop --all no isolated artifacts should remain: ${JSON.stringify(worktreeArtifacts(dir))}`).toBe(0);
-		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", normal.branch]).ok, "a normal steward branch should be deleted").toBeTruthy();
-		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/cleanup-fail"]).ok, "an orphan steward/* branch should be deleted").toBeTruthy();
-		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "a user branch outside steward/ must never be deleted").toBeTruthy();
+		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", normal.branch]).ok, "a normal ordon branch should be deleted").toBeTruthy();
+		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/cleanup-fail"]).ok, "an orphan ordon/* branch should be deleted").toBeTruthy();
+		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "a user branch outside ordon/ must never be deleted").toBeTruthy();
 
-		// 4) Recreate an isolated dir and write a paused-task snapshot: `/steward team clear --force` must then wipe the isolated dir and the state dir after confirmation.
+		// 4) Recreate an isolated dir and write a paused-task snapshot: `/ordon team clear --force` must then wipe the isolated dir and the state dir after confirmation.
 		const again = wt.createWorktree({ root: dir, taskId: "t-force-clear" });
 		writeFileSync(paths.tasks, JSON.stringify({ version: 1, tasks: [{ taskId: "t-force-clear", target: "w1", text: "paused", sessionId: "s-old", createdAt: Date.now() }] }));
 		notes.length = 0;
-		await runStewardCommand(
+		await runOrdonCommand(
 			"team clear --force",
-			stewardCommandDeps({ dir, runtime, notes, resetAll: () => { reset = true; } }),
+			ordonCommandDeps({ dir, runtime, notes, resetAll: () => { reset = true; } }),
 		);
 		expect(reset, `team clear --force should trigger resetAll: ${notes.join(" | ")}`).toBeTruthy();
 		expect(!existsSync(again.path) && !existsSync(paths.root), `team clear --force should clear the isolated directories and the state directory: ${notes.join(" | ")}`).toBeTruthy();
-		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", again.branch]).ok, "team clear --force should delete steward/* branches together with it").toBeTruthy();
+		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", again.branch]).ok, "team clear --force should delete ordon/* branches together with it").toBeTruthy();
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/user-feature"]).ok, "team clear --force still leaves user branches untouched").toBeTruthy();
 	} finally {
 		runtime?.stop();
@@ -295,7 +295,7 @@ it("worktree: orphan isolated directories are detectable and can be discarded in
 
 it("worktree: a single loadWorktrees call probes the Git root once and lists worktrees once", () => {
 	const dir = freshRepo("wt-git-probe");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	try {
 		const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
 		const baseCommit = wt.git(dir, ["rev-parse", "HEAD"]).stdout;
@@ -341,7 +341,7 @@ it("worktree: a single loadWorktrees call probes the Git root once and lists wor
 
 it("worktree: prune safely cleans up invalid/merged/missing directories and merged orphan branches while keeping uncommitted, unmerged and in-flight directories", async () => {
 	const dir = freshRepo("wt-prune");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "w1", codename: "Yan", role: "worker", department: "core" },
@@ -395,10 +395,10 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 			}],
 		}),
 	);
-	// 6) One merged orphan steward/* branch + one unmerged orphan steward/* branch + one orphan branch with only a squash record (not an ancestor)
-	wt.git(dir, ["branch", "steward/orphan-merged", "HEAD"], false);
-	wt.git(dir, ["branch", "steward/orphan-unmerged", wtCommitted.branch], false);
-	wt.git(dir, ["branch", "steward/orphan-squash", wtSquashed.branch], false);
+	// 6) One merged orphan ordon/* branch + one unmerged orphan ordon/* branch + one orphan branch with only a squash record (not an ancestor)
+	wt.git(dir, ["branch", "ordon/orphan-merged", "HEAD"], false);
+	wt.git(dir, ["branch", "ordon/orphan-unmerged", wtCommitted.branch], false);
+	wt.git(dir, ["branch", "ordon/orphan-squash", wtSquashed.branch], false);
 	// 7) The isolated dir was deleted abnormally but the unmerged commit is still on its branch: the index must be kept and the branch must not be cleaned
 	const wtGone = wt.createWorktree({ root: dir, taskId: "t-gone", owner: "w2", department: "core" });
 	writeFileSync(join(wtGone.path, "gone.txt"), "unmerged work\n");
@@ -408,12 +408,12 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 	// 8) The isolated dir was deleted abnormally and the branch holds no unmerged commit: prune should delete the branch and reclaim the index
 	const wtGoneEmpty = wt.createWorktree({ root: dir, taskId: "t-gone-empty", owner: "w2", department: "core" });
 	rmSync(wtGoneEmpty.path, { recursive: true, force: true });
-	// 9) A plain user worktree (under the repo root, outside the Steward state paths) got moved away: the public prune must not drop its registration
+	// 9) A plain user worktree (under the repo root, outside the Ordon state paths) got moved away: the public prune must not drop its registration
 	const userCheckout = join(dir, "user-checkout");
 	wt.git(dir, ["worktree", "add", "-q", "-b", "user-side", userCheckout, "HEAD"], false);
 	rmSync(userCheckout, { recursive: true, force: true });
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
 		expect(wt.inspectWorktreeValidity(wtEmpty).valid, "an empty worktree should be judged invalid").toBe(false);
 		expect(wt.inspectWorktreeValidity(wtCommitted).valid, "a worktree with unmerged commits should be judged valid").toBe(true);
@@ -451,9 +451,9 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 		expect(droppedEquiv.ok && !existsSync(wtSquashed.path), `explicit drop should safely remove equivalent squashed worktree without force: ${droppedEquiv.message}`).toBeTruthy();
 		expect(!existsSync(wtEmpty.path) && !existsSync(wtMerged.path), "cleaned-up worktree directories should be gone").toBeTruthy();
 		expect(existsSync(wtCommitted.path) && existsSync(wtDirty.path) && existsSync(wtActive.path), "kept worktree directories must still be there").toBeTruthy();
-		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-merged"]).ok, "a merged orphan steward branch should be cleaned up").toBeTruthy();
-		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-unmerged"]).ok, "an unmerged orphan steward branch must never be deleted").toBeTruthy();
-		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/steward/orphan-squash"]).ok, "an orphan branch known only from a squash record is not an ancestor and must not be reclaimed").toBeTruthy();
+		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/orphan-merged"]).ok, "a merged orphan ordon branch should be cleaned up").toBeTruthy();
+		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/orphan-unmerged"]).ok, "an unmerged orphan ordon branch must never be deleted").toBeTruthy();
+		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/orphan-squash"]).ok, "an orphan branch known only from a squash record is not an ancestor and must not be reclaimed").toBeTruthy();
 		expect(!pruned.prunedIds.includes("t-gone") && runtime.worktreeOf("t-gone"), "the index of a worktree whose directory is gone but whose branch is unmerged must not be cleaned up").toBeTruthy();
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${wtGone.branch}`]).ok, "its unmerged temporary branch must be kept too").toBeTruthy();
 		expect(pruned.prunedIds.includes("t-gone-empty") && !runtime.worktreeOf("t-gone-empty"), `an empty worktree whose directory is gone should be cleared together with its index: ${JSON.stringify(pruned)}`).toBeTruthy();
@@ -469,8 +469,8 @@ it("worktree: prune safely cleans up invalid/merged/missing directories and merg
 
 it("worktree: rework-directory registration and prune truly exclude each other (same runtime, no sessionId): a prior registration is kept, a prior clean-up/exclusive hold is refused explicitly with no ledger side effects", async () => {
 	const dir = freshRepo("wt-prune-rework-race");
-	const paths = stewardPaths(dir);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const store = __load2;
 	const ledgerRow = (
 		taskId: string,
@@ -561,12 +561,12 @@ it("worktree: rework-directory registration and prune truly exclude each other (
 
 it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/prune; queued rows are not protected by mistake, old active zombies can still be accepted, and closing the claim restores normal clean-up", async () => {
 	const dir = freshRepo("wt-execution-claim");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Qing", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async () => {};
 	runtime.pool.runTask = async () => ({ status: "done", text: "rework completed" });
@@ -740,7 +740,7 @@ it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/
 
 it("worktree: when the submission is registered but the report has not finished publishing (run not cleared yet) the claim refusal wording must be retryable instead of 'not finished'", async () => {
 	const dir = freshRepo("wt-report-window-claim");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Qing", role: "worker", department: "" }]);
@@ -770,7 +770,7 @@ it("worktree: when the submission is registered but the report has not finished 
 			run: { sessionId: "sess-old-front", sender: "boss", generation: 1, acceptedAt: startedAt, started: { at: startedAt } },
 		},
 	]]));
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async () => {};
 	runtime.pool.runTask = async () => ({ status: "done", text: "window task" });
@@ -833,8 +833,8 @@ it("worktree: after the isolated directory was deleted abnormally drop/prune can
 			"valid/invalid branches with a known baseline must not set unknownBaseline by mistake",
 		).toBeTruthy();
 		expect(dropped.ok, `after the directory disappeared the branch should still be deletable to finish it off: ${dropped.reason}`).toBeTruthy();
-		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${gone.branch}`]).ok, "the leftover steward branch should be deleted").toBeTruthy();
-		expect(!existsSync(join(dir, ".pi/steward/worktree-index/t-gone-direct.json")), "the index file should be reclaimed").toBeTruthy();
+		expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${gone.branch}`]).ok, "the leftover ordon branch should be deleted").toBeTruthy();
+		expect(!existsSync(join(dir, ".pi/ordon/worktree-index/t-gone-direct.json")), "the index file should be reclaimed").toBeTruthy();
 		expect(wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${live.branch}`]).ok && existsSync(live.path), "another live worktree must not be affected").toBeTruthy();
 		const registered = wt.git(dir, ["worktree", "list", "--porcelain"]).stdout;
 		expect(!registered.includes(gone.path), "the unreachable target registration should be removed precisely").toBeTruthy();
@@ -867,7 +867,7 @@ it("worktree: cleaning up invalid indexes keeps the recovery clue as long as a t
 		const loaded = wt.loadWorktrees(dir).find((r) => r.taskId === "t-orphan-index");
 		if (!loaded) throw new Error("the index must be kept while the branch is still there");
 		expect(wt.removeWorktree(loaded).ok, "the kept index can still drive the drop clean-up").toBeTruthy();
-		expect(!existsSync(join(dir, ".pi/steward/worktree-index/t-orphan-index.json")), "after the branch is deleted the index should be reclaimed").toBeTruthy();
+		expect(!existsSync(join(dir, ".pi/ordon/worktree-index/t-orphan-index.json")), "after the branch is deleted the index should be reclaimed").toBeTruthy();
 
 		// An adjacent path: the branch no longer exists and the index is pure garbage, so it should still be cleaned
 		const dead = wt.createWorktree({ root: dir, taskId: "t-dead-index" });
@@ -875,7 +875,7 @@ it("worktree: cleaning up invalid indexes keeps the recovery clue as long as a t
 		wt.git(dir, ["worktree", "prune"], false);
 		wt.git(dir, ["branch", "-D", dead.branch], false);
 		wt.pruneStaleWorktreeArtifacts(dir);
-		expect(!existsSync(join(dir, ".pi/steward/worktree-index/t-dead-index.json")), "an invalid index with no branch and no directory should be cleared").toBeTruthy();
+		expect(!existsSync(join(dir, ".pi/ordon/worktree-index/t-dead-index.json")), "an invalid index with no branch and no directory should be cleared").toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -883,7 +883,7 @@ it("worktree: cleaning up invalid indexes keeps the recovery clue as long as a t
 
 it("worktree: closing or cancelling a task through finish_task points out how to handle and clean up invalid/unmerged worktrees", async () => {
 	const dir = freshRepo("wt-finish-hint");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "Zhou", role: "manager", department: "core" },
@@ -891,7 +891,7 @@ it("worktree: closing or cancelling a task through finish_task points out how to
 	]);
 	saveTeam(paths, team);
 
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-fin-hint", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-fin-hint", deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async () => {};
 	try {

@@ -34,7 +34,7 @@ function metricRow(round: number, taskIndex: number) {
 }
 
 /** Append a contiguous block of rows (each task has `roundsPerTask` rounds, `rowsPerTask` wide) and return the rows appended. */
-function appendRows(appendTaskMetric: typeof metricsModule.appendTaskMetric, paths: pathsModule.StewardPaths, fromTask: number, tasks: number, roundsPerTask: number) {
+function appendRows(appendTaskMetric: typeof metricsModule.appendTaskMetric, paths: pathsModule.OrdonPaths, fromTask: number, tasks: number, roundsPerTask: number) {
 	const rows: ReturnType<typeof metricRow>[] = [];
 	for (let task = fromTask; task < fromTask + tasks; task += 1) {
 		for (let round = 1; round <= roundsPerTask; round += 1) {
@@ -68,10 +68,10 @@ function expectSameSummary(actual: ReturnType<typeof metricsModule.summarizeTask
 
 it("metrics compaction: threshold folding keeps the detail file bounded while cumulative tokens/cost/status/rework stats stay identical", () => {
 	const { readTaskMetrics, summarizeTaskMetrics, rollupRows } = metricsModule;
-	const { stewardPaths } = pathsModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-compact-"));
+	const { ordonPaths } = pathsModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-compact-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		// 560 tasks * 4 rounds = 2240 rows: past both the fold threshold and the retained-detail window.
 		const allRows = appendRows(metricsModule.appendTaskMetric, paths, 0, 560, 4);
 		const expected = summarizeTaskMetrics(allRows);
@@ -104,10 +104,10 @@ it("metrics compaction: threshold folding keeps the detail file bounded while cu
 
 it("metrics compaction: a task split across the fold boundary keeps its totals and its rework-round count", () => {
 	const { readTaskMetrics, summarizeTaskMetrics, rollupRows } = metricsModule;
-	const { stewardPaths } = pathsModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-split-"));
+	const { ordonPaths } = pathsModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-split-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		// Fill right up to the fold window with 3 rounds of one task at the very tail: its rounds are split by the fold boundary.
 		const rows = appendRows(metricsModule.appendTaskMetric, paths, 0, 500, 4);
 		for (let extra = 0; extra < 400; extra += 1) {
@@ -128,10 +128,10 @@ it("metrics compaction: a task split across the fold boundary keeps its totals a
 
 it("metrics compaction: folded rollup rows retain title, model, parentTaskId and rootTaskId attribution", () => {
 	const { readTaskMetrics, rollupRows } = metricsModule;
-	const { stewardPaths } = pathsModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-attribution-"));
+	const { ordonPaths } = pathsModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-attribution-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const allRows: Array<ReturnType<typeof metricRow> & { model: string; parentTaskId: string; rootTaskId: string }> = [];
 		const appendWithAttribution = (fromTask: number, tasks: number) => {
 			for (let task = fromTask; task < fromTask + tasks; task += 1) {
@@ -176,10 +176,10 @@ it("metrics compaction: folded rollup rows retain title, model, parentTaskId and
 
 it("metrics compaction: a malformed rollup degrades to detail-only reads instead of throwing", () => {
 	const { readTaskMetrics, summarizeTaskMetrics } = metricsModule;
-	const { stewardPaths } = pathsModule;
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-badrollup-"));
+	const { ordonPaths } = pathsModule;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-badrollup-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const rows = appendRows(metricsModule.appendTaskMetric, paths, 0, 30, 3);
 		writeFileSync(join(paths.logs, "metrics-rollup.json"), "{ not json", "utf8");
 		const read = readTaskMetrics(paths);

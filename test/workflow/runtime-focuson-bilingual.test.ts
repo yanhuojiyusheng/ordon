@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshRepo, internals } from "./_worktree-fixture.ts";
 
 /**
@@ -7,7 +7,7 @@ import { freshRepo, internals } from "./_worktree-fixture.ts";
  * to pick and zh users still saw English; `settleAllWorktrees` also dropped the coordinator's `failedZh`. Both halves are pinned
  * here at the runtime seam, before any command-layer copy.
  */
-const runtime = (dir: string): StewardRuntime => new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+const runtime = (dir: string): OrdonRuntime => new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 
 it("focusOn's unknown-member refusal carries a Chinese original next to the English message", () => {
 	const rt = runtime(freshRepo("rt-focuson-zh"));

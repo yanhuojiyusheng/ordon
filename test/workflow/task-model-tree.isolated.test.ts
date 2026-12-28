@@ -22,10 +22,10 @@ afterEach(() => {
 	fsFault.failRenameTo = null;
 	fsFault.attempts = 0;
 });
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import type { AssignedTaskRecord, TalkResult } from "../../src/workflow/runtime-types.ts";
 import { assertRejects, buildSampleTeam, callTool, deferred, rtOf, type LedgerTask, type TestRuntime } from "./_task-model-fixture.ts";
-import { stewardPaths, createTeamDir, notesFile, taskBodyFile, taskBodyHint } from "../../src/project/paths.ts";
+import { ordonPaths, createTeamDir, notesFile, taskBodyFile, taskBodyHint } from "../../src/project/paths.ts";
 import * as __load0 from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, writeBoard } from "../../src/team/team.ts";
 import * as __load8 from "../../src/tools/boss/note.ts";
@@ -37,7 +37,7 @@ import * as injectModule from "../../src/workflow/inject.ts";
 
 const { buildMemberState, MEMBER_TASK_MAX_CHARS, MEMBER_NOTES_MAX_CHARS, BOARD_MAX_CHARS } = injectModule;
 import * as __load4 from "../../src/workflow/metrics.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load3 from "../../src/workflow/task-history.ts";
 import * as __load1 from "../../src/workflow/task-store.ts";
 
@@ -48,10 +48,10 @@ import { isAbsolute, join } from "node:path";
 it("task-model/state-paths: for a named team the board/notes/oversized-body pointers all resolve to this team's real files, and the default and legacy ledgers stay compatible", async () => {
 	const { readMemberTasksFromDisk } = __load0;
 	const { readTaskLedger, writeTaskLedger } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-tm-statepaths-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tm-statepaths-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		// Named team: real team paths must be able to produce a readable file (not the default team's `.pi/steward/`).
+		// Named team: real team paths must be able to produce a readable file (not the default team's `.pi/ordon/`).
 		const namedPaths = createTeamDir(dir, "alpha");
 		ensureDirs(namedPaths);
 		const namedTeam = loadTeam(namedPaths);
@@ -94,12 +94,12 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		}).state;
 		const hints = [notesFile(namedPaths, "w1"), namedPaths.board, bodyPath];
 		for (const hint of hints) expect(named.includes(`read ${hint}`), `the named-team pointer should resolve to ${hint}: ${named.slice(0, 400)}`).toBeTruthy();
-		expect(!named.includes("read .pi/steward/board.md") && !named.includes("read .pi/steward/notes/w1.md"), "the named team must not hand out default-team relative paths").toBeTruthy();
+		expect(!named.includes("read .pi/ordon/board.md") && !named.includes("read .pi/ordon/notes/w1.md"), "the named team must not hand out default-team relative paths").toBeTruthy();
 		expect(existsSync(namedPaths.board) && readFileSync(namedPaths.board, "utf8") === board, "the board pointer file should be readable and complete").toBeTruthy();
 		expect(readFileSync(notesFile(namedPaths, "w1"), "utf8"), "the notes pointer file should be readable and complete").toBe(notes);
 		expect(readFileSync(bodyPath, "utf8"), "the body pointer file should be readable and complete").toBe(longGoal);
 
-		// 2) Default team: paths all land under `.pi/steward/teams/default/` (correct absolute prefix, readable content).
+		// 2) Default team: paths all land under `.pi/ordon/teams/default/` (correct absolute prefix, readable content).
 		ensureDirs(paths);
 		writeBoard(paths, board);
 		const defaultNotePath = notesFile(paths, "w1");
@@ -108,7 +108,7 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		const defBody = taskBodyFile(paths, "t-def-long");
 		mkdirSync(join(paths.root, "tasks"), { recursive: true });
 		writeFileSync(defBody, longGoal, "utf8");
-		expect(defBody.startsWith(paths.root) && defBody.includes(".pi/steward/teams/default/tasks/"), `the default-team body path should live under .pi/steward/teams/default/tasks: ${defBody}`).toBeTruthy();
+		expect(defBody.startsWith(paths.root) && defBody.includes(".pi/ordon/teams/default/tasks/"), `the default-team body path should live under .pi/ordon/teams/default/tasks: ${defBody}`).toBeTruthy();
 		const defState = buildMemberState({
 			member: team.members.w1!,
 			team,
@@ -133,7 +133,7 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		// 3) A leftover default-team relative path in the ledger with this team's body missing: never fall back to the default team's body with the same ID,
 		//    keep only the get_task pointer. The old three write sites always used this team's paths.root, so an old relative value is itself a pointer bug;
 		//    "rescuing" it would point read at another team's body with the same sequence number (cross-team body leakage is worse than no pointer).
-		const legacyDir = join(dir, ".pi", "steward", "tasks");
+		const legacyDir = join(dir, ".pi", "ordon", "tasks");
 		mkdirSync(legacyDir, { recursive: true });
 		const legacyAbs = join(legacyDir, "t-legacy.md");
 		writeFileSync(legacyAbs, longGoal, "utf8");
@@ -148,14 +148,14 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 			team,
 			statuses: [],
 			paths: namedPaths,
-			tasks: [entry("t-legacy", longGoal, ".pi/steward/tasks/t-legacy.md")],
+			tasks: [entry("t-legacy", longGoal, ".pi/ordon/tasks/t-legacy.md")],
 		}).state;
 		expect(legacyState.includes('get_wf({ wfId: "t-legacy" })'), `a missing body should still get a get_wf pointer: ${legacyState.slice(0, 300)}`).toBeTruthy();
 		expect(!legacyState.includes(`read ${legacyAbs}`) && !legacyState.includes(`read ${defaultSameId}`), `a missing body must not produce any read pointer (especially not to the default team's same-id body): ${legacyState.slice(0, 300)}`).toBeTruthy();
-		expect(!legacyState.includes("read .pi/steward/tasks/t-legacy.md"), "the legacy relative path from the ledger must not be shown to the user verbatim").toBeTruthy();
+		expect(!legacyState.includes("read .pi/ordon/tasks/t-legacy.md"), "the legacy relative path from the ledger must not be shown to the user verbatim").toBeTruthy();
 
 		// 4) Dispatch + update persistence are also derived per team: a long body in a named team lands in this team's directory, a short task leaves no taskFile at all.
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, teamName: "alpha", deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, teamName: "alpha", deliverToBoss: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "ok" });
 		const long = "named-team dispatch body.".repeat(Math.ceil((MEMBER_TASK_MAX_CHARS + 400) / 10));
 		const created = await rt.createTask("w1", long);
@@ -278,14 +278,14 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 		const restoredRack = readMemberTasksFromDisk(rt.paths.root, "m_fix", "manager", parent.taskId);
 		expect(restoredRack.includes(`Task file: ${parentPath}`) && !restoredRack.includes(wrongParentPath), `after recovery rack should point back to this team's body: ${restoredRack.slice(0, 500)}`).toBeTruthy();
 
-		// 5) The old `.steward/teams/default/` layout: the path comes from projectStewardRoot, so the pointer must follow the old directory.
-		const legacyRoot = mkdtempSync(join(tmpdir(), "steward-tm-legacyroot-"));
+		// 5) The old `.ordon/teams/default/` layout: the path comes from projectOrdonRoot, so the pointer must follow the old directory.
+		const legacyRoot = mkdtempSync(join(tmpdir(), "ordon-tm-legacyroot-"));
 		try {
-			mkdirSync(join(legacyRoot, ".steward/teams/default"), { recursive: true });
-			writeFileSync(join(legacyRoot, ".steward/teams/default/team.json"), JSON.stringify({ version: 1, members: {} }), "utf8");
-			const legacyPaths = stewardPaths(legacyRoot, "default");
-			expect(legacyPaths.root, `the legacy layout should keep living under .steward/teams/default: ${legacyPaths.root}`).toBe(join(legacyRoot, ".steward/teams/default"));
-			expect(legacyPaths.board, `the legacy board path should live under .steward/teams/default: ${legacyPaths.board}`).toBe(join(legacyRoot, ".steward/teams/default", "board.md"));
+			mkdirSync(join(legacyRoot, ".ordon/teams/default"), { recursive: true });
+			writeFileSync(join(legacyRoot, ".ordon/teams/default/team.json"), JSON.stringify({ version: 1, members: {} }), "utf8");
+			const legacyPaths = ordonPaths(legacyRoot, "default");
+			expect(legacyPaths.root, `the legacy layout should keep living under .ordon/teams/default: ${legacyPaths.root}`).toBe(join(legacyRoot, ".ordon/teams/default"));
+			expect(legacyPaths.board, `the legacy board path should live under .ordon/teams/default: ${legacyPaths.board}`).toBe(join(legacyRoot, ".ordon/teams/default", "board.md"));
 			const legacyHint = buildMemberState({
 				member: team.members.w1!,
 				team,
@@ -294,7 +294,7 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 				board,
 				tasks: [],
 			}).state;
-			expect(legacyHint.includes(`read ${legacyPaths.board}`) && !legacyHint.includes("read .pi/steward/board.md"), `the legacy .steward layout should hand out real legacy paths: ${legacyHint.slice(0, 200)}`).toBeTruthy();
+			expect(legacyHint.includes(`read ${legacyPaths.board}`) && !legacyHint.includes("read .pi/ordon/board.md"), `the legacy .ordon layout should hand out real legacy paths: ${legacyHint.slice(0, 200)}`).toBeTruthy();
 		} finally {
 			rmSync(legacyRoot, { recursive: true, force: true });
 		}
@@ -307,10 +307,10 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 it("task-model/assign-prefix: production uses an English dispatch prefix, while historical Chinese-prefixed task text stays visible verbatim", async () => {
 	const { readTaskLedger, writeTaskLedger } = __load1;
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-assign-prefix-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-assign-prefix-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		const sent: string[] = [];
 		rt.pool.runTask = async (_name, text) => {
 			sent.push(text);
@@ -355,10 +355,10 @@ it("task-model/task-tree-and-title: three-level task tree auto-inheritance, expl
 	expect([...(clampedTitle ?? "")].length === 20 && clampedTitle?.endsWith("…"), "an overlong title should be truncated to 20 code points with an ellipsis, not silently cut").toBeTruthy();
 	expect(deriveTaskTitle(undefined, "fix the login-state refresh boundary and add full integration regression tests").length, "a missing title should be derived from the goal within 20 chars").toBeLessThanOrEqual(20);
 
-	const dir = mkdtempSync(join(tmpdir(), "steward-task-tree-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-task-tree-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "delivery complete" });
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -421,10 +421,10 @@ it("task-model/task-tree-and-title: three-level task tree auto-inheritance, expl
 
 it("task-model/parent-default-ambiguity: multiple active parents require an explicit choice; queued candidates also reject ambiguity with no side effects on failure", async () => {
 	const { readTaskLedger } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-parent-ambiguity-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-parent-ambiguity-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		// Keep the parent task active so a runTask completion does not immediately push the first parent into pending_review.
 		rt.pool.runTask = async () => new Promise(() => {});
 		rt.pool.insert = async () => "";
@@ -502,10 +502,10 @@ it("task-model/parent-default-ambiguity: multiple active parents require an expl
 
 it("task-model/member-parent-visibility: the member block shows the task itself before its parent with only one level of titles; get_task may only read the direct parent and forbids skipping levels or reaching siblings", async () => {
 	const { readMemberTasksFromDisk } = __load0;
-	const dir = mkdtempSync(join(tmpdir(), "steward-parent-vis-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-parent-vis-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.runTask = async () => new Promise(() => {});
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -579,12 +579,12 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 	expect(/only applies to managers/.test(memberTargetsDesc) && memberTargetsDesc.includes('mode="all"'), `the member wait targets description should be accurate: ${memberTargetsDesc}`).toBeTruthy();
 
 	// 2) note tool: core parameters are target/text/taskId on both sides, Boss prepends numbered tips by default instead of overwriting, and only replace overwrites the chosen scope
-	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-contracts-sym-"));
 	try {
 		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
 		rt.pool.setContext = async () => {};
-		const bossNote = createBossNoteTool(() => rt as unknown as StewardRuntime);
+		const bossNote = createBossNoteTool(() => rt as unknown as OrdonRuntime);
 		const memberNote = createMemberNoteTool(1, () => true);
 		expect("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "wfId" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note parameters should be target/text/wfId/mode").toBeTruthy();
 		expect("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties && "wfId" in memberNote.parameters.properties, "member note parameters should be target/text/wfId").toBeTruthy();
@@ -603,7 +603,7 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 		expect(rt.readNotes("w1"), `mode=replace should overwrite the whole note: ${rt.readNotes("w1")}`).toBe("brand-new overwritten body");
 
 		// 3) boss plan supports an explicit wfId to keep separate plans for several root workflows (while member plan keeps taskId)
-		const bossPlan = createBossPlanTool(() => rt as unknown as StewardRuntime);
+		const bossPlan = createBossPlanTool(() => rt as unknown as OrdonRuntime);
 		expect("wfId" in bossPlan.parameters.properties && !("taskId" in bossPlan.parameters.properties), "boss plan parameters must use wfId instead of taskId").toBeTruthy();
 		const r1 = await rt.createTask("boss", "root task A");
 		const r2 = await rt.createTask("boss", "root task B");
@@ -634,10 +634,10 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 
 it("task-model/two-phase-finish: finishTask first aborts the round and then removes the live ledger row (nothing vanishes during await, re-entry guarded); settleTaskOutcome writes the report and metricStatus atomically under one lock", async () => {
 	const { readTaskLedger } = __load1;
-	const dir = mkdtempSync(join(tmpdir(), "steward-two-phase-finish-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-two-phase-finish-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.setContext = async () => {};
@@ -692,9 +692,9 @@ it("task-model/two-phase-finish: finishTask first aborts the round and then remo
 
 it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compaction, and ledger-read-failure recovery — closing the top task must be blocked", async () => {
 	const { appendTaskHistory, readTaskHistory, readTaskHistoryAll } = __load3;
-	const makeTree = async (dir: string): Promise<{ rt: TestRuntime; paths: StewardPaths; root: TalkResult; m1: TalkResult; m2: TalkResult; c: TalkResult }> => {
+	const makeTree = async (dir: string): Promise<{ rt: TestRuntime; paths: OrdonPaths; root: TalkResult; m1: TalkResult; m2: TalkResult; c: TalkResult }> => {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.runTask = async () => ({ status: "done", text: "Conclusion: subtask delivery complete" });
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -710,7 +710,7 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 		await rt.settlePending(3000);
 		return { rt, paths, root, m1, m2, c };
 	};
-	const filler = (paths: StewardPaths, from: number, to: number): void => {
+	const filler = (paths: OrdonPaths, from: number, to: number): void => {
 		if (to <= from) return;
 		const now = Date.now();
 		const makeRow = (i: number) => ({
@@ -741,7 +741,7 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 		expect(rt.assignedTasks.has(c.taskId), `${scene}: after the blocked close the grandchild must stay in the live ledger`).toBeTruthy();
 	};
 	// Scenario 1: 520 history rows (below the 600 compaction threshold), the intermediate parent is pushed out of the latest-500 read window
-	const d1 = mkdtempSync(join(tmpdir(), "steward-guard-window-"));
+	const d1 = mkdtempSync(join(tmpdir(), "ordon-guard-window-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d1);
 		try {
@@ -757,7 +757,7 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 	}
 	// Scenario 2: appends cross TASK_HISTORY_COMPACT_THRESHOLD lines and trigger on-disk compaction; an intermediate parent still referenced by an active parent chain must survive
 	const threshold = __load3.TASK_HISTORY_COMPACT_THRESHOLD;
-	const d2 = mkdtempSync(join(tmpdir(), "steward-guard-compact-"));
+	const d2 = mkdtempSync(join(tmpdir(), "ordon-guard-compact-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d2);
 		try {
@@ -772,7 +772,7 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 		rmSync(d2, { recursive: true, force: true });
 	}
 	// Scenario 3: nothing may be compacted while the ledger is briefly unreadable (otherwise the parent gets trimmed and the gate cannot block after recovery); the next compaction still keeps the parent
-	const d3 = mkdtempSync(join(tmpdir(), "steward-guard-ledger-"));
+	const d3 = mkdtempSync(join(tmpdir(), "ordon-guard-ledger-"));
 	try {
 		const { rt, paths, m1, m2, c } = await makeTree(d3);
 		try {
@@ -795,10 +795,10 @@ it("task-model/ancestry-guard: in all three scenes — beyond-window, post-compa
 });
 
 it("task-model/ancestry-guard-readfail: a history read failure must not allow closing, and the rootTaskId shortcut no longer applies only to boss roots", async () => {
-		const buildTree = async (prefix: string): Promise<{ rt: TestRuntime; paths: StewardPaths; dir: string }> => {
+		const buildTree = async (prefix: string): Promise<{ rt: TestRuntime; paths: OrdonPaths; dir: string }> => {
 			const dir = mkdtempSync(join(tmpdir(), prefix));
 			const { paths } = buildSampleTeam(dir);
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 			rt.pool.runTask = async () => ({ status: "done", text: "Conclusion: subtask delivery complete" });
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
@@ -806,7 +806,7 @@ it("task-model/ancestry-guard-readfail: a history read failure must not allow cl
 			return { dir, paths, rt };
 		};
 		// Scenario 1: the parent chain lives only in history and the history file is occupied by a directory (EISDIR) => the close must fail rather than return ok:true
-		const a = await buildTree("steward-readfail-eisdir-");
+		const a = await buildTree("ordon-readfail-eisdir-");
 		try {
 			await a.rt.createTask("boss", "root task: read-failure guard");
 			const m1 = await a.rt.createTask("m_rev", "top task: review team closeout", "boss");
@@ -828,7 +828,7 @@ it("task-model/ancestry-guard-readfail: a history read failure must not allow cl
 			rmSync(a.dir, { recursive: true, force: true });
 		}
 		// Scenario 2: a member task below a non-boss root — a grandchild carrying only rootTaskId (an old ledger without parentTaskId) must still be blocked
-		const b = await buildTree("steward-rootid-member-");
+		const b = await buildTree("ordon-rootid-member-");
 		try {
 			const t = await b.rt.createTask("w1", "member root task", "boss");
 			const y = await b.rt.createTask("w1", "member grandchild", "m_fix");
@@ -851,10 +851,10 @@ it("task-model/ancestry-guard-readfail: a history read failure must not allow cl
 it("task-model/task-lineage-history-all: with >200 history entries an explicit old parent still attaches, root is derived along the history chain, and a foreign-owned parent is still rejected", async () => {
 		const { appendTaskHistory, readTaskHistory } = __load3;
 		const { readTaskLedger } = __load1;
-		const dir = mkdtempSync(join(tmpdir(), "steward-lineage-all-"));
+		const dir = mkdtempSync(join(tmpdir(), "ordon-lineage-all-"));
 		try {
 			const { paths } = buildSampleTeam(dir);
-			const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+			const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 			rt.pool.runTask = async () => ({ status: "done", text: "delivery complete" });
 			rt.pool.insert = async () => "";
 			rt.pool.say = async () => {};
@@ -915,10 +915,10 @@ it("task-model/task-lineage-history-all: with >200 history entries an explicit o
 
 it("task-model/parent-title-history-all: a parent task older than the 200-row history display window still renders its title in the member block", async () => {
 	const { appendTaskHistory, readTaskHistory } = __load3;
-	const dir = mkdtempSync(join(tmpdir(), "steward-parent-title-all-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-parent-title-all-"));
 	try {
 		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
+		const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} }));
 		rt.pool.runTask = async () => new Promise(() => {});
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};

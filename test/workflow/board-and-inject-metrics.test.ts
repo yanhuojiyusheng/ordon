@@ -1,15 +1,15 @@
 import { expect, it } from "vitest";
 import * as __load5 from "../../src/extension/retention.ts";
-import { runStewardCommand } from "../../src/index.ts";
+import { runOrdonCommand } from "../../src/index.ts";
 import * as __load6 from "../../src/rack/member-cwd.ts";
 import * as __load0 from "../../src/team/team.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as __load3 from "../../src/workflow/inject.ts";
-import { buildStewardState as buildStewardStateImpl } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { buildOrdonState as buildOrdonStateImpl } from "../../src/workflow/inject.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as __load12 from "../../src/workflow/suspend.ts";
-import * as __load7 from "../../src/extension/steward.ts";
+import * as __load7 from "../../src/extension/ordon.ts";
 import * as __load10 from "../../src/workflow/metrics.ts";
 import * as __load11 from "../../src/project/paths.ts";
 import type { Team } from "../../src/team/types.ts";
@@ -17,18 +17,18 @@ import type { MemberTaskEntry, TaskLifecycleState } from "../../src/workflow/inj
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { freshProject } from "../helpers/fixture.ts";
 // The old script passed team/statuses as bare literals, so fields widened to string; this narrows them once on the test side.
-const buildStewardState = (input: Record<string, unknown>) =>
-	buildStewardStateImpl(input as unknown as Parameters<typeof buildStewardStateImpl>[0]);
+const buildOrdonState = (input: Record<string, unknown>) =>
+	buildOrdonStateImpl(input as unknown as Parameters<typeof buildOrdonStateImpl>[0]);
 const buildMemberState = (input: Record<string, unknown>) =>
 	__load3.buildMemberState(input as unknown as Parameters<typeof __load3.buildMemberState>[0]);
-const __ctx = { DEFAULT_CONFIG, freshProject, StewardRuntime, hireMembers, loadTeam, saveTeam, runStewardCommand };
+const __ctx = { DEFAULT_CONFIG, freshProject, OrdonRuntime, hireMembers, loadTeam, saveTeam, runOrdonCommand };
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 
 // ---- metrics / usage / board scope / injection cache (second half) ----
 
-it("metrics: /steward cost shows boss and member cache hit rates by default and stays E2E-regex compatible, while cost detail shows role and task breakdowns", async () => {
-	const { StewardRuntime, freshProject, hireMembers, loadTeam, runStewardCommand, saveTeam } = __ctx;
+it("metrics: /ordon cost shows boss and member cache hit rates by default and stays E2E-regex compatible, while cost detail shows role and task breakdowns", async () => {
+	const { OrdonRuntime, freshProject, hireMembers, loadTeam, runOrdonCommand, saveTeam } = __ctx;
 	const { appendTaskMetric, extractSessionUsage } = __load10;
 	const { dir, paths } = freshProject("cost-cmd");
 	const team = loadTeam(paths);
@@ -67,7 +67,7 @@ it("metrics: /steward cost shows boss and member cache hit rates by default and 
 	const bossUsage = extractSessionUsage(bossEntries);
 	expect(bossUsage && bossUsage.usage.total === 2200 && bossUsage.usage.cacheRead === 1500 && bossUsage.cost === 0.03, `boss session usage extraction failed: ${JSON.stringify(bossUsage)}`).toBeTruthy();
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const notices: string[] = [];
 	const deps = {
 		runtime,
@@ -81,14 +81,14 @@ it("metrics: /steward cost shows boss and member cache hit rates by default and 
 		reviewPendingHire: async () => {},
 	};
 
-	await runStewardCommand("cost", deps);
+	await runOrdonCommand("cost", deps);
 	const baseOut = notices.at(-1) ?? "";
 	// Keep compatibility with the e2e-tui.py regex `(\S+)\((\S+)\)\s+(\d+) tok`.
 	expect(/Rusty\(w1\)\s+1100 tok/.test(baseOut), `the cost output must stay E2E-regex compatible: ${baseOut}`).toBeTruthy();
 	expect(baseOut.includes("boss(front desk)") && baseOut.includes("cache 75%"), `must show boss usage and the cache hit rate: ${baseOut}`).toBeTruthy();
 	expect(baseOut.includes("cache 80%") && baseOut.includes("Total") && baseOut.includes("Tasks:"), `must show member cache hit rates, the total and task stats: ${baseOut}`).toBeTruthy();
 
-	await runStewardCommand("cost detail", deps);
+	await runOrdonCommand("cost detail", deps);
 	const detailOut = notices.at(-1) ?? "";
 	expect(detailOut.includes("By role:") && detailOut.includes("Recent tasks (showing ") && detailOut.includes("t-cost-1") && detailOut.includes("worktree"), `cost detail must show the role and task breakdowns: ${detailOut}`).toBeTruthy();
 	runtime.stop();
@@ -161,7 +161,7 @@ it("metrics: with an explicit lang=\"zh\" the cost report copy stays byte-identi
 		metrics: [record],
 		lang: "zh",
 	}).join("\n");
-	expect(zhBase.includes("（/steward cost detail 看角色分布与任务明细）"), `with lang=zh the non-detail hint must be preserved byte-for-byte: ${zhBase}`).toBeTruthy();
+	expect(zhBase.includes("（/ordon cost detail 看角色分布与任务明细）"), `with lang=zh the non-detail hint must be preserved byte-for-byte: ${zhBase}`).toBeTruthy();
 	const zhWithCancelled = renderCostReport({
 		members: [],
 		metrics: [record, { ...record, taskId: "t-zh-cancelled", status: "cancelled" }],
@@ -269,15 +269,15 @@ it("metrics: a single on-duty member without a boss still renders the Total row 
 });
 
 it("usage: alternating foreground sessions sync only their own deltas, and revisiting or reloading an old session never double-counts", async () => {
-	const { StewardRuntime, freshProject } = __ctx;
+	const { OrdonRuntime, freshProject } = __ctx;
 	const { readFileSync, writeFileSync, rmSync } = await import("node:fs");
 	const { dir } = freshProject("boss-usage-alternate");
 	const snapshot = (total: number) => ({
 		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total },
 		cost: total / 10_000,
 	});
-	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
-	const b = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const a = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const b = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 
 	const firstA = a.syncBossUsage("sess-a", snapshot(100));
 	expect(firstA?.usage.total === 100 && Math.abs(firstA.cost - 0.01) < 1e-9, `A must record 100 tok / $0.01 on the first sync: ${JSON.stringify(firstA)}`).toBeTruthy();
@@ -291,8 +291,8 @@ it("usage: alternating foreground sessions sync only their own deltas, and revis
 	const sameA = a.syncBossUsage("sess-a", snapshot(125));
 	expect(sameA?.usage.total === 325 && Math.abs(sameA.cost - 0.0325) < 1e-9, `an unchanged session must not be counted twice: ${JSON.stringify(sameA)}`).toBeTruthy();
 
-	// After a reload (a new StewardRuntime) revisiting a recorded session still adds only the delta.
-	const reloaded = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	// After a reload (a new OrdonRuntime) revisiting a recorded session still adds only the delta.
+	const reloaded = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const reloadA = reloaded.syncBossUsage("sess-a", snapshot(125));
 	expect(reloadA?.usage.total === 325 && Math.abs(reloadA.cost - 0.0325) < 1e-9, `revisiting A after a reload must not accumulate again: ${JSON.stringify(reloadA)}`).toBeTruthy();
 	const growB = reloaded.syncBossUsage("sess-b", snapshot(260));
@@ -315,7 +315,7 @@ it("usage: alternating foreground sessions sync only their own deltas, and revis
 			bossSession: { id: "sess-old", usage: legacyUsage, cost: 0.01 },
 		}),
 	);
-	const legacyRuntime = new StewardRuntime({ cwd: legacyProject.dir, deliverToBoss: () => {} });
+	const legacyRuntime = new OrdonRuntime({ cwd: legacyProject.dir, deliverToBoss: () => {} });
 	const oldSame = legacyRuntime.syncBossUsage("sess-old", snapshot(125));
 	expect(oldSame?.usage.total === 125 && Math.abs(oldSame.cost - 0.0125) < 1e-9, `the same session on a legacy watermark only adds 25 (expected 125 tok / $0.0125): ${JSON.stringify(oldSame)}`).toBeTruthy();
 	const oldOther = legacyRuntime.syncBossUsage("sess-new", snapshot(50));
@@ -334,7 +334,7 @@ it("usage: alternating foreground sessions sync only their own deltas, and revis
 });
 
 it("usage: the extension entry also splits usage by real session ID for an in-memory foreground with no session file", async () => {
-	const { StewardRuntime, freshProject } = __ctx;
+	const { OrdonRuntime, freshProject } = __ctx;
 	const { readFileSync, rmSync } = await import("node:fs");
 	const install = (__load7).default;
 	const { dir, paths } = freshProject("boss-usage-memory");
@@ -348,9 +348,9 @@ it("usage: the extension entry also splits usage by real session ID for an in-me
 		sendUserMessage: () => true,
 	};
 	// The extension builds its internal runtime only on command/tool paths; patch start to capture the instance.
-	const originalStart = StewardRuntime.prototype.start;
-	let started: StewardRuntime | undefined;
-	StewardRuntime.prototype.start = function patched(...args) {
+	const originalStart = OrdonRuntime.prototype.start;
+	let started: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
 		started = this;
 		return originalStart.apply(this, args);
 	};
@@ -372,7 +372,7 @@ it("usage: the extension entry also splits usage by real session ID for an in-me
 	try {
 		install(pi as unknown as Parameters<typeof install>[0]);
 		await handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-a", 0));
-		await handlers.get("cmd:steward")("status", ctxFor("mem-a", 0));
+		await handlers.get("cmd:ordon")("status", ctxFor("mem-a", 0));
 		expect(started, "the extension-internal runtime must be reachable").toBeTruthy();
 		await endTurn("mem-a", 100);
 		await endTurn("mem-b", 200);
@@ -382,14 +382,14 @@ it("usage: the extension entry also splits usage by real session ID for an in-me
 		expect(saved.bossUsage?.total === 385 && Math.abs((saved.bossCost ?? 0) - 0.0385) < 1e-9, `two interleaved in-memory sessions must accumulate to 385 tok / $0.0385: ${JSON.stringify({ usage: saved.bossUsage, cost: saved.bossCost })}`).toBeTruthy();
 		expect(saved.bossSessions?.["mem-a"]?.usage.total === 125 && saved.bossSessions?.["mem-b"]?.usage.total === 260, `in-memory sessions must be split by their real IDs: ${JSON.stringify(saved.bossSessions)}`).toBeTruthy();
 	} finally {
-		StewardRuntime.prototype.start = originalStart;
+		OrdonRuntime.prototype.start = originalStart;
 		started?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("usage: while the session ID is temporarily unavailable the same snapshot is not charged twice and no unattributed watermark is persisted", async () => {
-	const { StewardRuntime, freshProject } = __ctx;
+	const { OrdonRuntime, freshProject } = __ctx;
 	const { readFileSync, rmSync } = await import("node:fs");
 	const install = (__load7).default;
 	const { dir, paths } = freshProject("boss-usage-idless");
@@ -402,9 +402,9 @@ it("usage: while the session ID is temporarily unavailable the same snapshot is 
 		appendEntry: () => {},
 		sendUserMessage: () => true,
 	};
-	const originalStart = StewardRuntime.prototype.start;
-	let started: StewardRuntime | undefined;
-	StewardRuntime.prototype.start = function patched(...args) {
+	const originalStart = OrdonRuntime.prototype.start;
+	let started: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
 		started = this;
 		return originalStart.apply(this, args);
 	};
@@ -436,7 +436,7 @@ it("usage: while the session ID is temporarily unavailable the same snapshot is 
 	try {
 		install(pi as unknown as Parameters<typeof install>[0]);
 		await handlers.get("session_start")({ reason: "startup" }, ctx());
-		await handlers.get("cmd:steward")("status", ctx());
+		await handlers.get("cmd:ordon")("status", ctx());
 		expect(started, "the extension-internal runtime must be reachable").toBeTruthy();
 		await endTurn();
 		expect(readSaved().bossUsage?.total, `the first turn with a real ID must record 100: ${JSON.stringify(readSaved().bossUsage)}`).toBe(100);
@@ -460,15 +460,15 @@ it("usage: while the session ID is temporarily unavailable the same snapshot is 
 		await endTurn();
 		expect(readSaved().bossUsage?.total, `re-syncing the same snapshot must not recount: ${JSON.stringify(readSaved().bossUsage)}`).toBe(140);
 	} finally {
-		StewardRuntime.prototype.start = originalStart;
+		OrdonRuntime.prototype.start = originalStart;
 		started?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-it("usage: a status lock held by another Steward process drops one round without inflating, and once released the delta is caught up without breaking the message callback", async () => {
+it("usage: a status lock held by another Ordon process drops one round without inflating, and once released the delta is caught up without breaking the message callback", async () => {
 	const { spawn } = await import("node:child_process");
-	const { StewardRuntime, freshProject } = __ctx;
+	const { OrdonRuntime, freshProject } = __ctx;
 	const { readFileSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const install = (__load7).default;
@@ -482,9 +482,9 @@ it("usage: a status lock held by another Steward process drops one round without
 		appendEntry: () => {},
 		sendUserMessage: () => true,
 	};
-	const originalStart = StewardRuntime.prototype.start;
-	let started: StewardRuntime | undefined;
-	StewardRuntime.prototype.start = function patched(...args) {
+	const originalStart = OrdonRuntime.prototype.start;
+	let started: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
 		started = this;
 		return originalStart.apply(this, args);
 	};
@@ -509,7 +509,7 @@ it("usage: a status lock held by another Steward process drops one round without
 		await handlers.get("message_end")({ message: turnMessage(0) }, ctx());
 	};
 	const readSaved = () => JSON.parse(readFileSync(paths.team, "utf8"));
-	// Another Steward process holds state.sqlite with an exclusive SQLite lock (re-entering in the same process is never busy, so a real child process is required).
+	// Another Ordon process holds state.sqlite with an exclusive SQLite lock (re-entering in the same process is never busy, so a real child process is required).
 	const holderScript = [
 		"(async () => {",
 		'  const { DatabaseSync } = await import("node:sqlite");',
@@ -531,7 +531,7 @@ it("usage: a status lock held by another Steward process drops one round without
 	try {
 		install(pi as unknown as Parameters<typeof install>[0]);
 		await handlers.get("session_start")({ reason: "startup" }, ctx());
-		await handlers.get("cmd:steward")("status", ctx());
+		await handlers.get("cmd:ordon")("status", ctx());
 		expect(started, "the extension-internal runtime must be reachable").toBeTruthy();
 		// Record 100 normally first.
 		entries = [{ type: "message", message: turnMessage(100) }];
@@ -568,14 +568,14 @@ it("usage: a status lock held by another Steward process drops one round without
 		expect(readSaved().bossUsage?.total, `the same snapshot must not be recounted: ${JSON.stringify(readSaved().bossUsage)}`).toBe(125);
 	} finally {
 		if (holder.exitCode === null) holder.kill("SIGKILL");
-		StewardRuntime.prototype.start = originalStart;
+		OrdonRuntime.prototype.start = originalStart;
 		started?.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("metrics: summarizeTaskMetrics aggregates rework rounds per taskId, and tasks already reported(done) fall back to done", async () => {
-	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
+	const { OrdonRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
 	const { summarizeTaskMetrics } = __load10;
 	const { rmSync } = await import("node:fs");
 
@@ -623,7 +623,7 @@ it("metrics: summarizeTaskMetrics aggregates rework rounds per taskId, and tasks
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "m1", codename: "Owen", role: "manager", department: "core" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-m-done", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-m-done", deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async () => {};
 	runtime.pool.runTask = async () => {
@@ -649,7 +649,7 @@ it("metrics: summarizeTaskMetrics aggregates rework rounds per taskId, and tasks
 });
 
 it("metrics: an early finishTask(done) backfills a done metric, a second finishTask does not double-count, and closing after failed corrects the summary", async () => {
-	const { StewardRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
+	const { OrdonRuntime, freshProject, hireMembers, loadTeam, saveTeam } = __ctx;
 	const { summarizeTaskMetrics } = __load10;
 	const { rmSync } = await import("node:fs");
 
@@ -661,7 +661,7 @@ it("metrics: an early finishTask(done) backfills a done metric, a second finishT
 	]);
 	saveTeam(paths, team);
 
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: "sess-early-done", deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, sessionId: "sess-early-done", deliverToBoss: () => {} });
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async () => {};
 
@@ -783,7 +783,7 @@ it("scoped-board: layered board reads/writes, scheme A injection (leaves get no 
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		const synced: Array<{ name: string; ctx: unknown }> = [];
 		rt.pool.setContext = async (name, ctx) => {
 			synced.push({ name, ctx });
@@ -883,7 +883,7 @@ it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [
 		revision: 1,
 	};
 
-	const bossState = buildStewardState({
+	const bossState = buildOrdonState({
 		task: "unified ordering",
 		team,
 		statuses: [],
@@ -900,7 +900,7 @@ it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [
 	const bNow = bText.indexOf("[NOW]");
 	expect(bTeam >= 0 && bTeam < bBoard && bBoard < bTasks && bTasks < bPlan && bPlan < bNow, `Boss ordering must be [TEAM] -> [BOARD] -> [TASKS] -> [PLAN] -> [NOW]:\n${bText}`).toBeTruthy();
 
-	const bossNoTask = buildStewardState({
+	const bossNoTask = buildOrdonState({
 		task: "pending intake request",
 		team,
 		statuses: [],
@@ -936,7 +936,7 @@ it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [
 
 	// Updating [PLAN] must not drift scope or lazyScope for Boss or Member
 	const updatedPlan = { ...activePlan, steps: [{ title: "research", status: "done" as const }, { title: "implement", status: "done" as const }, { title: "verify", status: "in_progress" as const }], revision: 2 };
-	const bossUpdated = buildStewardState({
+	const bossUpdated = buildOrdonState({
 		task: "unified ordering",
 		team,
 		statuses: [],
@@ -975,7 +975,7 @@ it("department board dissolve and recall: a dissolve with members archives and i
 		];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 		rt.pool.abort = async () => {};
 		rt.pool.rebindRole = async () => true;
 		rt.pool.say = async () => {};
@@ -1060,8 +1060,8 @@ it("injection cache: body edits past the truncation line that do not change the 
 	const boardA = withTail(800, 900, "b");
 	const boardB = withTail(800, 900, "c");
 	expect(plain(boardA, 800) === plain(boardB, 800) && boardA.length === boardB.length, "precondition: the blackboard visible prefix and total length must match").toBeTruthy();
-	const bossA = buildStewardState({ task: "patrol", team, statuses, board: boardA, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "user", text: "patrol the whole repo", state: "active" }] });
-	const bossB = buildStewardState({ task: "patrol", team, statuses, board: boardB, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "user", text: "patrol the whole repo", state: "active" }] });
+	const bossA = buildOrdonState({ task: "patrol", team, statuses, board: boardA, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "user", text: "patrol the whole repo", state: "active" }] });
+	const bossB = buildOrdonState({ task: "patrol", team, statuses, board: boardB, bossTasks: [{ taskId: "t-root", assigner: "user", assignerLabel: "user", text: "patrol the whole repo", state: "active" }] });
 	expect(bossA!.state, "precondition: the Boss block content must be byte-identical").toBe(bossB!.state);
 	expect(bossA!.scope, "the Boss strongly-consistent scope must not change because of edits past the blackboard truncation line").toBe(bossB!.scope);
 	expect(bossA!.lazyScope, `the Boss lazyScope must not change because of edits past the blackboard truncation line: ${bossA!.lazyScope} ≠ ${bossB!.lazyScope}`).toBe(bossB!.lazyScope);
@@ -1131,8 +1131,8 @@ it("injection cache: the fingerprint only tracks fields actually rendered into t
 	const bossTasksTextB = swapTail(bossTasksTextA, 1200, "y");
 	expect(bossTasksTextA.length === bossTasksTextB.length && bossTasksTextA.slice(0, 1200) === bossTasksTextB.slice(0, 1200), "precondition: the Boss task-body visible prefix and total length must match").toBeTruthy();
 	const bossTask = (text: string): MemberTaskEntry => ({ taskId: "t-root", assigner: "user", assignerLabel: "user", text, state: "active" });
-	const bossLeft = buildStewardState({ task: "patrol", team, statuses, bossTasks: [bossTask(bossTasksTextA)] });
-	const bossRight = buildStewardState({ task: "patrol", team, statuses, bossTasks: [bossTask(bossTasksTextB)] });
+	const bossLeft = buildOrdonState({ task: "patrol", team, statuses, bossTasks: [bossTask(bossTasksTextA)] });
+	const bossRight = buildOrdonState({ task: "patrol", team, statuses, bossTasks: [bossTask(bossTasksTextB)] });
 	expect(bossLeft!.state, "precondition: the Boss [TASKS] block content must be byte-identical").toBe(bossRight!.state);
 	expect(bossLeft!.lazyScope, `the Boss lazyScope must not change because of edits past the [TASKS] truncation line: ${bossLeft!.lazyScope} ≠ ${bossRight!.lazyScope}`).toBe(bossRight!.lazyScope);
 
@@ -1178,7 +1178,7 @@ it("injection cache: Current only takes active tasks; queued-only renders Next, 
 	const memberTask = (id: string, text: string, state: TaskLifecycleState, over: Record<string, unknown> = {}): MemberTaskEntry => ({ taskId: id, assigner: "boss", assignerLabel: "boss", text, state, ...over });
 	const memberInput = (tasks: MemberTaskEntry[]) => ({ member: team.members.w1!, team, tasks });
 	const bossTask = (id: string, text: string, state: TaskLifecycleState, over: Record<string, unknown> = {}): MemberTaskEntry => ({ taskId: id, assigner: "user", assignerLabel: "user", text, state, ...over });
-	const bossTasks = (tasks: MemberTaskEntry[]) => buildStewardState({ task: "patrol", team, statuses, bossTasks: tasks });
+	const bossTasks = (tasks: MemberTaskEntry[]) => buildOrdonState({ task: "patrol", team, statuses, bossTasks: tasks });
 
 	// parentTaskId is rendered for Current only, not for Next: use it as the discriminator for "who occupies which slot".
 	const long = "a".repeat(1300);
@@ -1320,8 +1320,8 @@ it("injection cache: the fingerprint aligns item by item with what is actually r
 		{ taskId: "t-cur", assigner: "user", assignerLabel: "user", text: "patrol the whole repo", state: "active" },
 		{ taskId: "t-next", assigner: "user", assignerLabel: "user", text: queuedText, state: "queued" },
 	];
-	const bossNextLeft = buildStewardState({ task: "patrol", team, statuses, bossTasks: bossTasks(bossNextA) });
-	const bossNextRight = buildStewardState({ task: "patrol", team, statuses, bossTasks: bossTasks(bossNextB) });
+	const bossNextLeft = buildOrdonState({ task: "patrol", team, statuses, bossTasks: bossTasks(bossNextA) });
+	const bossNextRight = buildOrdonState({ task: "patrol", team, statuses, bossTasks: bossTasks(bossNextB) });
 	expect(samePrefix(bossNextA, bossNextB, 120), "precondition: the Next visible first line must share the same length and prefix").toBeTruthy();
 	expect(bossNextLeft!.state, "precondition: the Boss block content must be byte-identical").toBe(bossNextRight!.state);
 	expect(bossNextLeft!.lazyScope, `the Boss lazyScope must not change because of Next body edits that are never rendered: ${bossNextLeft!.lazyScope} ≠ ${bossNextRight!.lazyScope}`).toBe(bossNextRight!.lazyScope);
@@ -1332,8 +1332,8 @@ it("injection cache: the fingerprint aligns item by item with what is actually r
 		{ taskId: "t-next", assigner: "user", assignerLabel: "user", text: "add tests", state: "queued" },
 		{ taskId: "t-3rd", assigner: "user", assignerLabel: "user", text: thirdText, state: "queued", ...(thirdTitle ? { title: thirdTitle } : {}) },
 	];
-	const bossOmittedLeft = buildStewardState({ task: "patrol", team, statuses, bossTasks: bossOmitted(bossNextA, "") });
-	const bossOmittedRight = buildStewardState({ task: "patrol", team, statuses, bossTasks: bossOmitted(swapTail(bossNextA, 10, "s"), "change the title") });
+	const bossOmittedLeft = buildOrdonState({ task: "patrol", team, statuses, bossTasks: bossOmitted(bossNextA, "") });
+	const bossOmittedRight = buildOrdonState({ task: "patrol", team, statuses, bossTasks: bossOmitted(swapTail(bossNextA, 10, "s"), "change the title") });
 	expect(bossOmittedLeft!.state, "precondition: the omitted line must be byte-identical").toBe(bossOmittedRight!.state);
 	expect(bossOmittedLeft!.lazyScope, `the Boss lazyScope must not change because of the body/title of an omitted entry: ${bossOmittedLeft!.lazyScope} ≠ ${bossOmittedRight!.lazyScope}`).toBe(bossOmittedRight!.lazyScope);
 
@@ -1372,7 +1372,7 @@ it("injection cache: the fingerprint aligns item by item with what is actually r
 	expect(bodyLeft.state !== bodyRight.state && bodyLeft.scope !== bodyRight.scope, "a change in the 'N chars total' hint must invalidate the scope").toBeTruthy();
 
 	// 6) Boss [GOAL]: the hint says only "truncated" without a count — invalidate when crossing the cut, and ignore only the total count when already truncated on the same side.
-	const goalState = (text: string) => buildStewardState({ task: text, team, statuses, bossTasks: [] });
+	const goalState = (text: string) => buildOrdonState({ task: text, team, statuses, bossTasks: [] });
 	const goalA = "g".repeat(302);
 	const goalLeft = goalState(goalA);
 	const goalRight = goalState(`${goalA}hh`);

@@ -1,7 +1,7 @@
 /**
  * Cache-preserving runtime capacity snapshot (`[Capacity]`), actionable `[READY]` queue, and long-tail bottleneck detector (`[Tail-alert]`).
  *
- * Appended once at the outbound wake-up flush boundary for `boss` and sitting `manager`s (never inside `[STEWARD ACTIVE]`),
+ * Appended once at the outbound wake-up flush boundary for `boss` and sitting `manager`s (never inside `[ORDON ACTIVE]`),
  * giving dispatchers live role-grouped visibility into idle workers, reviewers, explorers, child departments, and ready/blocked
  * tasks without invalidating the prompt prefix cache or violating direct-chain isolation.
  */

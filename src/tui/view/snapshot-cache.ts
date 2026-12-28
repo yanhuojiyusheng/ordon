@@ -1,6 +1,6 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_TEAM, legacyLogFile, STEWARD_DIR, type StewardPaths } from "../../project/paths.js";
+import { DEFAULT_TEAM, legacyLogFile, ORDON_DIR, type OrdonPaths } from "../../project/paths.js";
 import type { ModelCostRegistry } from "../../rack/model-cost.js";
 import type { Department, MemberUsage } from "../../team/types.js";
 import { backlog as readHandoverBacklog, handoverFile } from "../../workflow/handover.js";
@@ -48,19 +48,19 @@ interface WorktreeIndexDirState {
 }
 
 /**
- * Stat-cached, subprocess-free reader of `worktree-index/*.json` for `/steward view`.
+ * Stat-cached, subprocess-free reader of `worktree-index/*.json` for `/ordon view`.
  *
  * Unlike `loadWorktreesDetailed()` (which spawns `git rev-parse` and `git worktree list --porcelain -z` on every call),
  * this reader reads only the persisted worktree index files and re-parses an entry only when its `(ino, mtimeMs, ctimeMs, size)`
  * changes. When nothing changed, it returns the previously built `Map<taskId, branch>` reference directly.
  */
 export function createWorktreeBranchesViewReader(
-	paths: Pick<StewardPaths, "root" | "projectRoot" | "teamName">,
+	paths: Pick<OrdonPaths, "root" | "projectRoot" | "teamName">,
 ): () => Map<string, string> {
 	const dirs: string[] = [];
 	const activeIndexDir = join(paths.root, "worktree-index");
 	if (paths.teamName === DEFAULT_TEAM) {
-		const legacyIndexDir = join(paths.projectRoot, STEWARD_DIR, "worktree-index");
+		const legacyIndexDir = join(paths.projectRoot, ORDON_DIR, "worktree-index");
 		if (legacyIndexDir !== activeIndexDir) dirs.push(legacyIndexDir);
 	}
 	dirs.push(activeIndexDir);
@@ -169,7 +169,7 @@ export function createWorktreeBranchesViewReader(
  * neither file changed, and preserves the returned array reference so downstream history-tree memoization hits in O(1).
  */
 export function createTaskHistoryViewReader(
-	paths: Pick<StewardPaths, "root" | "taskHistory">,
+	paths: Pick<OrdonPaths, "root" | "taskHistory">,
 	limit = MAX_TASK_HISTORY,
 ): () => TaskHistoryRecord[] {
 	const legacyPath = legacyLogFile(paths, "task-history.jsonl");
@@ -194,7 +194,7 @@ export function createTaskHistoryViewReader(
  * when either the file or the set of vacant departments changes.
  */
 export function createHandoverCountsViewReader(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 ): (departments: readonly Pick<Department, "name" | "manager">[]) => Map<string, number> {
 	const file = handoverFile(paths);
 	let lastFileStamp = "";

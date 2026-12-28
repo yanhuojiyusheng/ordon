@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { bossBashGuard } from "../../src/extension/steward.ts";
+import { bossBashGuard } from "../../src/extension/ordon.ts";
 import * as __load1 from "../../src/rack/worktree-guard.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 
 import * as __load0 from "../../src/project/paths.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 
@@ -17,11 +17,11 @@ it("worktree: named-team branch ownership detection (cleanup deletes the branch,
 	const { createTeamDir } = __load0;
 	const dir = freshRepo("wt-named-team");
 	createTeamDir(dir, "alpha");
-	const state = join(dir, ".pi/steward/teams/alpha");
+	const state = join(dir, ".pi/ordon/teams/alpha");
 	try {
 		// 1) Normal cleanup: the named team's temp branch must be deleted along with the dir, otherwise rebuilding the same taskId hits `branch already exists`.
 		const first = wt.createWorktree({ root: dir, taskId: "t-named", teamName: "alpha" });
-			expect(first.branch, `named-team branch name mismatch: ${first.branch}`).toBe("steward-team/alpha/t-named");
+			expect(first.branch, `named-team branch name mismatch: ${first.branch}`).toBe("ordon-team/alpha/t-named");
 		const cleaned = wt.removeWorktree(first, { force: true, teamName: "alpha" });
 			expect(cleaned.ok, `a named-team worktree should be cleanable: ${cleaned.reason}`).toBeTruthy();
 			expect(!wt.git(dir, ["show-ref", "--verify", "--quiet", `refs/heads/${first.branch}`]).ok, "after cleanup the named-team temporary branch must be deleted (leftovers make the same taskId hit branch already exists)").toBeTruthy();
@@ -39,7 +39,7 @@ it("worktree: named-team branch ownership detection (cleanup deletes the branch,
 		const orphan = listed.find((record) => record.taskId === "t-named-orphan");
 			expect(orphan, `the fallback disk scan should record the renamed directory: ${JSON.stringify(listed)}`).toBeTruthy();
 		if (!orphan) throw new Error(`the fallback disk scan did not record the renamed directory: ${JSON.stringify(listed)}`);
-		expect(orphan.branch, `the fallback disk scan should recognize named-team branches (the old implementation only knew steward/ and recorded an empty string): ${JSON.stringify(orphan)}`).toBe(expectedBranch);
+		expect(orphan.branch, `the fallback disk scan should recognize named-team branches (the old implementation only knew ordon/ and recorded an empty string): ${JSON.stringify(orphan)}`).toBe(expectedBranch);
 		// Wrap-up: the old registration from the rename that never happened is now a stale entry, so prune it and then delete the branch (the real drop path was already verified above).
 		wt.git(dir, ["worktree", "prune"]);
 		rmSync(movedPath, { recursive: true, force: true });
@@ -53,11 +53,11 @@ it("worktree: branch ownership defaults to the default team, and cleanup never t
 	const { createTeamDir } = __load0;
 	const { isWorktreeBranch } = wt;
 	// 1) Default semantics: without teamName only the default-team prefix counts, never every named-team branch as our own temp branch.
-	expect(isWorktreeBranch("steward/t-x"), "by default a default-team temporary branch should be recognized").toBeTruthy();
-	expect(!isWorktreeBranch("steward-team/alpha/t-x"), "by default (no team context) a named-team branch must not be treated as its own temporary branch").toBeTruthy();
-	expect(isWorktreeBranch("steward-team/alpha/t-x", "alpha"), "an explicit alpha should recognize alpha branches").toBeTruthy();
-	expect(!isWorktreeBranch("steward-team/beta/t-x", "alpha"), "an explicit alpha must not recognize across teams").toBeTruthy();
-	expect(!isWorktreeBranch("steward/t-x", "alpha"), "an explicit alpha must not recognize default-team branches").toBeTruthy();
+	expect(isWorktreeBranch("ordon/t-x"), "by default a default-team temporary branch should be recognized").toBeTruthy();
+	expect(!isWorktreeBranch("ordon-team/alpha/t-x"), "by default (no team context) a named-team branch must not be treated as its own temporary branch").toBeTruthy();
+	expect(isWorktreeBranch("ordon-team/alpha/t-x", "alpha"), "an explicit alpha should recognize alpha branches").toBeTruthy();
+	expect(!isWorktreeBranch("ordon-team/beta/t-x", "alpha"), "an explicit alpha must not recognize across teams").toBeTruthy();
+	expect(!isWorktreeBranch("ordon/t-x", "alpha"), "an explicit alpha must not recognize default-team branches").toBeTruthy();
 	expect(!isWorktreeBranch("user-feature"), "an ordinary user branch never counts as a temporary branch").toBeTruthy();
 
 	const dir = freshRepo("wt-cross-team");
@@ -87,7 +87,7 @@ it("worktree: branch ownership defaults to the default team, and cleanup never t
 
 it("worktree guard: write/edit may not write node_modules, and ordinary legitimate commands are not false-flagged", async () => {
 	const { checkWorktreeToolCall } = __load1;
-	const wtCwd = "/repo/.pi/steward/worktrees/t-guard-1";
+	const wtCwd = "/repo/.pi/ordon/worktrees/t-guard-1";
 	for (const toolName of ["write", "edit"]) {
 			expect(checkWorktreeToolCall({ toolName, input: { path: "node_modules/pkg/index.js" } }, wtCwd, { isolated: true })?.block, `${toolName} writing node_modules via a relative path should be blocked`).toBe(true);
 			expect(checkWorktreeToolCall({ toolName, input: { path: `${wtCwd}/node_modules/@scope/a/index.js` } }, wtCwd, { isolated: true })?.block, `${toolName} writing worktree node_modules via an absolute path should be blocked`).toBe(true);
@@ -112,7 +112,7 @@ it("worktree guard: an isolated session hard-blocks write/edit outside its bound
 		checkWorktreeToolCall,
 		WORKTREE_OUTSIDE_WRITE_BLOCK_REASON,
 	} = __load1;
-	const wtCwd = "/repo/.pi/steward/teams/1205/worktrees/t-guard-self";
+	const wtCwd = "/repo/.pi/ordon/teams/1205/worktrees/t-guard-self";
 	for (const toolName of ["write", "edit"]) {
 		// Out-of-bounds writes to main-repo source/docs, relative hops back, the state ledger and other worktrees must all be blocked.
 		for (const badPath of [
@@ -121,19 +121,19 @@ it("worktree guard: an isolated session hard-blocks write/edit outside its bound
 			"../../../../../../README.md",
 			"../../../../../../src/index.ts",
 			"../../../../team.json",
-			"/repo/.pi/steward/teams/1205/team.json",
-			"/repo/.pi/steward/teams/1205/worktrees/t-other/src/a.ts",
+			"/repo/.pi/ordon/teams/1205/team.json",
+			"/repo/.pi/ordon/teams/1205/worktrees/t-other/src/a.ts",
 		]) {
 			const res = checkWorktreeToolCall({ toolName, input: { path: badPath } }, wtCwd, { isolated: true });
 			expect(res?.block === true && res.reason === WORKTREE_OUTSIDE_WRITE_BLOCK_REASON, `${toolName} writing outside its boundary to ${badPath} must be blocked: ${JSON.stringify(res)}`).toBeTruthy();
 		}
-		// Files inside this worktree, /tmp scratch files, the project's .pi/steward/tmp and the shared patches archive outside worktrees are allowed.
+		// Files inside this worktree, /tmp scratch files, the project's .pi/ordon/tmp and the shared patches archive outside worktrees are allowed.
 		for (const okPath of [
 			"src/rack/host.ts",
 			`${wtCwd}/README.md`,
 			"/tmp/my-fix.patch",
-			"/repo/.pi/steward/tmp/check.log",
-			"/repo/.pi/steward/teams/1205/patches/t-guard-self/fix.diff",
+			"/repo/.pi/ordon/tmp/check.log",
+			"/repo/.pi/ordon/teams/1205/patches/t-guard-self/fix.diff",
 		]) {
 			const res = checkWorktreeToolCall({ toolName, input: { path: okPath } }, wtCwd, { isolated: true });
 			expect(res, `${toolName} on legitimate path ${okPath} should not be false-blocked: ${JSON.stringify(res)}`).toBe(undefined);
@@ -152,13 +152,13 @@ it("dependency-broken-link protection: non-isolated sessions also block a whole-
 
 	// 1) A non-isolated session (say a main-repo reviewer) symlinking the whole main-repo node_modules into /tmp must also be blocked.
 	const nonIsoLink = checkWorktreeToolCall(
-		{ toolName: "bash", input: { command: "ln -s /repo/node_modules /tmp/steward-check-123/node_modules" } },
+		{ toolName: "bash", input: { command: "ln -s /repo/node_modules /tmp/ordon-check-123/node_modules" } },
 		"/repo",
 	);
 		expect(nonIsoLink?.block === true && nonIsoLink.reason === WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON, `a non-isolated session symlinking the whole node_modules to /tmp must also be hard-blocked: ${JSON.stringify(nonIsoLink)}`).toBeTruthy();
 
 	// 2) When a /tmp verification script calls pnpm, a non-isolated session also gets pnpm_config_verify_deps_before_run=false injected.
-	const tmpPnpm = { toolName: "bash", input: { command: "cd /tmp/steward-check-123 && pnpm typecheck" } };
+	const tmpPnpm = { toolName: "bash", input: { command: "cd /tmp/ordon-check-123 && pnpm typecheck" } };
 		expect(rewriteWorktreeBashEnv(tmpPnpm, "/repo"), "a pnpm call under /tmp must get automatic injection of the anti-implicit-reinstall environment variable").toBe(true);
 		expect(tmpPnpm.input.command.startsWith("export pnpm_config_verify_deps_before_run=false\n"), `the injected prefix should be correct: ${tmpPnpm.input.command}`).toBeTruthy();
 
@@ -173,11 +173,11 @@ it("dependency-broken-link protection: non-isolated sessions also block a whole-
 		mkdirSync(join(mainNm, "typescript"), { recursive: true });
 		writeFileSync(join(mainNm, "typescript", "index.js"), "module.exports = 1;\n");
 		mkdirSync(hoistedTypes, { recursive: true });
-		symlinkSync("/tmp/steward-check-deleted/tree/node_modules/.pnpm/@types+node@26.6.6/node_modules/@types/node", join(hoistedTypes, "node"), "dir");
+		symlinkSync("/tmp/ordon-check-deleted/tree/node_modules/.pnpm/@types+node@26.6.6/node_modules/@types/node", join(hoistedTypes, "node"), "dir");
 
 		const scanWt = wt.findBrokenNodeModulesSymlinks(mainNm, 5);
 		expect(
-			scanWt.total === 1 && scanWt.samples[0]?.target.includes("/tmp/steward-check-deleted"),
+			scanWt.total === 1 && scanWt.samples[0]?.target.includes("/tmp/ordon-check-deleted"),
 				`the worktree scan should detect the .pnpm broken link: ${JSON.stringify(scanWt)}`,
 		).toBeTruthy();
 
@@ -225,14 +225,14 @@ const withResolvers = <T>(): { promise: Promise<T>; resolve: (value: T) => void 
 };
 
 it("worktree: concurrent mergeWorktree is forbidden while an active mainWriter writes the main directory, and creating an isolated worktree from a dirty main directory raises a warning", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-mainwriter-merge-guard");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }, { name: "w2", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onWarning: (msg) => {
@@ -285,14 +285,14 @@ it("worktree: concurrent mergeWorktree is forbidden while an active mainWriter w
 });
 
 it("worktree: when the main directory is stuck in a MERGE_HEAD conflict it refuses new single-writer tasks landing there, while isolate tasks still run normally", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-merge-head-single-writer");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const notices: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (msg) => {
 			notices.push(msg);
@@ -450,7 +450,7 @@ it("P1 regression: a worktree started from a subdirectory blocks out-of-boundary
 	}
 });
 
-it("H3c regression: a sub-package `repoRoot` (production value) must not widen out-of-bounds writes, and the steward tmp/patches whitelist stays", async () => {
+it("H3c regression: a sub-package `repoRoot` (production value) must not widen out-of-bounds writes, and the ordon tmp/patches whitelist stays", async () => {
 	const { checkWorktreeToolCall, resolveWorktreeMainRoot } = __load1;
 	const dir = freshRepo("wt-subpkg-repo-root");
 	const outside = freshRepo("wt-subpkg-outside", false);
@@ -472,10 +472,10 @@ it("H3c regression: a sub-package `repoRoot` (production value) must not widen o
 			// The narrow repoRoot must not make sibling packages / repo-root files look like an allowed outside write.
 			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, "package.json") } }, subRec.path, opts)?.block, "writing the main repo root package.json from a sub-package worktree must be blocked").toBe(true);
 			expect(checkWorktreeToolCall({ toolName: "edit", input: { path: join(dir, "packages/sibling/index.ts") } }, subRec.path, opts)?.block, "writing a sibling package must be blocked").toBe(true);
-			// A path outside every repo root stays allowed (temporary build dirs), and the steward tmp/patches whitelist survives.
+			// A path outside every repo root stays allowed (temporary build dirs), and the ordon tmp/patches whitelist survives.
 			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(outside, "notes.md") } }, subRec.path, opts), "a path outside the repo must stay allowed").toBe(undefined);
-			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/steward/tmp/h3c.log") } }, subRec.path, opts), "the team tmp directory under the main repo must stay allowed").toBe(undefined);
-			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/steward/patches/h3c.patch") } }, subRec.path, opts), "the team patches archive must stay allowed").toBe(undefined);
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/ordon/tmp/h3c.log") } }, subRec.path, opts), "the team tmp directory under the main repo must stay allowed").toBe(undefined);
+			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(dir, ".pi/ordon/patches/h3c.patch") } }, subRec.path, opts), "the team patches archive must stay allowed").toBe(undefined);
 			expect(checkWorktreeToolCall({ toolName: "write", input: { path: join(subRec.path, "packages/app/index.ts") } }, subRec.path, opts), "writing inside the isolated worktree stays allowed").toBe(undefined);
 		} finally {
 			wt.removeWorktree(subRec, { force: true });
@@ -487,14 +487,14 @@ it("H3c regression: a sub-package `repoRoot` (production value) must not widen o
 });
 
 it("P1 regression: a git rebase conflict (detached HEAD) must not bypass the pendingGitState guard, and a single writer must be refused the main directory", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const dir = freshRepo("wt-rebase-single-writer");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const notices: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (msg) => {
 			notices.push(msg);
@@ -623,12 +623,12 @@ it("P1 regression: node_modules projection isolates writable-point caches, remap
 });
 
 it("bossBashGuard: blocks foreground Boss from symlinking whole node_modules/.pnpm into scratch dirs while allowing safe commands", () => {
-	// Whole-directory symlinks into .pi/steward/tmp/boss-verify or /tmp must be blocked
+	// Whole-directory symlinks into .pi/ordon/tmp/boss-verify or /tmp must be blocked
 	for (const cmd of [
-		"ln -s /repo/node_modules .pi/steward/tmp/boss-verify/node_modules",
+		"ln -s /repo/node_modules .pi/ordon/tmp/boss-verify/node_modules",
 		"ln -sfn $(pwd)/node_modules /tmp/verify/node_modules",
-		"ln -s /repo/node_modules/.pnpm .pi/steward/tmp/verify/.pnpm",
-		"ln -s -t .pi/steward/tmp/boss-verify /repo/node_modules",
+		"ln -s /repo/node_modules/.pnpm .pi/ordon/tmp/verify/.pnpm",
+		"ln -s -t .pi/ordon/tmp/boss-verify /repo/node_modules",
 	]) {
 		const verdict = bossBashGuard({ toolName: "bash", input: { command: cmd } });
 		expect(verdict?.block, `expected bossBashGuard to block: ${cmd}`).toBe(true);
@@ -639,7 +639,7 @@ it("bossBashGuard: blocks foreground Boss from symlinking whole node_modules/.pn
 	for (const cmd of [
 		"pnpm install --frozen-lockfile",
 		"pnpm check",
-		"ln -s /repo/node_modules/vitest .pi/steward/tmp/verify/node_modules/vitest",
+		"ln -s /repo/node_modules/vitest .pi/ordon/tmp/verify/node_modules/vitest",
 		"ln -s /repo/README.md /tmp/readme-link.md",
 	]) {
 		expect(bossBashGuard({ toolName: "bash", input: { command: cmd } }), `should allow: ${cmd}`).toBeUndefined();
@@ -652,7 +652,7 @@ it("worktree PATH injection prepends worktree or main-repo node_modules/.bin and
 	const dir = freshRepo("wt-path-prepend");
 	try {
 		const mainBin = join(dir, "node_modules", ".bin");
-		const wtDir = join(dir, ".pi", "steward", "teams", "alpha", "worktrees", "t-path");
+		const wtDir = join(dir, ".pi", "ordon", "teams", "alpha", "worktrees", "t-path");
 		const wtBin = join(wtDir, "node_modules", ".bin");
 		mkdirSync(mainBin, { recursive: true });
 		mkdirSync(wtDir, { recursive: true });

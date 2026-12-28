@@ -31,7 +31,7 @@ import {
 	workflowSelectedNode,
 	workflowSelectedTaskId,
 } from "./wf-pane.js";
-import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
+import { fill, pickLang, type OrdonLanguage, TXT } from "./text.js";
 import {
 	DeliverableContentCache,
 	DetailTranscriptCache,
@@ -83,10 +83,10 @@ export interface ViewHostBridge {
  * - manage `suspend()` / `resume()` around dialogs (collapse before a dialog opens, restore after it closes);
  * - stop cleanly on close/reload, leaving no pending timers.
  */
-export class StewardViewController {
+export class OrdonViewController {
 	private openPromise: Promise<void> | undefined;
 	private closeActive: (() => void) | undefined;
-	private activeComponent: StewardViewComponent | undefined;
+	private activeComponent: OrdonViewComponent | undefined;
 	private overlayHandle: OverlayHandle | undefined;
 	private active = false;
 	private suspendDepth = 0;
@@ -110,7 +110,7 @@ export class StewardViewController {
 	open(ctxOverride?: ExtensionContext, initialTab?: TasksTab): boolean {
 		const ctx = ctxOverride ?? this.bridge.getCtx();
 		if (!ctx || !ctx.hasUI || ctx.mode !== "tui" || typeof ctx.ui.custom !== "function") {
-			// Only expresses "not open"; whether to notify is up to the caller (/steward view uses notifyReport so print gets a receipt too).
+			// Only expresses "not open"; whether to notify is up to the caller (/ordon view uses notifyReport so print gets a receipt too).
 			return false;
 		}
 		if (this.active) {
@@ -165,7 +165,7 @@ export class StewardViewController {
 		const donePromise = ctx.ui
 			.custom<void>(
 				(tui, theme, _kb, done) => {
-					const component = new StewardViewComponent(
+					const component = new OrdonViewComponent(
 						tui,
 						theme as unknown as ViewThemeLike,
 						this.feed,
@@ -212,7 +212,7 @@ export class StewardViewController {
 }
 
 /** Full-screen visualization TUI component (single overlay, row count fixed to the terminal height to avoid flicker). */
-export class StewardViewComponent implements Component {
+export class OrdonViewComponent implements Component {
 	capturesViewportInput = true;
 	private readonly animator: MessageAnimator;
 	private readonly unsubUpdate: () => void;
@@ -256,7 +256,7 @@ export class StewardViewComponent implements Component {
 	private lastScrollAnchor: { key: string; tier: number; maxOffset: number } | undefined;
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
-	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: StewardLanguage; palette: ViewPalette } | undefined;
+	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: OrdonLanguage; palette: ViewPalette } | undefined;
 
 	private readonly tui: TUI;
 	private readonly theme: ViewThemeLike;
@@ -418,7 +418,7 @@ export class StewardViewComponent implements Component {
 		const height = Math.max(10, this.tui.terminal?.rows || 24);
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);
-		const lang: StewardLanguage = cfg?.language ?? "en";
+		const lang: OrdonLanguage = cfg?.language ?? "en";
 		// Language lives only inside this render call; it is injected via an instance method into feed's downstream announcement fallback to avoid a module-level mutable.
 		this.feed.setLanguage(lang);
 		this.animator.setMotion(cfg?.motion === "off" ? "off" : "on");
@@ -1088,7 +1088,7 @@ export class StewardViewComponent implements Component {
 
 	private resolveSelectedTasksPaneItem(
 		snapshot: ViewSnapshot,
-		lang: StewardLanguage,
+		lang: OrdonLanguage,
 	): { taskId: string; deliverablePath?: string; deliverableVersion?: number; reportPath?: string } | undefined {
 		if (this.tasksTab === "inflight") {
 			const rows = buildInflightTaskTreeRows(snapshot, lang);

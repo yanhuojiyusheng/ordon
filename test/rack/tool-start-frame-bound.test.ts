@@ -114,7 +114,7 @@ it("tool_start frame bound: summarizeToolStartArgs gives the send-time defensive
 });
 
 it("tool_start frame bound: the host accepts the bounded frame through real frame parsing without a protocol violation", () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-toolstart-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-toolstart-")));
 	const rack = new RackProcess("rack-toolstart", dir);
 	const killed: string[] = [];
 	const written: string[] = [];
@@ -221,7 +221,7 @@ it("serializeBoundedProtocolFrame: caps >8MiB settled and reply frames below MAX
 	expect(parsedReply.data.output).toContain("truncated");
 
 	// Verify the bounded `settled` frame ingests cleanly into RackProcess without triggering a protocol-violation SIGKILL.
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-settled-bound-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-settled-bound-")));
 	const rack = new RackProcess("rack-settled-bound", dir);
 	const killed: string[] = [];
 	rackState(rack).child = {

@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { type ActivityCell, sampleTeamTimeline } from "../../workflow/activity.js";
 import { formatDuration } from "../../workflow/metrics.js";
 import type { Canvas, CellStyle } from "../view/canvas.js";
@@ -41,7 +41,7 @@ export function renderTeamTab(
 	top: number,
 	bodyH: number,
 	palette: ViewPalette,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): void {
 	const w = canvas.width;
 	const act = snapshot.activity;

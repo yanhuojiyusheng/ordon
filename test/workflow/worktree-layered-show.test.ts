@@ -3,13 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload } from "../../src/rack/rack-protocol.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	classifyWorktreeFile,
 	formatDeliverWorktreeDiff,
@@ -79,7 +79,7 @@ it("worktree show helpers: classify files into source/tests/config/docs/other an
 	});
 	expect(normalizeWorktreeShowFiles(["../escape.ts"]).ok).toBe(false);
 	expect(normalizeWorktreeShowFiles(["/etc/passwd"]).ok).toBe(false);
-	expect(normalizeWorktreeShowFiles([".pi/steward/tasks.json"]).ok).toBe(false);
+	expect(normalizeWorktreeShowFiles([".pi/ordon/tasks.json"]).ok).toBe(false);
 	expect(normalizeWorktreeShowFiles(["   "]).ok).toBe(false);
 
 	expect(normalizeWorktreeShowInclude(["docs", "source", "docs"])).toEqual({
@@ -91,8 +91,8 @@ it("worktree show helpers: classify files into source/tests/config/docs/other an
 });
 
 it("worktree show (boss): orders source before docs, clips huge README lines without starving code, and supports summary/files/include/pagination", async () => {
-	const dir = initGitRepo("steward-wt-layered-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wt-layered-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -101,7 +101,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wt-layered", deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-wt-layered", deliverToBoss: () => true });
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -291,8 +291,8 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 });
 
 it("worktree show (manager & worker RPC): supports layered files/include/offset/limit and enforces batch/action guards", async () => {
-	const dir = initGitRepo("steward-wt-layered-rpc-");
-	const paths = stewardPaths(dir);
+	const dir = initGitRepo("ordon-wt-layered-rpc-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "eng-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -303,7 +303,7 @@ it("worktree show (manager & worker RPC): supports layered files/include/offset/
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wt-layered-rpc", deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-wt-layered-rpc", deliverToBoss: () => true });
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});

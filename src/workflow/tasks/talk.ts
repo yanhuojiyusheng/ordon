@@ -64,14 +64,14 @@ export async function sendTalkForHost(
 	// The team-wide pause gate comes before the boss branch: a member talking to boss must not wake the boss while the team is paused
 	// (the documented contract: on a paused team, talk is blocked with `blocked`).
 	if (host.isPaused) {
-		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before messaging members." };
+		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /ordon resume) before messaging members." };
 	}
 	// A sender still held by its own pause record (retry-only, talk-only, or the pause snapshot) must not wake anyone either — boss included.
 	if (from !== "boss" && host.pausedTarget(from, [])) {
 		return {
 			ok: false,
 			status: "blocked",
-			message: `${host.codenameOf(from)}(${from}) is paused; call resume (or /steward resume) before messaging.`,
+			message: `${host.codenameOf(from)}(${from}) is paused; call resume (or /ordon resume) before messaging.`,
 		};
 	}
 
@@ -112,7 +112,7 @@ export async function sendTalkForHost(
 		return {
 			ok: false,
 			status: "blocked",
-			message: `${target.codename}(${target.name}) is paused; call resume (or /steward resume) before messaging this member.`,
+			message: `${target.codename}(${target.name}) is paused; call resume (or /ordon resume) before messaging this member.`,
 		};
 	}
 

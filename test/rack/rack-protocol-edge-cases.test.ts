@@ -29,7 +29,7 @@ describe("host-setdir-registration", () => {
 	}
 
 	it("setDir: registers the wanted directory before the cwd frame, so a timeout keeps the ghost traceable", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-setdir-register-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-setdir-register-")));
 		const rack = new RackProcess("rack-1", dir);
 		const probe = rack as unknown as RackProbe;
 		const wanted = join(dir, "worktrees", "t-ghost");
@@ -54,7 +54,7 @@ describe("host-setdir-registration", () => {
 	});
 
 	it("setMemberDir: keeps the member registration across a timed-out cwd frame and releaseMemberDir clears it", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-memberdir-register-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-memberdir-register-")));
 		const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: join(dir, "sessions") });
 		const wanted = join(dir, "worktrees", "t-ghost");
 		let releaseDirCalls = 0;
@@ -134,7 +134,7 @@ describe("rack-frame-cap-shared", () => {
 	});
 
 	it("rack frame cap: host rejects an over-cap outbound frame without writing it, leaving the rack and another member session alive", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-cap-shared-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-cap-shared-")));
 		const agentDir = join(dir, "agent");
 		mkdirSync(agentDir);
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -188,7 +188,7 @@ describe("rack-frame-cap-shared", () => {
 			// Another member session in the same rack still works normally.
 			const other = await rack1.send({ type: "status", name: "w2" }, 15_000);
 			expect(other.busy, "the other member session is unaffected").toBe(false);
-			const receipt = await rack1.send({ type: "say", name: "w2", text: "[steward-receipt] still alive" }, 15_000);
+			const receipt = await rack1.send({ type: "say", name: "w2", text: "[ordon-receipt] still alive" }, 15_000);
 			expect(receipt.appended, "the other member session still accepts RPCs").toBe(true);
 			const status = await rack1.send({ type: "status", name: "w1" }, 15_000);
 			expect(status.busy, "the original member session is still idle and usable").toBe(false);
@@ -310,9 +310,9 @@ describe("rack-stale-stdout", () => {
 	}
 
 	it("rack-host: late stdout bytes from a dead generation cannot pollute the respawned generation's first frame", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-stale-stdout-")));
-		const savedCrashLog = process.env.PI_STEWARD_CRASH_LOG;
-		process.env.PI_STEWARD_CRASH_LOG = join(dir, "crash.log");
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-stale-stdout-")));
+		const savedCrashLog = process.env.PI_ORDON_CRASH_LOG;
+		process.env.PI_ORDON_CRASH_LOG = join(dir, "crash.log");
 		const rack = new RackProcess("rack-stale-stdout", dir);
 		let firstPid: number | undefined;
 		let secondPid: number | undefined;
@@ -359,8 +359,8 @@ describe("rack-stale-stdout", () => {
 					expect(await until(() => !isProcessAlive(pid), 5_000), `the rack child ${pid} must not outlive the case`).toBe(true);
 				}
 			}
-			if (savedCrashLog === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-			else process.env.PI_STEWARD_CRASH_LOG = savedCrashLog;
+			if (savedCrashLog === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+			else process.env.PI_ORDON_CRASH_LOG = savedCrashLog;
 			rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 		}
 	});
@@ -408,9 +408,9 @@ describe("trace-extract-batch-task-id", () => {
 
 describe("rack-manager-worker-tier-isolation", () => {
 	it("places managers into dedicated manager-tier racks isolated from worker/reviewer/explorer racks and migrates across promotions/demotions", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-rack-tier-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-tier-")));
 		const sessionsDir = join(dir, "sessions");
-		const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir, stewardRoot: join(dir, ".pi", "steward") });
+		const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir, ordonRoot: join(dir, ".pi", "ordon") });
 		const internal = pool as unknown as {
 			racks: Map<string, RackProcess>;
 			rackFor(name: string): RackProcess;

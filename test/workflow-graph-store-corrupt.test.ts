@@ -8,7 +8,7 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
-import type { StewardPaths } from "../src/project/paths.ts";
+import type { OrdonPaths } from "../src/project/paths.ts";
 import type { GraphWorkflowRecord } from "../src/workflow/graph-model.ts";
 import {
 	appendWorkflowHistory,
@@ -21,7 +21,7 @@ import {
 	workflowLedgerReadFault,
 	WorkflowLedgerCorruptError,
 } from "../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../src/workflow/runtime.ts";
 import { hireMembers, saveTeam } from "../src/team/team.ts";
 import { copyTemplateRepoInto, freshProject, trackRuntime } from "./helpers/fixture.ts";
 import { sha256 } from "./workflow/_ledger-fixture.ts";
@@ -51,7 +51,7 @@ function workflowRecord(id: string): GraphWorkflowRecord {
 	};
 }
 
-function expectDegradedCorruptRead(paths: StewardPaths, pattern: RegExp, label: string): void {
+function expectDegradedCorruptRead(paths: OrdonPaths, pattern: RegExp, label: string): void {
 	const before = sha256(paths.workflows);
 	const warnings: string[] = [];
 	expect(readWorkflowLedger(paths, { onFault: (message) => warnings.push(message) }), label).toEqual({
@@ -253,7 +253,7 @@ it("warns through console.warn by default when a corrupt ledger is read without 
 	try {
 		expect(readWorkflowLedger(paths)).toEqual({ version: 3, workflows: {} });
 		expect(warn).toHaveBeenCalledTimes(1);
-		expect(String(warn.mock.calls[0]?.[0])).toMatch(/\[pi-steward\] Workflow ledger is corrupt/);
+		expect(String(warn.mock.calls[0]?.[0])).toMatch(/\[ordon\] Workflow ledger is corrupt/);
 	} finally {
 		warn.mockRestore();
 	}
@@ -265,7 +265,7 @@ it("runtime.start() degrades on a corrupt workflows.json without throwing or ove
 	const before = sha256(paths.workflows);
 	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 	try {
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -294,7 +294,7 @@ it("a member deliver event on a workflow task degrades instead of throwing on a 
 	saveTeam(paths, team);
 
 	const gates = new Map<string, () => void>();
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,

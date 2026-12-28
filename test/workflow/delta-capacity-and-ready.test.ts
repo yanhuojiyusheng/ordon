@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.js";
 import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -17,11 +17,11 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
 import { isNotificationStillValid, pruneQueuedNotification, type QueuedFollowUp } from "../../src/workflow/followup-batch.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -49,9 +49,9 @@ function freshGitRepo(prefix: string): string {
 }
 
 function makeDirectTeam() {
-	const dir = mkdtempSync(join(tmpdir(), "steward-delta-cap-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-delta-cap-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -354,9 +354,9 @@ it("stripCapacityFooter and trace-extract handle delta-led, hint-led, and tail-a
 });
 
 it("footer token savings: steady-state delta wake is >70% shorter than full baseline on a 10-member team", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-delta-savings-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-delta-savings-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -435,7 +435,7 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 	const dir = freshGitRepo("delta-bg-e2e");
 	const bossPayloads: string[] = [];
 	const managerInserts: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-delta-bg",
 		idleCoalesceMs: 0,

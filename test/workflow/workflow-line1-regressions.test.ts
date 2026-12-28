@@ -7,7 +7,7 @@
 import { closeSync, existsSync, mkdirSync, openSync, writeFileSync, writeSync } from "node:fs";
 import { join, sep } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import type { Member } from "../../src/team/types.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { replyToManagerForHost } from "../../src/workflow/delivery/member-rpc.ts";
@@ -57,7 +57,7 @@ it("BUG-09: the untracked fingerprint covers the whole file, not just a bounded 
 
 it("BUG-10: archive writers use atomic replacement and never take over an occupied temp path", () => {
 	const dir = freshRepo("line1-bug10", false);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const firedAt = Date.UTC(2026, 0, 1);
 	const file = {
 		version: 1 as const,
@@ -107,7 +107,7 @@ it("BUG-15: repo-relative path mapping still rejects real parent escapes and acc
 		toRepoRelevantPath(dir, backslashHint),
 		"a backslash path follows the current platform separator semantics",
 	).toBe(sep === "\\" ? "safe.ts" : backslashHint);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const written = refreshRepoSkeleton(paths, dir, { hintPath: "src/x.ts" });
 	expect(written, "a normal in-root path still refreshes the repo map").toBeDefined();
 });
@@ -164,7 +164,7 @@ it("BUG-17: a dependency chain deeper than 32 rounds fully activates on progress
 			state: index === 33 ? "pending_review" : "queued",
 			text: `goal ${index}`,
 			createdAt: index + 1,
-			reportPath: `/tmp/steward-line1-${index}.md`,
+			reportPath: `/tmp/ordon-line1-${index}.md`,
 			...(index === 33 ? { reportedDone: true } : { waitingDependency: true }),
 			...(dependsOn ? { dependsOn } : {}),
 		}) as AssignedTaskRecord;

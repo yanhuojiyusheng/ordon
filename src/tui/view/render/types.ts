@@ -1,6 +1,6 @@
 import type { ActiveArrowState } from "../animator.js";
 import type { CellStyle } from "../canvas.js";
-import type { StewardLanguage, ViewLabelKey } from "../text.js";
+import type { OrdonLanguage, ViewLabelKey } from "../text.js";
 import type {
 	DetailMode,
 	GateOutputView,
@@ -62,7 +62,7 @@ export interface RenderState {
 	/** Staged / queued messages not yet launched; their targets keep arrival bubbles suppressed until their arrow arrives. */
 	pendingMessages?: readonly ViewMessage[];
 	/** UI language: passed through from `ViewConfig.language` (defaults to en; zh keeps the legacy Chinese wording verbatim). */
-	lang?: StewardLanguage;
+	lang?: OrdonLanguage;
 	/**
 	 * Upper bound of "how much further can still be scrolled" written back during rendering: the detail view sets it when done drawing and
 	 * callers clamp detailScroll / tasksDetailScroll / detailTask back into range so that overscrolling does not take a dozen key presses to recover.

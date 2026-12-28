@@ -55,7 +55,7 @@ it("role tool table: explorer blocks all bili tools and bili detectors cover ren
 	]) {
 		expect(isBiliPackageSource(src), `isBiliPackageSource must match ${JSON.stringify(src)}`).toBe(true);
 	}
-	expect(isBiliPackageSource("pi-steward")).toBe(false);
+	expect(isBiliPackageSource("ordon")).toBe(false);
 	expect(isBiliExtension({ path: "/x/custom.js", tools: new Map([["compress", {}], ["decompress", {}]]) })).toBe(true);
 	expect(isBiliExtension({ path: "/x/custom.js", tools: new Map([["acp_rule", {}]]) })).toBe(true);
 	expect(isBiliExtension({ path: "/x/pi-bili/index.ts" })).toBe(true);

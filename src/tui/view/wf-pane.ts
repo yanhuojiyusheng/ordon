@@ -9,7 +9,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { Canvas, CellStyle } from "./canvas.js";
 import { formatClock, formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { drawWorkflowCodePane } from "./wf-code.js";
 import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
@@ -113,7 +113,7 @@ function progressBar(done: number, total: number, width: number, ascii: boolean)
 
 interface PaneOpts {
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	motion: boolean;
 	state: WfPaneState;

@@ -2,15 +2,15 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { acknowledgeHandover, push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 /** Stub the rack side so a runtime can start/stop without spawning member processes. */
-function stubPool(runtime: StewardRuntime): void {
+function stubPool(runtime: OrdonRuntime): void {
 	runtime.pool.setMemberDir = async () => {};
 	runtime.pool.releaseMemberDir = async () => {};
 	runtime.pool.setContext = async () => {};
@@ -20,7 +20,7 @@ function stubPool(runtime: StewardRuntime): void {
 }
 
 function seedSuspendedDocsDepartment(dir: string) {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -29,14 +29,14 @@ function seedSuspendedDocsDepartment(dir: string) {
 	]);
 	alignDepartments(team);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(runtime);
 	stubPool(runtime);
 	return { paths, runtime };
 }
 
 it("expired department recall archives its handover inbox so a rebuilt same-name department never receives old messages", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-expired-dept-handover-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-expired-dept-handover-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
 	const suspended = await runtime.suspendDepartment("docs", "project pivot");
 	expect(suspended.ok, suspended.message).toBe(true);
@@ -47,7 +47,7 @@ it("expired department recall archives its handover inbox so a rebuilt same-name
 	const stale = loadTeam(paths);
 	for (const entry of stale.recalls ?? []) entry.deadline = Date.now() - 1_000;
 	saveTeam(paths, stale);
-	const restarted = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(restarted);
 	stubPool(restarted);
 	restarted.start();
@@ -73,7 +73,7 @@ it("expired department recall archives its handover inbox so a rebuilt same-name
 });
 
 it("hire rebuilding a same-name department during the recall window clears the old handover inbox", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-hire-rebuilt-dept-handover-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-hire-rebuilt-dept-handover-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
 	const suspended = await runtime.suspendDepartment("docs", "project pivot");
 	expect(suspended.ok, suspended.message).toBe(true);
@@ -98,8 +98,8 @@ it("hire rebuilding a same-name department during the recall window clears the o
 });
 
 it("suspending an empty department refuses while its handover inbox still has undelivered messages (same guard as dept dissolve)", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-empty-dept-suspend-handover-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-empty-dept-suspend-handover-")));
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -108,7 +108,7 @@ it("suspending an empty department refuses while its handover inbox still has un
 	]);
 	alignDepartments(team);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(runtime);
 	stubPool(runtime);
 	// Empty the department first, then leave an undelivered handover message in its inbox.
@@ -134,7 +134,7 @@ it("suspending an empty department refuses while its handover inbox still has un
 });
 
 it("recall-triggered recall expiry also clears the orphaned department handover inbox", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-expired-dept-handover-recall-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-expired-dept-handover-recall-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
 	const suspended = await runtime.suspendDepartment("docs", "project pivot");
 	expect(suspended.ok, suspended.message).toBe(true);

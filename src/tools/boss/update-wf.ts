@@ -2,9 +2,9 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import type { UpdateWfItemResult } from "../../workflow/graph-engine.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { appendMissingUpdateWfNotes } from "../../workflow/wf-warning-notes.js";
-import type { StewardErrorCode } from "../../workflow/wf-snapshot.js";
+import type { OrdonErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 import { bossUpdateWfParametersSchema, updateWfToolDocs } from "../wf-schema.js";
 
@@ -16,14 +16,14 @@ type UpdateWfDetails = {
 	target?: string;
 	codename?: string;
 	status?: "blocked" | "error";
-	code?: StewardErrorCode;
+	code?: OrdonErrorCode;
 	succeeded?: number;
 	failed?: number;
 	results?: UpdateWfItemResult[];
 };
 
 export function createUpdateWfTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossUpdateWfParametersSchema, UpdateWfDetails> {
 	const docs = updateWfToolDocs("boss");
 	return {
@@ -38,7 +38,7 @@ export function createUpdateWfTool(
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
 			const res = await runtime.updateWf("boss", params);
-			const errorCode: StewardErrorCode | undefined = !res.ok && runtime.isPaused && res.code === "PAUSED"
+			const errorCode: OrdonErrorCode | undefined = !res.ok && runtime.isPaused && res.code === "PAUSED"
 				? "PAUSED"
 				: undefined;
 			// The runtime embeds these blocks in `message` on some paths (in-flight topology patch, loop-unlock resume) and

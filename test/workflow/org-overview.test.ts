@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -14,14 +14,14 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 function freshTeamDir(): string {
-	const dir = mkdtempSync(join(tmpdir(), "steward-org-overview-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-org-overview-"));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -45,7 +45,7 @@ function freshTeamDir(): string {
 describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attention)", () => {
 	it("renders Boss and Manager [ORG] trees with departments, pools, direct staff, queue backlogs, and strict hierarchical folding", () => {
 		const dir = freshTeamDir();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -146,7 +146,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -167,7 +167,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -206,7 +206,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -216,7 +216,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -284,7 +284,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			commitMessage: "init",
 		});
 
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -296,7 +296,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -368,7 +368,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 	it("surfaces objective coordination load (owned workflows, awaiting decision, reworking, worktrees, dept idle capacity, active managers) across Host and Rack", () => {
 		const dir = freshTeamDir();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -550,7 +550,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			]),
 		);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 
 		// 1) Boss JSON overview (`detail: "compact"`): all 6 objective metrics + idle department visibility
@@ -655,7 +655,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 
 	it("counts vacant direct sub-department staff exactly once in manager capacity (Host + Rack parity)", () => {
 		const dir = freshTeamDir();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		team.departments.push(
@@ -693,7 +693,7 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 			]),
 		);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 
 		const hostJson = JSON.parse(

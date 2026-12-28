@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { RackPool } from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
@@ -34,7 +34,7 @@ function expectEnglishReceipt(label: string, receipt: Receipt, zhFragment: strin
  */
 it("worktree family receipts: message is English-only while messageZh keeps the original Chinese", async () => {
 	const dir = freshRepo("wt-a-class-english");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);
@@ -87,7 +87,7 @@ it("worktree family receipts: message is English-only while messageZh keeps the 
 
 it("worktree merge conflict receipt lists the conflicting files exactly once in both English and Chinese", async () => {
 	const dir = freshRepo("wt-merge-conflict-receipt");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
 	saveTeam(paths, team);

@@ -678,7 +678,7 @@ function emitRunLaunchViz(
 			from: sender,
 			fromLabel: senderLabel,
 			to: "system",
-			toLabel: "⚙ steward",
+			toLabel: "⚙ ordon",
 			messageKind: "system",
 			taskId: `${wf.id}:${node.id}`,
 			summary,
@@ -701,7 +701,7 @@ function emitRunOutcomeViz(
 	host.emitViz({
 		kind: "message",
 		from: "system",
-		fromLabel: "⚙ steward",
+		fromLabel: "⚙ ordon",
 		to,
 		toLabel,
 		messageKind: "receipt",
@@ -763,7 +763,7 @@ function emitAgentFailureViz(
 ): void {
 	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
 	const from = senderName && senderName !== "boss" ? senderName : "system";
-	const fromLabel = from === "system" ? "⚙ steward" : host.codenameOf(from);
+	const fromLabel = from === "system" ? "⚙ ordon" : host.codenameOf(from);
 	const senderDept = from !== "system" ? host.team.members[from]?.department || undefined : undefined;
 	const cleanReason = clipText(redactCommandSecrets(reason).replace(/\s+/g, " ").trim(), 120, "…");
 	host.emitViz({
@@ -1114,7 +1114,7 @@ async function applyRunOutcome(
 		if (fx.dispatch.length > 0) {
 			const gateVizSource = {
 				from: "system",
-				fromLabel: "⚙ steward",
+				fromLabel: "⚙ ordon",
 				summaryPrefix: `[${applied.id}/${nodeId} ${verdictTag}] `,
 			};
 			const res = await executeEffects(host, hooks, wfId, fx, { vizSource: gateVizSource });
@@ -1817,7 +1817,7 @@ export function onWorkflowTaskFailedForHost(
 	if (!failedOut) return false;
 	if (failedOut.handoffTo) {
 		const fromName = failedOut.senderName ?? "system";
-		const fromLabel = fromName === "system" ? "⚙ steward" : host.codenameOf(fromName);
+		const fromLabel = fromName === "system" ? "⚙ ordon" : host.codenameOf(fromName);
 		void executeEffects(host, hooks, input.workflowId, fx, {
 			vizSource: {
 				from: fromName,

@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { type BilingualText, pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type {
 	CacheMissCause,
 	TokenTraceCompression,
@@ -91,7 +91,7 @@ export function padCols(text: string, cols: number): string {
 
 export function formatAgentWho(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : `${row.codename}(${row.name})`;
 }
@@ -99,7 +99,7 @@ export function formatAgentWho(
 /** List/ranking display name: boss keeps its codename tag, members show the bare codename (English IDs hidden). */
 export function formatAgentLabel(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	return row.isBoss ? `boss(${pickLang(lang, BOSS_CODENAME)})` : row.codename || row.name;
 }
@@ -129,7 +129,7 @@ export function fitAgentWho(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
 	ascii: boolean,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	const full = formatAgentWho(row, lang);
 	if (maxCols <= 0) return "";
@@ -155,7 +155,7 @@ export function fitAgentLabel(
 	row: Pick<CostAgentRow, "codename" | "name" | "isBoss">,
 	maxCols: number,
 	ascii: boolean,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	const full = formatAgentLabel(row, lang);
 	if (maxCols <= 0) return "";
@@ -174,7 +174,7 @@ export function shortModelName(model: string, maxCols: number, ascii: boolean): 
 	return clipByWidth(core, maxCols, ascii);
 }
 
-export function buildNameLookup(snapshot: CostSnapshot, lang: StewardLanguage): Map<string, string> {
+export function buildNameLookup(snapshot: CostSnapshot, lang: OrdonLanguage): Map<string, string> {
 	const map = new Map<string, string>([
 		["boss", "boss"],
 		["system", pickLang(lang, bi("system", "系统"))],
@@ -203,7 +203,7 @@ export function displayMemberRef(raw: string, lookup?: ReadonlyMap<string, strin
 export function formatTriggerKey(
 	key: string,
 	lookup: ReadonlyMap<string, string>,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): string {
 	const colon = key.indexOf(":");
 	const kind = colon > 0 ? key.slice(0, colon) : key;
@@ -236,12 +236,12 @@ export function formatTriggerKey(
 	}
 }
 
-export function causeLabel(cause: CacheMissCause, lang: StewardLanguage): string {
+export function causeLabel(cause: CacheMissCause, lang: OrdonLanguage): string {
 	switch (cause) {
 		case "ttlExpired":
 			return pickLang(lang, bi("TTL expired (>5m)", "TTL 过期 (>5m)"));
-		case "stewardReanchor":
-			return pickLang(lang, bi("Steward re-anchor", "状态块重锚"));
+		case "ordonReanchor":
+			return pickLang(lang, bi("Ordon re-anchor", "状态块重锚"));
 		case "postCompression":
 			return pickLang(lang, bi("Post-fold rewrite", "压缩后重写"));
 		case "coldStart":
@@ -254,7 +254,7 @@ export function causeLabel(cause: CacheMissCause, lang: StewardLanguage): string
 export function triggerLabel(
 	trigger: TokenTraceTrigger,
 	lookup: ReadonlyMap<string, string> | undefined,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): string {
 	const name = trigger.from ? displayMemberRef(trigger.from, lookup) : "";
 	const enTail = name ? ` ${name}` : "";
@@ -289,7 +289,7 @@ export function triggerLabel(
 	}
 }
 
-export function compressionBadge(comp: TokenTraceCompression, lang: StewardLanguage): string {
+export function compressionBadge(comp: TokenTraceCompression, lang: OrdonLanguage): string {
 	switch (comp.kind) {
 		case "bili_tool_only":
 			return pickLang(lang, bi("[fold tool]", "[压缩工具]"));

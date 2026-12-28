@@ -796,7 +796,7 @@ export async function insertTaskForHost(
 	}
 	host.assertOpen(target);
 	if (host.isPaused) {
-		throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
+		throw new Error("The team is paused; call resume (or /ordon resume) before dispatching tasks.");
 	}
 	const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 	const targetMember = host.team.members[target];

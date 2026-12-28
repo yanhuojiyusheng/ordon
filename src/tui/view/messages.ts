@@ -1,6 +1,6 @@
 import { redactCommandSecrets } from "../../workflow/report.js";
 import { clipDisplay, flattenPreview } from "../../workflow/status.js";
-import { type StewardLanguage, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, pickLang, TXT } from "./text.js";
 import type { ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
 
 /** Maximum display columns of a summary. */
@@ -14,7 +14,7 @@ export function summarizeMessage(text: string, maxCols = MESSAGE_SUMMARY_MAX_COL
 }
 
 /** Short labels for message kinds (`lang` defaults to en; zh reuses the legacy Chinese wording verbatim). */
-export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: StewardLanguage = "en"): string {
+export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: OrdonLanguage = "en"): string {
 	switch (kind) {
 		case "user":
 			return pickLang(lang, TXT.kind.user);
@@ -42,7 +42,7 @@ export function messageKindLabel(kind: ViewMessageKind, ok?: boolean, lang: Stew
 }
 
 /** Short labels for filter modes (`lang` defaults to en). */
-export function filterLabel(filter: ViewFilter, lang: StewardLanguage = "en"): string {
+export function filterLabel(filter: ViewFilter, lang: OrdonLanguage = "en"): string {
 	switch (filter) {
 		case "all":
 			return pickLang(lang, TXT.filter.all);

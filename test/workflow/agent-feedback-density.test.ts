@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { formatSettingsSummary, parseSettingCliAssignment } from "../../src/tui/settings.ts";
@@ -13,7 +13,7 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
@@ -22,9 +22,9 @@ afterEach(() => {
 });
 
 function makeTeam(withReviewer = false) {
-	const dir = mkdtempSync(join(tmpdir(), "steward-feedback-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-feedback-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -314,8 +314,8 @@ it("surfaces live owned workflow counts (running/blocked/ready) in [Capacity] fo
 	expect(mismatchedBlockedId.footer).toContain("WF 1 blocked");
 
 	// 4) Runtime delivery `buildCapacityInput()` automatically wires owned running/blocked/ready workflows from workflows.json!
-	const dir = freshTemplateRepo("steward-cap-wf-live-");
-	const paths = stewardPaths(dir);
+	const dir = freshTemplateRepo("ordon-cap-wf-live-");
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const liveTeam = loadTeam(paths);
 	hireMembers(liveTeam, paths, [
@@ -323,7 +323,7 @@ it("surfaces live owned workflow counts (running/blocked/ready) in [Capacity] fo
 		{ name: "w2", codename: "Bo", role: "worker", department: "" },
 	]);
 	saveTeam(paths, liveTeam);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,

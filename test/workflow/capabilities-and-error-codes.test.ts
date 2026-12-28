@@ -2,8 +2,8 @@
 import { rmSync, } from "node:fs";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { bossActiveWorktreeEditGuard, draftToolGate } from "../../src/extension/steward.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { bossActiveWorktreeEditGuard, draftToolGate } from "../../src/extension/ordon.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
@@ -12,13 +12,13 @@ import { hireToolDocs } from "../../src/tools/hire-schema.js";
 import { bgTaskToolDocs, boardToolDocs, deptToolDocs, fireToolDocs, noteToolDocs, planToolDocs, talkToolDocs } from "../../src/tools/org-tool-schemas.js";
 import { poolToolDocs } from "../../src/tools/pool-schema.js";
 import { createWfToolDocs, finishWfToolDocs, getWfToolDocs, updateWfToolDocs } from "../../src/tools/wf-schema.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import type { GetWfJsonSnapshot, LiveToolRegistrySnapshot } from "../../src/workflow/wf-snapshot.js";
 import { createWorktree, departmentWorktreeId } from "../../src/workflow/worktree.js";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -39,7 +39,7 @@ function initGitProject(): string {
 	return dir;
 }
 
-/** Realistic Pi default Boss tool registry: `read`/`bash`/`edit`/`write`/`codemode` + Steward tools active, while `grep`/`find`/`ls` are registered `direct` but inactive. */
+/** Realistic Pi default Boss tool registry: `read`/`bash`/`edit`/`write`/`codemode` + Ordon tools active, while `grep`/`find`/`ls` are registered `direct` but inactive. */
 function defaultBossPiRegistry(overrides?: Partial<LiveToolRegistrySnapshot>): LiveToolRegistrySnapshot {
 	return {
 		allTools: [
@@ -98,8 +98,8 @@ function defaultBossPiRegistry(overrides?: Partial<LiveToolRegistrySnapshot>): L
 	};
 }
 
-function createRuntime(dir: string, getLiveToolRegistry?: () => LiveToolRegistrySnapshot | undefined): StewardRuntime {
-	const rt = new StewardRuntime({
+function createRuntime(dir: string, getLiveToolRegistry?: () => LiveToolRegistrySnapshot | undefined): OrdonRuntime {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -136,7 +136,7 @@ describe("capability discovery (exposure markers, get_wf capabilities, and struc
 
 	it("reports live Boss capabilities and dynamic restrictions (EMPTY_TEAM_BOOTSTRAP, ACTIVE_ISOLATED_WORKTREES, PAUSED) in text and json", async () => {
 		const dir = initGitProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		let liveRegistry: LiveToolRegistrySnapshot | undefined = defaultBossPiRegistry();
 		const rt = createRuntime(dir, () => liveRegistry);
@@ -269,7 +269,7 @@ describe("capability discovery (exposure markers, get_wf capabilities, and struc
 		// bossActiveWorktreeEditGuard emits structured code + related
 		const wtGuard = bossActiveWorktreeEditGuard(
 			{ toolName: "edit", input: { path: "README.md" } },
-			{ cwd: dir, activeWorktrees: [{ taskId: "wf-active-1", branch: "steward/wf-active-1" }] },
+			{ cwd: dir, activeWorktrees: [{ taskId: "wf-active-1", branch: "ordon/wf-active-1" }] },
 		);
 		expect(wtGuard?.block).toBe(true);
 		expect(wtGuard?.code).toBe("ACTIVE_ISOLATED_WORKTREES");
@@ -305,7 +305,7 @@ describe("capability discovery (exposure markers, get_wf capabilities, and struc
 
 	it("reports accurate Manager, Reviewer, and Worker capabilities on both Host and disk-side Rack paths", async () => {
 		const dir = initGitProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -443,7 +443,7 @@ describe("capability discovery (exposure markers, get_wf capabilities, and struc
 
 	it("clears DEPARTMENT_WORKTREE_REQUIRED for uppercased/non-ASCII department names after worktree init (json and text)", async () => {
 		const dir = initGitProject();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		// Uppercase (and non-ASCII/CJK) department names get a hashed main-branch id (`dept-u-<12hex>`), not `dept-<name>`.

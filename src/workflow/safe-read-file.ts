@@ -1,5 +1,5 @@
 /**
- * Non-blocking reads of Steward state files (FIFO-safe).
+ * Non-blocking reads of Ordon state files (FIFO-safe).
  *
  * The implementation lives in `report.ts` because `report.ts` is already part of the
  * `--experimental-strip-types` rack value-import closure (`scripts/check-strip-types.mjs`); adding a new module to

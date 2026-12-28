@@ -293,8 +293,8 @@ export async function readMemberTasksAsync(
 		throw new MemberTasksWorkerQueueFullError(pendingJobs.size, maxPendingJobs);
 	}
 	const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS));
-	const startEpoch = getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName);
-	const prevChangesBaseline = getDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName);
+	const startEpoch = getDiskMemberWfChangesEpoch(request.ordonRoot, request.memberName);
+	const prevChangesBaseline = getDiskMemberWfChangesBaseline(request.ordonRoot, request.memberName);
 	const wireRequest: MemberTasksWorkerRequest = {
 		...request,
 		prevChangesBaseline,
@@ -319,9 +319,9 @@ export async function readMemberTasksAsync(
 		if (
 			result.baselineUpdated === true &&
 			result.nextChangesBaseline &&
-			getDiskMemberWfChangesEpoch(request.stewardRoot, request.memberName) === startEpoch
+			getDiskMemberWfChangesEpoch(request.ordonRoot, request.memberName) === startEpoch
 		) {
-			setDiskMemberWfChangesBaseline(request.stewardRoot, request.memberName, result.nextChangesBaseline);
+			setDiskMemberWfChangesBaseline(request.ordonRoot, request.memberName, result.nextChangesBaseline);
 		}
 		return result.text;
 	} catch (error) {

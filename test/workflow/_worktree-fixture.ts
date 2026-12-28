@@ -3,7 +3,7 @@
  *
  * Every cross-process scenario lives in `_worktree-probes/*.probe.ts`: run by `spawnProbe` (`--experimental-strip-types`
  * plus `test/helpers/ts-loader.mjs`) straight against the latest `src/` sources, **with no build output directory at all**,
- * which is why the old runner's `STEWARD_UNIT_BUILD` is gone for good.
+ * which is why the old runner's `ORDON_UNIT_BUILD` is gone for good.
  */
 
 import { type ChildProcess, execFileSync } from "node:child_process";
@@ -11,13 +11,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { StewardCommandDeps } from "../../src/extension/steward.ts";
-import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.ts";
+import { ordonPaths, type OrdonPaths } from "../../src/project/paths.ts";
 import { hireMembers, loadTeam, saveTeam, ensureDirs } from "../../src/team/team.ts";
 import { type RackPool, RackProcess } from "../../src/rack/host.ts";
 import { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import { TaskController } from "../../src/workflow/runtime-tasks.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -45,7 +45,7 @@ export function freshRepo(tag: string, withGit = true): string {
 			commitMessage: "init",
 		});
 	}
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	return dir;
 }
@@ -179,7 +179,7 @@ export interface RuntimeInternals {
 	tasks: TaskController;
 	mainWriterMember: string | undefined;
 	/**
-	 * `StewardRuntime.isolateFor` is private, but cases must verify the "should it isolate" verdict layer directly,
+	 * `OrdonRuntime.isolateFor` is private, but cases must verify the "should it isolate" verdict layer directly,
 	 * so it is declared faithfully with its real signature in the class (the default verdict is computed by the runtime itself).
 	 */
 	isolateFor(
@@ -191,7 +191,7 @@ export interface RuntimeInternals {
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
 }
 
-export const internals = (rt: StewardRuntime): RuntimeInternals => rt as unknown as RuntimeInternals;
+export const internals = (rt: OrdonRuntime): RuntimeInternals => rt as unknown as RuntimeInternals;
 
 /** Registration inside the rack process (`spawned` member set, member -> directory). */
 export interface RackInternals {
@@ -310,12 +310,12 @@ export function spawnSeizeChild(
 			PI_WT_TASK_ID: options.taskId ?? "t-seize",
 			PI_WT_SEIZE_MODE: options.mode ?? "create",
 			PI_WT_SEIZE_BOOT_DELAY_MS: String(options.bootDelayMs ?? 0),
-			PI_STEWARD_TEST_CLAIM_DELAY_MS: String(options.claimDelayMs ?? SEIZE_GATE_BUDGET_MS),
-			PI_STEWARD_TEST_CLAIM_RESTORE_DELAY_MS: String(options.restoreDelayMs ?? SEIZE_GATE_BUDGET_MS),
-			PI_STEWARD_TEST_CLAIM_SIGNAL_FILE: signalFile,
-			PI_STEWARD_TEST_CLAIM_ACK_FILE: ackFile,
-			PI_STEWARD_TEST_CLAIM_RESTORE_SIGNAL_FILE: restoreSignalFile,
-			PI_STEWARD_TEST_CLAIM_RESTORE_ACK_FILE: restoreAckFile,
+			PI_ORDON_TEST_CLAIM_DELAY_MS: String(options.claimDelayMs ?? SEIZE_GATE_BUDGET_MS),
+			PI_ORDON_TEST_CLAIM_RESTORE_DELAY_MS: String(options.restoreDelayMs ?? SEIZE_GATE_BUDGET_MS),
+			PI_ORDON_TEST_CLAIM_SIGNAL_FILE: signalFile,
+			PI_ORDON_TEST_CLAIM_ACK_FILE: ackFile,
+			PI_ORDON_TEST_CLAIM_RESTORE_SIGNAL_FILE: restoreSignalFile,
+			PI_ORDON_TEST_CLAIM_RESTORE_ACK_FILE: restoreAckFile,
 		},
 		90_000,
 	);
@@ -361,7 +361,7 @@ export interface CheckoutHolder {
  * `budgetMs` is only shortened by negative-control cases (verifying the budget-exhausted diagnosis); it defaults to `RACK_FIXTURE_BUDGET_MS`.
  */
 export function spawnCheckoutHolder(dir: string, budgetMs = RACK_FIXTURE_BUDGET_MS): CheckoutHolder {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "w1", role: "worker", department: "研发部" }]);
@@ -377,7 +377,7 @@ export function spawnCheckoutHolder(dir: string, budgetMs = RACK_FIXTURE_BUDGET_
 		"checkout-holder.probe.ts",
 		[dir, files.ready, files.rackReady, files.startRack],
 		// The release gate uses the deadline the parent computed: when the budget changes (negative-control shortening included) the child follows.
-		{ PI_STEWARD_TEST_HOLDER_DEADLINE_AT: String(deadlineAt) },
+		{ PI_ORDON_TEST_HOLDER_DEADLINE_AT: String(deadlineAt) },
 		120_000,
 	);
 	// stderr is piped rather than inherited: `waitForChildFile`'s failure diagnosis claims to carry stderr tail lines, but with
@@ -389,14 +389,14 @@ export function spawnCheckoutHolder(dir: string, budgetMs = RACK_FIXTURE_BUDGET_
 
 /** Department main-branch fixture: a small roster on disk plus a runtime whose member directories are stripped to nothing. */
 export interface DeptFixture {
-	paths: StewardPaths;
+	paths: OrdonPaths;
 	team: ReturnType<typeof loadTeam>;
-	rt: StewardRuntime;
+	rt: OrdonRuntime;
 	tag: string;
 }
 
 export function deptFixture(dir: string, tag: string): DeptFixture {
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "Lin", role: "manager", department: "研发部" },
@@ -404,7 +404,7 @@ export function deptFixture(dir: string, tag: string): DeptFixture {
 	]);
 	team.departments = [{ name: "研发部", manager: "m1", members: ["m1", "w1"] }];
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
 	trackRuntime(rt);
@@ -539,16 +539,16 @@ export const sseReply = (response: ServerResponse, id: string, delta: Record<str
 };
 
 /**
- * Assemble the minimal dependencies that really run `runStewardCommand`: `notify` text is collected into `notes` (for prompting assertions),
+ * Assemble the minimal dependencies that really run `runOrdonCommand`: `notify` text is collected into `notes` (for prompting assertions),
  * `confirm` defaults to always true, and `ui`/`reviewPendingHire` get empty implementations (unused by the member-side command surface).
  */
-export function stewardCommandDeps(options: {
+export function ordonCommandDeps(options: {
 	dir: string;
-	runtime: StewardRuntime;
+	runtime: OrdonRuntime;
 	notes: string[];
 	resetAll?: () => void;
 	confirm?: () => Promise<boolean>;
-}): StewardCommandDeps {
+}): OrdonCommandDeps {
 	const { dir, runtime, notes, resetAll = () => {}, confirm = async () => true } = options;
 	return {
 		runtime,
@@ -581,16 +581,16 @@ export function snapshotOf(dir: string): wt.WorkingTreeSnapshot {
 }
 
 /** The success receipt of department main-branch lazy create (after discriminated-union narrowing). */
-export type DeptEnsureOk = Extract<ReturnType<StewardRuntime["ensureDepartmentWorktree"]>, { ok: true }>;
+export type DeptEnsureOk = Extract<ReturnType<OrdonRuntime["ensureDepartmentWorktree"]>, { ok: true }>;
 
 /**
  * Assert that department main-branch lazy create succeeded and take the receipt: on failure throw an error carrying the message,
  * which is both a type narrowing and a diagnostic (never hiding the failure behind `!` or an assertion).
  */
 export function deptEnsured(
-	rt: StewardRuntime,
+	rt: OrdonRuntime,
 	department = "研发部",
-	options?: Parameters<StewardRuntime["ensureDepartmentWorktree"]>[1],
+	options?: Parameters<OrdonRuntime["ensureDepartmentWorktree"]>[1],
 ): DeptEnsureOk {
 	const result = rt.ensureDepartmentWorktree(department, options);
 	if (!result.ok) throw new Error(`lazily creating the department main branch should succeed: ${result.message}`);
@@ -606,7 +606,7 @@ export function isolated(result: ReturnType<WorktreeCoordinator["isolateFor"]>):
 	return result;
 }
 
-export const deptIndexFile = (paths: StewardPaths, taskId: string = wt.departmentWorktreeId("研发部")): string =>
+export const deptIndexFile = (paths: OrdonPaths, taskId: string = wt.departmentWorktreeId("研发部")): string =>
 	join(paths.root, "worktree-index", `${taskId}.json`);
 
 /** Remove a temporary directory (the fixture already registers reclamation; this is only for clearing the site early inside a case). */

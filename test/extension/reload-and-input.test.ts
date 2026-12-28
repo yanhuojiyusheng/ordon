@@ -11,10 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
-import * as __load4 from "../../src/extension/steward.js";
+import * as __load4 from "../../src/extension/ordon.js";
 import * as __load3 from "../../src/project/lock.js";
 import * as __load0 from "../../src/project/paths.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam, saveTeamNow } from "../../src/team/team.js";
 import * as __load1 from "../../src/workflow/handover.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
@@ -30,7 +30,7 @@ afterEach(() => {
 	for (const dir of leftoverDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** Repo root: assertions read the `src/extension/steward.ts` source itself. */
+/** Repo root: assertions read the `src/extension/ordon.ts` source itself. */
 const root = fileURLToPath(new URL("../../", import.meta.url));
 /** Hand-rolled Pi API / ctx / runtime internals only loosen structural types; no assertion or case title changes. */
 type Handler = (...args: unknown[]) => unknown;
@@ -74,14 +74,14 @@ function stripComments(source: string): string {
 }
 
 // ---------------------------------------------------------------- H5: a receipt is not user input
-it("H5: while /steward is focused, receipts delivered by the extension are not treated as user input", async () => {
-	const code = stripComments(readFileSync(join(root, "src/extension/steward.ts"), "utf8"));
+it("H5: while /ordon is focused, receipts delivered by the extension are not treated as user input", async () => {
+	const code = stripComments(readFileSync(join(root, "src/extension/ordon.ts"), "utf8"));
 	// The input hook admits only interactive and RPC sources; drop this guard and extension/followUp receipts can enter the resume trigger.
 	const sourceGuardAt = code.indexOf('pi.on("input"');
-	expect(sourceGuardAt >= 0, "src/extension/steward.ts should register the input hook").toBeTruthy();
+	expect(sourceGuardAt >= 0, "src/extension/ordon.ts should register the input hook").toBeTruthy();
 	expect(
 		/if \(event\.source !== "interactive" && event\.source !== "rpc"\) return;/.test(code.slice(sourceGuardAt)),
-		"src/extension/steward.ts input hook must admit exactly interactive and rpc sources (H5 recurs)",
+		"src/extension/ordon.ts input hook must admit exactly interactive and rpc sources (H5 recurs)",
 	).toBeTruthy();
 	const guardAt = code.indexOf('event.source !== "interactive" && event.source !== "rpc"', sourceGuardAt);
 	const focusGuardAt = code.indexOf('event.source !== "interactive" || !ui?.inMode', guardAt);
@@ -93,22 +93,22 @@ it("H5: while /steward is focused, receipts delivered by the extension are not t
 it("H5: rpc input can resume paused work like interactive input, but is never redirected to a focused member and internal sources are ignored", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	let resolveStarted: ((rt: InstanceType<typeof StewardRuntime>) => void) | undefined;
-	const runtimeStarted = new Promise<InstanceType<typeof StewardRuntime>>((resolve) => {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	let resolveStarted: ((rt: InstanceType<typeof OrdonRuntime>) => void) | undefined;
+	const runtimeStarted = new Promise<InstanceType<typeof OrdonRuntime>>((resolve) => {
 		resolveStarted = resolve;
 	});
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		const result = origStart.apply(this, args);
 		resolveStarted?.(this);
 		return result;
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-input-sources-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-input-sources-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -162,7 +162,7 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 		const rt = await Promise.race([
 			runtimeStarted,
 			new Promise<never>((_, reject) => {
-				startTimer = setTimeout(() => reject(new Error("timed out waiting for StewardRuntime.start")), 5_000);
+				startTimer = setTimeout(() => reject(new Error("timed out waiting for OrdonRuntime.start")), 5_000);
 			}),
 		]).finally(() => {
 			if (startTimer) clearTimeout(startTimer);
@@ -171,7 +171,7 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 			delivered.push(text);
 			return { taskId: "t-input-source" };
 		};
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w1");
 		expect(rt.isPaused, "setup: the seeded pause state must load as paused").toBe(true);
 
@@ -202,7 +202,7 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 		expect(rt.focus, "rpc input must not clear focus").toBe("w1");
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		for (const rt of captured) {
 			try {
 				await rt.stopAndWait();
@@ -219,14 +219,14 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 });
 
 it("H5: with no member able to take work, the user's words fall back to the boss (never into a dead pocket)", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-h5-")));
-	const paths = stewardPaths(dir);
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-h5-")));
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
 	saveTeam(paths, team);
 	const delivered: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: (text: string) => {
 			delivered.push(text);
@@ -250,7 +250,7 @@ it("H5: with no member able to take work, the user's words fall back to the boss
 	await runtime.sayFocused("take a look at README");
 	await runtime.talk("w1", "check the doc links");
 	await runtime.settlePending();
-	expect(!(runtime.stewardState()?.state ?? "").includes("tasks="), "neither a direct chat nor a member dispatch may create a root task for the boss out of nowhere").toBeTruthy();
+	expect(!(runtime.ordonState()?.state ?? "").includes("tasks="), "neither a direct chat nor a member dispatch may create a root task for the boss out of nowhere").toBeTruthy();
 	expect(prompts[0]?.startsWith("[from user]\nNew task "), `the direct chat should open with the user and point at the state block: ${prompts[0]}`).toBeTruthy();
 	expect(prompts[1]?.startsWith("[from boss]\nNew task "), `boss dispatch should open with the boss: ${prompts[1]}`).toBeTruthy();
 	const w1Context = runtime.memberContextOf("w1");
@@ -263,14 +263,14 @@ it("H5: with no member able to take work, the user's words fall back to the boss
 });
 
 it("P1 regression: boss-buffer is only cleared after a successful delivery to avoid crash loss, reload never redelivers, and a pause hands over silently without waking the boss", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { bossBufferFile } = __load0;
 	const { readHandover } = __load1;
 	const { appendTaskHistory } = __load2;
 	const { withPathLock } = __load3;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-buffer-pause-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-buffer-pause-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
@@ -279,14 +279,14 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 		saveTeam(paths, team);
 
 		// 1) After persistBossBuffer writes to disk, constructing a new runtime must not drop the file early; a failed delivery keeps it; reload merges without re-delivering; a successful delivery clears it
-		const rt1 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => false });
 		rt1.restoreBossBuffer([{ text: "receipt A", kind: "receipt", from: "w1", taskId: "t-a" }]);
 		expect(rt1.persistBossBuffer(), "it should persist 1 boss-buffer item").toBe(1);
 		rt1.stop();
 		const bufPath = bossBufferFile(paths);
 		expect(existsSync(bufPath), "boss-buffer.json should be persisted").toBeTruthy();
 
-		const rt2 = new StewardRuntime({ cwd: dir, deliverToBoss: () => false });
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => false });
 		expect(existsSync(bufPath), "loading the buffer at construction must not delete boss-buffer.json early (no crash loss)").toBeTruthy();
 		expect(rt2.flushReplayedBoss(), "delivery fails when deliverToBoss returns false").toBe(false);
 		expect(existsSync(bufPath), "after a failed delivery boss-buffer.json must still be on disk").toBeTruthy();
@@ -294,7 +294,7 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 		rt2.stop();
 
 		const delivered: string[] = [];
-		const rt3 = new StewardRuntime({
+		const rt3 = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				delivered.push(text);
@@ -312,7 +312,7 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 		// 2) pauseWork: the boss barrier buffer is written synchronously to boss-buffer.json; member barriers go quietly into the handover ledger, never calling deliverToBoss or waking a manager
 		const bossCalls: string[] = [];
 		const memberInserts: Array<{ who: string; text: string }> = [];
-		const rt4 = new StewardRuntime({
+		const rt4 = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: (text) => {
 				bossCalls.push(text);
@@ -375,14 +375,14 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 	it("P1 regression: a cold restart without a PlanEntry still loads pause-state/boss-buffer and answers 'continue'; switchTeam restores the target team's PlanEntry", async () => {
 	const { default: install } = __load4;
 	const { bossBufferFile, createTeamDir, pauseStateFile } = __load0;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-cold-switch-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-cold-switch-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
 		createTeamDir(dir, "alpha");
-		const alphaPaths = stewardPaths(dir, "alpha");
+		const alphaPaths = ordonPaths(dir, "alpha");
 		const alphaTeam = loadTeam(alphaPaths);
 		hireMembers(alphaTeam, alphaPaths, [{ name: "a1", codename: "Addy", role: "worker", department: "ops" }]);
 		saveTeam(alphaPaths, alphaTeam);
@@ -422,8 +422,8 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 		install(asExtension(pi));
 
 		const branchEntries = [
-			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
-			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "alpha", task: "Alpha team goal" } },
+			{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
+			{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "alpha", task: "Alpha team goal" } },
 		];
 		const ctxCold = {
 			cwd: dir,
@@ -467,7 +467,7 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 			},
 		};
 		notifies.length = 0;
-		await commands.get("steward")?.handler("team switch alpha", ctxBranch);
+		await commands.get("ordon")?.handler("team switch alpha", ctxBranch);
 		const alphaTasks = (await tools.get("get_wf")?.execute("gt-1", {}, undefined, undefined, ctxBranch)) as { content: Array<{ text: string }> };
 		const alphaText = must(alphaTasks.content[0], "get_wf should return the body").text;
 		expect(alphaText.includes("Alpha team goal"), `after switchTeam the target team alpha's PlanEntry should be restored: ${alphaText}`).toBeTruthy();
@@ -482,17 +482,17 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 it("P1 regression: the English \"continue\" trigger resumes paused work exactly like its Chinese counterpart, while ordinary chat containing the word is never intercepted", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	// Capture the runtimes the real input hook acts on, so the case can assert the pause state actually cleared (not just that a branch returned).
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-continue-en-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-continue-en-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -574,7 +574,7 @@ it("P1 regression: the English \"continue\" trigger resumes paused work exactly 
 		expect(!existsSync(pauseStateFile(paths)), "typing \"continue\" must delete the persisted pause state").toBe(true);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, enCtx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -583,16 +583,16 @@ it("P1 regression: the English \"continue\" trigger resumes paused work exactly 
 it("P1 regression: a failed resume on bare \"continue\" surfaces the backend reason and swallows the line instead of forwarding it to boss", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-continue-resume-fail-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-continue-resume-fail-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -652,7 +652,7 @@ it("P1 regression: a failed resume on bare \"continue\" surfaces the backend rea
 		expect(existsSync(pauseStateFile(paths)), "the pause state file must survive a failed resume").toBe(true);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -661,16 +661,16 @@ it("P1 regression: a failed resume on bare \"continue\" surfaces the backend rea
 it("P1 regression: while a focusable member owns the input box, a bare \"continue\" is delivered to that member and never triggers the boss resume branch", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-focus-continue-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-focus-continue-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "w1", codename: "Alex", role: "worker", department: "core" },
@@ -731,7 +731,7 @@ it("P1 regression: while a focusable member owns the input box, a bare \"continu
 			delivered.push(text);
 			return { taskId: "t-focus" };
 		};
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w1");
 		expect(rt.focus, "setup: w1 should own the input box").toBe("w1");
 		expect(
@@ -752,7 +752,7 @@ it("P1 regression: while a focusable member owns the input box, a bare \"continu
 		}
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -761,16 +761,16 @@ it("P1 regression: while a focusable member owns the input box, a bare \"continu
 it("P1 regression: while the team is globally paused a focused member never swallows resume input, and other lines still reach the boss instead of vanishing", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-paused-focus-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-paused-focus-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -822,7 +822,7 @@ it("P1 regression: while the team is globally paused a focused member never swal
 			},
 		});
 		let sessionNo = 0;
-		const openPausedSession = async (): Promise<{ ctx: HookCtx & { cwd: string }; rt: InstanceType<typeof StewardRuntime> }> => {
+		const openPausedSession = async (): Promise<{ ctx: HookCtx & { cwd: string }; rt: InstanceType<typeof OrdonRuntime> }> => {
 			sessionNo += 1;
 			const ctx = ctxOf(`sess-paused-focus-${sessionNo}`);
 			// Written before every start: the case must observe the pause state loaded from disk, not a leftover in-memory flag.
@@ -834,7 +834,7 @@ it("P1 regression: while the team is globally paused a focused member never swal
 				delivered.push(text);
 				return { taskId: "t-focus" };
 			};
-			await commands.get("steward")?.handler("attach", ctx);
+			await commands.get("ordon")?.handler("attach", ctx);
 			rt.focusOn("w1");
 			expect(rt.isPaused, "setup: the seeded pause state must load as paused").toBe(true);
 			expect(rt.focus, "setup: w1 should own the input box").toBe("w1");
@@ -884,7 +884,7 @@ it("P1 regression: while the team is globally paused a focused member never swal
 		expect(existsSync(pauseStateFile(paths)), "a successful resume must delete the pause-state file").toBe(false);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, second.ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -893,16 +893,16 @@ it("P1 regression: while the team is globally paused a focused member never swal
 it("P1 regression: a focused member with its own paused work (no team-wide pause) must not swallow the resume trigger", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-member-paused-focus-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-member-paused-focus-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w2", codename: "Bo", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -954,7 +954,7 @@ it("P1 regression: a focused member with its own paused work (no team-wide pause
 			delivered.push(text);
 			return { taskId: "t-member-paused" };
 		};
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w2");
 		expect(rt.isPaused, "setup: the team-wide pause stays off").toBe(false);
 		expect(rt.hasPausedTasks(), "setup: w2's own pause record must load").toBe(true);
@@ -971,7 +971,7 @@ it("P1 regression: a focused member with its own paused work (no team-wide pause
 		expect(rt.hasPausedTasks(), "the resume trigger must clear w2's pause record").toBe(false);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -979,16 +979,16 @@ it("P1 regression: a focused member with its own paused work (no team-wide pause
 // Another foreground may fire the focused member while this session still holds a stale roster copy.
 it("P1 regression: a focused member fired by another foreground is not offered as the input owner and the line falls back to the boss", async () => {
 	const { default: install } = __load4;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-fired-focus-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-fired-focus-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1046,7 +1046,7 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 			delivered.push(text);
 			return { taskId: "t-fired-focus" };
 		};
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w1");
 		expect(rt.canTakeUserInput(), "setup: a live focused member takes input").toBe(true);
 
@@ -1069,7 +1069,7 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 		).toBe(true);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -1078,16 +1078,16 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 it("P1 regression: a corrupted roster fails canTakeUserInput closed instead of throwing", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-corrupt-roster-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-corrupt-roster-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1134,7 +1134,7 @@ it("P1 regression: a corrupted roster fails canTakeUserInput closed instead of t
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
 		await new Promise((r) => setTimeout(r, 20));
 		const rt = must(captured.at(-1), "the session should have created a runtime");
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w1");
 		expect(rt.canTakeUserInput(), "setup: a live focused member takes input").toBe(true);
 
@@ -1150,7 +1150,7 @@ it("P1 regression: a corrupted roster fails canTakeUserInput closed instead of t
 		expect(available, "an unreadable roster must fail closed (no focused member takes input)").toBe(false);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -1159,16 +1159,16 @@ it("P1 regression: a corrupted roster fails canTakeUserInput closed instead of t
 it("P1 regression: a state lock held by another writer fails the pause-state check closed within a short timeout instead of stalling the input line", async () => {
 	const { default: install } = __load4;
 	const { pauseStateFile } = __load0;
-	const { StewardRuntime } = runtimeModule;
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const { OrdonRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-lock-stall-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-lock-stall-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1215,7 +1215,7 @@ it("P1 regression: a state lock held by another writer fails the pause-state che
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
 		await new Promise((r) => setTimeout(r, 20));
 		const rt = must(captured.at(-1), "the session should have created a runtime");
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		rt.focusOn("w1");
 
 		// A real SQLite exclusive lock from another connection: the input hook must observe genuine cross-process contention.
@@ -1243,24 +1243,24 @@ it("P1 regression: a state lock held by another writer fails the pause-state che
 		}
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("P1 regression: under the real shutdown(new)→start sequence an undelivered old-session receipt returns to the original session only (never the new one)", async () => {
 	const { default: install } = __load4;
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { bossBufferFile } = __load0;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-shutdown-receipt-")));
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-shutdown-receipt-")));
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1283,7 +1283,7 @@ it("P1 regression: under the real shutdown(new)→start sequence an undelivered 
 		install(asExtension(pi));
 
 		const planEntries = [
-			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
+			{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
 		];
 		const makeCtx = (sessionId: string, entries: unknown[] = []): HookCtx & { cwd: string; hasUI: boolean } => ({
 			cwd: dir,
@@ -1332,24 +1332,24 @@ it("P1 regression: under the real shutdown(new)→start sequence an undelivered 
 
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctxOld);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("P1 regression: pause barrier receipts persist per session owner, so a same-team new session never delivers them while the original session (including a cold start without a PlanEntry) delivers exactly once", async () => {
 	const { default: install } = __load4;
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { bossBufferFile, bossBufferOwnerFile } = __load0;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-pause-owner-")));
-	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-pause-owner-")));
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
 		return origStart.apply(this, args);
 	};
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1372,7 +1372,7 @@ it("P1 regression: pause barrier receipts persist per session owner, so a same-t
 		install(asExtension(pi));
 
 		const planEntries = [
-			{ type: "custom", customType: "steward-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
+			{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "default", task: "default team goal" } },
 		];
 		const makeCtx = (sessionId: string, entries: unknown[] = []): HookCtx & { cwd: string; hasUI: boolean } => ({
 			cwd: dir,
@@ -1430,7 +1430,7 @@ it("P1 regression: pause barrier receipts persist per session owner, so a same-t
 
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctxOldNoPlan);
 	} finally {
-		StewardRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.start = origStart;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
@@ -1440,9 +1440,9 @@ it("stale sweep: sweepStaleBossOwnerBuffers only removes expired abandoned sessi
 	const { DatabaseSync } = await import("node:sqlite");
 	const { bossBufferFile, bossBufferOwnerFile } = __load0;
 	const { DEFAULT_STALE_OWNER_BUFFER_MS, sweepStaleBossOwnerBuffers } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-sweep-owner-buf-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sweep-owner-buf-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
 		mkdirSync(paths.locks, { recursive: true });
 		const now = Date.now();
@@ -1505,9 +1505,9 @@ it("stale sweep: sweepStaleBossOwnerBuffers only removes expired abandoned sessi
 
 it("reload: when the host rejects the handoff restore view the old reminder is kept and only one warning is emitted", async () => {
 	const { default: install } = __load4;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-view-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-view-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1547,7 +1547,7 @@ it("reload: when the host rejects the handoff restore view the old reminder is k
 				getBranch: () => [],
 			},
 		};
-		(globalThis as { __piStewardReload?: Record<string, unknown> }).__piStewardReload = {
+		(globalThis as { __piOrdonReload?: Record<string, unknown> }).__piOrdonReload = {
 			cwd: dir,
 			sessionId: "sess-reload-view",
 			tasks: [],
@@ -1558,40 +1558,40 @@ it("reload: when the host rejects the handoff restore view the old reminder is k
 		try {
 			await hookOf(handlers, "session_start")({ reason: "reload" }, ctx);
 		} finally {
-			delete (globalThis as { __piStewardReload?: Record<string, unknown> }).__piStewardReload;
+			delete (globalThis as { __piOrdonReload?: Record<string, unknown> }).__piOrdonReload;
 		}
 		const warns = notifies.filter((n) => n.level === "warning" && n.msg.includes("The visual view needs an interactive terminal"));
 		expect(warns.length, `a rejected handoff restore view must notify exactly once: ${JSON.stringify(notifies)}`).toBe(1);
 		await hookOf(handlers, "session_shutdown")?.({ reason: "exit" }, ctx);
 	} finally {
-		delete (globalThis as { __piStewardReload?: Record<string, unknown> }).__piStewardReload;
+		delete (globalThis as { __piOrdonReload?: Record<string, unknown> }).__piOrdonReload;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 // ---------------------------------------------------------------- detach/switch cleanup diagnostics keep the configured language
 it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the configured zh language after detach", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { default: install } = __load4;
 	const { createTeamDir } = __load0;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-detach-lang-")));
-	const paths = stewardPaths(dir);
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-detach-lang-")));
+	const paths = ordonPaths(dir);
 	saveTeam(paths, loadTeam(paths));
 	writeFileSync(paths.projectConfig, `${JSON.stringify({ language: "zh" }, null, 2)}\n`, "utf8");
 	const crashFile = join(dir, "crash", "crash.log");
-	const prevCrashEnv = process.env.PI_STEWARD_CRASH_LOG;
-	const prevGlobalEnv = process.env.PI_STEWARD_GLOBAL_CONFIG;
-	process.env.PI_STEWARD_CRASH_LOG = crashFile;
-	process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
-	const origStart = StewardRuntime.prototype.start;
-	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
-	const started: Array<InstanceType<typeof StewardRuntime>> = [];
+	const prevCrashEnv = process.env.PI_ORDON_CRASH_LOG;
+	const prevGlobalEnv = process.env.PI_ORDON_GLOBAL_CONFIG;
+	process.env.PI_ORDON_CRASH_LOG = crashFile;
+	process.env.PI_ORDON_GLOBAL_CONFIG = "none";
+	const origStart = OrdonRuntime.prototype.start;
+	const origStopAndWait = OrdonRuntime.prototype.stopAndWait;
+	const started: Array<InstanceType<typeof OrdonRuntime>> = [];
 	let rejectStop = false;
-	StewardRuntime.prototype.start = function patchedStart(...args) {
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
 		started.push(this);
 		return origStart.apply(this, args);
 	};
-	StewardRuntime.prototype.stopAndWait = function patchedStopAndWait(...args) {
+	OrdonRuntime.prototype.stopAndWait = function patchedStopAndWait(...args) {
 		if (rejectStop) return Promise.reject(new Error("rack did not confirm exit within 4s"));
 		return origStopAndWait.apply(this, args);
 	};
@@ -1644,7 +1644,7 @@ it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the conf
 	try {
 		install(asExtension(pi));
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxFor("sess-zh-a"));
-		await commands.get("steward")?.handler("attach", ctxFor("sess-zh-a"));
+		await commands.get("ordon")?.handler("attach", ctxFor("sess-zh-a"));
 		expect(started.length, "setup: attach should start the zh instance first").toBe(1);
 		rejectStop = true;
 		const beforeSession = warningBlocks().length;
@@ -1663,9 +1663,9 @@ it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the conf
 			`cleanup diagnostics under a zh config must not fall back to English: ${JSON.stringify(sessionBlocks)}`,
 		).toBeTruthy();
 		createTeamDir(dir, "beta");
-		await commands.get("steward")?.handler("status", ctxFor("sess-zh-b"));
+		await commands.get("ordon")?.handler("status", ctxFor("sess-zh-b"));
 		const beforeSwitch = warningBlocks().length;
-		await commands.get("steward")?.handler("team use beta", ctxFor("sess-zh-b"));
+		await commands.get("ordon")?.handler("team use beta", ctxFor("sess-zh-b"));
 		const switchBlocks = warningBlocks().slice(beforeSwitch);
 		expect(
 			switchBlocks.some((block) => block.includes("旧运行实例停机失败，已继续切换团队「beta」")),
@@ -1695,22 +1695,22 @@ it("cleanup diagnostics: UI-cleanup and stop-failure warnings must keep the conf
 				// Stopping again is a no-op.
 			}
 		}
-		StewardRuntime.prototype.start = origStart;
-		StewardRuntime.prototype.stopAndWait = origStopAndWait;
-		if (prevCrashEnv === undefined) delete process.env.PI_STEWARD_CRASH_LOG;
-		else process.env.PI_STEWARD_CRASH_LOG = prevCrashEnv;
-		if (prevGlobalEnv === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobalEnv;
+		OrdonRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.stopAndWait = origStopAndWait;
+		if (prevCrashEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
+		else process.env.PI_ORDON_CRASH_LOG = prevCrashEnv;
+		if (prevGlobalEnv === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = prevGlobalEnv;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("/reload preserves waiting members and active wait barriers without waking them with a resume prompt", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { readHandover } = __load1;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-member-")));
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-wait-member-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
 			{ name: "m1", codename: "Alan", role: "manager", department: "core" },
@@ -1718,7 +1718,7 @@ it("/reload preserves waiting members and active wait barriers without waking th
 		]);
 		saveTeam(paths, team);
 
-		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
+		const rt1 = new OrdonRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
 		rt1.pool.setMemberDir = async () => {};
 		rt1.pool.runTask = () => new Promise(() => {});
 		rt1.pool.abort = async () => {};
@@ -1749,7 +1749,7 @@ it("/reload preserves waiting members and active wait barriers without waking th
 		expect(readHandover(paths, "core").some((h) => h.text.includes("w2 delivered before reload"))).toBe(false);
 
 		// Post-reload runtime: running worker w1 resumes via runTask; waiting manager m1 holds via resumeWait (ZERO runTask wakeup!).
-		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
+		const rt2 = new OrdonRuntime({ cwd: dir, sessionId: "sess-wait-reload-1", deliverToBoss: () => true });
 		const runTaskCalls: string[] = [];
 		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
 		rt2.pool.setMemberDir = async () => {};
@@ -1787,15 +1787,15 @@ it("/reload preserves waiting members and active wait barriers without waking th
 });
 
 it("/reload preserves a multi-task waiting member: only the waiting task re-enters resumeWait while the queued sibling is delivered and settles done", async () => {
-	const { StewardRuntime } = runtimeModule;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-multi-")));
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-wait-multi-")));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "m1", codename: "Alan", role: "manager", department: "core" }]);
 		saveTeam(paths, team);
 
-		const rt1 = new StewardRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
+		const rt1 = new OrdonRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
 		rt1.pool.setMemberDir = async () => {};
 		rt1.pool.releaseMemberDir = async () => {};
 		rt1.pool.setContext = async () => {};
@@ -1833,7 +1833,7 @@ it("/reload preserves a multi-task waiting member: only the waiting task re-ente
 
 		await rt1.stopAndWait();
 
-		const rt2 = new StewardRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
+		const rt2 = new OrdonRuntime({ cwd: dir, sessionId: "sess-reload-wait-multi", deliverToBoss: () => true });
 		const runTaskCalls: Array<{ name: string; prompt: string }> = [];
 		const resumeWaitCalls: Array<{ name: string; seconds: number; notifyHost: boolean }> = [];
 		let releaseResumeWait!: (outcome: { status: "done"; text: string }) => void;
@@ -1885,13 +1885,13 @@ it("/reload preserves a multi-task waiting member: only the waiting task re-ente
 });
 
 it("/reload preserves Boss foreground wait timer and barrier without waking Boss prematurely", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { default: install } = __load4;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-reload-wait-boss-")));
-	const started: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
-	StewardRuntime.prototype.start = function patchedStart() {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-wait-boss-")));
+	const started: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	const origStopAndWait = OrdonRuntime.prototype.stopAndWait;
+	OrdonRuntime.prototype.start = function patchedStart() {
 		started.push(this);
 		this.pool.setMemberDir = async () => {};
 		this.pool.runTask = () => new Promise(() => {});
@@ -1900,11 +1900,11 @@ it("/reload preserves Boss foreground wait timer and barrier without waking Boss
 		this.pool.shutdownAndWait = async () => {};
 		return origStart.call(this);
 	};
-	StewardRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
+	OrdonRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
 		this.stop();
 	};
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Wen", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -1958,7 +1958,7 @@ it("/reload preserves Boss foreground wait timer and barrier without waking Boss
 		};
 
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		expect(started.length).toBe(1);
 		const rt1 = started[0]!;
 		const dispatched = await rt1.talk("w1", "long running work", false, "boss");
@@ -1989,20 +1989,20 @@ it("/reload preserves Boss foreground wait timer and barrier without waking Boss
 				// ignore
 			}
 		}
-		StewardRuntime.prototype.start = origStart;
-		StewardRuntime.prototype.stopAndWait = origStopAndWait;
+		OrdonRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.stopAndWait = origStopAndWait;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
 it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, and session_tree releases the Boss wait barrier", async () => {
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { default: install } = __load4;
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-bg-wait-tree-")));
-	const started: Array<InstanceType<typeof StewardRuntime>> = [];
-	const origStart = StewardRuntime.prototype.start;
-	const origStopAndWait = StewardRuntime.prototype.stopAndWait;
-	StewardRuntime.prototype.start = function patchedStart() {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-bg-wait-tree-")));
+	const started: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	const origStopAndWait = OrdonRuntime.prototype.stopAndWait;
+	OrdonRuntime.prototype.start = function patchedStart() {
 		started.push(this);
 		this.pool.setMemberDir = async () => {};
 		this.pool.runTask = () => new Promise(() => {});
@@ -2011,11 +2011,11 @@ it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, an
 		this.pool.shutdownAndWait = async () => {};
 		return origStart.call(this);
 	};
-	StewardRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
+	OrdonRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
 		this.stop();
 	};
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Wen", role: "worker", department: "core" }]);
 		saveTeam(paths, team);
@@ -2065,7 +2065,7 @@ it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, an
 		};
 
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
-		await commands.get("steward")?.handler("attach", ctx);
+		await commands.get("ordon")?.handler("attach", ctx);
 		const rt = started[0]!;
 
 		// Start a running bg_task and also dispatch an unrelated worker task whose stall scan returns a stall if polled.
@@ -2128,8 +2128,8 @@ it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, an
 				// ignore
 			}
 		}
-		StewardRuntime.prototype.start = origStart;
-		StewardRuntime.prototype.stopAndWait = origStopAndWait;
+		OrdonRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.stopAndWait = origStopAndWait;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

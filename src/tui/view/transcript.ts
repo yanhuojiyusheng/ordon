@@ -1,5 +1,5 @@
 /**
- * Session transcript reader and structured formatter for the `/steward view` role detail pane.
+ * Session transcript reader and structured formatter for the `/ordon view` role detail pane.
  *
  * Reads the active branch of Boss's in-memory session entries or a member's `members/<dir>/session.jsonl`
  * (tail-bounded and cached by file signature so 20fps TUI renders never spin on disk I/O), preserving
@@ -12,7 +12,7 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { memberPathInside, stewardRoot } from "../../project/paths.js";
+import { memberPathInside, ordonRoot } from "../../project/paths.js";
 import { scrubInjectedText } from "../../workflow/clone-seed.js";
 import { listDeliverableVersions } from "../../workflow/deliverable.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
@@ -180,8 +180,8 @@ export function formatToolCallArgs(args: unknown): string[] {
 
 /**
  * Walk the active branch through `id`/`parentId` pointers (skipping abandoned mid-tree `/tree` forks)
- * while chaining sequential root-reset task segments (`parentId: null`, such as `steward-context-reset`
- * or `steward-explorer-seed`) in chronological order so earlier tasks' replies remain scrollable in `/steward view`.
+ * while chaining sequential root-reset task segments (`parentId: null`, such as `ordon-context-reset`
+ * or `ordon-explorer-seed`) in chronological order so earlier tasks' replies remain scrollable in `/ordon view`.
  */
 function resolveTranscriptBranch(entries: readonly unknown[]): Record<string, unknown>[] {
 	const records: Record<string, unknown>[] = [];
@@ -604,7 +604,7 @@ interface CachedMemberTranscript {
 }
 
 /**
- * Lightweight cache for `/steward view` detail-pane transcripts:
+ * Lightweight cache for `/ordon view` detail-pane transcripts:
  * - On-disk member sessions are keyed by `(path, ino, size, mtimeMs, maxBytes, maxEntries)` so unchanged files do zero disk reads at 20fps.
  * - Growing `session.jsonl` files append incrementally from the last committed `\n` byte offset instead of re-reading/redacting up to 64 MB per turn, falling back to full window parsing on rotation, truncation, tier switches, or branch resets.
  * - Boss in-memory entries are keyed by `(length, lastEntryRef, maxEntries)` so idle frames avoid re-parsing.
@@ -970,7 +970,7 @@ export function readTaskDeliverableFile(
 	projectRoot?: string,
 	teamRootOverride?: string,
 ): TaskDeliverableView | undefined {
-	const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+	const teamRoot = teamRootOverride ?? (projectRoot ? ordonRoot(projectRoot) : undefined);
 	const preferredPath = resolveTaskArtifactPath(task, teamRoot);
 	if (!preferredPath) return undefined;
 
@@ -1022,7 +1022,7 @@ export function readTaskDeliverableFile(
 }
 
 /**
- * Signature-keyed cache for task deliverables displayed in `/steward view` task detail panes,
+ * Signature-keyed cache for task deliverables displayed in `/ordon view` task detail panes,
  * avoiding repeated disk reads across 20fps frames while refreshing immediately on rework/update.
  */
 export class DeliverableContentCache {
@@ -1034,7 +1034,7 @@ export class DeliverableContentCache {
 		teamRootOverride?: string,
 	): TaskDeliverableView | undefined {
 		if (!task) return undefined;
-		const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+		const teamRoot = teamRootOverride ?? (projectRoot ? ordonRoot(projectRoot) : undefined);
 		const candidate = resolveTaskArtifactPath(task, teamRoot);
 		if (!candidate) return undefined;
 		const cacheKey = `${task.taskId}\0${candidate}`;
@@ -1145,7 +1145,7 @@ export class GateLogCache {
 		projectRoot?: string,
 		teamRootOverride?: string,
 	): GateOutputView {
-		const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+		const teamRoot = teamRootOverride ?? (projectRoot ? ordonRoot(projectRoot) : undefined);
 		const toDisplayPath = (abs: string | undefined): string | undefined => {
 			if (!abs) return undefined;
 			return projectRoot ? relative(projectRoot, abs).replace(/\\/g, "/") || abs : abs;

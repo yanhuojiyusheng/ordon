@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { memberDir, sessionFile, stewardPaths } from "../../src/project/paths.js";
+import { memberDir, sessionFile, ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import {
 	CONTEXT_RESET_TYPE,
@@ -26,10 +26,10 @@ import {
 	profileStorageOf,
 	recordMemberTaskCompletion,
 } from "../../src/workflow/member-profile.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
 
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 const cleanups: Array<() => void> = [];
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -183,7 +183,7 @@ it("contextMode protocol defaults and strict validation", () => {
 });
 
 it("cold on-disk fresh & distilled resets switch to a parentless root branch while preserving 100% billing history", () => {
-	const dir = makeTempDir("steward-ctx-disk-");
+	const dir = makeTempDir("ordon-ctx-disk-");
 	const freshPath = join(dir, "fresh.jsonl");
 	makeSampleSessionJsonl(freshPath, { taskTurns: 3, compactions: 2, contextTokens: 126_000 });
 
@@ -245,7 +245,7 @@ it("cold on-disk fresh & distilled resets switch to a parentless root branch whi
 });
 
 it("rack profile telemetry resolves the session model context window from the latest model_change", () => {
-	const root = makeTempDir("steward-ctx-rack-telemetry-");
+	const root = makeTempDir("ordon-ctx-rack-telemetry-");
 	// Legacy flat-sessionFile roster scenario: the on-disk `team.json` still records the pre-layout flat path
 	// (`sessions/<name>.jsonl`), while the real transcript lives in the canonical member directory the host writes
 	// (`members/<department>-<role>-<codename>-<name>/session.jsonl`). The Rack profile reader must resolve that
@@ -304,7 +304,7 @@ it("rack profile telemetry resolves the session model context window from the la
 });
 
 it("profile views display live session context telemetry and soft hints fire only when warranted", () => {
-	const dir = makeTempDir("steward-ctx-prof-");
+	const dir = makeTempDir("ordon-ctx-prof-");
 	const storage = {
 		profilesPath: join(dir, "member-profiles.json"),
 		lockDir: join(dir, "locks"),
@@ -372,9 +372,9 @@ it("profile views display live session context telemetry and soft hints fire onl
 });
 
 it("E2E: rework_task(contextMode) keeps taskId & worktree, refuses on streaming turn, and create_task queues context resets cleanly", async () => {
-	const cwd = makeTempDir("steward-ctx-e2e-");
+	const cwd = makeTempDir("ordon-ctx-e2e-");
 	initGitRepo(cwd);
-	const paths = stewardPaths(cwd);
+	const paths = ordonPaths(cwd);
 	const nowIso = new Date().toISOString();
 	const team: Team = {
 		version: 1,
@@ -426,7 +426,7 @@ it("E2E: rework_task(contextMode) keeps taskId & worktree, refuses on streaming 
 		touchedFiles: ["src/workflow/sample.ts"],
 	});
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd,
 		sessionId: "boss-ctx-e2e",
 		deliverToBoss: () => true,

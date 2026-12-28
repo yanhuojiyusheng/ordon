@@ -6,10 +6,10 @@ it("view/emptyScreen: centers by terminal display columns, not UTF-16 length (CJ
 	const width = 40;
 	const height = 11;
 	for (const message of [
-		"steward \u8fd0\u884c\u65f6\u5c1a\u672a\u521d\u59cb\u5316 \u00b7 \u6309 Esc \u5173\u95ed",
+		"ordon \u8fd0\u884c\u65f6\u5c1a\u672a\u521d\u59cb\u5316 \u00b7 \u6309 Esc \u5173\u95ed",
 		"\u8fd0\u884c\u65f6\u5c1a\u672a\u521d\u59cb\u5316",
 		"\u26a0\ufe0f \u672a\u521d\u59cb\u5316 \ud83d\ude80",
-		"steward \u89c6\u56fe\u8bfb\u53d6\u56e2\u961f\u6570\u636e\u5931\u8d25",
+		"ordon \u89c6\u56fe\u8bfb\u53d6\u56e2\u961f\u6570\u636e\u5931\u8d25",
 	]) {
 		const lines = emptyScreen(width, height, message);
 		expect(lines.length, `row count must equal terminal height: ${JSON.stringify(message)}`).toBe(height);

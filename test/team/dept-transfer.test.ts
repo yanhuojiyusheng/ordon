@@ -3,16 +3,16 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { patchConfigFile } from "../../src/project/config.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { loadTeam } from "../../src/team/team.js";
 import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { mutateWorkflowLedger, readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { inspectRuntimeStateForHost, reconcileRuntimeStateForHost } from "../../src/workflow/state-reconcile.js";
 import { freshTemplateRepo } from "../helpers/fixture.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -62,8 +62,8 @@ async function waitUntil(pred: () => boolean, timeoutMs = 5_000, label = "condit
 it("dept transfer previews cleanly and transfers members, running/awaiting workflows, and worktrees to a department manager with intact two-layer merge", async () => {
 	const dir = freshTemplateRepo("dept-transfer-e2e");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -249,8 +249,8 @@ it("dept transfer previews cleanly and transfers members, running/awaiting workf
 it("dept transfer fails closed on out-of-scope participants, diverged department baseline, and flags unselected member workflows", async () => {
 	const dir = freshTemplateRepo("dept-transfer-conflicts");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -328,9 +328,9 @@ it("dept transfer fails closed on out-of-scope participants, diverged department
 it("parent manager can transfer live workflows down to a direct child sub-department manager via member_rpc", async () => {
 	const dir = freshTemplateRepo("dept-transfer-nested");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	patchConfigFile(paths.projectConfig, { maxDepartmentDepth: 2 });
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -382,8 +382,8 @@ it("parent manager can transfer live workflows down to a direct child sub-depart
 it("doctor reconcile detects and idempotently repairs WORKFLOW_OWNERSHIP_DRIFT left by an interrupted transfer", async () => {
 	const dir = freshTemplateRepo("dept-transfer-reconcile");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -448,8 +448,8 @@ it("doctor reconcile detects and idempotently repairs WORKFLOW_OWNERSHIP_DRIFT l
 it("doctor does not revert subordinate tasks to former manager after normal manager replacement (m1 -> m2)", async () => {
 	const dir = freshTemplateRepo("dept-transfer-mgr-replace-doctor");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -503,8 +503,8 @@ it("doctor does not revert subordinate tasks to former manager after normal mana
 it("rolls back earlier retargeted worktrees completely when a subsequent worktree fails mid-batch", async () => {
 	const dir = freshTemplateRepo("dept-transfer-partial-wt-rollback");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -575,7 +575,7 @@ it("rolls back earlier retargeted worktrees completely when a subsequent worktre
 it("transfer preview explicitly surfaces manager-to-worker demotion and vacated source departments", async () => {
 	const dir = freshTemplateRepo("dept-transfer-mgr-demotion-preview");
 	tmpDirs.push(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -602,8 +602,8 @@ it("transfer preview explicitly surfaces manager-to-worker demotion and vacated 
 it("transfer preview rework rebind hints match live create_wf rework dispatchability (peer OK, self-target & cross-branch warned)", async () => {
 	const dir = freshTemplateRepo("dept-transfer-rework-rebind-hint");
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";

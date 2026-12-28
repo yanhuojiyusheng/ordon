@@ -8,11 +8,11 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { copyTemplateRepoInto, trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -26,8 +26,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 interface Harness {
 	dir: string;
-	paths: ReturnType<typeof stewardPaths>;
-	rt: StewardRuntime;
+	paths: ReturnType<typeof ordonPaths>;
+	rt: OrdonRuntime;
 	gates: Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>;
 	waitForMemberRunning: (memberName: string) => Promise<void>;
 }
@@ -45,14 +45,14 @@ function makeHarness(prefix: string): Harness {
 		commitMessage: "init",
 	});
 
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 	trackRuntime(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
@@ -119,7 +119,7 @@ function deliverAs(
 
 describe("run nodes fail closed when the pipeline worktree directory is missing", () => {
 	it("blocks a resumed running run node instead of executing it in the repository root", async () => {
-		const h = makeHarness("steward-run-missing-resume-");
+		const h = makeHarness("ordon-run-missing-resume-");
 		const created = await h.rt.createWf("boss", {
 			nodes: {
 				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
@@ -155,7 +155,7 @@ describe("run nodes fail closed when the pipeline worktree directory is missing"
 	});
 
 	it("blocks a run node advanced through executeEffects after the worktree directory vanishes", async () => {
-		const h = makeHarness("steward-run-missing-advance-");
+		const h = makeHarness("ordon-run-missing-advance-");
 		const created = await h.rt.createWf("boss", {
 			nodes: {
 				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
@@ -191,7 +191,7 @@ describe("run nodes fail closed when the pipeline worktree directory is missing"
 	});
 
 	it("settles the workflow to blocked when a resumed run node is the last running node and blocks synchronously", async () => {
-		const h = makeHarness("steward-run-missing-settle-");
+		const h = makeHarness("ordon-run-missing-settle-");
 		const created = await h.rt.createWf("boss", {
 			nodes: {
 				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
@@ -237,16 +237,16 @@ describe("run nodes fail closed when the pipeline worktree directory is missing"
 	});
 
 	it("falls back to the main directory for boss write -> run workflows outside a git repository", async () => {
-		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-run-nongit-")));
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-run-nongit-")));
 		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 		trackRuntime(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

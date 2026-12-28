@@ -85,7 +85,7 @@ export interface TokenTraceTrigger {
 	prevToolResultChars?: number;
 	/** Total character count of fresh inbound message(s) delivered in this wake (M13-safe: numeric length only). */
 	inboundChars?: number;
-	/** Character count of Steward dynamic status blocks (`[Capacity]`, `[READY]`, `[Hint]`, `[Tail-alert]`, `[NOW]`, `[STEWARD ACTIVE]`, etc.) in this wake. */
+	/** Character count of Ordon dynamic status blocks (`[Capacity]`, `[READY]`, `[Hint]`, `[Tail-alert]`, `[NOW]`, `[ORDON ACTIVE]`, etc.) in this wake. */
 	statusInjectChars?: number;
 	/** Subset of `statusInjectChars` whose normalized block content was already injected earlier in the same session. */
 	repeatedStatusChars?: number;
@@ -102,7 +102,7 @@ export interface TokenTraceCache {
 	prevPromptTokens?: number;
 	promptDelta?: number;
 	idleMs?: number;
-	stewardReanchored?: boolean;
+	ordonReanchored?: boolean;
 }
 
 export interface TokenTraceCompression {
@@ -458,8 +458,8 @@ function startsWithTaskAssignPrefix(text: string): boolean {
 
 /** Runtime-generated system wake heads (`wait-barrier.ts`, `runtime.ts`, `settlement.ts`, `bg-tasks.ts`, `graph-engine.ts`, roster/task notices). */
 const SYSTEM_WAKE_PREFIXES = [
-	"[steward ",
-	"[steward] ",
+	"[ordon ",
+	"[ordon] ",
 	"[BG TASK COMPLETE]",
 	"[BG TASK FAILED]",
 	"[BG TASK TIMED OUT]",
@@ -492,7 +492,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	}
 
 	// Explicit sender envelopes win over raw system-head heuristics, so a real user message (`[from user]`)
-	// keeps its user source even when the body quotes a `[steward …]` / `[WF …]` wake head.
+	// keeps its user source even when the body quotes a `[ordon …]` / `[WF …]` wake head.
 	const fromMatch = /^\[from ([^\]\n]+)\]\s*\n?([\s\S]*)$/.exec(trimmed);
 	if (fromMatch?.[1]) {
 		const sender = fromMatch[1].trim();
@@ -508,17 +508,17 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 			const nested = /^\[(?:deliver(?:\s+v\d+)?|report\/done|progress|reply) from ([^\]\n]+)\]/.exec(body);
 			return { kind: "report", from: nested?.[1]?.trim() || sender };
 		}
-		if (sender === "steward" || sender === "system") {
+		if (sender === "ordon" || sender === "system") {
 			return { kind: "receipt", from: sender };
 		}
 		return { kind: "user", from: sender };
 	}
 
 	if (
-		trimmed.startsWith("[steward 等待到期") ||
-		trimmed.startsWith("[steward] 等待到期") ||
-		trimmed.startsWith("[steward wait timeout") ||
-		trimmed.startsWith("[steward] Wait timeout")
+		trimmed.startsWith("[ordon 等待到期") ||
+		trimmed.startsWith("[ordon] 等待到期") ||
+		trimmed.startsWith("[ordon wait timeout") ||
+		trimmed.startsWith("[ordon] Wait timeout")
 	) {
 		return { kind: "wait_timeout", from: "system" };
 	}
@@ -529,8 +529,8 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	) {
 		return { kind: "receipt", from: "tail_alert" };
 	}
-	// Prefer the machine prefix `[steward-handover <id>]`, then fall back to the legacy Chinese and English receipt heads.
-	if (trimmed.startsWith("[steward-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
+	// Prefer the machine prefix `[ordon-handover <id>]`, then fall back to the legacy Chinese and English receipt heads.
+	if (trimmed.startsWith("[ordon-handover ") || trimmed.startsWith("[补任交接") || trimmed.startsWith("[Handover")) {
 		return { kind: "handover", from: "system" };
 	}
 	if (SYSTEM_WAKE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
@@ -544,7 +544,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	return { kind: "user", from: "user" };
 }
 
-const STATUS_BLOCK_HEADER_RE = /^\[(?:Capacity|READY(?:\s*Δ)?|WAITING DEPENDENCY|Hint|Org Hint|Tail-alert|NOW|STEWARD ACTIVE)\b/;
+const STATUS_BLOCK_HEADER_RE = /^\[(?:Capacity|READY(?:\s*Δ)?|WAITING DEPENDENCY|Hint|Org Hint|Tail-alert|NOW|ORDON ACTIVE)\b/;
 const OTHER_BRACKET_HEADER_RE = /^\[[^\]]+\]/;
 
 function fnv1aHex(text: string): string {
@@ -570,7 +570,7 @@ function seenStatusBlock(block: string, seenHashes?: Set<string>): boolean {
 }
 
 /**
- * Measure character counts of dynamic Steward status blocks in one text payload and detect repeats
+ * Measure character counts of dynamic Ordon status blocks in one text payload and detect repeats
  * against an in-memory session hash set (M13-safe: neither text nor hashes are ever persisted).
  */
 function measureStatusBlocksInText(
@@ -616,7 +616,7 @@ function measureStatusBlocksInText(
 
 /**
  * Inspect the applied request messages: fresh inbound messages delivered since the previous assistant turn,
- * plus every live-injected `steward-context` block (counted at its frozen anchor too, because the block is
+ * plus every live-injected `ordon-context` block (counted at its frozen anchor too, because the block is
  * still part of this request), and compute M13-safe numeric sizes for total inbound text, dynamic status
  * injections, and repeated status blocks.
  */
@@ -641,7 +641,7 @@ export function extractStatusInjectionStats(
 	for (let i = 0; i < messages.length; i += 1) {
 		const rec = asRecord(messages[i]);
 		if (!rec) continue;
-		if (rec.customType === "steward-context") {
+		if (rec.customType === "ordon-context") {
 			const trimmed = textStringOfContent(rec.content).trim();
 			if (!trimmed) continue;
 			statusInjectChars += trimmed.length;
@@ -673,7 +673,7 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 			index -= 1;
 			continue;
 		}
-		if (rec.customType === "steward-context") {
+		if (rec.customType === "ordon-context") {
 			index -= 1;
 			continue;
 		}
@@ -699,7 +699,7 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 		for (let i = index; i >= 0; i -= 1) {
 			const item = asRecord(messages[i]);
 			if (!item) continue;
-			if (item.customType === "steward-context" || item.role === "system") continue;
+			if (item.customType === "ordon-context" || item.role === "system") continue;
 			if (item.role !== "toolResult" && item.role !== "tool") break;
 			const chars = textLengthOfContent(item.content);
 			prevToolResultChars += chars;
@@ -721,13 +721,13 @@ export function classifyTriggerFromMessages(messages: readonly unknown[]): Token
 		};
 	}
 
-	if (tail.customType === "steward-wait") {
+	if (tail.customType === "ordon-wait") {
 		return { kind: "wait_timeout", from: "system" };
 	}
-	if (tail.customType === "steward-handover") {
+	if (tail.customType === "ordon-handover") {
 		return { kind: "handover", from: "system" };
 	}
-	if (tail.customType === "steward-receipt") {
+	if (tail.customType === "ordon-receipt") {
 		const text = textStringOfContent(tail.content);
 		const parsed = classifyInboundText(text);
 		return parsed.kind === "talk" || parsed.kind === "report" || parsed.kind === "task_assign"
@@ -984,7 +984,7 @@ export class SessionTraceTracker {
 						...(prevPromptTokens !== undefined ? { prevPromptTokens } : {}),
 						...(promptDelta !== undefined ? { promptDelta } : {}),
 						...(idleMs !== undefined ? { idleMs } : {}),
-						...(this.lastReanchored ? { stewardReanchored: true } : {}),
+						...(this.lastReanchored ? { ordonReanchored: true } : {}),
 					}
 				: undefined;
 

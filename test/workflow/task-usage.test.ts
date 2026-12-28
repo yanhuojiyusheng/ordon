@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ZERO_USAGE } from "../../src/team/types.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { type TaskMetricMeta, TaskUsageTracker, type UsageSnapshot } from "../../src/workflow/task-usage.ts";
 import { buildSampleTeam, initGitRepo, rtOf } from "./_task-model-fixture.ts";
 
@@ -19,12 +19,12 @@ describe("task-usage-bucket-leaks", () => {
 	}
 
 	it("task-usage/retry-abandon: an abandoned crash retry drops the activated bucket instead of leaking a ghost active one", async () => {
-		const dir = initGitRepo("steward-usage-retry-abandon-");
+		const dir = initGitRepo("ordon-usage-retry-abandon-");
 		try {
 			buildSampleTeam(dir);
 			const warnings: string[] = [];
 			const rt = rtOf(
-				new StewardRuntime({
+				new OrdonRuntime({
 					cwd: dir,
 					sessionId: "sess-usage-retry",
 					deliverToBoss: () => {},
@@ -70,12 +70,12 @@ describe("task-usage-bucket-leaks", () => {
 	});
 
 	it("task-usage/scheduled-abandon: an abandoned scheduled round (ownership refusal before the body) also drops the activated bucket", async () => {
-		const dir = initGitRepo("steward-usage-scheduled-abandon-");
+		const dir = initGitRepo("ordon-usage-scheduled-abandon-");
 		try {
 			const { paths } = buildSampleTeam(dir);
 			const warnings: string[] = [];
 			const rt = rtOf(
-				new StewardRuntime({
+				new OrdonRuntime({
 					cwd: dir,
 					sessionId: "sess-usage-scheduled",
 					deliverToBoss: () => {},

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import {
 	extractDeliverableDecisionBrief,
@@ -73,7 +73,7 @@ it("structured deliver: normalizes rootCause, verification items with reproduced
 		fields: checked.fields,
 		body: checked.body,
 		version: 1,
-		displayPath: ".pi/steward/teams/default/members/chen/deliverables/t-123.v1.md",
+		displayPath: ".pi/ordon/teams/default/members/chen/deliverables/t-123.v1.md",
 	});
 	expect(receipt.inline).toBe(false);
 	expect(receipt.text).toContain("Summary: Settle task usage before auto-archive");
@@ -146,7 +146,7 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 });
 
 it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json round-trips deliverableDecision + byCategory", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-decision-card-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-decision-card-"));
 	tmpDirs.push(dir);
 	copyTemplateRepoInto(dir, {
 		branch: "main",
@@ -169,7 +169,7 @@ it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json 
 	const diffRes = formatDeliverWorktreeDiffDetailed({
 		taskId: "t-cat",
 		root: dir,
-		branch: "steward/t-cat",
+		branch: "ordon/t-cat",
 		base: "main",
 		baseCommit: baseSha,
 		path: dir,
@@ -184,7 +184,7 @@ it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json 
 	]);
 
 	// Round-trip through tasks.json
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const rec: UnifiedTaskRecord = {
 		taskId: "t-cat",
 		assigner: "boss",

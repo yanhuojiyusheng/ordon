@@ -5,8 +5,8 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { expect, it, vi } from "vitest";
-import { runStewardCommand } from "../../src/index.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { runOrdonCommand } from "../../src/index.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type {
 	CostSnapshotInput,
@@ -18,7 +18,7 @@ import * as viewMod from "../../src/tui/view/index.ts";
 import type { ViewThemeLike } from "../../src/tui/view/palette.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { emptyOpsCounters, incrementOpsCounters, readOpsCounters } from "../../src/workflow/ops-counters.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { clearTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { createWorktree } from "../../src/workflow/worktree.ts";
@@ -279,7 +279,7 @@ function makeRichSnapshotInput(): CostSnapshotInput {
 					prevPromptTokens: 4500,
 					promptDelta: -2100,
 					idleMs: 360_000,
-					stewardReanchored: true,
+					ordonReanchored: true,
 				},
 				compression: {
 					kind: "bili_tool_mixed",
@@ -867,7 +867,7 @@ it("cost view: error screen retries at 500/1000/2000ms, auto-recovers without in
 	}
 });
 
-it("cost view: runStewardCommand opens openCost by default and --plain falls back to a text report", async () => {
+it("cost view: runOrdonCommand opens openCost by default and --plain falls back to a text report", async () => {
 	const { dir, paths } = freshProject("cost-cmd-window");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -883,7 +883,7 @@ it("cost view: runStewardCommand opens openCost by default and --plain falls bac
 	team.members.w1!.cost = 0.015;
 	saveTeam(paths, team);
 
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const openedTabs: string[] = [];
 	const notices: string[] = [];
 	const deps = {
@@ -905,9 +905,9 @@ it("cost view: runStewardCommand opens openCost by default and --plain falls bac
 		},
 	};
 
-	await runStewardCommand("cost", deps);
-	await runStewardCommand("cost detail", deps);
-	await runStewardCommand("cost cache", deps);
+	await runOrdonCommand("cost", deps);
+	await runOrdonCommand("cost detail", deps);
+	await runOrdonCommand("cost cache", deps);
 	expect(
 		openedTabs.length === 3 &&
 			openedTabs[0] === "default" &&
@@ -917,7 +917,7 @@ it("cost view: runStewardCommand opens openCost by default and --plain falls bac
 	).toBeTruthy();
 	expect(notices.length, "opening the window should not emit extra notify text").toBe(0);
 
-	await runStewardCommand("cost --plain", deps);
+	await runOrdonCommand("cost --plain", deps);
 	expect(
 		notices.length === 1 && /Alex\(w1\)\s+1100 tok/.test(notices[0]!),
 		`--plain should fall back to the text report: ${notices[0]}`,
@@ -2014,7 +2014,7 @@ it("cost view: error screen title and reason follow the locale (en default / zh 
 	).toBeTruthy();
 	const zhText = renderError("zh");
 	expect(
-		zhText.includes("steward 成本窗口读取用量数据失败 · 按 q 关闭") &&
+		zhText.includes("ordon 成本窗口读取用量数据失败 · 按 q 关闭") &&
 			zhText.includes("原因:") &&
 			zhText.includes("loadCostReport failed"),
 		`zh error screen should keep the exact wording: [${zhText.replace(/\s+/g, " ").slice(0, 400)}]`,
@@ -2327,7 +2327,7 @@ it("cost view: goal task detail modal auto-wraps long lines and displays full ta
 	const palette = createPalette(fakeTheme("dark"), false);
 	const deliverable = {
 		path: "/tmp/nonexistent-deliverable.v2.md",
-		displayPath: ".pi/steward/teams/default/members/worker-Lin-w1/deliverables/t-goal-wrap.v2.md",
+		displayPath: ".pi/ordon/teams/default/members/worker-Lin-w1/deliverables/t-goal-wrap.v2.md",
 		version: 2,
 		versions: [1, 2],
 		isDeliverable: true,
@@ -2677,7 +2677,7 @@ it("ops-counters: persists durably and increments from live runtime notification
 		userName: "Test",
 		commitMessage: "init",
 	});
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -2718,7 +2718,7 @@ it("ops-counters: read-only integration previews never increment integrationConf
 		userName: "Test",
 		commitMessage: "init",
 	});
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
@@ -2733,7 +2733,7 @@ it("ops-counters: read-only integration previews never increment integrationConf
 	execFileSync("git", ["add", "shared.txt"], { cwd: wtB.path });
 	execFileSync("git", ["commit", "-m", "b"], { cwd: wtB.path });
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -2953,7 +2953,7 @@ it("cost view detail i18n: member/turn details localize every UI label in zh whi
 			costBreakdown: { input: 0.1, output: 0.2, cacheRead: 0.1, cacheWrite: 0.1 },
 		},
 		compression: { kind: "bili_tool_only", postFoldTurn: true, blocksCreated: 2, outcome: "ok" },
-		cache: { prevPromptTokens: 4500, promptDelta: -2100, idleMs: 360_000, stewardReanchored: true },
+		cache: { prevPromptTokens: 4500, promptDelta: -2100, idleMs: 360_000, ordonReanchored: true },
 		durationMs: 1234,
 	} as unknown as TokenTraceRecord;
 	input.traces = [...(input.traces ?? []), extraTrace];

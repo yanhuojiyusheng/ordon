@@ -82,7 +82,7 @@ describe("git redirect environment isolation", () => {
 			GIT_DIR: "/tmp/a/.git",
 			GIT_WORK_TREE: "/tmp/a",
 			GIT_INDEX_FILE: "/tmp/a/.git/index",
-			PI_STEWARD_HOST_SDK: "/sdk",
+			PI_ORDON_HOST_SDK: "/sdk",
 		});
 		expect(env.GIT_DIR).toBeUndefined();
 		expect(env.GIT_WORK_TREE).toBeUndefined();
@@ -93,7 +93,7 @@ describe("git redirect environment isolation", () => {
 	});
 
 	it("git helpers stay on repo B when host env redirects GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE to repo A", () => {
-		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-git-env-")));
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-git-env-")));
 		const repoA = join(root, "repo-a");
 		const repoB = join(root, "repo-b");
 		const [aHead] = initRepo(repoA, [{ "a-only.ts": "export const a = 1;\n" }]);
@@ -143,7 +143,7 @@ describe("git redirect environment isolation", () => {
 	});
 
 	it("sanitizedGitEnv prevents injected GIT_CONFIG_COUNT core.hooksPath from running during git commit", () => {
-		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-git-config-env-")));
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-git-config-env-")));
 		const repo = join(root, "repo");
 		initRepo(repo, [{ "seed.ts": "export const seed = 1;\n" }]);
 		const hooksDir = join(root, "hooks");
@@ -180,13 +180,13 @@ describe("git redirect environment isolation", () => {
 	});
 
 	it("BgTaskManager.start sanitizes inherited GIT_* redirect and config env vars for spawned commands", async () => {
-		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-git-env-")));
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-bg-git-env-")));
 		const repoA = join(root, "repo-a");
 		const repoB = join(root, "repo-b");
 		initRepo(repoA, [{ "a.ts": "export const a = 1;\n" }]);
 		initRepo(repoB, [{ "b.ts": "export const b = 1;\n" }]);
 		const { BgTaskManager } = await import("../../src/workflow/bg-tasks.ts");
-		const { stewardPaths } = await import("../../src/project/paths.ts");
+		const { ordonPaths } = await import("../../src/project/paths.ts");
 
 		const saved = {
 			GIT_DIR: process.env.GIT_DIR,
@@ -199,7 +199,7 @@ describe("git redirect environment isolation", () => {
 		const done = new Promise<{ task: { status: string; logFile: string } }>((r) => {
 			doneResolve = r;
 		});
-		const mgr = new BgTaskManager(stewardPaths(repoB), (ev) => doneResolve(ev));
+		const mgr = new BgTaskManager(ordonPaths(repoB), (ev) => doneResolve(ev));
 		try {
 			process.env.GIT_DIR = join(repoA, ".git");
 			process.env.GIT_WORK_TREE = repoA;
@@ -231,12 +231,12 @@ describe("git redirect environment isolation", () => {
 	});
 
 	it("host git helpers disable core.hooksPath/core.fsmonitor and refuse tampered worktree .git/commondir pointers", () => {
-		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-hook-escape-")));
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-hook-escape-")));
 		const repo = join(root, "repo");
 		initRepo(repo, [{ "a.ts": "export const a = 1;\n" }]);
-		const wtDir = join(repo, ".pi", "steward", "worktrees", "wf-hook");
+		const wtDir = join(repo, ".pi", "ordon", "worktrees", "wf-hook");
 		mkdirSync(dirname(wtDir), { recursive: true });
-		execFileSync("git", ["worktree", "add", "-b", "steward/wf-hook", wtDir, "HEAD"], {
+		execFileSync("git", ["worktree", "add", "-b", "ordon/wf-hook", wtDir, "HEAD"], {
 			cwd: repo,
 			env: sanitizedGitEnv(process.env),
 		});
@@ -256,7 +256,7 @@ describe("git redirect environment isolation", () => {
 
 		writeFileSync(join(wtDir, "a.ts"), "export const a = 2;\n", "utf8");
 		expect(verifyLinkedWorktreeGitIntegrity(wtDir).ok).toBe(true);
-		const cp = checkpointWorktreeCommit(wtDir, "steward: safe checkpoint");
+		const cp = checkpointWorktreeCommit(wtDir, "ordon: safe checkpoint");
 		expect(cp.ok, cp.ok ? "" : cp.reason).toBe(true);
 		expect(existsSync(marker), "host checkpoint commit must not execute core.hooksPath or core.fsmonitor").toBe(false);
 

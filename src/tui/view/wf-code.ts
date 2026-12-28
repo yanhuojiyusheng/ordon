@@ -10,7 +10,7 @@ import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import type { GetWfDefinitionNode, GetWfDefinitionPayload } from "../../workflow/wf-snapshot.js";
 import type { Canvas, CellStyle } from "./canvas.js";
 import type { ViewPalette } from "./palette.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { wfStateIcon } from "./wf-layout.js";
@@ -27,7 +27,7 @@ export interface WfCodeLine {
 
 export interface WfCodeOpts {
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	now: number;
 	selectedNodeId?: string;
 }

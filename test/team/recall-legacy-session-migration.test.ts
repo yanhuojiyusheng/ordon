@@ -7,9 +7,9 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { ensureDirs, loadTeam } from "../../src/team/team.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -19,9 +19,9 @@ afterEach(() => {
 const history = '{"type":"session","id":"s-old"}\n{"type":"message","message":{"role":"user","content":"old history"}}\n';
 
 function project(tag: string, legacyContent?: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-recall-legacy-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-recall-legacy-${tag}-`));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	mkdirSync(join(paths.root, "sessions"), { recursive: true });
 	const legacy = join(paths.root, "sessions", "old.jsonl");
@@ -58,7 +58,7 @@ function project(tag: string, legacyContent?: string) {
 it("recall migrates a legacy sessions/ transcript from the recall snapshot into the canonical member directory", async () => {
 	const { dir, paths, legacy, canonical } = project("recall", history);
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onChange: () => {},
@@ -99,7 +99,7 @@ it("loadTeam migrates a legacy recall snapshot idempotently and stays silent on 
 it("a missing legacy recall transcript falls back to the canonical path without inventing a file", async () => {
 	const { dir, paths, canonical } = project("missing");
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onChange: () => {},

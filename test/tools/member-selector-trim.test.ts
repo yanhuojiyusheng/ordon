@@ -4,7 +4,7 @@ import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
 import { createFireTool } from "../../src/tools/member/fire.ts";
 import { createNoteTool } from "../../src/tools/member/note.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
@@ -16,7 +16,7 @@ function setupMemberTrim(tag: string) {
 		{ name: "w2", codename: "Blair", role: "worker", department: "fix", manager: "m_fix" },
 	]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: `sess-${tag}`, deliverToBoss: () => {} });
 	trackRuntime(rt);
 	const pool = rt.pool as unknown as {
 		runTask: () => Promise<{ status: "done"; text: string }>;

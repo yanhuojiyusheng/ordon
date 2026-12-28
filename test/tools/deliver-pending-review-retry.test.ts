@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { memberDeliverableFile, type StewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, type OrdonPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import type { MemberActiveTaskRef } from "../../src/tools/member/plan.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
@@ -100,10 +100,10 @@ it("pending_review after a rework round keeps the normal v2+ semantics", async (
 });
 
 /**
- * Tool → host integration: run the deliver tool against a real StewardRuntime so the client-side version math is
+ * Tool → host integration: run the deliver tool against a real OrdonRuntime so the client-side version math is
  * exercised end-to-end through `handleMemberRpc` (the same host entry the rack RPC reaches).
  */
-function seedTask(paths: StewardPaths, taskId: string): void {
+function seedTask(paths: OrdonPaths, taskId: string): void {
 	const rec: UnifiedTaskRecord = {
 		taskId,
 		target: "w1",
@@ -111,14 +111,14 @@ function seedTask(paths: StewardPaths, taskId: string): void {
 		assignerLabel: "boss",
 		text: "seed goal",
 		state: "active",
-		reportPath: join(paths.projectRoot, ".pi/steward", "seed-report.md"),
+		reportPath: join(paths.projectRoot, ".pi/ordon", "seed-report.md"),
 		createdAt: Date.now(),
 		generation: 1,
 	};
 	writeTaskLedger(paths, new Map([[taskId, rec]]));
 }
 
-function openTaskViews(paths: StewardPaths): MemberActiveTaskRef[] {
+function openTaskViews(paths: OrdonPaths): MemberActiveTaskRef[] {
 	const out: MemberActiveTaskRef[] = [];
 	for (const rec of readTaskLedger(paths).values()) {
 		out.push({
@@ -137,7 +137,7 @@ async function withDeliverHost(
 	taskId: string,
 	body: (ctx: {
 		tool: Executable;
-		paths: StewardPaths;
+		paths: OrdonPaths;
 		payloads: MemberRpcPayload[];
 	}) => Promise<void>,
 ): Promise<void> {
@@ -145,7 +145,7 @@ async function withDeliverHost(
 	hireMembers(team, paths, [{ name: "w1", codename: "Lin", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	seedTask(paths, taskId);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${label}`,
 		idleCoalesceMs: 0,

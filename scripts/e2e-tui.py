@@ -6,8 +6,8 @@ Usage:
     python3 scripts/e2e-tui.py --keep DIR # run in a fresh subdirectory of DIR without touching DIR's own files
     python3 scripts/e2e-tui.py --selfcheck # offline deterministic probes only (no tmux/pi, no model calls)
 
-`STEWARD_E2E_CLEANUP=1` (used by the nightly workflow): clean the run directory only when every assertion passed;
-on failure the run directory is kept as-is and (when `STEWARD_E2E_ARTIFACTS` is set) redacted copies of
+`ORDON_E2E_CLEANUP=1` (used by the nightly workflow): clean the run directory only when every assertion passed;
+on failure the run directory is kept as-is and (when `ORDON_E2E_ARTIFACTS` is set) redacted copies of
 screen.log and pi.stderr.log are written into that directory for the workflow to upload.
 
 Why tmux instead of a bare pty:
@@ -16,9 +16,9 @@ Why tmux instead of a bare pty:
   current snapshot of the whole screen, which really can assert "the shell is gone after esc".
 
 Checks (any failure makes the exit code non-zero):
-  1. entering the mode without a bare `start` works: the `steward · talking to …` status bar appears above the editor
+  1. entering the mode without a bare `start` works: the `ordon · talking to …` status bar appears above the editor
   2. the native Pi footer (path + token/context/model) stays visible
-  3. the first hire batch joins the roster directly without an approval dialog, and the roster matches `.pi/steward/teams/default/team.json`
+  3. the first hire batch joins the roster directly without an approval dialog, and the roster matches `.pi/ordon/teams/default/team.json`
   4. members really ran tools (the status bar showed `N running`, N >= 1)
   5. esc while boss is idle leaves the mode (shell disappears) without exiting the process; esc while busy only interrupts this turn
      (decideEscape at src/tui/ui.ts:70-74 returns let-host-handle while busy),
@@ -61,7 +61,7 @@ def strip_ansi(raw: str) -> str:
     return s.replace("\r", "\n")
 
 
-TMUX_SESSION = f"steward-e2e-{uuid.uuid4().hex[:12]}"
+TMUX_SESSION = f"ordon-e2e-{uuid.uuid4().hex[:12]}"
 
 # `--keep` and the temp directory share the same demo scene: a small README containing a typo.
 DEMO_README = "# demo\n\nhelo wrld\n"
@@ -87,12 +87,12 @@ def file_sha(path: str | None) -> str | None:
 
 
 def pin_language(cwd: str, lang: str = "en") -> str:
-    """Pin the run directory's project-level config to `lang` (`.pi/steward/config.json`).
+    """Pin the run directory's project-level config to `lang` (`.pi/ordon/config.json`).
 
     The real default is en (a config without `language` means `DEFAULT_CONFIG.language = "en"`);
-    the script pins it explicitly so the assertion language is deterministic and cannot be pulled off by a machine-wide `~/.pi/steward/config.json`.
+    the script pins it explicitly so the assertion language is deterministic and cannot be pulled off by a machine-wide `~/.pi/ordon/config.json`.
     """
-    path = os.path.join(cwd, ".pi/steward/config.json")
+    path = os.path.join(cwd, ".pi/ordon/config.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data: dict = {}
     if os.path.exists(path):
@@ -106,7 +106,7 @@ def pin_language(cwd: str, lang: str = "en") -> str:
 
 def isolate_workdir(base: str) -> str:
     """Open a fresh subdirectory under base to run in: the model edits files, so it must never land on the user's directory."""
-    cwd = os.path.join(base, f"steward-e2e-{uuid.uuid4().hex[:8]}")
+    cwd = os.path.join(base, f"ordon-e2e-{uuid.uuid4().hex[:8]}")
     os.makedirs(cwd)
     pin_language(cwd, E2E_LANG)
     return cwd
@@ -118,7 +118,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 # ── UI language (the only language switch of this script) ───────────────
 # when `config.json` has no language the real default is **en** (`DEFAULT_CONFIG.language = "en"`).
-# The script writes project-level `.pi/steward/config.json` in the run directory to pin the language to `E2E_LANG` (default `en`,
+# The script writes project-level `.pi/ordon/config.json` in the run directory to pin the language to `E2E_LANG` (default `en`,
 # matching the real default; `--lang zh` switches the whole run back to the Chinese assertions), so the assertion language is fixed
 # and independent of machine-global config; every "human-visible TUI text" assertion is written as an en/zh dual enum, so both directions can pass.
 E2E_LANG = "en"
@@ -138,9 +138,9 @@ BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
 COST_TOK_RE = r"\d+(?:\.\d+)?[kMBT]?"
 # The cost column of a ranking row is `fmtUsd` (`src/tui/cost/render-format.ts:23-33`): `$0.00`, `$0.012`, `$1.23`, `$12.3`.
 COST_USD_RE = r"\$\d+(?:\.\d+)?"
-# `/steward cost` title row: `Steward Cost & Efficiency` (en) or its localized zh title, matched at runtime while waiting for the view to paint.
-COST_VIEW_TITLE = re.compile(r"Steward (Cost|成本)")
-# `/steward switch` dispatch confirmation from `src/extension/steward.ts`:
+# `/ordon cost` title row: `Ordon Cost & Efficiency` (en) or its localized zh title, matched at runtime while waiting for the view to paint.
+COST_VIEW_TITLE = re.compile(r"Ordon (Cost|成本)")
+# `/ordon switch` dispatch confirmation from `src/extension/ordon.ts`:
 # en `Delivered to <who> (taskId=<id>); the report will come back when done`, plus the localized zh variant interpolated below.
 DELIVERED_NOTICE_PREFIX = {
     "en": "Delivered to {who} (taskId=",
@@ -149,10 +149,10 @@ DELIVERED_NOTICE_PREFIX = {
 _ALT = lambda labels: "|".join(re.escape(label) for label in labels)  # noqa: E731
 
 # the panel no longer keeps a member roster: the bottom line above the input is always one status bar
-# (en: `── steward · talking to … · N members · M running · task ──── esc interrupt ─`; a one-member roster says `1 member`,
+# (en: `── ordon · talking to … · N members · M running · task ──── esc interrupt ─`; a one-member roster says `1 member`,
 # an empty one `no members`)
 # (the left end is `├─` when boss has a plan or a focused member), and the boss plan box or the focused member's live log hangs above it.
-STATUS_BAR_LINE = re.compile(rf"^\s*(?:──|├─) steward · (?:{_ALT(TALKING_TO_LABELS)}) [^\n]*$", re.MULTILINE)
+STATUS_BAR_LINE = re.compile(rf"^\s*(?:──|├─) ordon · (?:{_ALT(TALKING_TO_LABELS)}) [^\n]*$", re.MULTILINE)
 STATUS_BAR_RUNNING = re.compile(rf"· [1-9]\d* (?:{_ALT(RUNNING_UNIT)})\b")
 STATUS_MEMBERS_COUNT = re.compile(MEMBERS_COUNT_PATTERN)
 STATUS_RUNNING_COUNT = re.compile(rf"\d+ (?:{_ALT(RUNNING_UNIT)})")
@@ -185,7 +185,7 @@ def cost_row_names(members: dict) -> list[str]:
 
 
 def cost_row_pattern(names: list[str]) -> re.Pattern[str]:
-    """One `/steward cost` ranking row: `<name> <fmtTok> tok … <fmtUsd>` (token column plus the cost column on that row).
+    """One `/ordon cost` ranking row: `<name> <fmtTok> tok … <fmtUsd>` (token column plus the cost column on that row).
 
     `fmtTok` compacts at >= 10k (`45.7k`, `1.23M`, `2.5B`, `1.00T`), so a bare `\\d+ tok` pattern misses every real
     large-team row; the cost column (`fmtUsd`) sits right of pct/bar/out on the same row and is part of the contract too.
@@ -196,7 +196,7 @@ def cost_row_pattern(names: list[str]) -> re.Pattern[str]:
 def sees_member_running(text: str) -> bool:
     """A member counts as working only when the status bar shows `· N running` (N >= 1).
 
-    Only whole lines starting with `── steward · talking to` / `├─ steward · …` count:
+    Only whole lines starting with `── ordon · talking to` / `├─ ordon · …` count:
     a message body mentioning "1 running" is not a hit. This function reads no disk, it is a pure string predicate.
     """
     return any(STATUS_BAR_RUNNING.search(line) for line in status_bar_lines(text))
@@ -214,7 +214,7 @@ def delivered_notice_prefix(codename: str, lang: str | None = None) -> str:
 
 
 def delivered_notice_seen(text: str, codename: str, lang: str | None = None) -> bool:
-    """Whether `text` carries the production `/steward switch` assignment notice for `codename`."""
+    """Whether `text` carries the production `/ordon switch` assignment notice for `codename`."""
     return delivered_notice_prefix(codename, lang) in text
 
 
@@ -267,7 +267,7 @@ def production_view_thinking_hint(lang: str = "en") -> str | None:
 def normal_driver_frame() -> str:
     """Fake tmux frame for the driver-layer checks; the busy row uses the production thinking hint."""
     return (
-        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+        "── ordon · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
         f"● boss · {production_view_thinking_hint('en') or ''}\n"
     )
 
@@ -376,7 +376,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
     try:
         time.sleep(9)  # wait for pi to boot and finish first-screen rendering
         # key point: no bare `start`. A non-subcommand first word is treated as a task.
-        tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}: assign one executor to handle it and accept it.", "C-m")
+        tm("send-keys", "-t", TMUX_SESSION, f"/ordon {TASK}: assign one executor to handle it and accept it.", "C-m")
 
         # new flow: boss itself creates the root task via `create_wf({ target: "boss" })` (legacy `create_task`),
         # so there is no upfront plan confirmation dialog; within maxTeamSize the first hire batch joins the roster directly.
@@ -431,7 +431,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         snapshots["busy_wait"] = f"{time.time() - busy_since:.1f}s/{busy_budget}s"
         if not sees_member_running(frame):
             snapshots["busy_miss"] = busy_miss_reason(frame, session_dir, cwd)
-        if os.environ.get("STEWARD_E2E_DEBUG"):
+        if os.environ.get("ORDON_E2E_DEBUG"):
             print("[debug] screen after busy:")
             print(frame[-1500:])
         snapshots["members_seen"] = json.dumps(read_members(cwd), ensure_ascii=False)
@@ -441,7 +441,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # read real member usage after speaking in the focus view. boss may still be running a turn, so the command queues:
         # poll for the cost view's title *and* a real member token line for up to 60s. 20s proved too tight under rack
         # load (a merely late frame looked like a broken cost view), so the wait is explicit instead of a silent pass.
-        tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
+        tm("send-keys", "-t", TMUX_SESSION, "/ordon cost", "C-m")
         cost_pattern = cost_row_pattern(cost_row_names(read_members(cwd)))
         cost_title = COST_VIEW_TITLE
         started = time.time()
@@ -552,10 +552,10 @@ def display_width(text: str) -> int:
 # so the assertion cannot substring-match the fixed `TASK`; it compares the ledger's root goal with what remains on screen;
 # the root task is archived after closing, so snapshot the title at the hire admission frame.
 #
-# the old script read the `- task:` line of `.pi/steward/plan.md` — nobody writes that file since 932386f,
+# the old script read the `- task:` line of `.pi/ordon/plan.md` — nobody writes that file since 932386f,
 # so the return value was always empty and "the task name is still visible" was permanently red.
 BRIEF_FIELD_HEAD_SOURCE = r"- (?:files|writeScope|context|boundaries|verify):"
-BRIEF_LEGACY_SECTION_SOURCE = r"\[\s*(?:派活契约|Task brief)\]|<steward-map>"
+BRIEF_LEGACY_SECTION_SOURCE = r"\[\s*(?:派活契约|Task brief)\]|<ordon-map>"
 BRIEF_FIELD_HEAD_RE = re.compile(rf"^{BRIEF_FIELD_HEAD_SOURCE}")
 BRIEF_LEGACY_SECTION_HEAD_RE = re.compile(rf"^(?:{BRIEF_LEGACY_SECTION_SOURCE})")
 BRIEF_META_TAIL = re.compile(rf"\n(?:{BRIEF_FIELD_HEAD_SOURCE}|{BRIEF_LEGACY_SECTION_SOURCE})[\s\S]*$")
@@ -610,9 +610,9 @@ def resolve_task_goal(record: dict) -> str:
 
 
 def read_tasks(cwd: str) -> list[dict]:
-    """Read `.pi/steward/teams/default/tasks.json` (v1/v2 both carry `taskId`/`target`; the goal may also live in `goal`/`brief.goal`); empty table when missing."""
+    """Read `.pi/ordon/teams/default/tasks.json` (v1/v2 both carry `taskId`/`target`; the goal may also live in `goal`/`brief.goal`); empty table when missing."""
     try:
-        with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/ordon/teams/default/tasks.json"), encoding="utf-8") as fh:
             raw = json.load(fh)
     except (OSError, json.JSONDecodeError):
         return []
@@ -755,7 +755,7 @@ def panel_window(text: str) -> list[str] | None:
     """Extract the panel focus window rows: below the header row, above the status bar.
 
     None means there is no focus window on screen (no member switched to, or the mode never entered).
-    The status bar is recognized by its content (`├─ steward · talking to …`, `src/tui/ui.ts:714`), never by a run of
+    The status bar is recognized by its content (`├─ ordon · talking to …`, `src/tui/ui.ts:714`), never by a run of
     `─`: its filler width varies with the terminal width (`fill >= 1` at `src/tui/ui.ts:739-740`, as low as 15 columns
     on a 120-column screen) and a body row may itself carry a long dash run. The row shape check (`│` body rows) matches
     `scripts/probe_screen.py:38-47`, so an old `┃` frame is never mistaken for a window.
@@ -829,8 +829,8 @@ def window_live_row(rows: list[str] | None) -> str:
 
 
 def read_members(cwd: str) -> dict[str, dict]:
-    """Read the roster from `.pi/steward/teams/default/team.json` (empty table when missing)."""
-    path = os.path.join(cwd, ".pi/steward/teams/default", "team.json")
+    """Read the roster from `.pi/ordon/teams/default/team.json` (empty table when missing)."""
+    path = os.path.join(cwd, ".pi/ordon/teams/default", "team.json")
     if not os.path.exists(path):
         return {}
     try:
@@ -840,10 +840,10 @@ def read_members(cwd: str) -> dict[str, dict]:
 
 
 def read_timeline(cwd: str) -> list[dict]:
-    """Read `.pi/steward/teams/default/logs/timeline.jsonl` for the absolute dispatch time."""
+    """Read `.pi/ordon/teams/default/logs/timeline.jsonl` for the absolute dispatch time."""
     for path in (
-        os.path.join(cwd, ".pi/steward/teams/default/logs", "timeline.jsonl"),
-        os.path.join(cwd, ".pi/steward/teams/default", "timeline.jsonl"),
+        os.path.join(cwd, ".pi/ordon/teams/default/logs", "timeline.jsonl"),
+        os.path.join(cwd, ".pi/ordon/teams/default", "timeline.jsonl"),
     ):
         if not os.path.exists(path):
             continue
@@ -907,9 +907,9 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     # still in the mode here (esc never pressed), so a plain switch works; attach once if it somehow is not.
     capture(screen)
     if not has_talking_to(open(screen, encoding="utf-8").read()):
-        tm("send-keys", "-t", TMUX_SESSION, "/steward attach", "C-m")
+        tm("send-keys", "-t", TMUX_SESSION, "/ordon attach", "C-m")
         time.sleep(4)
-    tm("send-keys", "-t", TMUX_SESSION, "/steward switch 1", "C-m")
+    tm("send-keys", "-t", TMUX_SESSION, "/ordon switch 1", "C-m")
     time.sleep(4)
     capture(screen)
     snapshots["switch"] = open(screen, encoding="utf-8").read()
@@ -1013,7 +1013,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
     else:
         snapshots["switch_live_changed"] = ""
     snapshots["switch_live_samples"] = str(len(live_samples))
-    if os.environ.get("STEWARD_E2E_DEBUG"):
+    if os.environ.get("ORDON_E2E_DEBUG"):
         print(f"[debug] switch sampled {len(seen)} frames, ▸ rows {len(live_samples)}, tail {len(trail)} frames")
     if not got_live:
         time.sleep(6)
@@ -1181,7 +1181,7 @@ def receipt_patterns(task_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 def find_task_artifacts(cwd: str, task_id: str) -> list[Path]:
     """Locate versioned deliverables (`members/<dir>/deliverables/<id>.v<N>.md`) or fallback reports for `task_id`."""
-    team_root = Path(cwd) / ".pi/steward/teams/default"
+    team_root = Path(cwd) / ".pi/ordon/teams/default"
     candidates: list[Path] = []
     members_root = team_root / "members"
     if members_root.is_dir():
@@ -1299,7 +1299,7 @@ def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
 
     The upfront plan confirmation box is gone: boss builds its own root with `create_wf({ target: "boss" })` (v3;
     legacy `create_task({ target: "boss" })` and the self/me spellings are accepted too) and goes straight to the first
-    hire, so the old `propose_plan` / `steward-plan` confirmation entries are written by nobody (permanently red).
+    hire, so the old `propose_plan` / `ordon-plan` confirmation entries are written by nobody (permanently red).
     Only the order of the two tool calls that really happened in the session is checked here.
     """
     root = hire = None
@@ -1413,7 +1413,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         else f"members at admission={sorted(admitted_members)}; approval dialog seen={snapshots.get('saw_approval_dialog')}; frame has dialog={hire_dialog_visible(hire_frame)}",
     )
     live = read_members(cwd)
-    approval_path = os.path.join(cwd, ".pi/steward/teams/default/approval.json")
+    approval_path = os.path.join(cwd, ".pi/ordon/teams/default/approval.json")
     admitted = (
         bool(admitted_members)
         and bool(live)
@@ -1433,7 +1433,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     add(
         "entering the mode without `start` also works (the status bar shows up)",
         bool(head),
-        head[:100] or "no `steward · talking to …` status bar found",
+        head[:100] or "no `ordon · talking to …` status bar found",
     )
     # The task name comes from boss's root task goal (tasks.json) and may appear on a wide status bar.
     # The criterion checks the screen against the title **as it was** at the hire admission frame, accepting product truncation with `…` (`status.ts:234`),
@@ -1475,7 +1475,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"width {display_width(narrow_head)} columns: {narrow_head.strip()[:90]}" if narrow_head else "no status bar in the narrow window",
     )
     foot = snapshots.get("footer", "")
-    # Look for the native path and usage lines at both widths and check there is no Steward status near the footer.
+    # Look for the native path and usage lines at both widths and check there is no Ordon status near the footer.
     # The positional contract is not relaxed: the line **immediately above** the usage line must be the cwd basename (no searching upwards for pwd,
     # or a fake footer would slip through). Only "how the usage line is recognized" is relaxed — frames without tokens only have the context segment.
     footer_lines, footer_miss = [], []
@@ -1488,8 +1488,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
             footer_miss.append(f"{label} has no path row above the usage row")
         elif os.path.basename(cwd) not in lines[usage - 1]:
             footer_miss.append(f"{label} previous row is not {os.path.basename(cwd)}: {lines[usage - 1][:60]}")
-        elif any("steward ·" in line for line in lines[usage + 1 :]):
-            footer_miss.append(f"{label} still has a steward status row below the usage row")
+        elif any("ordon ·" in line for line in lines[usage + 1 :]):
+            footer_miss.append(f"{label} still has a ordon status row below the usage row")
         else:
             footer_lines.append(lines[usage][:100])
     footer_note = " / ".join(footer_lines) or "no native footer found"
@@ -1609,7 +1609,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     )
 
     persisted = sum(
-        any(text.lstrip().startswith("[STEWARD ACTIVE") for text in message_texts(entry, "user", "assistant"))
+        any(text.lstrip().startswith("[ORDON ACTIVE") for text in message_texts(entry, "user", "assistant"))
         for entry in entries
     )
     add(
@@ -1636,7 +1636,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
     cost_hit = cost_row_pattern(cost_row_names(members)).search(cost)
     add(
-        "/steward cost prints per-member tokens and cost",
+        "/ordon cost prints per-member tokens and cost",
         bool(cost_hit),
         f"{cost_hit.group('who')} {cost_hit.group('tok')} tok {cost_hit.group('cost')} (after {snapshots.get('cost_wait', 'unknown wait')})"
         if cost_hit
@@ -1648,7 +1648,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     who = snapshots.get("switch_who", "")
     titled = bool(who) and any(f"{label} {who}" in switch for label in TALKING_TO_LABELS)
     add(
-        "/steward switch changes the dialog target (the status bar follows)",
+        "/ordon switch changes the dialog target (the status bar follows)",
         titled,
         f"the status bar shows talking to {who}" if titled else f"no `talking to {who}` status bar",
     )
@@ -1658,7 +1658,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     routed = bool(notice and notice in said)
     if not routed and member:
         # The notification may vanish between two captures: reconcile by the dispatch text and the reporting member.
-        team_root = Path(cwd) / ".pi/steward/teams/default"
+        team_root = Path(cwd) / ".pi/ordon/teams/default"
         report_candidates = [
             *team_root.glob("members/*/deliverables/*.md"),
             *team_root.glob("deliverables/*.md"),
@@ -1787,7 +1787,7 @@ def selfcheck() -> int:
     def expect(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
-    work = tempfile.mkdtemp(prefix="steward-e2e-selfcheck-")
+    work = tempfile.mkdtemp(prefix="ordon-e2e-selfcheck-")
     try:
         # 1) --keep points at a user project: only a fresh subdirectory inside it may run, the outer README must not change.
         base_readme = os.path.join(work, "README.md")
@@ -1804,8 +1804,8 @@ def selfcheck() -> int:
 
         # 2) The task name comes from boss's root task (the active one) goal with the files/context/… tail stripped; v1 ledgers read the same.
         proj = os.path.join(work, "proj")
-        os.makedirs(os.path.join(proj, ".pi/steward/teams/default"))
-        with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.join(proj, ".pi/ordon/teams/default"))
+        with open(os.path.join(proj, ".pi/ordon/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             json.dump(
                 {
                     "version": 2,
@@ -1828,7 +1828,7 @@ def selfcheck() -> int:
             boss_task_title(proj) == "fix the typo in the README" and boss_root_titles(proj)[0] == "fix the typo in the README",
             repr(boss_root_titles(proj)),
         )
-        with open(os.path.join(proj, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(proj, ".pi/ordon/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             json.dump({"tasks": [{"taskId": "t-v1", "target": "boss", "text": "v1 task\n", "state": "active"}]}, fh)
         expect("the v1 ledger also yields the root task", boss_task_title(proj) == "v1 task", repr(boss_task_title(proj)))
 
@@ -1873,7 +1873,7 @@ def selfcheck() -> int:
         #     then create_wf dispatches a member (details carries wfId only — no taskId/target/codename) and the boss
         #     receipt binds the member task id; the first task must not be shadowed by the root workflow.
         roster = {"audit-member": {"codename": "Quinn"}}
-        with open(os.path.join(proj, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(proj, ".pi/ordon/teams/default/team.json"), "w", encoding="utf-8") as fh:
             json.dump({"members": roster}, fh)
         v3_flow = [
             call("create_wf", "c1", target="boss", goal="fix the typo in the README"),
@@ -1960,7 +1960,7 @@ def selfcheck() -> int:
             and unresolved["taskId"] == "",
             repr((recipient_codename(roster, unresolved or {}), first, unresolved)),
         )
-        deliv_dir = os.path.join(proj, ".pi/steward/teams/default/members/audit-member/deliverables")
+        deliv_dir = os.path.join(proj, ".pi/ordon/teams/default/members/audit-member/deliverables")
         os.makedirs(deliv_dir, exist_ok=True)
         with open(os.path.join(deliv_dir, "t-member.v1.md"), "w", encoding="utf-8") as fh:
             fh.write("# Deliverable: t-member (v1)\n\n## Summary\n\nFixed typo.\n")
@@ -1983,8 +1983,8 @@ def selfcheck() -> int:
 
         # 4) Status-bar criteria: full/truncated counts as visible, a rewrite fails, a narrow screen has no task segment.
         title = "fix the typo in the README"
-        wide = f"── steward · 对话对象 boss [1/3] · 3 人 · 1 运行 · {title} ──── esc 中断 ─"
-        narrow = "── steward · 对话对象 boss [1/4] · 3 人 · 1 运行 ──── esc 中断 ─"
+        wide = f"── ordon · 对话对象 boss [1/3] · 3 人 · 1 运行 · {title} ──── esc 中断 ─"
+        narrow = "── ordon · 对话对象 boss [1/4] · 3 人 · 1 运行 ──── esc 中断 ─"
         expect("the status-bar task segment parses", status_task_segment(wide) == title, repr(status_task_segment(wide)))
         expect("a fully visible title passes", *title_visible(title, {"entered": status_task_segment(wide)}))
         expect("the product truncating to a title prefix still counts as visible", *title_visible("fix the typo in the README and get e2e green", {"entered": "fix the typo in the README and get…"}))
@@ -1994,8 +1994,8 @@ def selfcheck() -> int:
         # 4b) Minimal coverage of the en default path (`config.json` without language ⇒ en):
         #      status bar / esc hint / legacy hire approval box detection / cost view boss label are all judgeable in both languages.
         en_title = "Fix the typo in README"
-        en_wide = f"── steward · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
-        en_narrow = "── steward · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
+        en_wide = f"── ordon · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
+        en_narrow = "── ordon · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
         expect("the en status bar task segment parses", status_task_segment(en_wide) == en_title, repr(status_task_segment(en_wide)))
         expect("an en narrow status row has no task segment", status_task_segment(en_narrow) == "", repr(status_task_segment(en_narrow)))
         expect("the en status bar counts as a member working", sees_member_running(en_wide), en_wide)
@@ -2009,7 +2009,7 @@ def selfcheck() -> int:
             esc_hint_of(en_wide) == "esc interrupt" and esc_hint_of(wide) == "esc 中断",
             f"en={esc_hint_of(en_wide)} zh={esc_hint_of(wide)}",
         )
-        en_bar = "── steward · talking to boss [1/3] · 3 members · 1 running" + " " + "─" * 4 + " esc interrupt ─"
+        en_bar = "── ordon · talking to boss [1/3] · 3 members · 1 running" + " " + "─" * 4 + " esc interrupt ─"
         expect("en filler dashes are measured exactly", status_fill(en_bar) == 4, repr(status_fill(en_bar)))
         zh_dialog = "● 雇佣审批 · hire-test\n  同意雇佣\n  拒绝雇佣\n"
         en_dialog = "● Hire approval · hire-test\n  Approve hire\n  Refuse hire\n"
@@ -2043,7 +2043,7 @@ def selfcheck() -> int:
             and not delivered_notice_seen("已送给 Quinn (taskId=t-member)", "Quinn", "zh"),
             f"en={delivered_notice_seen(en_notice, 'Quinn', 'en')} zh={delivered_notice_seen(zh_notice, 'Quinn', 'zh')}",
         )
-        # `/steward cost` / `/steward view` copy is derived from the production sources (`src/tui/cost/render.ts` /
+        # `/ordon cost` / `/ordon view` copy is derived from the production sources (`src/tui/cost/render.ts` /
         # `src/tui/view/text.ts`) instead of a hand-written fixture, so a production copy drift that breaks the runtime
         # matcher (`COST_VIEW_TITLE`) or removes a `TXT` entry turns this red instead of staying falsely green.
         cost_title_pair = production_bi_after(COST_RENDER_SOURCE, "const title =")
@@ -2078,7 +2078,7 @@ def selfcheck() -> int:
         # 5) The filler line is measured against the real format at src/tui/ui.ts:471-514: `left + " " + "─"*fill + " " + right + " ─"`,
         #    the task separator ` · ` is 3 columns wide; the real title width must be computed correctly too (emoji are not 1 column).
         def bar(fill: int, right: str = "esc 中断") -> str:
-            return "── steward · 对话对象 boss [1/3] · 3 人 · 1 运行" + " " + "─" * fill + f" {right} ─"
+            return "── ordon · 对话对象 boss [1/3] · 3 人 · 1 运行" + " " + "─" * fill + f" {right} ─"
 
         long_title = "the terminal end-to-end test still waits for the removed plan dialog and its derived legacy assertions"
         expect("filler dashes are measured exactly on the real format", status_fill(bar(4)) == 4, repr(status_fill(bar(4))))
@@ -2087,7 +2087,7 @@ def selfcheck() -> int:
         roomy = title_on_status(title, {"entered": bar(40)})
         expect("fits but no task name laid in is red", not roomy[0], roomy[1])
 
-        # 6) Wrap-up: on failure keep an uploadable scene (with secrets redacted), only success honours STEWARD_E2E_CLEANUP,
+        # 6) Wrap-up: on failure keep an uploadable scene (with secrets redacted), only success honours ORDON_E2E_CLEANUP,
         #    and --keep never deletes anything.
         registry_checks(expect)
         retention_checks(expect, work)
@@ -2124,8 +2124,8 @@ def retention_checks(expect, work: str) -> None:
         os.makedirs(os.path.join(cwd, "pi-session-fixture"), exist_ok=True)
         with open(os.path.join(cwd, "pi-session-fixture", "session.jsonl"), "w", encoding="utf-8") as fh:
             fh.write("private session\n")
-        os.makedirs(os.path.join(cwd, ".pi/steward/teams/default"), exist_ok=True)
-        with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.join(cwd, ".pi/ordon/teams/default"), exist_ok=True)
+        with open(os.path.join(cwd, ".pi/ordon/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write("{}\n")
         return {"screen_path": screen}
 
@@ -2149,7 +2149,7 @@ def retention_checks(expect, work: str) -> None:
     ) -> tuple[int | None, str, str]:
         base = os.path.join(root, tag) if keep_dir is None else keep_dir
         artifacts = os.path.join(root, f"{tag}-artifacts")
-        environment = {"OPENAI_API_KEY": api_key, "STEWARD_E2E_CLEANUP": "1", "STEWARD_E2E_ARTIFACTS": artifacts}
+        environment = {"OPENAI_API_KEY": api_key, "ORDON_E2E_CLEANUP": "1", "ORDON_E2E_ARTIFACTS": artifacts}
         # Failure/crash pins the directory with `--keep` for assertions; the success branch deliberately omits --keep to verify automatic cleanup.
         # `pin_keep` can force whether --keep is passed: the empty-result case must be able to not pin, to prove the scene is not deleted.
         pinned = (keep_dir is not None or check_impl is not passing) if pin_keep is None else pin_keep
@@ -2205,13 +2205,13 @@ def retention_checks(expect, work: str) -> None:
     pass_field = next((line.split(":", 1)[1].strip() for line in pass_log.splitlines() if line.startswith("working directory:")), "")
     pass_run = os.path.dirname(pass_field) if pass_field else ""
     expect(
-        "success respects STEWARD_E2E_CLEANUP for cleanup",
+        "success respects ORDON_E2E_CLEANUP for cleanup",
         code == 0 and bool(pass_run) and not os.path.exists(pass_run),
         f"exit={code} real run dir={pass_run!r} leftover={bool(pass_run) and os.path.exists(pass_run)}",
     )
     expect("the success branch creates no artifact directory", not os.path.exists(artifacts), f"leftover={os.path.exists(artifacts)}")
 
-    # Without --keep but with STEWARD_E2E_CLEANUP=1, a failure must still keep the real run directory.
+    # Without --keep but with ORDON_E2E_CLEANUP=1, a failure must still keep the real run directory.
     unpinned_fail_said: list[str] = []
     uf_code, _, uf_artifacts = run("unpinned-fail", failing, capture=unpinned_fail_said, pin_keep=False)
     uf_log = unpinned_fail_said[0] if unpinned_fail_said else ""
@@ -2219,7 +2219,7 @@ def retention_checks(expect, work: str) -> None:
     uf_run = os.path.dirname(uf_field) if uf_field else ""
     try:
         expect(
-            "on failure without --keep, STEWARD_E2E_CLEANUP=1 must not delete the real run directory",
+            "on failure without --keep, ORDON_E2E_CLEANUP=1 must not delete the real run directory",
             uf_code == 1 and bool(uf_run) and os.path.isdir(uf_run) and os.path.isfile(os.path.join(uf_field, "screen.log")),
             f"exit={uf_code} run dir={uf_run!r}",
         )
@@ -2229,7 +2229,7 @@ def retention_checks(expect, work: str) -> None:
 
     # No assertion ran: `all([])` is always True, so the old implementation went green, exited 0 and cleaned up as success, deleting the only failure scene,
     # leaving Nightly nothing to upload. Runs the real main() with a stub check returning [] (same construction as the audit department).
-    # This one deliberately passes no --keep (pin_keep=False) and sets STEWARD_E2E_CLEANUP=1: the old implementation rmtree'd
+    # This one deliberately passes no --keep (pin_keep=False) and sets ORDON_E2E_CLEANUP=1: the old implementation rmtree'd
     # the mkdtemp run directory, the new one must keep the scene. Because without --keep the directory name is decided by mkdtemp,
     # take the real path from main()'s own "working directory" line rather than the base assembled by run().
     empty = lambda *a, **k: []  # noqa: E731
@@ -2255,7 +2255,7 @@ def retention_checks(expect, work: str) -> None:
         f"diagnostic={'yes' if 'no assertion was executed' in empty_log else 'no'} scene hint={'yes' if 'troubleshooting scene kept' in empty_log else 'no'}",
     )
     # This one deliberately goes through mkdtemp (no --keep) and deletes the kept scene afterwards,
-    # so every --selfcheck does not leak a steward-e2e-* directory into /tmp.
+    # so every --selfcheck does not leak a ordon-e2e-* directory into /tmp.
     if empty_run:
         shutil.rmtree(empty_run, ignore_errors=True)
     # One result fewer than the registry: the executed-vs-registered gate must reject it instead of letting a short-circuit
@@ -2472,7 +2472,7 @@ def retention_checks(expect, work: str) -> None:
     # Mutation-verification anchor: catch the exception here and fail (do not raise), so moving the missing-source branch back outside the try reports a FAIL.
     try:
         with (
-            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": occupied_artifacts}),
+            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": occupied_artifacts}),
             contextlib.redirect_stdout(warnings),
         ):
             finish_run(
@@ -2517,9 +2517,9 @@ def retention_checks(expect, work: str) -> None:
     # The same-source branch is only a defence: nightly.yml opens a new evidence directory per run (with run_id/run_attempt),
     # and the script's mkdtemp / --keep run directory is a different tree, so the normal flow never reaches it.
     workflow_paths = _nightly_artifact_paths()
-    e2e_artifacts_env = _nightly_env("STEWARD_E2E_ARTIFACTS")
+    e2e_artifacts_env = _nightly_env("ORDON_E2E_ARTIFACTS")
     upload_root = os.path.join("/tmp/gha-runner-temp", "e2e-artifacts", "1001-1")
-    run_dir = tempfile.mkdtemp(prefix="steward-e2e-")
+    run_dir = tempfile.mkdtemp(prefix="ordon-e2e-")
     try:
         overlaps = [
             p
@@ -2569,7 +2569,7 @@ def retention_checks(expect, work: str) -> None:
     with open(os.path.join(iso_cwd, "pi.stderr.log"), "w", encoding="utf-8") as fh:
             fh.write(f"this-run failure api_key={secret}\n")
     with (
-        patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": iso_run2}),
+        patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": iso_run2}),
         contextlib.redirect_stdout(io.StringIO()),
     ):
         finish_run(iso_root, os.path.join(iso_cwd, "screen.log"), iso_cwd, passed=False, keep=True)
@@ -2596,7 +2596,7 @@ def retention_checks(expect, work: str) -> None:
     with open(f"{stale_screen}.part", "w", encoding="utf-8") as fh:
             fh.write("half an old copy\n")
     # This round produced no evidence at all (the source files do not exist).
-    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": stale_artifacts}):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": stale_artifacts}):
         finish_run(stale_root, os.path.join(stale_cwd, "screen.log"), stale_cwd, passed=False, keep=True)
     leftovers = sorted(os.listdir(stale_artifacts))
     expect(
@@ -2611,7 +2611,7 @@ def retention_checks(expect, work: str) -> None:
     same_log = os.path.join(same_dir, "screen.log")
     with open(same_log, "w", encoding="utf-8") as fh:
             fh.write(f"local raw log api_key={secret}\n")
-    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": same_dir}):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": same_dir}):
         written = write_artifacts(same_log, os.path.join(root, "nowhere", "pi.stderr.log"), same_dir)
     same_after = read_or_empty(same_log)
     expect(
@@ -2633,7 +2633,7 @@ def retention_checks(expect, work: str) -> None:
     alias_raised: list[bool] = []
     try:
         with (
-            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": alias_artifacts}),
+            patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": alias_artifacts}),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             finish_run(os.path.join(root, "alias"), alias_screen, alias_run, passed=False, keep=True)
@@ -2658,7 +2658,7 @@ def retention_checks(expect, work: str) -> None:
     )
 
     # The probe crashing itself (Traceback) also keeps the scene on failure, instead of throwing the directory and its evidence away.
-    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_CLEANUP": "1"}):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_CLEANUP": "1"}):
         try:
             run("crash", failing, drive_impl=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
         except RuntimeError:
@@ -2679,7 +2679,7 @@ def retention_checks(expect, work: str) -> None:
     crash_cwd = os.path.join(root, "crash", os.listdir(os.path.join(root, "crash"))[0])
     crash_screen = os.path.join(crash_cwd, "screen.log")
     raw_before = open(crash_screen, encoding="utf-8").read() if os.path.isfile(crash_screen) else ""
-    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "STEWARD_E2E_ARTIFACTS": broken}):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": secret, "ORDON_E2E_ARTIFACTS": broken}):
         try:
             finish_run(os.path.join(root, "crash"), crash_screen, crash_cwd, passed=False, keep=False)
         except OSError:
@@ -2717,7 +2717,7 @@ def driver_layer_checks(expect, work: str) -> None:
             '    printf "%s" "$count" > "$state/capture-count"\n'
             '    if [ "${FAKE_ADMIT:-1}" = "1" ] && [ "$count" -ge "${FAKE_ADMIT_AFTER:-2}" ]; then\n'
             '      cwd=$(cat "$state/cwd-path")\n'
-            "      printf '%s' '{\"members\":{\"Max\":{\"name\":\"Max\",\"codename\":\"Max\",\"role\":\"worker\",\"status\":\"idle\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
+            "      printf '%s' '{\"members\":{\"Max\":{\"name\":\"Max\",\"codename\":\"Max\",\"role\":\"worker\",\"status\":\"idle\"}}}' > \"$cwd/.pi/ordon/teams/default/team.json\"\n"
             "    fi\n"
             '    cat "$state/frame" ;;\n'
             "  send-keys) exit 99 ;;\n"
@@ -2728,23 +2728,23 @@ def driver_layer_checks(expect, work: str) -> None:
     os.chmod(fake_tmux, 0o755)
     normal_frame = normal_driver_frame()
     stale_dialog = (
-        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+        "── ordon · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
         "● Hire approval · hire-test\n"
         "  the team is still empty, approve a first batch\n"
         "  Approve hire\n  Refuse hire\n"
     )
 
     def reset(frame: str) -> None:
-        os.makedirs(os.path.join(cwd, ".pi/steward/teams/default"), exist_ok=True)
+        os.makedirs(os.path.join(cwd, ".pi/ordon/teams/default"), exist_ok=True)
         with open(os.path.join(state, "cwd-path"), "w", encoding="utf-8") as fh:
             fh.write(cwd)
         with open(os.path.join(state, "frame"), "w", encoding="utf-8") as fh:
             fh.write(frame)
-        with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/ordon/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write('{"members":{}}')
-        with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(cwd, ".pi/ordon/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"fix typo\\n","state":"active"}]}')
-        approval_path = os.path.join(cwd, ".pi/steward/teams/default/approval.json")
+        approval_path = os.path.join(cwd, ".pi/ordon/teams/default/approval.json")
         if os.path.exists(approval_path):
             os.remove(approval_path)
         count_path = os.path.join(state, "capture-count")
@@ -3010,15 +3010,15 @@ def write_artifacts(screen: str, stderr_log: str, artifacts: str) -> list[str]:
 
 
 def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> None:
-    """Wrap up: on failure keep the scene in place and print the uploadable path; only on success clean up per `STEWARD_E2E_CLEANUP=1`.
+    """Wrap up: on failure keep the scene in place and print the uploadable path; only on success clean up per `ORDON_E2E_CLEANUP=1`.
 
     `--keep` is a user-specified directory and is never deleted. Cleanup only happens after success, so a failed assertion does not
     rmtree the run directory together with its only evidence, screen.log and pi.stderr.log.
-    The local raw logs are never touched; with `STEWARD_E2E_ARTIFACTS` set, redacted copies are additionally written for upload.
+    The local raw logs are never touched; with `ORDON_E2E_ARTIFACTS` set, redacted copies are additionally written for upload.
     """
     if not passed:
         stderr_log = os.path.join(cwd, "pi.stderr.log")
-        artifacts = os.environ.get("STEWARD_E2E_ARTIFACTS")
+        artifacts = os.environ.get("ORDON_E2E_ARTIFACTS")
         exposed: list[str] = [screen, stderr_log]
         if artifacts:
             exposed = write_artifacts(screen, stderr_log, artifacts)
@@ -3027,7 +3027,7 @@ def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> No
         for path in exposed:
             print(f"evidence: {path}")
         return
-    if not keep and os.environ.get("STEWARD_E2E_CLEANUP") == "1":
+    if not keep and os.environ.get("ORDON_E2E_CLEANUP") == "1":
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -3073,7 +3073,7 @@ def main() -> int:
 
     global E2E_LANG
     E2E_LANG = args.lang
-    base = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="steward-e2e-"))
+    base = os.path.realpath(args.keep or tempfile.mkdtemp(prefix="ordon-e2e-"))
     os.makedirs(base, exist_ok=True)
     base_readme = os.path.join(base, "README.md")
     base_sha = file_sha(base_readme)

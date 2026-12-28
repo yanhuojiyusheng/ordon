@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { bossWorktreeParametersSchema } from "../../src/tools/boss/worktree.js";
@@ -26,7 +26,7 @@ import {
 } from "../../src/workflow/graph-model.js";
 import { renderWorkflowGraph } from "../../src/workflow/graph-render.js";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { renderAwaitingSettlementWorkflowsBlock } from "../../src/workflow/settlement-summary.js";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.js";
@@ -46,7 +46,7 @@ async function waitFor(pred: () => boolean, timeoutMs = 10_000, label = "conditi
 }
 
 const tempDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length) {
@@ -123,7 +123,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 					assignedMember: "yan",
 					activations: 1,
 					outputSummary: "Aligned cost columns by display width",
-					outputPath: "/repo/.pi/steward/teams/default/members/worker-yan/deliverables/t-1.v1.md",
+					outputPath: "/repo/.pi/ordon/teams/default/members/worker-yan/deliverables/t-1.v1.md",
 					selfVerifySummary: "✓ pnpm vitest run cost.test.ts (12 passed)",
 					updatedAt: now,
 				},
@@ -307,7 +307,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 
 	it("E2E: Boss get_wf({ section: 'ready' }) and Manager disk ready view surface runtime vs self-reported verification, stale invalidation, eval, drift, and sibling overlap", async () => {
 		const dir = initGitRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -318,7 +318,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -475,7 +475,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 
 	it("E2E: stamps c1->c2 revisions across write -> check({run}) + eval -> polish, marks stale checks/evals across Host/Rack views, rebinds worker self-test across checkpoint, and appends stale audit note on finish_wf(merge: true)", async () => {
 		const dir = initGitRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -485,7 +485,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		saveTeam(paths, team);
 
 		const gates = new Map<string, (v: { status: "done" | "failed"; text: string }) => void>();
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			deliverToBoss: () => true,
 			idleCoalesceMs: 0,
@@ -675,7 +675,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 	});
 
 	it("supports non-Git artifact revisions (c1 -> c2), exact-revert revision reuse, concurrent-mutation staleness, and Fail-Closed unknown on unreadable worktrees", () => {
-		const tmpDir = mkdtempSync(join(tmpdir(), "steward-nongit-rev-"));
+		const tmpDir = mkdtempSync(join(tmpdir(), "ordon-nongit-rev-"));
 		tempDirs.push(tmpDir);
 		const draftPath = join(tmpDir, "draft.v1.md");
 		const polishPath = join(tmpDir, "polish.v1.md");
@@ -839,7 +839,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 				kind: "department",
 				worktreeId: deptId,
 				path: `/tmp/${deptId}`,
-				branch: `steward/${deptId}`,
+				branch: `ordon/${deptId}`,
 				commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			},
 		};
@@ -1030,12 +1030,12 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 
 		// 4) [WF DONE] & [WF BLOCKED] cards emit exact Schema-validated tool calls in `[next]`
 		const dir = initGitRepo();
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		const fakeHost = {
 			paths,
@@ -1106,10 +1106,10 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 
 	it("aligns preview, Host JSON, Rack JSON, and runtime settlement across non-Git worker pipelines and Git Manager read-only -> mutating run pipelines", async () => {
 		// Scenario 1: Non-Git project, ordinary Worker writes then runs check -> automatic in preview, Host JSON, Rack JSON, and actual runtime!
-		const nonGitDir = mkdtempSync(join(tmpdir(), "steward-nongit-settlement-"));
+		const nonGitDir = mkdtempSync(join(tmpdir(), "ordon-nongit-settlement-"));
 		tempDirs.push(nonGitDir);
 		writeFileSync(join(nonGitDir, "notes.txt"), "initial\n", "utf8");
-		const nonGitPaths = stewardPaths(nonGitDir);
+		const nonGitPaths = ordonPaths(nonGitDir);
 		ensureDirs(nonGitPaths);
 		const nonGitTeam = loadTeam(nonGitPaths);
 		hireMembers(nonGitTeam, nonGitPaths, [
@@ -1118,7 +1118,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		]);
 		saveTeam(nonGitPaths, nonGitTeam);
 
-		const nonGitRt = new StewardRuntime({ cwd: nonGitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		const nonGitRt = new OrdonRuntime({ cwd: nonGitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 		runtimes.push(nonGitRt);
 		const nonGitGates: Array<() => void> = [];
 		nonGitRt.pool.say = async () => {};
@@ -1214,7 +1214,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		// Scenario 2: Git repo, Manager launches read-only Agent -> mutating `{ run }` node:
 		// Preview & live running JSON (Host + Rack) MUST report conditional (`automatic: false`), and runtime stops at `awaiting_settlement`!
 		const gitDir = initGitRepo();
-		const gitPaths = stewardPaths(gitDir);
+		const gitPaths = ordonPaths(gitDir);
 		ensureDirs(gitPaths);
 		const gitTeam = loadTeam(gitPaths);
 		hireMembers(gitTeam, gitPaths, [
@@ -1223,7 +1223,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 		]);
 		saveTeam(gitPaths, gitTeam);
 
-		const gitRt = new StewardRuntime({ cwd: gitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		const gitRt = new OrdonRuntime({ cwd: gitDir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 		runtimes.push(gitRt);
 		const gitGates: Array<() => void> = [];
 		gitRt.pool.say = async () => {};

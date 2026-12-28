@@ -135,7 +135,7 @@ export class RosterController {
 	/**
 	 * Unified wrap-up after an org change (no extra LLM wake-up, no interrupting in-flight tasks):
 	 * 1. Immediately `rebind` idle members (refresh role/tools/system prompt) and mark running ones for rebind;
-	 * 2. Force-refresh the `[STEWARD ACTIVE]` injected block of affected members;
+	 * 2. Force-refresh the `[ORDON ACTIVE]` injected block of affected members;
 	 * 3. Append the org-change notice to live sessions via silent `pool.say` (`spawn: false`);
 	 * 4. Push the latest staffing context snapshot to everyone.
 	 */
@@ -182,7 +182,7 @@ export class RosterController {
 			const upMember = up !== "boss" ? this.host.team.members[up] : undefined;
 			const upLabel = up === "boss" ? "boss" : upMember ? `${upMember.codename}(${upMember.name})` : up;
 			const chain = this.formatMemberReportingChain(this.host.team, member);
-			const notice = `[steward] Org change notice: ${reasonFor(member)}. Current identity: ${roleLabel(member.role, "en")} (${member.role}), affiliation: ${departmentLabel(member, "en")}, direct lead: ${upLabel}, chain: ${chain}. Your [STEWARD ACTIVE] roster block has been updated; continue current work and follow the new structure for collaboration and reports.`;
+			const notice = `[ordon] Org change notice: ${reasonFor(member)}. Current identity: ${roleLabel(member.role, "en")} (${member.role}), affiliation: ${departmentLabel(member, "en")}, direct lead: ${upLabel}, chain: ${chain}. Your [ORDON ACTIVE] roster block has been updated; continue current work and follow the new structure for collaboration and reports.`;
 			if (typeof this.host.pool.say === "function") {
 				await this.host.pool.say(name, notice, { spawn: false }).catch(() => {});
 			}
@@ -246,7 +246,7 @@ export class RosterController {
 			for (const member of membersOf(this.host.team, current)) {
 				if (!excluded.has(member.name)) names.add(member.name);
 			}
-			// When an intermediate department is vacant, ordinary members at every level below it are directly stewarded by a higher manager; looking at the incumbent child.manager alone is not enough.
+			// When an intermediate department is vacant, ordinary members at every level below it are directly managed by a higher manager; looking at the incumbent child.manager alone is not enough.
 			for (const child of childDepartments(this.host.team, current)) pending.push(child.name);
 		}
 		return [...names].filter((name) => {
@@ -1226,7 +1226,7 @@ export class RosterController {
 			);
 			if (transferredToNew.length > 0 && targetName && targetManager) {
 				await this.host.syncMemberContext(targetManager, true).catch(() => {});
-				const mgrNotice = `[steward] Org change notice: members moved into department "${targetName}"${this.formatTransferredNoticeForManager(transferredToNew)}。`;
+				const mgrNotice = `[ordon] Org change notice: members moved into department "${targetName}"${this.formatTransferredNoticeForManager(transferredToNew)}。`;
 				if (typeof this.host.pool.say === "function") {
 					await this.host.pool.say(targetManager, mgrNotice, { spawn: false }).catch(() => {});
 				}
@@ -1553,7 +1553,7 @@ export class RosterController {
 	 * After creating a department or moving members into one that has an incumbent manager, transfer directly to the target department manager the unfinished tasks
 	 * that the initiator of this operation (or the former department manager departing in the same batch) assigned to the new members:
 	 * - Tasks in the new manager's own name are never transferred to itself (keep acceptance by the original superior);
-	 * - User-direct (`/steward focus`) tasks stay as they are, never hijacked;
+	 * - User-direct (`/ordon focus`) tasks stay as they are, never hijacked;
 	 * - Tasks originally assigned by the target manager update `assignerDepartment` in sync, so report routing is not misjudged as the old department's predecessor.
 	 */
 	private transferIncomingMemberTasks(

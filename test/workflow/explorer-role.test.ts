@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { LiveContext } from "../../src/extension/retention.ts";
-import { reportFile, sessionFile, stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, sessionFile, ordonPaths } from "../../src/project/paths.ts";
 import { RackPool, type RackProcess, rackSpawnEnv } from "../../src/rack/host.ts";
 import { ROLE_PREAMBLES } from "../../src/rack/member-cwd.ts";
 import { summarizeSessionUsage } from "../../src/rack/model-cost.ts";
@@ -28,7 +28,7 @@ import {
 	runExplorerDistillReset,
 } from "../../src/workflow/clone-seed.ts";
 import { buildMemberState } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { loadWorktrees } from "../../src/workflow/worktree.ts";
@@ -108,16 +108,16 @@ it("explorer/inject: shows only the single active task and hides queued backlog 
 });
 
 it("explorer/runtime: serial queue, never creates worktrees, auto-closes on done, resets context before next task, and unblocks boss root closure", async () => {
-	const dir = initGitRepo("steward-explorer-rt-");
+	const dir = initGitRepo("ordon-explorer-rt-");
 	const bossReceipts: Array<{ text: string; delivery?: string }> = [];
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
 		const rt = rtOf(
-			new StewardRuntime({
+			new OrdonRuntime({
 				cwd: dir,
 				sessionId: "sess-explorer-rt",
 				deliverToBoss: (text, delivery) => {
@@ -236,14 +236,14 @@ it("explorer/runtime: serial queue, never creates worktrees, auto-closes on done
 });
 
 it("explorer/runtime: failed explorer task stays pending_review, keeps its context, and a rework continues without a pre-task reset", async () => {
-	const dir = initGitRepo("steward-explorer-fail-");
+	const dir = initGitRepo("ordon-explorer-fail-");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-fail", deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-fail", deliverToBoss: () => {} }));
 		const order: string[] = [];
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -275,14 +275,14 @@ it("explorer/runtime: failed explorer task stays pending_review, keeps its conte
 });
 
 it("explorer/runtime: a paused team skips the post-task distillation (pause cannot interrupt it)", async () => {
-	const dir = initGitRepo("steward-explorer-paused-");
+	const dir = initGitRepo("ordon-explorer-paused-");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-paused", deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-paused", deliverToBoss: () => {} }));
 		const order: string[] = [];
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -311,14 +311,14 @@ it("explorer/runtime: a paused team skips the post-task distillation (pause cann
 });
 
 it("explorer/runtime: a queued ticket already delivered via report(done) before dequeue auto-closes instead of lingering in pending_review", async () => {
-	const dir = initGitRepo("steward-explorer-delivered-early-");
+	const dir = initGitRepo("ordon-explorer-delivered-early-");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-early", idleCoalesceMs: 0, deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-early", idleCoalesceMs: 0, deliverToBoss: () => {} }));
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false });
@@ -359,15 +359,15 @@ it("explorer/runtime: a queued ticket already delivered via report(done) before 
 });
 
 it("explorer/runtime: a registered report(done) followed by a failed closing turn still auto-closes (receipt already said so) and resets context", async () => {
-	const dir = initGitRepo("steward-explorer-done-then-fail-");
+	const dir = initGitRepo("ordon-explorer-done-then-fail-");
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
 		const bossReceipts: string[] = [];
-		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-explorer-done-fail", idleCoalesceMs: 0, deliverToBoss: (text) => { bossReceipts.push(text); } }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-done-fail", idleCoalesceMs: 0, deliverToBoss: (text) => { bossReceipts.push(text); } }));
 		let resetCount = 0;
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
@@ -407,10 +407,10 @@ it("explorer/runtime: a registered report(done) followed by a failed closing tur
 });
 
 it("explorer/delivery: standalone report(done) auto-closes and department explorer preserves command chain + critical escalation", async () => {
-	const { dir } = freshProject("steward-explorer-delivery-");
+	const { dir } = freshProject("ordon-explorer-delivery-");
 	const bossReceipts: string[] = [];
 	const memberInserts: Array<{ name: string; text: string }> = [];
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
@@ -419,7 +419,7 @@ it("explorer/delivery: standalone report(done) auto-closes and department explor
 	saveTeam(paths, team);
 
 	const rt = rtOf(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-explorer-delivery",
 			idleCoalesceMs: 0,
@@ -488,9 +488,9 @@ it("explorer/delivery: standalone report(done) auto-closes and department explor
 });
 
 it("explorer/delivery: a member directory escaping members/ degrades to a warning and never aborts a standalone auto-close", async () => {
-	const { dir } = freshProject("steward-explorer-escape-delivery-");
+	const { dir } = freshProject("ordon-explorer-escape-delivery-");
 	const warnings: string[] = [];
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
 		{ name: "m1", codename: "Mia", role: "manager", department: "core" },
@@ -505,7 +505,7 @@ it("explorer/delivery: a member directory escaping members/ degrades to a warnin
 	symlinkSync(outside, memberDirPath, "dir");
 
 	const rt = rtOf(
-		new StewardRuntime({
+		new OrdonRuntime({
 			cwd: dir,
 			sessionId: "sess-explorer-escape-delivery",
 			idleCoalesceMs: 0,
@@ -573,8 +573,8 @@ it("explorer/delivery: a member directory escaping members/ degrades to a warnin
 });
 
 it("explorer/distill: runs in-cache distillation, caps seed at 5000 chars, resets SessionManager to fresh root branch, preserves historical usage/cost, and falls back to prior seed on failure", async () => {
-	const { dir } = freshProject("steward-explorer-distill-");
-	const paths = stewardPaths(dir);
+	const { dir } = freshProject("ordon-explorer-distill-");
+	const paths = ordonPaths(dir);
 	const file = sessionFile(paths, "e1");
 	const sessionDir = join(paths.members, "e1");
 	mkdirSync(sessionDir, { recursive: true });
@@ -777,7 +777,7 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	const m2 = { role: "assistant", content: "findings" };
 	const m3 = { role: "user", content: EXPLORER_DISTILL_PROMPT };
 
-	const turn1 = live.apply("e1", [m1], { state: "[STEWARD ACTIVE]\nCurrent: t-1", scope: "t-1" });
+	const turn1 = live.apply("e1", [m1], { state: "[ORDON ACTIVE]\nCurrent: t-1", scope: "t-1" });
 	expect(turn1.length).toBe(2);
 	const frozenBlock = turn1[1];
 
@@ -849,7 +849,7 @@ it("explorer/distill-budget: scales to 10% of contextWindow with floor/ceiling/m
 	// Line-aware clipping preserves complete `path:line` entries instead of cutting mid-line.
 	const lines = [
 		"## Modules",
-		"- src/workflow/runtime.ts:100 — StewardRuntime root",
+		"- src/workflow/runtime.ts:100 — OrdonRuntime root",
 		"- src/workflow/clone-seed.ts:1073 — runExplorerDistillReset",
 		"- src/rack/rack.ts:1351 — resetExplorerContextInSession",
 	];
@@ -862,8 +862,8 @@ it("explorer/distill-budget: scales to 10% of contextWindow with floor/ceiling/m
 });
 
 it("explorer/distill-budget: skipped and fallback resets re-clip a carried seed to the current smaller budget", async () => {
-	const { dir } = freshProject("steward-explorer-reshrink-");
-	const paths = stewardPaths(dir);
+	const { dir } = freshProject("ordon-explorer-reshrink-");
+	const paths = ordonPaths(dir);
 	const file = sessionFile(paths, "e1");
 	const sessionDir = join(paths.members, "e1");
 	mkdirSync(sessionDir, { recursive: true });
@@ -971,7 +971,7 @@ it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBi
 
 	// 2) RackPool places explorer into a separate allowBili=false rack even when the allowBili=true rack has plenty of spare slots
 	const { dir, paths } = freshProject("explorer-rack-isolation");
-	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, stewardRoot: paths.root });
+	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, ordonRoot: paths.root });
 	const internal = pool as unknown as {
 		racks: Map<string, RackProcess>;
 		rackFor(name: string): RackProcess;
@@ -1035,7 +1035,7 @@ it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBi
 
 it("rack migration: a timed-out dropSession refuses the rebind, keeps the old binding, and migrates once the late acknowledgement lands", async () => {
 	const { dir, paths } = freshProject("rack-drop-timeout");
-	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, stewardRoot: paths.root });
+	const pool = new RackPool({ cwd: dir, rackSize: 6, sessionsDir: paths.members, ordonRoot: paths.root });
 	const internal = pool as unknown as {
 		racks: Map<string, RackProcess>;
 		rackFor(name: string): RackProcess;

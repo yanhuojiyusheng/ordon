@@ -39,7 +39,7 @@ from probe_screen import (
 )
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSION = f"steward-flicker-{uuid.uuid4().hex[:10]}"
+SESSION = f"ordon-flicker-{uuid.uuid4().hex[:10]}"
 TASK = "fix the typo in the README"
 LONG_PROMPT = "In one long unbroken stretch of prose describe what you just did to the README, at least 200 characters, no periods question marks or exclamation marks, and no line breaks: say it all in one go."
 
@@ -113,7 +113,7 @@ def main() -> int:
     if args.keep:
         parent = os.path.abspath(os.path.expanduser(args.keep))
         os.makedirs(parent, exist_ok=True)
-    cwd = tempfile.mkdtemp(prefix="steward-flicker-", dir=parent)
+    cwd = tempfile.mkdtemp(prefix="ordon-flicker-", dir=parent)
     with open(os.path.join(cwd, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# demo\n\nrecieve the message\n")
     print(f"working directory: {cwd}")
@@ -130,7 +130,7 @@ def main() -> int:
 
     try:
         nap(deadline, 9)
-        tm("send-keys", "-t", SESSION, f"/steward {TASK}", "C-m")
+        tm("send-keys", "-t", SESSION, f"/ordon {TASK}", "C-m")
 
         # The current flow has no approval dialog: the first hire batch enters the roster directly, so watch the roster on disk.
         ok, _ = wait_stage("direct hire enters the roster", lambda _: direct_hire_admitted(read_members(cwd)), 120, 0.5)
@@ -139,7 +139,7 @@ def main() -> int:
             return 2
         print(f"direct hire: OK ({sorted(read_members(cwd))})")
 
-        ok, _ = wait_stage("enter steward mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
+        ok, _ = wait_stage("enter ordon mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
         if not ok:
             return 2
 
@@ -152,7 +152,7 @@ def main() -> int:
         if not names:
             return 2
 
-        tm("send-keys", "-t", SESSION, f"/steward switch {names[0]}", "C-m")
+        tm("send-keys", "-t", SESSION, f"/ordon switch {names[0]}", "C-m")
         nap(deadline, 2)
         ok, _ = wait_stage("switch to that member", lambda t: panel_window(t) is not None, 20, 0.5)
         if not ok:

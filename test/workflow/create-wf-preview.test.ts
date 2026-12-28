@@ -10,19 +10,19 @@
 import { existsSync, } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
 	return freshTemplateRepo(tag, { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
-function makeRuntime(dir: string): { rt: StewardRuntime; runCalls: string[] } {
-	const rt = new StewardRuntime({
+function makeRuntime(dir: string): { rt: OrdonRuntime; runCalls: string[] } {
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-preview-${Date.now()}`,
 		idleCoalesceMs: 0,
@@ -45,7 +45,7 @@ function makeRuntime(dir: string): { rt: StewardRuntime; runCalls: string[] } {
 
 it("previews multi-component compilation facts (topological levels, pool/dept targets, worktrees, implicit guards, verdicts, loops, outputs) with zero side effects", async () => {
 	const dir = freshGitRepo("wf-preview-complex");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -139,7 +139,7 @@ it("previews multi-component compilation facts (topological levels, pool/dept ta
 
 it("previews external upstream dependencies, explicit outputs, rework rounds, Manager RPC, and rejects invalid graphs without side effects", async () => {
 	const dir = freshGitRepo("wf-preview-ext-rework");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -233,7 +233,7 @@ it("previews external upstream dependencies, explicit outputs, rework rounds, Ma
 
 it("separates Worktree, Access, and Settlement accurately for non-isolated writers, mutating/read-only run nodes, and manager targets", async () => {
 	const dir = freshGitRepo("wf-preview-axes");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -376,7 +376,7 @@ it("separates Worktree, Access, and Settlement accurately for non-isolated write
 
 it("reports conditional settlement when a read-only entry node guards a downstream writer", async () => {
 	const dir = freshGitRepo("wf-preview-conditional-settlement");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -385,7 +385,7 @@ it("reports conditional settlement when a read-only entry node guards a downstre
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-preview-conditional",
 		idleCoalesceMs: 0,
@@ -428,7 +428,7 @@ it("reports conditional settlement when a read-only entry node guards a downstre
 
 it("surfaces [Potential write overlap] warnings in create_wf preview for cross-component and live-task collisions without intra-component false positives", async () => {
 	const dir = freshGitRepo("wf-preview-overlap");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -519,7 +519,7 @@ it("surfaces [Potential write overlap] warnings in create_wf preview for cross-c
 
 it("reports topological levels without claiming parallel execution for mutually exclusive conditional branches", async () => {
 	const dir = freshGitRepo("wf-preview-branches");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -568,7 +568,7 @@ it("reports topological levels without claiming parallel execution for mutually 
 
 it("highlights entry nodes, genuine concurrency, back edges, shared loop budgets, failure destinations, shared workspace, and settlement owner in create_wf and update_wf previews", async () => {
 	const dir = freshGitRepo("wf-preview-predictability");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -715,7 +715,7 @@ it("highlights entry nodes, genuine concurrency, back edges, shared loop budgets
 
 it("propagates ancestor pass/fail exclusivity across multi-hop branches and includes always edges alongside fail edges in Failure destinations", async () => {
 	const dir = freshGitRepo("wf-preview-indirect-exclusivity");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "r1", codename: "Mira", role: "reviewer", department: "" }]);
@@ -808,7 +808,7 @@ it("propagates ancestor pass/fail exclusivity across multi-hop branches and incl
 
 it("reports writable agent verdict gates and read-only agent gates in Failure destinations consistently", async () => {
 	const dir = freshGitRepo("wf-preview-write-agent-verdict-gate");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "" }]);
@@ -877,7 +877,7 @@ it("reports writable agent verdict gates and read-only agent gates in Failure de
 
 it("accurately previews omitted-join concurrency, explicit join:all failure remediation concurrency, join-deferred failures, and loop-priority failure destinations", async () => {
 	const dir = freshGitRepo("wf-preview-join-loop-parity");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1057,7 +1057,7 @@ function waitUntilPreview(predicate: () => boolean, timeoutMs = 10_000, label = 
 
 it("previews the inherited parent pipeline worktree for Manager child workflows (create + rework) so preview matches real creation", async () => {
 	const dir = freshGitRepo("wf-preview-inherited-parent-wt");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [

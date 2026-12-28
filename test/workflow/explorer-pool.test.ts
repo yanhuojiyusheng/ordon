@@ -1,16 +1,16 @@
 
 import { rmSync, } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createHireTool } from "../../src/tools/boss/hire.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -26,7 +26,7 @@ afterEach(async () => {
 });
 
 function initGitRepo(prefix: string): string {
-	const dir = freshTemplateRepo(prefix.replace(/^steward-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
+	const dir = freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "a.ts": "export const a = 1;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "initial" });
 	tmpDirs.push(dir);
 	return dir;
 }
@@ -42,14 +42,14 @@ async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "co
 
 describe("explorer homogeneous member pools", () => {
 	it("supports creating temporary explorer pools, parallel + queued independent clean-room workflows, and read-only auto-completion", async () => {
-		const dir = initGitRepo("steward-explorer-pool-");
-		const paths = stewardPaths(dir);
+		const dir = initGitRepo("ordon-explorer-pool-");
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 		runtimes.push(rt);
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

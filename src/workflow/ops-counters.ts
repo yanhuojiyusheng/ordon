@@ -1,16 +1,16 @@
 /**
- * Objective team-level operational event counters (`.pi/steward/teams/<name>/ops-counters.json`).
+ * Objective team-level operational event counters (`.pi/ordon/teams/<name>/ops-counters.json`).
  *
  * Stores strictly non-negative integer counts of mechanical runtime events — notification emissions,
  * deliveries, stale suppressions, worktree syncs, integration conflicts, snapshot creations/cleanups,
  * and verification expirations — with zero free text, zero PII, zero subjective scoring, and zero
- * default model-context injection. Surfaced on demand only in `/steward cost`.
+ * default model-context injection. Surfaced on demand only in `/ordon cost`.
  */
 
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withFileLock } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 
@@ -74,11 +74,11 @@ export function hasAnyOpsCounters(c: TeamOpsCounters | undefined): boolean {
 	return false;
 }
 
-export function opsCountersFile(paths: Pick<StewardPaths, "root">): string {
+export function opsCountersFile(paths: Pick<OrdonPaths, "root">): string {
 	return join(paths.root, OPS_COUNTERS_FILENAME);
 }
 
-function opsCountersLockPath(paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>): string {
+function opsCountersLockPath(paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>): string {
 	return paths.locks ? join(paths.locks, OPS_COUNTERS_LOCK_FILE) : join(paths.root, OPS_COUNTERS_LOCK_FILE);
 }
 
@@ -98,7 +98,7 @@ export function normalizeOpsCounters(raw: unknown): TeamOpsCounters {
 }
 
 /** Read durable team operational counters (read-only, best-effort, never throws). */
-export function readOpsCounters(paths: Pick<StewardPaths, "root">): TeamOpsCounters {
+export function readOpsCounters(paths: Pick<OrdonPaths, "root">): TeamOpsCounters {
 	const file = opsCountersFile(paths);
 	const text = readRegularFileSync(file);
 	if (text === undefined) return emptyOpsCounters();
@@ -111,7 +111,7 @@ export function readOpsCounters(paths: Pick<StewardPaths, "root">): TeamOpsCount
 
 /** Atomically increment one or more team operational counters (best-effort; never throws or blocks runtime). */
 export function incrementOpsCounters(
-	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 	deltas: Partial<Record<OpsCounterKey, number>>,
 ): TeamOpsCounters {
 	const positive: Array<[OpsCounterKey, number]> = [];

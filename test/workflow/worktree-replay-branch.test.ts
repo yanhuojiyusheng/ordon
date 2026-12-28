@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import { buildSampleTeam, rtOf } from "./_task-model-fixture.ts";
 import { freshRepo } from "./_worktree-fixture.ts";
@@ -10,7 +10,7 @@ it("worktree-replay-branch: member-created replay branch merges cleanly and unbl
 	const dir = freshRepo("wt-replay-ok");
 	try {
 		buildSampleTeam(dir);
-		const rt = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-wt-replay", deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-wt-replay", deliverToBoss: () => {} }));
 		rt.pool.setContext = async () => {};
 		rt.pool.setMemberDir = async () => {};
 		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
@@ -35,12 +35,12 @@ it("worktree-replay-branch: member-created replay branch merges cleanly and unbl
 			expect(preview.message).toContain("ret/xiaoyue-824");
 			expect(preview.diff).toContain("clean replayed patch");
 
-			// Merge via coordinator: must merge the actual replay branch `ret/xiaoyue-824` (not the untouched `steward/t-replay-1`).
+			// Merge via coordinator: must merge the actual replay branch `ret/xiaoyue-824` (not the untouched `ordon/t-replay-1`).
 			const merged = await rt.settleWorktree("t-replay-1", "merge");
 			expect(merged.ok, `replay branch merge should succeed: ${merged.message}`).toBe(true);
 			expect(readFileSync(join(dir, "replay.txt"), "utf8")).toBe("clean replayed patch\n");
 			expect(existsSync(record.path)).toBe(false);
-			// Steward temporary branch is cleaned up; custom replay branch is not force-deleted.
+			// Ordon temporary branch is cleaned up; custom replay branch is not force-deleted.
 			expect(wt.git(dir, ["branch", "--list", record.branch]).stdout.trim()).toBe("");
 			expect(wt.git(dir, ["branch", "--list", "ret/xiaoyue-824"]).stdout.trim()).toContain("ret/xiaoyue-824");
 		} finally {
@@ -77,7 +77,7 @@ it("worktree-replay-branch: syncWorktree works on a replay branch and a replay b
 	}
 });
 
-it("worktree-replay-branch: safety guards still hard-block department branch drift, protected trunk/base switches, steward sibling branches, and detached HEAD", () => {
+it("worktree-replay-branch: safety guards still hard-block department branch drift, protected trunk/base switches, ordon sibling branches, and detached HEAD", () => {
 	const dir = freshRepo("wt-replay-guards");
 	try {
 		// 1) Department worktree switching to any other branch is still refused.
@@ -90,9 +90,9 @@ it("worktree-replay-branch: safety guards still hard-block department branch dri
 		expect(deptMerge.ok).toBe(false);
 		expect(deptMerge.reason).toContain("does not match");
 
-		// 2) Task worktree switching to another Steward-managed branch is refused.
+		// 2) Task worktree switching to another Ordon-managed branch is refused.
 		const taskA = wt.createWorktree({ root: dir, taskId: "t-guard-a" });
-		wt.git(taskA.path, ["checkout", "-b", "steward/t-forged"], false);
+		wt.git(taskA.path, ["checkout", "-b", "ordon/t-forged"], false);
 		const forgedMerge = wt.mergeWorktree(taskA);
 		expect(forgedMerge.ok).toBe(false);
 		expect(forgedMerge.reason).toContain("does not match");

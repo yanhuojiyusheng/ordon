@@ -1,6 +1,6 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
-import { StewardViewComponent, ViewFeed } from "../../src/tui/view/index.ts";
+import { OrdonViewComponent, ViewFeed } from "../../src/tui/view/index.ts";
 import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type SnapshotSource, type TUI } from "./_view-helpers.ts";
 
 describe("view-timeline-cursor", () => {
@@ -9,7 +9,7 @@ describe("view-timeline-cursor", () => {
 		timelineMode: string;
 		timelineCursor: number;
 	}
-	/** feed private message array: shrink the flow after `/steward clear` or a team reload. */
+	/** feed private message array: shrink the flow after `/ordon clear` or a team reload. */
 	interface FeedInner {
 		messages: unknown[];
 	}
@@ -18,7 +18,7 @@ describe("view-timeline-cursor", () => {
 		animator: { active: { msg: { summary: string } }[] };
 	}
 
-	function mountView(count: number): { comp: StewardViewComponent; feed: ViewFeed; prefs: FeedPrefs } {
+	function mountView(count: number): { comp: OrdonViewComponent; feed: ViewFeed; prefs: FeedPrefs } {
 		const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(1, 2), {
 			statuses: new Map([["w1_1", { name: "w1_1", state: "running", lastEventAt: 60_000 }]]),
 		});
@@ -29,11 +29,11 @@ describe("view-timeline-cursor", () => {
 			}));
 		}
 		const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-		const comp = new StewardViewComponent(
+		const comp = new OrdonViewComponent(
 			fakeTui,
 			fakeTheme("dark"),
 			feed,
-			dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+			dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 				getSource: () => source,
 				isInMode: () => true,
 				getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -47,7 +47,7 @@ describe("view-timeline-cursor", () => {
 	}
 
 	/** Shrink the flow to the first `keep` rows and re-render so snapshot and cursor face the new length. */
-	function shrinkFeed(feed: ViewFeed, comp: StewardViewComponent, keep: number): void {
+	function shrinkFeed(feed: ViewFeed, comp: OrdonViewComponent, keep: number): void {
 		peek<FeedInner>(feed).messages = feed.allMessages().slice(0, keep);
 		comp.render(110);
 	}
@@ -123,7 +123,7 @@ describe("view-timeline-expanded-bottom", () => {
 		timelineCursor: number;
 	}
 
-	function mountView(count: number): { comp: StewardViewComponent; prefs: FeedPrefs } {
+	function mountView(count: number): { comp: OrdonViewComponent; prefs: FeedPrefs } {
 		const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(1, 2), {
 			statuses: new Map([["w1_1", { name: "w1_1", state: "running", lastEventAt: 60_000 }]]),
 		});
@@ -134,11 +134,11 @@ describe("view-timeline-expanded-bottom", () => {
 			}));
 		}
 		const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
-		const comp = new StewardViewComponent(
+		const comp = new OrdonViewComponent(
 			fakeTui,
 			fakeTheme("dark"),
 			feed,
-			dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+			dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 				getSource: () => source,
 				isInMode: () => true,
 				getBossUsage: () => ({ cost: 0, tokens: 0 }),
@@ -197,7 +197,7 @@ describe("view-timeline-paging", () => {
 	function mountView(
 		count: number,
 		size: { rows: number; columns: number; depts?: number; workers?: number } = { rows: 32, columns: 110 },
-	): { comp: StewardViewComponent; feed: ViewFeed; prefs: FeedPrefs } {
+	): { comp: OrdonViewComponent; feed: ViewFeed; prefs: FeedPrefs } {
 		const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(size.depts ?? 1, size.workers ?? 2), {
 			statuses: new Map([["w1_1", { name: "w1_1", state: "running", lastEventAt: 60_000 }]]),
 		});
@@ -208,11 +208,11 @@ describe("view-timeline-paging", () => {
 			}));
 		}
 		const fakeTui = dev<TUI>({ terminal: { rows: size.rows, columns: size.columns }, requestRender() {} });
-		const comp = new StewardViewComponent(
+		const comp = new OrdonViewComponent(
 			fakeTui,
 			fakeTheme("dark"),
 			feed,
-			dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+			dev<ConstructorParameters<typeof OrdonViewComponent>[3]>({
 				getSource: () => source,
 				isInMode: () => true,
 				getBossUsage: () => ({ cost: 0, tokens: 0 }),

@@ -2,11 +2,11 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { authorize } from "../../team/authz.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../../workflow/board-edit.js";
 import { withBoardLock } from "../../team/team.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { boardToolDocs, bossBoardParametersSchema } from "../org-tool-schemas.js";
 
 export function createBoardTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossBoardParametersSchema> {
 	const docs = boardToolDocs("boss");
 	return {
@@ -139,7 +139,7 @@ export function createBoardTool(
 					details: { length: text.length },
 				};
 			}
-			// Root board writes land under `.pi/steward/` (not repository source) and `boss.md` instructs Boss to seed
+			// Root board writes land under `.pi/ordon/` (not repository source) and `boss.md` instructs Boss to seed
 			// goals/boundaries on the root board right after `create_task({ target: "boss" })`, even before first `hire`.
 			// The read-modify-write runs inside one cross-process board lock so two concurrent prepends never lose an entry.
 			const outcome = withBoardLock(runtime.paths, () => {

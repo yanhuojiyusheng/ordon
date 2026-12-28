@@ -4,15 +4,15 @@ import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { loadConfig, patchConfigFile, type ConfigPatch, type ConfigScope } from "../../src/project/config.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { memberWaitTimeoutMsOf } from "../../src/rack/rack-protocol.ts";
-import { DEFAULT_CONFIG, type StewardConfig } from "../../src/team/types.ts";
+import { DEFAULT_CONFIG, type OrdonConfig } from "../../src/team/types.ts";
 import { createWaitTool, type WaitRequest } from "../../src/tools/wait.ts";
 import {
 	formatSettingsSummary,
 	parseSettingCliAssignment,
-	StewardSettingsComponent,
-	type StewardSettingsBridge,
+	OrdonSettingsComponent,
+	type OrdonSettingsBridge,
 } from "../../src/tui/settings.ts";
 import { resolveWaitSeconds } from "../../src/workflow/wait-barrier.ts";
 
@@ -106,15 +106,15 @@ it("settings/cli-duration: other numeric branches likewise never let NaN through
 	expect(offSpan.ok && offSpan.patch.directSpanRemindThreshold === 0).toBe(true);
 });
 
-function createPanelHarness(initial: Partial<StewardConfig>) {
-	let cfg: StewardConfig = {
+function createPanelHarness(initial: Partial<OrdonConfig>) {
+	let cfg: OrdonConfig = {
 		...DEFAULT_CONFIG,
 		language: "en",
 		...initial,
 		memberCompaction: { ...DEFAULT_CONFIG.memberCompaction, ...(initial.memberCompaction ?? {}) },
 	};
 	const patches: ConfigPatch[] = [];
-	const bridge: StewardSettingsBridge = {
+	const bridge: OrdonSettingsBridge = {
 		getConfig: () => cfg,
 		getAvailableScopes: () => ["project"],
 		getInitialScope: () => "project",
@@ -145,7 +145,7 @@ function createPanelHarness(initial: Partial<StewardConfig>) {
 			return { ok: true, message: "saved", config: cfg };
 		},
 	};
-	const panel = new StewardSettingsComponent(bridge, undefined, () => {});
+	const panel = new OrdonSettingsComponent(bridge, undefined, () => {});
 	return {
 		panel,
 		getConfig: () => cfg,
@@ -357,16 +357,16 @@ it("settings/waitTimeoutMs: supports CLI/TUI editing, config layering, member ra
 	expect(h.getConfig().waitTimeoutMs).toBe(7_200_000);
 
 	// 4) Three-layer config load + patchConfigFile + memberWaitTimeoutMsOf hot-read.
-	const dir = mkdtempSync(join(tmpdir(), "steward-wait-timeout-cfg-"));
-	const prevGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
-	const prevEnvWait = process.env.PI_STEWARD_WAIT_SECONDS;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wait-timeout-cfg-"));
+	const prevGlobal = process.env.PI_ORDON_GLOBAL_CONFIG;
+	const prevEnvWait = process.env.PI_ORDON_WAIT_SECONDS;
 	try {
 		const globalCfg = join(dir, "global-config.json");
 		writeFileSync(globalCfg, JSON.stringify({ waitTimeoutMs: 45 * 60_000 }), "utf8");
-		process.env.PI_STEWARD_GLOBAL_CONFIG = globalCfg;
-		delete process.env.PI_STEWARD_WAIT_SECONDS;
+		process.env.PI_ORDON_GLOBAL_CONFIG = globalCfg;
+		delete process.env.PI_ORDON_WAIT_SECONDS;
 
-		const teamPaths = stewardPaths(dir, "alpha");
+		const teamPaths = ordonPaths(dir, "alpha");
 		mkdirSync(teamPaths.root, { recursive: true });
 		expect(loadConfig(teamPaths).waitTimeoutMs).toBe(45 * 60_000);
 		expect(memberWaitTimeoutMsOf(teamPaths.root)).toBe(45 * 60_000);
@@ -401,13 +401,13 @@ it("settings/waitTimeoutMs: supports CLI/TUI editing, config layering, member ra
 		const text2 = res2.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
 		expect(text2).toContain("90s fallback");
 
-		process.env.PI_STEWARD_WAIT_SECONDS = "7";
+		process.env.PI_ORDON_WAIT_SECONDS = "7";
 		expect(resolveWaitSeconds(dynamicWaitMs)).toBe(7);
 	} finally {
-		if (prevGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
-		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobal;
-		if (prevEnvWait === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
-		else process.env.PI_STEWARD_WAIT_SECONDS = prevEnvWait;
+		if (prevGlobal === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = prevGlobal;
+		if (prevEnvWait === undefined) delete process.env.PI_ORDON_WAIT_SECONDS;
+		else process.env.PI_ORDON_WAIT_SECONDS = prevEnvWait;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

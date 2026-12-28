@@ -1,5 +1,5 @@
 /**
- * Global crash log (default `~/.pi/steward/logs/crash.log`).
+ * Global crash log (default `~/.pi/ordon/logs/crash.log`).
  *
  * Runtime dependencies are only `node:*` plus the equally strip-types-safe `lock.ts` and `workflow/report.ts`: those are
  * imported with a `.ts` suffix so `src/rack/rack.ts` resolves them when run directly under Node
@@ -10,7 +10,7 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } f
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { clipText, readRegularFileSync, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
-import { pickLang, type StewardLanguage } from "../i18n/index.ts";
+import { pickLang, type OrdonLanguage } from "../i18n/index.ts";
 import { tryFileLock } from "./lock.ts";
 
 /** Cap for a single crash log (default 2 MiB); once exceeded it rotates to `crash.log.1`, keeping at most two files. */
@@ -40,21 +40,21 @@ export interface CrashLogEntry {
 	/** Captured exception object (stack / message extracted automatically). */
 	error?: unknown;
 	/** UI language: chooses the language of the head/tail truncation marker; defaults to en. */
-	lang?: StewardLanguage;
+	lang?: OrdonLanguage;
 }
 
 /**
- * Global crash log path (default `~/.pi/steward/logs/crash.log`).
- * `PI_STEWARD_CRASH_LOG` can override the path; empty or `"none"` disables writing (used for test isolation).
+ * Global crash log path (default `~/.pi/ordon/logs/crash.log`).
+ * `PI_ORDON_CRASH_LOG` can override the path; empty or `"none"` disables writing (used for test isolation).
  */
 export function globalCrashLogPath(): string | undefined {
-	const override = process.env.PI_STEWARD_CRASH_LOG;
+	const override = process.env.PI_ORDON_CRASH_LOG;
 	if (override !== undefined) {
 		const trimmed = override.trim();
 		if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
 		return trimmed;
 	}
-	return join(homedir(), ".pi/steward", "logs", "crash.log");
+	return join(homedir(), ".pi/ordon", "logs", "crash.log");
 }
 
 /** Turn any thrown value into stack text suitable for the log. */
@@ -102,7 +102,7 @@ export function extractErrorHeadline(stderr: string): string | undefined {
 	return clipText(redactCommandSecrets(chosen), MAX_HEADLINE_CHARS);
 }
 
-function clipDetail(text: string, lang?: StewardLanguage): string {
+function clipDetail(text: string, lang?: OrdonLanguage): string {
 	if (text.length <= DEFAULT_MAX_DETAIL_CHARS) return text;
 	const headLen = 4096;
 	const tailLen = DEFAULT_MAX_DETAIL_CHARS - headLen - 64;
@@ -229,7 +229,7 @@ export function appendCrashLog(
 	}
 }
 
-/** Read the last N lines of the global crash log for `/steward logs`. */
+/** Read the last N lines of the global crash log for `/ordon logs`. */
 export function readCrashLogTail(
 	maxLines = 60,
 	pathOverride?: string,

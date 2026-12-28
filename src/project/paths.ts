@@ -7,14 +7,14 @@ import { readRegularFileSync } from "../workflow/safe-read-file.ts";
 import { replaceFileAtomic } from "./atomic-file.ts";
 import { withStateLock } from "./lock.ts";
 
-import { LEGACY_STEWARD_DIR, PAUSE_STATE_FILE, STEWARD_DIR, STEWARD_LOCK_DIR } from "./state-paths.ts";
+import { LEGACY_ORDON_DIR, PAUSE_STATE_FILE, ORDON_DIR, ORDON_LOCK_DIR } from "./state-paths.ts";
 
-export { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR };
-/** Default team name (with no name chosen, state lives in `.pi/steward/teams/default/`). */
+export { LEGACY_ORDON_DIR, ORDON_DIR, ORDON_LOCK_DIR };
+/** Default team name (with no name chosen, state lives in `.pi/ordon/teams/default/`). */
 export const DEFAULT_TEAM = "default";
-/** Team root directory name (all teams live under `.pi/steward/teams/<name>/`, the default team under `teams/default/`). */
+/** Team root directory name (all teams live under `.pi/ordon/teams/<name>/`, the default team under `teams/default/`). */
 export const TEAMS_DIR = "teams";
-/** Name of the project's default active-team pointer file (`.pi/steward/active-team`). */
+/** Name of the project's default active-team pointer file (`.pi/ordon/active-team`). */
 export const ACTIVE_TEAM_FILE = "active-team";
 
 const TEAM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -39,17 +39,17 @@ export function assertNamedTeam(name: string): string {
 }
 
 /**
- * User-level global config file path (defaults to `~/.pi/steward/config.json`).
- * The env var `PI_STEWARD_GLOBAL_CONFIG` can override it; empty or `"none"` disables global config (used for test isolation).
+ * User-level global config file path (defaults to `~/.pi/ordon/config.json`).
+ * The env var `PI_ORDON_GLOBAL_CONFIG` can override it; empty or `"none"` disables global config (used for test isolation).
  */
 export function globalConfigPath(): string | undefined {
-	const override = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	const override = process.env.PI_ORDON_GLOBAL_CONFIG;
 	if (override !== undefined) {
 		const trimmed = override.trim();
 		if (!trimmed || trimmed.toLowerCase() === "none") return undefined;
 		return trimmed;
 	}
-	return join(homedir(), STEWARD_DIR, "config.json");
+	return join(homedir(), ORDON_DIR, "config.json");
 }
 
 /**
@@ -57,18 +57,18 @@ export function globalConfigPath(): string | undefined {
  *
  * Every path derives from the root, so no string concatenation is scattered around.
  */
-export interface StewardPaths {
+export interface OrdonPaths {
 	/** Project directory, so the roster can record the project root. */
 	projectRoot: string;
-	/** Current team name (defaults to `"default"`, i.e. `.pi/steward/teams/<name>/`). */
+	/** Current team name (defaults to `"default"`, i.e. `.pi/ordon/teams/<name>/`). */
 	teamName: string;
-	/** State directory root (all teams under `.pi/steward/teams/<name>`, the default team under `.pi/steward/teams/default`). */
+	/** State directory root (all teams under `.pi/ordon/teams/<name>`, the default team under `.pi/ordon/teams/default`). */
 	root: string;
-	/** Cross-process lock files, kept when state is cleared (all teams isolated under `.pi/steward-locks/teams/<name>`). */
+	/** Cross-process lock files, kept when state is cleared (all teams isolated under `.pi/ordon-locks/teams/<name>`). */
 	locks: string;
-	/** Project-shared config file (`.pi/steward/config.json`, backing the three-layer config inheritance). */
+	/** Project-shared config file (`.pi/ordon/config.json`, backing the three-layer config inheritance). */
 	projectConfig: string;
-	/** Project-shared tmp directory (`.pi/steward/tmp/`; boss and members drop temp logs/verification artifacts there, swept by TTL, and `/steward clear --tmp` empties it manually). */
+	/** Project-shared tmp directory (`.pi/ordon/tmp/`; boss and members drop temp logs/verification artifacts there, swept by TTL, and `/ordon clear --tmp` empties it manually). */
 	tmp: string;
 	/** Role prompts, human-editable */
 	agents: string;
@@ -86,19 +86,19 @@ export interface StewardPaths {
 	config: string;
 	/** Confirmed staffing plan (human-readable markdown) */
 	plan: string;
-	/** Unconfirmed draft body (read by `/steward plan` and the approval dialog's "view full text"). */
+	/** Unconfirmed draft body (read by `/ordon plan` and the approval dialog's "view full text"). */
 	planDraft: string;
 	/** Root shared board: boss writes global goals/constraints/baselines */
 	board: string;
-	/** Department-level shared board directory in the active team root (`.pi/steward/teams/<name>/boards/<dept>.md`) */
+	/** Department-level shared board directory in the active team root (`.pi/ordon/teams/<name>/boards/<dept>.md`) */
 	boards: string;
 	/** Compact facts auto-shared by finished tasks (read-only across members within the same task) */
 	facts: string;
-	/** Runtime log directory in the active team root (`.pi/steward/teams/<name>/logs/`) */
+	/** Runtime log directory in the active team root (`.pi/ordon/teams/<name>/logs/`) */
 	logs: string;
 	/** Task-level collaboration metrics (JSONL, one line appended per settled task) */
 	metrics: string;
-	/** Active live-DAG workflow ledger (`.pi/steward/teams/<name>/workflows.json`) */
+	/** Active live-DAG workflow ledger (`.pi/ordon/teams/<name>/workflows.json`) */
 	workflows: string;
 	/** Archived completed/cancelled workflow history (JSONL, kept across restarts) */
 	workflowHistory: string;
@@ -106,7 +106,7 @@ export interface StewardPaths {
 	taskHistory: string;
 	/** Objective per-member capability & completion profiles (JSON, resettable independently of task-history.jsonl) */
 	memberProfiles: string;
-	/** `/steward view` collaboration message timeline (JSONL, kept across restarts) */
+	/** `/ordon view` collaboration message timeline (JSONL, kept across restarts) */
 	timeline: string;
 	/** Turn-level token trace log (JSONL, one line per model round trip) */
 	tokenTrace: string;
@@ -117,13 +117,13 @@ export interface StewardPaths {
 }
 
 /**
- * Project-level steward root (without a team subdirectory): holds **project-level** files such as `teams/`,
- * `active-team` and `config.json`. The new location `.pi/steward` wins; when the new location has no project-level
- * state yet but the legacy `.steward/teams/` exists, keep reading the legacy directory.
+ * Project-level ordon root (without a team subdirectory): holds **project-level** files such as `teams/`,
+ * `active-team` and `config.json`. The new location `.pi/ordon` wins; when the new location has no project-level
+ * state yet but the legacy `.ordon/teams/` exists, keep reading the legacy directory.
  */
-export function projectStewardRoot(root: string): string {
-	const next = join(root, STEWARD_DIR);
-	const legacy = join(root, LEGACY_STEWARD_DIR);
+export function projectOrdonRoot(root: string): string {
+	const next = join(root, ORDON_DIR);
+	const legacy = join(root, LEGACY_ORDON_DIR);
 	if (!existsSync(next)) return existsSync(legacy) ? legacy : next;
 	const hasNextState =
 		existsSync(join(next, TEAMS_DIR)) ||
@@ -133,13 +133,13 @@ export function projectStewardRoot(root: string): string {
 }
 
 /**
- * Existing team state directory for the given team (including `default`): new `.pi/steward/teams/<name>` first,
- * legacy `.steward/teams/<name>` as fallback. If new `teams/default` is an empty shell (no `team.json`) while
+ * Existing team state directory for the given team (including `default`): new `.pi/ordon/teams/<name>` first,
+ * legacy `.ordon/teams/<name>` as fallback. If new `teams/default` is an empty shell (no `team.json`) while
  * legacy `teams/default/team.json` exists, prefer the legacy location.
  */
 function existingTeamDir(root: string, teamName: string): string | undefined {
-	const nextDir = join(root, STEWARD_DIR, TEAMS_DIR, teamName);
-	const legacyDir = join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, teamName);
+	const nextDir = join(root, ORDON_DIR, TEAMS_DIR, teamName);
+	const legacyDir = join(root, LEGACY_ORDON_DIR, TEAMS_DIR, teamName);
 	if (teamName === DEFAULT_TEAM) {
 		if (existsSync(join(nextDir, "team.json"))) return nextDir;
 		if (existsSync(join(legacyDir, "team.json"))) return legacyDir;
@@ -150,10 +150,10 @@ function existingTeamDir(root: string, teamName: string): string | undefined {
 }
 
 /**
- * State directory root for the default team `default`: always `.pi/steward/teams/default` (no longer flat under `.pi/steward/`).
+ * State directory root for the default team `default`: always `.pi/ordon/teams/default` (no longer flat under `.pi/ordon/`).
  */
 export function defaultTeamRoot(root: string): string {
-	return existingTeamDir(root, DEFAULT_TEAM) ?? join(projectStewardRoot(root), TEAMS_DIR, DEFAULT_TEAM);
+	return existingTeamDir(root, DEFAULT_TEAM) ?? join(projectOrdonRoot(root), TEAMS_DIR, DEFAULT_TEAM);
 }
 
 /** Look up an existing named team directory (new location first, legacy fallback). */
@@ -161,28 +161,28 @@ function namedTeamDir(root: string, teamName: string): string | undefined {
 	return existingTeamDir(root, teamName);
 }
 
-/** Project-level shared tmp directory path (`.pi/steward/tmp`). */
+/** Project-level shared tmp directory path (`.pi/ordon/tmp`). */
 export function projectTmpDir(root: string): string {
-	return join(projectStewardRoot(root), "tmp");
+	return join(projectOrdonRoot(root), "tmp");
 }
 
-/** Project-level sandbox toolchain cache root (`.pi/steward/sandbox-cache`). */
+/** Project-level sandbox toolchain cache root (`.pi/ordon/sandbox-cache`). */
 export function projectSandboxCacheDir(root: string): string {
-	return join(projectStewardRoot(root), "sandbox-cache");
+	return join(projectOrdonRoot(root), "sandbox-cache");
 }
 
-/** Directory holding the per-team roster version stamps, at the project level (`.pi/steward/roster-version/`). */
+/** Directory holding the per-team roster version stamps, at the project level (`.pi/ordon/roster-version/`). */
 const ROSTER_VERSION_DIR = "roster-version";
 
 /**
  * Path of the monotonic roster version stamp of a team: `{ "revision": n, "clearedAt": iso }`.
  *
- * It lives at the **project level** (next to `config.json`), never inside the team state directory, so `wipeStewardState` /
+ * It lives at the **project level** (next to `config.json`), never inside the team state directory, so `wipeOrdonState` /
  * `deleteTeamState` can remove the roster (`team.json`) without losing the version watermark: a session that took its roster
  * snapshot before the wipe must never write that snapshot back (the stamp makes its revision older than an empty roster's).
  */
 export function rosterStampFile(root: string, teamName?: string): string {
-	return join(projectStewardRoot(root), ROSTER_VERSION_DIR, `${normalizeTeamName(teamName)}.json`);
+	return join(projectOrdonRoot(root), ROSTER_VERSION_DIR, `${normalizeTeamName(teamName)}.json`);
 }
 
 /** Read a JSON document's `revision` field as a sane non-negative number (anything else counts as 0). */
@@ -230,9 +230,9 @@ function writeRosterStamp(root: string, teamName: string, revision: number): voi
 	});
 }
 
-/** Project default active-team pointer file path (`.pi/steward/active-team`). */
+/** Project default active-team pointer file path (`.pi/ordon/active-team`). */
 export function activeTeamFile(root: string): string {
-	return join(projectStewardRoot(root), ACTIVE_TEAM_FILE);
+	return join(projectOrdonRoot(root), ACTIVE_TEAM_FILE);
 }
 
 /** Read the project's persisted default active team (silently falls back to `"default"` when the file is corrupt or points to a missing team). */
@@ -264,12 +264,12 @@ export function writeActiveTeam(root: string, teamName: string): string {
 /**
  * Resolve the team name for this call:
  * 1. An explicit `explicitTeam` is validated strictly and used directly;
- * 2. otherwise read the env var `PI_STEWARD_TEAM` (used if legal, ignored if illegal);
- * 3. finally read the project pointer `.pi/steward/active-team`, falling back to `"default"` when missing or invalid.
+ * 2. otherwise read the env var `PI_ORDON_TEAM` (used if legal, ignored if illegal);
+ * 3. finally read the project pointer `.pi/ordon/active-team`, falling back to `"default"` when missing or invalid.
  */
 export function resolveTeamName(root: string, explicitTeam?: string): string {
 	if (explicitTeam !== undefined) return normalizeTeamName(explicitTeam);
-	const envTeam = process.env.PI_STEWARD_TEAM?.trim();
+	const envTeam = process.env.PI_ORDON_TEAM?.trim();
 	if (envTeam) {
 		try {
 			return normalizeTeamName(envTeam);
@@ -283,7 +283,7 @@ export function resolveTeamName(root: string, explicitTeam?: string): string {
 /** List all team names in the project (`"default"` always first, the rest alphabetically). */
 export function listTeamNames(root: string): string[] {
 	const names = new Set<string>([DEFAULT_TEAM]);
-	for (const base of [join(root, STEWARD_DIR), join(root, LEGACY_STEWARD_DIR)]) {
+	for (const base of [join(root, ORDON_DIR), join(root, LEGACY_ORDON_DIR)]) {
 		const dir = join(base, TEAMS_DIR);
 		if (!existsSync(dir)) continue;
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -304,9 +304,9 @@ export function teamExists(root: string, teamName: string): boolean {
 }
 
 /** Create a new named team directory and return its path layout. */
-export function createTeamDir(root: string, teamName: string): StewardPaths {
+export function createTeamDir(root: string, teamName: string): OrdonPaths {
 	const normalized = assertNamedTeam(teamName);
-	const paths = stewardPaths(root, normalized);
+	const paths = ordonPaths(root, normalized);
 	if (existsSync(paths.root)) {
 		throw new Error(`Team "${normalized}" already exists`);
 	}
@@ -315,19 +315,19 @@ export function createTeamDir(root: string, teamName: string): StewardPaths {
 }
 
 /**
- * State directory root of the current team (all teams under `.pi/steward/teams/<name>`, the default team under `.pi/steward/teams/default`).
+ * State directory root of the current team (all teams under `.pi/ordon/teams/<name>`, the default team under `.pi/ordon/teams/default`).
  */
-export function stewardRoot(root: string, teamName?: string): string {
+export function ordonRoot(root: string, teamName?: string): string {
 	const resolved = resolveTeamName(root, teamName);
-	return existingTeamDir(root, resolved) ?? join(projectStewardRoot(root), TEAMS_DIR, resolved);
+	return existingTeamDir(root, resolved) ?? join(projectOrdonRoot(root), TEAMS_DIR, resolved);
 }
 
 /** Derive the full state directory layout from the project root (and an optional team name). */
-export function stewardPaths(root: string, teamName?: string): StewardPaths {
+export function ordonPaths(root: string, teamName?: string): OrdonPaths {
 	const resolved = resolveTeamName(root, teamName);
-	const projectBase = projectStewardRoot(root);
+	const projectBase = projectOrdonRoot(root);
 	const base = existingTeamDir(root, resolved) ?? join(projectBase, TEAMS_DIR, resolved);
-	const locks = join(root, STEWARD_LOCK_DIR, TEAMS_DIR, resolved);
+	const locks = join(root, ORDON_LOCK_DIR, TEAMS_DIR, resolved);
 	return {
 		projectRoot: root,
 		teamName: resolved,
@@ -363,18 +363,18 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 /** Return the new and legacy state roots for the given team (reused by worktree scanning and cleanup). */
 export function teamStateDirs(root: string, teamName?: string): string[] {
 	const resolved = resolveTeamName(root, teamName);
-	return [join(root, STEWARD_DIR, TEAMS_DIR, resolved), join(root, LEGACY_STEWARD_DIR, TEAMS_DIR, resolved)];
+	return [join(root, ORDON_DIR, TEAMS_DIR, resolved), join(root, LEGACY_ORDON_DIR, TEAMS_DIR, resolved)];
 }
 
 /** Legacy flat log file in the active team root (`<paths.root>/<filename>`), used for backward-compatible reads of historical records. */
-export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: string): string {
+export function legacyLogFile(paths: Pick<OrdonPaths, "root">, filename: string): string {
 	return join(paths.root, filename);
 }
 
-const STEWARD_DIR_SEGMENTS = STEWARD_DIR.split("/");
+const ORDON_DIR_SEGMENTS = ORDON_DIR.split("/");
 const TEAM_LOG_LOCK_FILES = new Set(["timeline.jsonl", "token-trace.jsonl"]);
 
-/** Map a per-team log file under `.pi/steward/` or legacy `.steward/` to its permanent lock under `.pi/steward-locks/`. */
+/** Map a per-team log file under `.pi/ordon/` or legacy `.ordon/` to its permanent lock under `.pi/ordon-locks/`. */
 function stateLogLockPath(resolvedTarget: string): string | undefined {
 	const parts = resolvedTarget.split(sep);
 	const fileIdx = parts.length - 1;
@@ -385,25 +385,25 @@ function stateLogLockPath(resolvedTarget: string): string | undefined {
 	if (teamsIdx < 1 || parts[logsIdx] !== "logs" || parts[teamsIdx] !== TEAMS_DIR) return undefined;
 	const teamName = parts[teamIdx] ?? "";
 	if (!teamName) return undefined;
-	const isStewardDirAt = (index: number): boolean =>
+	const isOrdonDirAt = (index: number): boolean =>
 		index >= 0 &&
-		index + STEWARD_DIR_SEGMENTS.length <= parts.length &&
-		STEWARD_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
+		index + ORDON_DIR_SEGMENTS.length <= parts.length &&
+		ORDON_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
 	let stateIdx: number;
-	if (teamsIdx >= STEWARD_DIR_SEGMENTS.length && isStewardDirAt(teamsIdx - STEWARD_DIR_SEGMENTS.length)) {
-		stateIdx = teamsIdx - STEWARD_DIR_SEGMENTS.length;
-	} else if (teamsIdx >= 1 && parts[teamsIdx - 1] === LEGACY_STEWARD_DIR) {
+	if (teamsIdx >= ORDON_DIR_SEGMENTS.length && isOrdonDirAt(teamsIdx - ORDON_DIR_SEGMENTS.length)) {
+		stateIdx = teamsIdx - ORDON_DIR_SEGMENTS.length;
+	} else if (teamsIdx >= 1 && parts[teamsIdx - 1] === LEGACY_ORDON_DIR) {
 		stateIdx = teamsIdx - 1;
 	} else {
 		return undefined;
 	}
 	const rootDir = parts.slice(0, stateIdx).join(sep) || sep;
-	return join(rootDir, STEWARD_LOCK_DIR, TEAMS_DIR, teamName, "logs", `${parts[fileIdx]}.lock`);
+	return join(rootDir, ORDON_LOCK_DIR, TEAMS_DIR, teamName, "logs", `${parts[fileIdx]}.lock`);
 }
 
 /**
- * Lock file guarding a team log's read/write/compaction cycle. Logs inside `.pi/steward/teams/<name>/logs/` (and the
- * legacy `.steward/` equivalent) map to the permanent `.pi/steward-locks/` tree, so `wipeStewardState` /
+ * Lock file guarding a team log's read/write/compaction cycle. Logs inside `.pi/ordon/teams/<name>/logs/` (and the
+ * legacy `.ordon/` equivalent) map to the permanent `.pi/ordon-locks/` tree, so `wipeOrdonState` /
  * `deleteTeamState` cannot unlink a lock file still held by a live writer. Custom paths outside the state tree keep
  * the sibling `<path>.lock`.
  */
@@ -472,18 +472,18 @@ export function worktreeArtifacts(root: string, teamName?: string): string[] {
 }
 
 /**
- * Clear the steward state and logs of the given team (current team by default) without ever deleting project-level
+ * Clear the ordon state and logs of the given team (current team by default) without ever deleting project-level
  * config or other teams' data.
  *
  * - Default team `default`:
- *   - clears `.pi/steward/teams/default/` (and legacy `.steward/teams/default/`), keeping project-level `config.json`,
+ *   - clears `.pi/ordon/teams/default/` (and legacy `.ordon/teams/default/`), keeping project-level `config.json`,
  *     `active-team` and other named teams;
  * - Named team `<name>`:
- *   - clears all files and logs inside `.pi/steward/teams/<name>/` (keeps the empty team directory usable).
+ *   - clears all files and logs inside `.pi/ordon/teams/<name>/` (keeps the empty team directory usable).
  */
-export function wipeStewardState(root: string, teamName?: string): { removed: string[] } {
+export function wipeOrdonState(root: string, teamName?: string): { removed: string[] } {
 	const resolved = resolveTeamName(root, teamName);
-	const paths = stewardPaths(root, resolved);
+	const paths = ordonPaths(root, resolved);
 	const result = withStateLock(paths, () => {
 		// Capture the version watermark before the roster disappears: the stamp must dominate every revision any live
 		// session may still be holding in memory, otherwise its `saveTeam()` would resurrect the wiped roster.
@@ -522,7 +522,7 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 /** Delete a named team directory entirely (refuses `default`; blocked while pending-acceptance worktrees exist). */
 export function deleteTeamState(root: string, teamName: string): { removed: string[] } {
 	const resolved = assertNamedTeam(teamName);
-	const paths = stewardPaths(root, resolved);
+	const paths = ordonPaths(root, resolved);
 	const removed = withStateLock(paths, () => {
 		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
@@ -530,7 +530,7 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		// Capture the pointer before removing the team dir: `readActiveTeam` validates that the named team dir exists,
 		// so reading it after `rmSync` would always fall back to default and leave a stale active-team file behind.
 		const wasActive = readActiveTeam(root) === resolved;
-		// Same watermark ordering as `wipeStewardState`: publish the stamp before removing the roster so a crash or a
+		// Same watermark ordering as `wipeOrdonState`: publish the stamp before removing the roster so a crash or a
 		// failed delete can never leave the old revision R behind as the only watermark on disk.
 		writeRosterStamp(root, resolved, previousRevision + 1);
 		const dirs: string[] = [];
@@ -539,13 +539,13 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 			rmSync(dir, { recursive: true, force: true });
 			dirs.push(dir);
 		}
-		// Same second watermark pass as `wipeStewardState`: a snapshot loaded inside the stamp-before-delete window must
+		// Same second watermark pass as `wipeOrdonState`: a snapshot loaded inside the stamp-before-delete window must
 		// stay stale relative to the final watermark.
 		writeRosterStamp(root, resolved, previousRevision + 2);
 		if (wasActive) {
 			writeActiveTeam(root, DEFAULT_TEAM);
 		}
-		// Same version watermark as `wipeStewardState`: the deleted team's roster may only come back empty, never from
+		// Same version watermark as `wipeOrdonState`: the deleted team's roster may only come back empty, never from
 		// a session that still holds the pre-delete snapshot.
 		return dirs;
 	});
@@ -556,13 +556,13 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 	return { removed };
 }
 
-/** Shared board path (same value as `StewardPaths.board`, convenient to import on its own). */
-export function boardFile(paths: StewardPaths): string {
+/** Shared board path (same value as `OrdonPaths.board`, convenient to import on its own). */
+export function boardFile(paths: OrdonPaths): string {
 	return paths.board;
 }
 
 /** Directories handed to git (sessions/worktrees are ignored separately). */
-export function trackedDirs(paths: StewardPaths): string[] {
+export function trackedDirs(paths: OrdonPaths): string[] {
 	return [paths.agents, paths.members];
 }
 
@@ -759,7 +759,7 @@ interface NormalizedRosterMember {
 
 /** Look up a member's recorded roster entry (active or recall snapshot) from `team.json` when a caller omits `recordedSessionFile`. */
 function lookupRecordedMember(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation: number,
 ): RecordedMemberLookup | undefined {
@@ -958,7 +958,7 @@ function lookupRecordedMember(
 
 /** Per-member directory path (`members/<dir>`), honoring a recorded `sessionFile` directory (including `<codename>-<name>` and collision-disambiguated dirs) when supplied or persisted in `team.json`. */
 export function memberDir(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1032,7 +1032,7 @@ export function memberDir(
  * honor that directory (preserving collision-disambiguated directories); otherwise derive from `(name, generation)`.
  */
 export function memberDirOf(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	member: { name: string; generation?: number; sessionFile?: string },
 ): string {
 	return memberDir(paths, member.name, member.generation ?? 1, member.sessionFile);
@@ -1040,7 +1040,7 @@ export function memberDirOf(
 
 /** Member status file path (`members/<dir>/status.json`). */
 export function statusFile(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1050,7 +1050,7 @@ export function statusFile(
 
 /** Member session file path in the per-member directory layout (`members/<dir>/session.jsonl`). */
 export function canonicalSessionFile(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1060,7 +1060,7 @@ export function canonicalSessionFile(
 
 /** Member session file path (`members/<dir>/session.jsonl`). */
 export function sessionFile(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1075,12 +1075,12 @@ export function legacySessionStem(name: string, generation = 1): string {
 }
 
 /** Legacy flat session file path (`sessions/<name>.jsonl` / `sessions/<name>.<generation>.jsonl`). */
-export function legacySessionFile(paths: Pick<StewardPaths, "root">, name: string, generation = 1): string {
+export function legacySessionFile(paths: Pick<OrdonPaths, "root">, name: string, generation = 1): string {
 	return join(resolve(paths.root), "sessions", legacySessionStem(name, generation));
 }
 
 /** Pre-refactor per-directory session file path (`sessions/<name>/<generation>.jsonl`). */
-export function legacyDirectorySessionFile(paths: Pick<StewardPaths, "root">, name: string, generation = 1): string {
+export function legacyDirectorySessionFile(paths: Pick<OrdonPaths, "root">, name: string, generation = 1): string {
 	const safeGeneration = Math.max(1, Math.floor(generation));
 	return join(resolve(paths.root), "sessions", assertSafeName(name, "member name"), `${safeGeneration}.jsonl`);
 }
@@ -1133,7 +1133,7 @@ export function legacySessionOwned(owners: SessionOwners, name: string, generati
 }
 
 /** Whether an existing legacy session file really lives inside the team's `sessions` directory (no outside symlink anywhere). */
-function legacySessionWithinTeam(paths: Pick<StewardPaths, "root">, candidate: string): boolean {
+function legacySessionWithinTeam(paths: Pick<OrdonPaths, "root">, candidate: string): boolean {
 	const teamRoot = resolve(paths.root);
 	const sessionsDir = join(teamRoot, "sessions");
 	if (!strictlyWithin(sessionsDir, candidate)) return false;
@@ -1166,7 +1166,7 @@ export type LegacySessionRecord =
  * or a symlink) is refused, so no read or copy can escape the team's storage.
  */
 export function legacySessionRecord(
-	paths: Pick<StewardPaths, "root">,
+	paths: Pick<OrdonPaths, "root">,
 	owners: SessionOwners,
 	name: string,
 	generation: number,
@@ -1185,7 +1185,7 @@ export function legacySessionRecord(
 
 /** Member isolated worktrees root (`members/<dir>/worktrees`). */
 export function memberWorktreesDir(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1195,7 +1195,7 @@ export function memberWorktreesDir(
 
 /** Member isolated task worktree directory (`members/<dir>/worktrees/<taskId>`). */
 export function memberWorktreePath(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	taskId: string,
 	generation = 1,
@@ -1206,7 +1206,7 @@ export function memberWorktreePath(
 
 /** Member deliverables directory (`members/<dir>/deliverables`). */
 export function memberDeliverablesDir(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1221,7 +1221,7 @@ export function memberDeliverablesDir(
 
 /** Versioned deliverable file path (`members/<dir>/deliverables/<taskId>.v<version>.md`). */
 export function memberDeliverableFile(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	taskId: string,
 	version: number,
@@ -1238,12 +1238,12 @@ export function memberDeliverableFile(
 }
 
 /** Department directory (`departments/<deptId>`). */
-export function departmentDir(paths: Pick<StewardPaths, "departments">, deptId: string): string {
+export function departmentDir(paths: Pick<OrdonPaths, "departments">, deptId: string): string {
 	return join(paths.departments, assertSafeName(deptId, "department id"));
 }
 
 /** Department main-branch worktree directory (`departments/<deptId>/worktree`). */
-export function departmentWorktreePath(paths: Pick<StewardPaths, "departments">, deptId: string): string {
+export function departmentWorktreePath(paths: Pick<OrdonPaths, "departments">, deptId: string): string {
 	return join(departmentDir(paths, deptId), "worktree");
 }
 
@@ -1493,7 +1493,7 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
  * The check is lexical first (`..` escapes rejected even when missing), then realpath-verified against both the team root
  * and the `members` root, rejecting any outside symlink or dangling intermediate symlink.
  */
-function pathWithinMembers(paths: Pick<StewardPaths, "root" | "members">, recorded: string): boolean {
+function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded: string): boolean {
 	const membersRoot = resolve(paths.members);
 	const candidate = resolve(paths.root, recorded);
 	if (!strictlyWithin(membersRoot, candidate)) return false;
@@ -1532,7 +1532,7 @@ function pathWithinMembers(paths: Pick<StewardPaths, "root" | "members">, record
 }
 
 /** Whether a path resolves strictly inside the team's `members` root (absolute or root-relative, lexical + realpath; see `pathWithinMembers`). */
-export function memberPathInside(paths: Pick<StewardPaths, "root" | "members">, candidate: string): boolean {
+export function memberPathInside(paths: Pick<OrdonPaths, "root" | "members">, candidate: string): boolean {
 	return pathWithinMembers(paths, candidate);
 }
 
@@ -1576,7 +1576,7 @@ export class MemberPathEscapeError extends Error {
  * read or write land outside the team's storage.
  */
 function memberScopedPath(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	member: string,
 	candidate: string,
 	what: string,
@@ -1597,7 +1597,7 @@ function memberScopedPath(
  * - If even the canonical fallback resolves outside `members/` (e.g. `members/` or `members/<dir>` is an outside symlink), throws `SessionFileEscapeError`.
  */
 export function memberSessionFile(
-	paths: Pick<StewardPaths, "root" | "members">,
+	paths: Pick<OrdonPaths, "root" | "members">,
 	owners: SessionOwners,
 	name: string,
 	generation = 1,
@@ -1641,7 +1641,7 @@ export function memberSessionFile(
 
 /** Task report / deliverable file path (`members/<dir>/deliverables/<taskId>.md`, or `<teamRoot>/deliverables/<taskId>.md` for boss/unassigned). */
 export function reportFile(
-	paths: Pick<StewardPaths, "root" | "members">,
+	paths: Pick<OrdonPaths, "root" | "members">,
 	taskId: string,
 	owner?: string,
 	generation = 1,
@@ -1667,7 +1667,7 @@ export function reportFile(
  * task row for an escaped member still refuses the ledger write.
  */
 export function reportFileIfInside(
-	paths: Pick<StewardPaths, "root" | "members">,
+	paths: Pick<OrdonPaths, "root" | "members">,
 	taskId: string,
 	owner?: string,
 	generation = 1,
@@ -1683,7 +1683,7 @@ export function reportFileIfInside(
 
 /** Member handover note path (`members/<dir>/notes.md`). */
 export function notesFile(
-	paths: Pick<StewardPaths, "members"> & Partial<Pick<StewardPaths, "root">>,
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
 	name: string,
 	generation = 1,
 	recordedSessionFile?: string,
@@ -1692,23 +1692,23 @@ export function notesFile(
 }
 
 /** Fallback on-disk path for over-long task bodies (derived from the current team state directory; the default team and named teams are independent). */
-export function taskBodyFile(paths: Pick<StewardPaths, "root">, taskId: string): string {
+export function taskBodyFile(paths: Pick<OrdonPaths, "root">, taskId: string): string {
 	return join(paths.root, "tasks", `${taskId}.md`);
 }
 
 /**
  * Task body path shown in the status block (only used for the "full text: read ..." pointer).
  *
- * Always derived from the current team state directory (the default team, named teams and the legacy `.steward/`
+ * Always derived from the current team state directory (the default team, named teams and the legacy `.ordon/`
  * layout are independent), and **the pointer is returned only when the file really exists**: otherwise the caller
  * keeps only `get_task` and never falls back to the ledger's original `taskFile` value — a default-team relative
  * or absolute path recorded in an old ledger would point to a same-numbered body in another team, and a `read`
  * aimed at the wrong body is more dangerous than no pointer at all.
- * Legacy layouts need no rescue from ledger values: `stewardPaths` already derives them from `.steward`/`.pi/steward`
+ * Legacy layouts need no rescue from ledger values: `ordonPaths` already derives them from `.ordon`/`.pi/ordon`
  * and the team name.
  */
 export function taskBodyHint(
-	paths: Pick<StewardPaths, "root">,
+	paths: Pick<OrdonPaths, "root">,
 	taskId: string,
 	expected?: string,
 ): string | undefined {
@@ -1723,16 +1723,16 @@ export function taskBodyHint(
 }
 
 /** Role prompt path. */
-export function agentFile(paths: StewardPaths, name: string): string {
+export function agentFile(paths: OrdonPaths, name: string): string {
 	return join(paths.agents, `${name}.md`);
 }
 
 /**
- * Department-level board file path in the active team root (`.pi/steward/teams/<name>/boards/<dept>.md`).
+ * Department-level board file path in the active team root (`.pi/ordon/teams/<name>/boards/<dept>.md`).
  * Readable characters such as Chinese are kept; only `%` and cross-platform illegal path characters get reversible
  * percent-encoding, ruling out path traversal and collisions.
  */
-export function departmentBoardFile(paths: Pick<StewardPaths, "boards">, department: string): string {
+export function departmentBoardFile(paths: Pick<OrdonPaths, "boards">, department: string): string {
 	const name = department.trim();
 	if (!name) throw new Error("invalid department name: empty");
 	let encoded = name.replace(/[%/\\:*?"<>|\x00-\x1f]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
@@ -1748,13 +1748,13 @@ export function departmentBoardFile(paths: Pick<StewardPaths, "boards">, departm
 	return join(paths.boards, `${encoded}.md`);
 }
 
-/** Team paused-state file path (`.pi/steward/.../pause-state.json`). */
-export function pauseStateFile(paths: Pick<StewardPaths, "root">): string {
+/** Team paused-state file path (`.pi/ordon/.../pause-state.json`). */
+export function pauseStateFile(paths: Pick<OrdonPaths, "root">): string {
 	return join(paths.root, PAUSE_STATE_FILE);
 }
 
-/** Boss pending-delivery buffer file path (`.pi/steward/.../boss-buffer.json`). */
-export function bossBufferFile(paths: Pick<StewardPaths, "root">): string {
+/** Boss pending-delivery buffer file path (`.pi/ordon/.../boss-buffer.json`). */
+export function bossBufferFile(paths: Pick<OrdonPaths, "root">): string {
 	return join(paths.root, "boss-buffer.json");
 }
 
@@ -1778,7 +1778,7 @@ function sliceAtEscapeBoundary(encoded: string, maxChars: number): string {
  * and sessions sharing the first 120 characters cannot collide onto one owner file (which would let session B replay
  * session A's pending content).
  */
-export function bossBufferOwnerFile(paths: Pick<StewardPaths, "root">, sessionId: string): string {
+export function bossBufferOwnerFile(paths: Pick<OrdonPaths, "root">, sessionId: string): string {
 	const encoded = encodeURIComponent(sessionId);
 	if (encoded.length <= OWNER_SESSION_MAX_CHARS) {
 		return join(paths.root, `boss-buffer.owner-${encoded}.json`);

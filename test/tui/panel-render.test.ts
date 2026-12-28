@@ -1,14 +1,14 @@
 import { expect, it } from "vitest";
 import { compactMalformedToolArgErrors, compactMalformedToolArgErrorText, LiveContext } from "../../src/extension/retention.js";
-import { runStewardCommand } from "../../src/index.js";
-import { stewardPaths } from "../../src/project/paths.js";
+import { runOrdonCommand } from "../../src/index.js";
+import { ordonPaths } from "../../src/project/paths.js";
 import { getStatus, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as focusLogModule from "../../src/tui/focus-log.js";
 import { FOCUS_WINDOW_ROWS } from "../../src/tui/focus-log.js";
 import * as uiModule from "../../src/tui/ui.js";
 import { cleanGhost } from "../../src/tui/ui.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import * as statusModule from "../../src/workflow/status.js";
 import { visibleWidth, stripTerminalSequences as stripAnsi } from "@earendil-works/pi-tui";
 import { hireApproved } from "../helpers/team-factory.js";
@@ -79,7 +79,7 @@ it("focus: streaming output splits only at real newlines and hides the live mark
 it("retention: the block anchors at the tail of the first request and is replayed in place (one copy, not appended each turn)", () => {
 	const live = new LiveContext();
 	const base = [{ role: "user", content: "hi" }];
-	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1" };
+	const fresh = { state: "[ORDON ACTIVE team=0 running=0 planned=no]", scope: "s1" };
 	const once = live.apply("k", base, fresh);
 	expect(once.length, "one block should be inserted").toBe(base.length + 1);
 	expect(once[once.length - 1]?.role, `the block anchors at the tail of the first request: ${JSON.stringify(once)?.slice(0, 80)}`).toBe("custom");
@@ -95,7 +95,7 @@ it("retention: the block anchors at the tail of the first request and is replaye
 
 it("retention: a block anchored on empty history moves to the tail once real history arrives", () => {
 	const live = new LiveContext();
-	const fresh = { state: "[STEWARD ACTIVE team=0 running=0 planned=no]", scope: "s1" };
+	const fresh = { state: "[ORDON ACTIVE team=0 running=0 planned=no]", scope: "s1" };
 	const empty = live.apply("k", [], fresh);
 	expect(empty.length === 1 && empty[0]?.role === "custom", "an empty history anchors the block at index 0").toBeTruthy();
 	const base = [{ role: "user", content: "hi" }];
@@ -106,7 +106,7 @@ it("retention: a block anchored on empty history moves to the tail once real his
 
 it("switch: focus routes the next turn to the new target, and returning to boss needs an explicit switch", async () => {
 	const { dir } = freshProject("focus");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.start();
 	const hired = await hireApproved(runtime, [{ name: "w1", codename: "Alex", role: "worker" }]);
 	expect(hired.ok, `hire failed: ${hired.message}`).toBeTruthy();
@@ -134,7 +134,7 @@ it("ghost: model output collapses to one line and strips markdown markers", () =
 	expect(cleanGhost("  \n\n  "), "whitespace should collapse to an empty string").toBe("");
 });
 
-const { StewardPanel: PanelForTest, StewardEditor: EditorForTest, focusPrompt: focusPromptOfModule } = uiModule;
+const { OrdonPanel: PanelForTest, OrdonEditor: EditorForTest, focusPrompt: focusPromptOfModule } = uiModule;
 /**
  * The focus hint accessor. This file also serves as the "before the patch" baseline: the old implementation did not
  * export `focusPrompt`, so it is inlined here the old way (calling `lines()` straight from the prompt callback) so
@@ -146,7 +146,7 @@ const focusPrompt =
 		const focus = runtime.focus;
 		if (!focus) return undefined;
 		const row = runtime.lines().find((r) => r.name === focus);
-		return `▸ 正在和 ${row ? row.codename : focus} 说话 · /steward switch boss 回到 boss`;
+		return `▸ 正在和 ${row ? row.codename : focus} 说话 · /ordon switch boss 回到 boss`;
 	});
 type PanelDeps = ConstructorParameters<typeof PanelForTest>[0];
 type PanelTheme = ConstructorParameters<typeof PanelForTest>[1];
@@ -161,7 +161,7 @@ interface Row {
 const themeOfTest: PanelTheme = { fg: (_c: string, t: string) => t } as unknown as PanelTheme;
 /**
  * A panel's language must be pinned explicitly by each case: the default `zh` only preserves old behavior, while the
- * real path (`StewardUI`) passes `langOf(runtime)` (that is, `config.language`, default `en`). Fixtures that assert
+ * real path (`OrdonUI`) passes `langOf(runtime)` (that is, `config.language`, default `en`). Fixtures that assert
  * Chinese verbatim always pass `"zh"`, en cases pass `"en"`, and neither side relies on the default.
  */
 const panelWith = (
@@ -192,15 +192,15 @@ it("status bar: always the panel last line, stating conversation target, team si
 	expect(head.includes("对话对象 boss"), `status bar missing conversation target: ${head}`).toBeTruthy();
 	expect(head.includes("2 人"), `status bar missing team size: ${head}`).toBeTruthy();
 	expect(head.includes("1 运行"), `status bar missing running count: ${head}`).toBeTruthy();
-	expect(head.startsWith("── steward") && visibleWidth(head) === 100, `with nothing mounted the status bar starts with a rule and fills the row: ${head}`).toBeTruthy();
+	expect(head.startsWith("── ordon") && visibleWidth(head) === 100, `with nothing mounted the status bar starts with a rule and fills the row: ${head}`).toBeTruthy();
 	// In a member view the conversation target must switch to that member (showing the Chinese codename only, without the English id).
 	const member = panelOf(rows, "w1").render(100);
 	expect(last(member).includes("对话对象 Alex") && !last(member).includes("(w1)"), `member view does not highlight the current target: ${last(member)}`).toBeTruthy();
-	expect(last(member).startsWith("├─ steward"), `focus log attaches above the status bar with the ├ junction: ${last(member)}`).toBeTruthy();
+	expect(last(member).startsWith("├─ ordon"), `focus log attaches above the status bar with the ├ junction: ${last(member)}`).toBeTruthy();
 	expect(first(member).includes("Alex · worker") && !first(member).includes("(w1)"), `focus header shows only the display name: ${first(member)}`).toBeTruthy();
 });
 
-it("panel: the member roster is no longer permanent; abnormal members count on the status bar right, while /steward status still lists everyone", async () => {
+it("panel: the member roster is no longer permanent; abnormal members count on the status bar right, while /ordon status still lists everyone", async () => {
 	const rows = [
 		runRow("w1", "Alex", { currentTool: "bash", preview: { text: "Checking", start: 0 } }),
 		runRow("w2", "Mia", { department: "Experience", role: "manager", state: "idle" }),
@@ -215,14 +215,14 @@ it("panel: the member roster is no longer permanent; abnormal members count on t
 	expect(first(lines).includes("1 运行") && first(lines).includes("4 人"), `status bar should show team size and running count: ${first(lines)}`).toBeTruthy();
 	expect(first(lines).includes("⚠ 2 异常 · esc 中断"), `stuck and dead count as alerts next to the esc hint: ${first(lines)}`).toBeTruthy();
 	expect(colors.some(([color, text]) => color === "warning" && text.includes("2 异常")), "alert count uses warning color").toBeTruthy();
-	expect(colors.some(([color, text]) => color === "accent" && text === "steward"), "steward label uses accent color").toBeTruthy();
+	expect(colors.some(([color, text]) => color === "accent" && text === "ordon"), "ordon label uses accent color").toBeTruthy();
 	expect(colors.some(([color, text]) => color === "borderMuted" && /^ ─+$/.test(text)), "fill rule uses borderMuted color").toBeTruthy();
 	const notifications: string[] = [];
-	await runStewardCommand("status", {
-		runtime: { lines: () => rows, pendingApproval: () => undefined } as unknown as Parameters<typeof runStewardCommand>[1]["runtime"],
-		ctx: { ui: { notify: (text: string) => notifications.push(text), confirm: async () => true } } as unknown as Parameters<typeof runStewardCommand>[1]["ctx"],
+	await runOrdonCommand("status", {
+		runtime: { lines: () => rows, pendingApproval: () => undefined } as unknown as Parameters<typeof runOrdonCommand>[1]["runtime"],
+		ctx: { ui: { notify: (text: string) => notifications.push(text), confirm: async () => true } } as unknown as Parameters<typeof runOrdonCommand>[1]["ctx"],
 		reviewPendingHire: async () => {},
-	} as unknown as Parameters<typeof runStewardCommand>[1]);
+	} as unknown as Parameters<typeof runOrdonCommand>[1]);
 	expect(/core[^\n]*\n[^\n]*1\. Alex[^\n]*worker[^\n]*\n[^\n]*2\. Zhou[^\n]*reviewer/.test(first(notifications)), "the full roster is still numbered by group").toBeTruthy();
 });
 
@@ -238,7 +238,7 @@ it("plan box: shown above the status bar when boss has a plan, title + tri-state
 	expect(lines.length, `plan box at most 9 rows (title + 8 steps) + 1 status row, actual ${lines.length}`).toBe(10);
 	expect(first(lines), `plan box title: ${first(lines)}`).toBe("╭─ boss 计划 · 2/10 · Global integration");
 	expect(at(lines, 1) === "│ ✓ Step 1" && lines[3] === "│ ● Step 3" && lines[4] === "│ ○ Step 4", `tri-state steps: ${JSON.stringify(lines.slice(1, 5))}`).toBeTruthy();
-	expect(last(lines).startsWith("├─ steward") && last(lines).includes("对话对象 boss [2/10]"), `status bar is at the bottom: ${last(lines)}`).toBeTruthy();
+	expect(last(lines).startsWith("├─ ordon") && last(lines).includes("对话对象 boss [2/10]"), `status bar is at the bottom: ${last(lines)}`).toBeTruthy();
 	for (const width of [30, 56, 59]) {
 		const narrow = panel.render(width);
 		expect(narrow.length, `below 60 columns only the status row remains, actual ${narrow.length} at ${width}`).toBe(1);
@@ -316,7 +316,7 @@ it("editor: paddingX is at least 1 so the first character is not covered by the 
 it("ghost: not cleared when a tool starts (otherwise the panel goes blank for the minutes of work)", () => {
 	const { StatusTracker } = statusModule;
 	const dir = freshProject("ghosttool").dir;
-	const tracker = new StatusTracker(stewardPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
+	const tracker = new StatusTracker(ordonPaths(dir), DEFAULT_CONFIG, () => {}, () => {});
 	tracker.observe("w1", { kind: "text_delta", text: "First check the README original" });
 	expect(st(tracker, "w1")?.preview?.text.includes("check"), "streaming text should leave a ghost").toBeTruthy();
 	tracker.observe("w1", { kind: "tool_start", tool: "bash", args: { command: "git status --short" } });
@@ -329,7 +329,7 @@ it("ghost: not cleared when a tool starts (otherwise the panel goes blank for th
 	expect((status.preview?.text ?? ""), "preview continues across tools and trailing punctuation").toBe("First check the README original Confirmed. Check again!");
 	const lines = panelOf([runRow("w1", "Alex", status as unknown as Partial<Row>)], "w1").render(100);
 	expect(lines.includes("│   $ bash git status --short"), `tool detail is still visible in the focus log afterwards: ${JSON.stringify(lines)}`).toBeTruthy();
-	const stored = getStatus(stewardPaths(dir), "w1");
+	const stored = getStatus(ordonPaths(dir), "w1");
 	expect(stored?.preview === undefined && stored?.recent === undefined, "preview and tool log must not be persisted").toBeTruthy();
 });
 
@@ -457,7 +457,7 @@ it("status bar and focus view: boss [k/N], member k/N, idle step-name fallback a
 	expect(focusLines[1] === "│ Locate core logic" &&
 			focusLines[2] === "│ ✓ Read config" &&
 			focusLines[3] === "│ ● Patch branch" &&
-			focusLines[4] === "│ ○ Verify regression", `/steward switch focus view should render the compact tri-state step tree:\n${focusLines.join("\n")}`).toBeTruthy();
+			focusLines[4] === "│ ○ Verify regression", `/ordon switch focus view should render the compact tri-state step tree:\n${focusLines.join("\n")}`).toBeTruthy();
 });
 
 it("focus: after switch, keep paragraph and code indentation, and do not repeat output when a tool starts", async () => {
@@ -465,13 +465,13 @@ it("focus: after switch, keep paragraph and code indentation, and do not repeat 
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "core" }]);
 	saveTeam(paths, team);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss() {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss() {} });
 	const panel = new PanelForTest(runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
-	await runStewardCommand("switch lin", {
+	await runOrdonCommand("switch lin", {
 		runtime,
 		ui: { attach() {}, refresh() {} },
 		ctx: { ui: { notify() {} } },
-	} as unknown as Parameters<typeof runStewardCommand>[1]);
+	} as unknown as Parameters<typeof runOrdonCommand>[1]);
 	runtime.tracker.begin("lin");
 	runtime.tracker.observe("lin", { kind: "text_delta", text: "Check README.md first.\n\n```ts\n  run();" });
 	let lines = panel.render(80);
@@ -523,7 +523,7 @@ it("ghost: hydrate from session on restart/reload sets settledEnd (the view card
  */
 const brokenTeamFixture = async (tag: string, { focus }: { focus?: string } = {}) => {
 	const { dir } = freshProject(tag);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.start();
 	const hired = await hireApproved(runtime, [{ name: "w1", codename: "Alex", role: "worker" }]);
 	expect(hired.ok, `hire failed: ${hired.message}`).toBeTruthy();
@@ -553,14 +553,14 @@ it("fallback: a broken team.json never throws in the status bar; it degrades to 
 			expect(lines.length, `failure state still draws only one status row at ${width} columns, actual ${lines.length}`).toBe(1);
 			expect(lines.every((line) => visibleWidth(line) <= width), `fallback row must fit at ${width} columns`).toBeTruthy();
 			const text = stripAnsi(first(lines));
-			expect(text.includes("steward") && text.includes("团队数据读取失败"), `fallback row keeps the steward label and reason: ${text}`).toBeTruthy();
+			expect(text.includes("ordon") && text.includes("团队数据读取失败"), `fallback row keeps the ordon label and reason: ${text}`).toBeTruthy();
 			expect(!/\n/.test(text) && !text.includes("at parseTeam"), `fallback row must not embed a stack: ${text}`).toBeTruthy();
 			expect(!text.includes("undefined") && !text.includes("[object"), `fallback row must not leak serialization artifacts: ${text}`).toBeTruthy();
-			// In a narrow window segLine clips by display columns instead of dropping the whole row: the content must be non-empty and still start with steward.
-			expect(text.trim().length > 4 && text.startsWith("── steward"), `fallback row is not clipped empty at ${width} columns: ${JSON.stringify(text)}`).toBeTruthy();
+			// In a narrow window segLine clips by display columns instead of dropping the whole row: the content must be non-empty and still start with ordon.
+			expect(text.trim().length > 4 && text.startsWith("── ordon"), `fallback row is not clipped empty at ${width} columns: ${JSON.stringify(text)}`).toBeTruthy();
 			// The switch-back-to-boss guidance is a fixed segment: as long as this row has room for the fixed segment, it must not be dropped.
 			if (width >= 100) {
-				expect(text.includes("/steward switch boss 回到 boss"), `switch-back guidance is preserved at ${width} columns: ${text}`).toBeTruthy();
+				expect(text.includes("/ordon switch boss 回到 boss"), `switch-back guidance is preserved at ${width} columns: ${text}`).toBeTruthy();
 				expect(text.includes("esc 退出"), `esc hint is preserved at ${width} columns: ${text}`).toBeTruthy();
 			}
 			if (width >= 140) {
@@ -570,14 +570,14 @@ it("fallback: a broken team.json never throws in the status bar; it degrades to 
 		}
 		const lines = painted.render(100);
 		expect(colors.some(([c, t]) => c === "warning" && t.includes("团队数据读取失败")), `error hint uses warning color: ${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
-		expect(colors.some(([c]) => c === "accent"), "steward label uses accent color").toBeTruthy();
+		expect(colors.some(([c]) => c === "accent"), "ordon label uses accent color").toBeTruthy();
 		expect(lines.length, "even color failure must not drop rows").toBe(1);
 
 		// Both wide and narrow status rows must render: ≥60 and <60 each stay a single row and show the esc hint (when wide).
 		const wide = stripAnsi(first(panel.render(80)));
 		expect(wide.includes("esc 退出") || wide.includes("esc 中断"), `wide status bar keeps the esc hint: ${wide}`).toBeTruthy();
 		const narrow = stripAnsi(first(panel.render(40)));
-		expect(narrow.startsWith("── steward"), `narrow status bar still starts with steward: ${narrow}`).toBeTruthy();
+		expect(narrow.startsWith("── ordon"), `narrow status bar still starts with ordon: ${narrow}`).toBeTruthy();
 
 		// Narrow 44–59 columns with boss focus must still keep the "team data read failed" note and esc — never hide the error just to repeat the switch-boss hint.
 		for (const width of [44, 50, 59]) {
@@ -643,7 +643,7 @@ it("fallback: with a broken team.json and member focus, focus hint and editor re
 		// After the file is fixed the next frame returns to the normal hint automatically.
 		fx.repair();
 		const fixed = focusPrompt(fx.runtime, "zh");
-		expect(!(fixed ?? "").includes("团队数据读取失败") && (fixed ?? "").includes("/steward switch boss"), `normal hint text returns after recovery: ${fixed}`).toBeTruthy();
+		expect(!(fixed ?? "").includes("团队数据读取失败") && (fixed ?? "").includes("/ordon switch boss"), `normal hint text returns after recovery: ${fixed}`).toBeTruthy();
 	} finally {
 		fx.stop();
 	}
@@ -651,7 +651,7 @@ it("fallback: with a broken team.json and member focus, focus hint and editor re
 
 // ---------------------------------------------------------------- editor hint row: coloring failures must not make it too wide
 /** The hint is long enough that any unclipped branch would overflow 40 columns. */
-const LONG_HINT = "▸ 正在和 Alex(project-survey-with-a-very-long-name) 说话 · /steward switch boss 回到 boss";
+const LONG_HINT = "▸ 正在和 Alex(project-survey-with-a-very-long-name) 说话 · /ordon switch boss 回到 boss";
 
 const makeEditor = (options: Record<string, unknown> = {}): InstanceType<typeof EditorForTest> => {
 	const tui = { terminal: { rows: 24, columns: 80 }, requestRender: () => {} } as unknown as ConstructorParameters<typeof EditorForTest>[0];
@@ -709,40 +709,40 @@ it("priority: under member focus at 60–92 columns, keep the switch-back hint a
 		const panel = new PanelForTest(fx.runtime as unknown as PanelDeps, themeOfTest, () => false, () => "zh");
 		for (const width of [60, 70, 80, 90, 92]) {
 			const text = stripAnsi(first(panel.render(width)));
-			expect(text.includes("/steward switch boss 回到 boss"), `switch-back guidance is preserved at ${width} columns: ${text}`).toBeTruthy();
+			expect(text.includes("/ordon switch boss 回到 boss"), `switch-back guidance is preserved at ${width} columns: ${text}`).toBeTruthy();
 			expect(text.includes("esc 退出"), `esc is preserved at ${width} columns: ${text}`).toBeTruthy();
 			expect(visibleWidth(text), `fits at ${width} columns (${visibleWidth(text)}): ${text}`).toBeLessThanOrEqual(width);
 		}
-		// 20–43: the whole always-kept block does not fit, but a focused member at least keeps the shortest command `/steward switch boss`.
+		// 20–43: the whole always-kept block does not fit, but a focused member at least keeps the shortest command `/ordon switch boss`.
 		for (const width of [20, 25, 30, 40, 43]) {
 			const text = stripAnsi(first(panel.render(width)));
-			expect(text.includes("/steward switch boss"), `shortest switch-back command is kept at ${width} columns: ${text}`).toBeTruthy();
+			expect(text.includes("/ordon switch boss"), `shortest switch-back command is kept at ${width} columns: ${text}`).toBeTruthy();
 			for (const line of panel.render(width)) expect(visibleWidth(line), `overflow at ${width} columns: ${stripAnsi(line)}`).toBeLessThanOrEqual(width);
 		}
 		// 44–59: the whole always-kept block just fits, so it must include "back to boss" and esc rather than degrade to a bare command.
 		for (const width of [44, 50, 52, 59]) {
 			const text = stripAnsi(first(panel.render(width)));
-			expect(text.includes("/steward switch boss 回到 boss"), `full switch-back guidance is kept at ${width} columns: ${text}`).toBeTruthy();
+			expect(text.includes("/ordon switch boss 回到 boss"), `full switch-back guidance is kept at ${width} columns: ${text}`).toBeTruthy();
 			expect(text.includes("esc 退出"), `esc is kept at ${width} columns: ${text}`).toBeTruthy();
 			expect(visibleWidth(text), `overflow at ${width} columns (${visibleWidth(text)}): ${text}`).toBeLessThanOrEqual(width);
 		}
 		// 60: decorations and the conversation note step aside first — only "error + always-kept block" remains, and the error still leads the row.
 		const narrow = stripAnsi(first(panel.render(60)));
-		expect(!narrow.startsWith("── steward") && !narrow.includes("正在和 w1 说话"), `60 columns should drop decoration and the conversation hint: ${narrow}`).toBeTruthy();
+		expect(!narrow.startsWith("── ordon") && !narrow.includes("正在和 w1 说话"), `60 columns should drop decoration and the conversation hint: ${narrow}`).toBeTruthy();
 		expect(narrow.startsWith("团队数据读取失败"), `60 columns still starts with the error: ${narrow}`).toBeTruthy();
 		// 80: decorations still step aside and the conversation note survives (the drop order is fixed, not random by width).
 		const mid = stripAnsi(first(panel.render(80)));
-		expect(!mid.startsWith("── steward") && mid.includes("正在和 w1 说话"), `80 columns keeps the conversation hint and drops decoration: ${mid}`).toBeTruthy();
+		expect(!mid.startsWith("── ordon") && mid.includes("正在和 w1 说话"), `80 columns keeps the conversation hint and drops decoration: ${mid}`).toBeTruthy();
 		// 90 columns: following "decorations → conversation note → reason last", the reason is preserved before decorations and the conversation note.
 		const richer = stripAnsi(first(panel.render(90)));
 		expect(richer.includes("团队数据读取失败") && richer.includes("原因:"), `90 columns prioritizes the reason summary: ${richer}`).toBeTruthy();
-		expect(richer.includes("/steward switch boss 回到 boss") && richer.includes("esc 退出"), `90 columns keeps the always-present segment: ${richer}`).toBeTruthy();
+		expect(richer.includes("/ordon switch boss 回到 boss") && richer.includes("esc 退出"), `90 columns keeps the always-present segment: ${richer}`).toBeTruthy();
 	} finally {
 		fx.stop();
 	}
 });
 
-it("fallback: the real `/steward switch boss` still returns to boss and refreshes the view with a broken team.json", async () => {
+it("fallback: the real `/ordon switch boss` still returns to boss and refreshes the view with a broken team.json", async () => {
 	const fx = await brokenTeamFixture("panel-switch-back", { focus: "w1" });
 	try {
 		expect(fx.runtime.focus, "fixture should already focus a member").toBe("w1");
@@ -755,7 +755,7 @@ it("fallback: the real `/steward switch boss` still returns to boss and refreshe
 			ui: { refresh: () => (refreshed += 1) },
 			ctx: { ui: { notify: (text: string, level: string) => notices.push([level, text]) } },
 		};
-		await runStewardCommand("switch boss", deps as unknown as Parameters<typeof runStewardCommand>[1]);
+		await runOrdonCommand("switch boss", deps as unknown as Parameters<typeof runOrdonCommand>[1]);
 		const [level, text] = last(notices) ?? [];
 		expect(level, `switch back to boss must not error: ${JSON.stringify([level, text])}`).toBe("info");
 		expect(String(text).includes("回到 boss"), `should report return to boss: ${text}`).toBeTruthy();
@@ -786,13 +786,13 @@ it("en: status bar says talking to / N members / N running, with alert count and
 	const boss = panelWith({ lines: () => rows, focus: undefined }, "en", () => true).render(100);
 	expect(boss.length, `en with nothing mounted still has only the status row: ${JSON.stringify(boss)}`).toBe(1);
 	const head = first(boss);
-	expect(head.startsWith("── steward") && visibleWidth(head) === 100, `en status bar starts with a rule and fills the row: ${head}`).toBeTruthy();
+	expect(head.startsWith("── ordon") && visibleWidth(head) === 100, `en status bar starts with a rule and fills the row: ${head}`).toBeTruthy();
 	for (const part of ["talking to boss", "4 members", "1 running", "⚠ 2 alerts · esc interrupt"]) {
 		expect(head.includes(part), `en status bar missing "${part}": ${head}`).toBeTruthy();
 	}
 	expect(painted.render(100).length, "en color injection must not change row count").toBe(1);
 	expect(colors.some(([color, text]) => color === "warning" && text.includes("2 alerts")), `en alert count still uses warning: ${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
-	expect(colors.some(([color, text]) => color === "accent" && text === "steward"), "en steward label still uses accent").toBeTruthy();
+	expect(colors.some(([color, text]) => color === "accent" && text === "ordon"), "en ordon label still uses accent").toBeTruthy();
 
 	const member = panelWith({ lines: () => rows, focus: "w1" }, "en").render(100);
 	expect(member.length, `en focus view row count is constant: ${member.length}`).toBe(2 + FOCUS_WINDOW_ROWS);
@@ -822,7 +822,7 @@ it("en: plan box title says boss plan · k/N · note, and tri-state steps plus s
 	expect(lines.length, `en plan box at most 9 rows + 1 status row, actual ${lines.length}`).toBe(10);
 	expect(first(lines), `en plan box title: ${first(lines)}`).toBe("╭─ boss plan · 2/10 · Global integration");
 	expect(at(lines, 1) === "│ ✓ Step 1" && lines[3] === "│ ● Step 3" && lines[4] === "│ ○ Step 4", `en tri-state steps: ${JSON.stringify(lines.slice(1, 5))}`).toBeTruthy();
-	expect(last(lines).startsWith("├─ steward") && last(lines).includes("talking to boss [2/10]"), `en status bar is at the bottom: ${last(lines)}`).toBeTruthy();
+	expect(last(lines).startsWith("├─ ordon") && last(lines).includes("talking to boss [2/10]"), `en status bar is at the bottom: ${last(lines)}`).toBeTruthy();
 	for (const width of [30, 56]) {
 		expect(panel.render(width).every((line) => visibleWidth(line) <= width), `en plan box fits at ${width} columns`).toBeTruthy();
 	}
@@ -842,13 +842,13 @@ it("en: focus header says Boss direct; the focus hint names the target and keeps
 	expect(first(bossDirect).includes("reviewer/Boss direct · dead"), `en empty department should read Boss direct: ${first(bossDirect)}`).toBeTruthy();
 
 	const { dir } = freshProject("panel-prompt-en");
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	runtime.start();
 	try {
 		const hired = await hireApproved(runtime, [{ name: "w1", codename: "Alex", role: "worker" }]);
 		expect(hired.ok, `hire failed: ${hired.message}`).toBeTruthy();
 		runtime.focusOn("w1");
-		expect(focusPrompt(runtime, "en"), "en focus hint row").toBe("▸ Talking to Alex · /steward switch boss back to boss");
+		expect(focusPrompt(runtime, "en"), "en focus hint row").toBe("▸ Talking to Alex · /ordon switch boss back to boss");
 		runtime.focusOn("boss");
 		expect(focusPrompt(runtime, "en"), "no member hint after returning to boss").toBe(undefined);
 	} finally {
@@ -869,18 +869,18 @@ it("en: broken team.json fallback row says team data read failed + reason + swit
 		const panel = panelWith(fx.runtime as unknown as Record<string, unknown>, "en");
 		for (const width of [160, 140, 120]) {
 			const text = stripAnsi(first(panel.render(width)));
-			for (const part of ["team data read failed", "reason: ", "TeamError", "/steward switch boss back to boss", "esc exit"]) {
+			for (const part of ["team data read failed", "reason: ", "TeamError", "/ordon switch boss back to boss", "esc exit"]) {
 				expect(text.includes(part), `${width} col en fallback row missing "${part}": ${text}`).toBeTruthy();
 			}
 			expect(visibleWidth(text), `${width} col en fallback row must fit (${visibleWidth(text)}): ${text}`).toBeLessThanOrEqual(width);
 		}
 		// 100 columns: decorations dropped first; error, reason, guidance and esc all remain.
 		const mid = stripAnsi(first(panel.render(100)));
-		expect(mid.includes("team data read failed") && mid.includes("reason: ") && mid.includes("/steward switch boss back to boss") && mid.includes("esc exit"), `100 col en fallback row dropped always-present info: ${mid}`).toBeTruthy();
+		expect(mid.includes("team data read failed") && mid.includes("reason: ") && mid.includes("/ordon switch boss back to boss") && mid.includes("esc exit"), `100 col en fallback row dropped always-present info: ${mid}`).toBeTruthy();
 		expect(visibleWidth(mid), `100 col en fallback row must fit: ${mid}`).toBeLessThanOrEqual(100);
 		// 80 columns: the reason yields first just like the Chinese tier, but error + guidance + esc must all survive.
 		const tight = stripAnsi(first(panel.render(80)));
-		expect(tight.includes("team data read failed") && tight.includes("/steward switch boss back to boss") && tight.includes("esc exit"), `80 col en fallback row dropped always-present info: ${tight}`).toBeTruthy();
+		expect(tight.includes("team data read failed") && tight.includes("/ordon switch boss back to boss") && tight.includes("esc exit"), `80 col en fallback row dropped always-present info: ${tight}`).toBeTruthy();
 		expect(visibleWidth(tight), `80 col en fallback row must fit: ${tight}`).toBeLessThanOrEqual(80);
 		// 60 columns (boss focus): when the always-kept block does not fit, drop the switch-back guidance first (we are already on boss), keeping error and esc.
 		const narrow = stripAnsi(first(panel.render(60)));
@@ -891,7 +891,7 @@ it("en: broken team.json fallback row says team data read failed + reason + swit
 		expect(!wide.includes("undefined") && !wide.includes("[object") && !wide.includes("at parseTeam"), `en fallback row must not contain artifacts or a stack: ${wide}`).toBeTruthy();
 		expect(painted.render(140).length, "en color injection must not change row count").toBe(1);
 		expect(colors.some(([color, text]) => color === "warning" && text.includes("team data read failed")), `en error hint uses warning: ${JSON.stringify(colors.slice(0, 4))}`).toBeTruthy();
-		expect(colors.some(([color]) => color === "accent"), "en steward label uses accent").toBeTruthy();
+		expect(colors.some(([color]) => color === "accent"), "en ordon label uses accent").toBeTruthy();
 
 		// Fix the file: the next frame returns to the regular English status row automatically.
 		fx.repair();
@@ -909,7 +909,7 @@ it("en: member focus with a broken team.json keeps the switch-back hint, falling
 		const panel = panelWith(fx.runtime as unknown as Record<string, unknown>, "en");
 		for (const width of [140, 100, 80, 60]) {
 			const text = stripAnsi(first(panel.render(width)));
-			expect(text.includes("/steward switch boss back to boss") && text.includes("esc exit"), `${width} col en focus fallback row dropped the always-present segment: ${text}`).toBeTruthy();
+			expect(text.includes("/ordon switch boss back to boss") && text.includes("esc exit"), `${width} col en focus fallback row dropped the always-present segment: ${text}`).toBeTruthy();
 			expect(visibleWidth(text), `${width} col en focus fallback row must fit (${visibleWidth(text)})`).toBeLessThanOrEqual(width);
 		}
 		// The data read failed so the Chinese codename is unavailable, but "who this is addressed to" still renders as the internal name (en copy is longer, so the conversation note only fits at 140 columns).
@@ -917,11 +917,11 @@ it("en: member focus with a broken team.json keeps the switch-back hint, falling
 		// Extremely narrow: the whole always-kept block does not fit, but the shortest switch-back command must be there.
 		for (const width of [44, 40, 30]) {
 			const text = stripAnsi(first(panel.render(width)));
-			expect(text.includes("/steward switch boss"), `shortest switch-back command is kept at ${width} columns: ${text}`).toBeTruthy();
+			expect(text.includes("/ordon switch boss"), `shortest switch-back command is kept at ${width} columns: ${text}`).toBeTruthy();
 			for (const line of panel.render(width)) expect(visibleWidth(line), `${width} col en fallback row overflows`).toBeLessThanOrEqual(width);
 		}
 		// The en hint row under broken data likewise still says who it is addressed to.
-		expect(focusPrompt(fx.runtime, "en"), "en hint row when the read fails").toBe("▸ Talking to w1 · team data read failed · /steward switch boss back to boss");
+		expect(focusPrompt(fx.runtime, "en"), "en hint row when the read fails").toBe("▸ Talking to w1 · team data read failed · /ordon switch boss back to boss");
 	} finally {
 		fx.stop();
 	}
@@ -993,8 +993,8 @@ it("panel: renders boss fault + auto-pause banner and manual pause banner above 
 		expect(lines.length, `fault banner + status bar = 2 lines: ${JSON.stringify(lines)}`).toBe(2);
 		expect(first(lines)).toContain("boss 异常中断（429 限流）");
 		expect(first(lines)).toContain("已自动暂停");
-		expect(first(lines)).toContain("/steward resume");
-		expect(last(lines).startsWith("├─ steward"), `banner boxes the status row: ${last(lines)}`).toBe(true);
+		expect(first(lines)).toContain("/ordon resume");
+		expect(last(lines).startsWith("├─ ordon"), `banner boxes the status row: ${last(lines)}`).toBe(true);
 		expect(last(lines)).toContain("⏸ 已暂停");
 		expect(colors.some(([color, text]) => color === "error" && text.includes("429 限流"))).toBe(true);
 		for (const width of [80, 60, 44, 30]) {
@@ -1010,7 +1010,7 @@ it("panel: renders boss fault + auto-pause banner and manual pause banner above 
 		expect(lines.length).toBe(2);
 		expect(first(lines)).toContain("boss interrupted (429 rate limit)");
 		expect(first(lines)).toContain("team paused");
-		expect(first(lines)).toContain("/steward resume");
+		expect(first(lines)).toContain("/ordon resume");
 		expect(last(lines)).toContain("⏸ paused");
 	}
 
@@ -1033,7 +1033,7 @@ it("panel: renders boss fault + auto-pause banner and manual pause banner above 
 		const lines = panel.render(110);
 		expect(lines.length).toBe(2);
 		expect(first(lines)).toContain("⏸ 团队已暂停");
-		expect(first(lines)).toContain("/steward resume");
+		expect(first(lines)).toContain("/ordon resume");
 		expect(first(lines)).not.toContain("sk-1234567890abcdef12345678");
 	}
 });

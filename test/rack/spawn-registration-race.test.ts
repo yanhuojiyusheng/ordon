@@ -31,7 +31,7 @@ const flush = async (): Promise<void> => {
 };
 
 it("a crashed spawn settling late must not delete the crash replay's new spawn registration", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-spawn-race-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-spawn-race-")));
 	const rack = new RackProcess("rack-1", dir);
 	const frames: string[] = [];
 	const held = holdFrames(rack, frames);
@@ -74,7 +74,7 @@ it("a crashed spawn settling late must not delete the crash replay's new spawn r
 });
 
 it("spawnMember identity-checked cleanup: one frame for concurrent calls, one more only after it completed", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-spawn-share-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-spawn-share-")));
 	const rack = new RackProcess("rack-1", dir);
 	const frames: string[] = [];
 	const held = holdFrames(rack, frames);
@@ -95,7 +95,7 @@ it("spawnMember identity-checked cleanup: one frame for concurrent calls, one mo
 });
 
 it("a spawn that awaits the old session's dispose does not leave an unhandled rejection", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-spawn-drop-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-spawn-drop-")));
 	const rack = new RackProcess("rack-1", dir);
 	const frames: string[] = [];
 	const held = holdFrames(rack, frames);
@@ -138,7 +138,7 @@ function defer(): { promise: Promise<void>; resolve(): void; reject(error: Error
 }
 
 it("a spawn waiting on the old session's drop reuses the crash replay's registration instead of sending a duplicate frame", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-spawn-drop-race-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-spawn-drop-race-")));
 	const rack = new RackProcess("rack-1", dir);
 	const frames: string[] = [];
 	const held = holdFrames(rack, frames);
@@ -174,7 +174,7 @@ it("a spawn waiting on the old session's drop reuses the crash replay's registra
 });
 
 it("a spawn reusing the crash replay's registration rejects with the same failure and sends no duplicate frame", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-spawn-drop-reject-")));
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-spawn-drop-reject-")));
 	const rack = new RackProcess("rack-1", dir);
 	const frames: string[] = [];
 	const held = holdFrames(rack, frames);

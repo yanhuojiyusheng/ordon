@@ -1,8 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, type SettingItem, Spacer, Text } from "@earendil-works/pi-tui";
-import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigPatch, ConfigScope } from "../../project/config.js";
-import type { BossDelivery, StewardConfig } from "../../team/types.js";
+import type { BossDelivery, OrdonConfig } from "../../team/types.js";
 import { withDialogGuard } from "../dialog.js";
 import {
 	languageDisplayLabel,
@@ -20,7 +20,7 @@ import {
 	stepNumericValue,
 } from "./numeric.js";
 import { RoleModelsSubmenu, RoleSkillsSubmenu, RoleThinkingSubmenu } from "./role-submenus.js";
-import type { SettingsThemeLike, StewardSettingsBridge } from "./types.js";
+import type { SettingsThemeLike, OrdonSettingsBridge } from "./types.js";
 import {
 	BorderLine,
 	buildSettingsListTheme,
@@ -30,21 +30,21 @@ import {
 } from "./widgets.js";
 
 /**
- * The `/steward settings` main panel component (Pi native style, with bilingual switching, search, ←/→ value stepping,
+ * The `/ordon settings` main panel component (Pi native style, with bilingual switching, search, ←/→ value stepping,
  * digits-only Enter input and the multi-level manager model/thinking/skills submenus).
  */
-export class StewardSettingsComponent extends Container {
-	private readonly bridge: StewardSettingsBridge;
+export class OrdonSettingsComponent extends Container {
+	private readonly bridge: OrdonSettingsBridge;
 	private readonly theme: SettingsThemeLike | undefined;
 	private readonly settingsList: InteractiveSettingsList;
 	private readonly headerText: Text;
 	private readonly statusText: Text;
 	private scope: ConfigScope;
 	private readonly scopes: readonly ConfigScope[];
-	private lang: StewardLanguage;
+	private lang: OrdonLanguage;
 
 	constructor(
-		bridge: StewardSettingsBridge,
+		bridge: OrdonSettingsBridge,
 		theme: SettingsThemeLike | undefined,
 		onClose: () => void,
 	) {
@@ -87,7 +87,7 @@ export class StewardSettingsComponent extends Container {
 	}
 
 	private renderHeader(): string {
-		const title = paint(this.theme, "accent", pickLang(this.lang, { en: "Steward Settings", zh: "Steward 设置" }), true);
+		const title = paint(this.theme, "accent", pickLang(this.lang, { en: "Ordon Settings", zh: "Ordon 设置" }), true);
 		const prefix = pickLang(this.lang, { en: "Target: ", zh: "写入目标：" });
 		const target = paint(this.theme, "muted", `${prefix}${this.bridge.describeScope(this.scope, this.lang)}`);
 		return `  ${title}  ·  ${target}`;
@@ -142,7 +142,7 @@ export class StewardSettingsComponent extends Container {
 		return true;
 	}
 
-	private buildNumericItem(spec: NumericSettingSpec, cfg: StewardConfig): SettingItem {
+	private buildNumericItem(spec: NumericSettingSpec, cfg: OrdonConfig): SettingItem {
 		return {
 			id: spec.id,
 			label: pickLang(this.lang, spec.title),
@@ -175,8 +175,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "Config Save Scope", zh: "配置保存层级" }),
 				description:
 					pickLang(lang, {
-						en: "Choose which config.json receives edits (reads merge Global → Project → Team; teams created via /steward team create read only their own snapshot)",
-						zh: "决定本次修改写入哪个 config.json（读取按 全局 → 项目 → 团队 合并；/steward team create 新建的快照团队仅读自身快照）",
+						en: "Choose which config.json receives edits (reads merge Global → Project → Team; teams created via /ordon team create read only their own snapshot)",
+						zh: "决定本次修改写入哪个 config.json（读取按 全局 → 项目 → 团队 合并；/ordon team create 新建的快照团队仅读自身快照）",
 					}),
 				currentValue: scopeDisplayLabel(this.scope, lang),
 				values: scopeValues,
@@ -335,8 +335,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "View Message Animation", zh: "视图消息飞行动画" }),
 				description:
 					pickLang(lang, {
-						en: "Animated message arrows in /steward view (off shows static arrow for 1s)",
-						zh: "/steward view 消息箭头飞行动画（off 时直接出现 1 秒后消失）",
+						en: "Animated message arrows in /ordon view (off shows static arrow for 1s)",
+						zh: "/ordon view 消息箭头飞行动画（off 时直接出现 1 秒后消失）",
 					}),
 				currentValue: cfg.view?.motion ?? "on",
 				values: ["on", "off"],
@@ -346,8 +346,8 @@ export class StewardSettingsComponent extends Container {
 				label: pickLang(lang, { en: "View Pure ASCII Mode", zh: "视图纯 ASCII 模式" }),
 				description:
 					pickLang(lang, {
-						en: "Force pure ASCII glyphs in /steward view for terminals without Unicode box-drawing fonts",
-						zh: "/steward view 强制使用纯 ASCII 符号（兼容字体不全终端）",
+						en: "Force pure ASCII glyphs in /ordon view for terminals without Unicode box-drawing fonts",
+						zh: "/ordon view 强制使用纯 ASCII 符号（兼容字体不全终端）",
 					}),
 				currentValue: cfg.view?.ascii ? "true" : "false",
 				values: ["false", "true"],
@@ -425,14 +425,14 @@ export class StewardSettingsComponent extends Container {
 }
 
 /** Open the interactive settings panel in the current session window; in a non-interactive environment return false so callers fall back to the plain-text summary. */
-export async function openStewardSettingsDialog(
+export async function openOrdonSettingsDialog(
 	ctx: ExtensionContext,
-	bridge: StewardSettingsBridge,
+	bridge: OrdonSettingsBridge,
 ): Promise<boolean> {
 	if (!ctx.hasUI || typeof ctx.ui.custom !== "function") return false;
 	await withDialogGuard(async () => {
 		await ctx.ui.custom<void>((tui, theme, _kb, done) => {
-			const component = new StewardSettingsComponent(
+			const component = new OrdonSettingsComponent(
 				{
 					...bridge,
 					applyPatch: (patch, scope) => {

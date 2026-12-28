@@ -1,9 +1,9 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { bgTaskToolDocs, bossBgTaskParametersSchema } from "../org-tool-schemas.js";
 
 export function createBgTaskTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossBgTaskParametersSchema> {
 	const docs = bgTaskToolDocs("boss");
 	return {

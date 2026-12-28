@@ -385,7 +385,7 @@ async function updateSingleWfForHost(
 				status: "blocked",
 				code: "PAUSED",
 				wfId: cleanId,
-				message: "The team is paused; call resume (or /steward resume) before resuming a loop-blocked workflow.",
+				message: "The team is paused; call resume (or /ordon resume) before resuming a loop-blocked workflow.",
 			};
 		}
 		const blockedNodes = wf.nodeOrder

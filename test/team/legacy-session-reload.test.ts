@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, loadTeam } from "../../src/team/team.ts";
 
 const dirs: string[] = [];
@@ -13,9 +13,9 @@ afterEach(() => {
 const history = '{"type":"session","id":"s-legacy"}\n';
 
 function project(tag: string) {
-	const dir = mkdtempSync(join(tmpdir(), `steward-legacy-reload-${tag}-`));
+	const dir = mkdtempSync(join(tmpdir(), `ordon-legacy-reload-${tag}-`));
 	dirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(
 		paths.team,

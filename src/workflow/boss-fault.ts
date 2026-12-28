@@ -1,4 +1,4 @@
-import { type StewardLanguage, pickLang } from "../i18n/index.js";
+import { type OrdonLanguage, pickLang } from "../i18n/index.js";
 import { redactCommandSecrets } from "./report.js";
 import { clipDisplay } from "./status.js";
 
@@ -119,12 +119,12 @@ export function sanitizeBossFault(raw: unknown): BossFault | undefined {
 	};
 }
 
-/** English-only pause reason stored in `pause.json` and injected into model-facing `[STEWARD ACTIVE]` blocks. */
+/** English-only pause reason stored in `pause.json` and injected into model-facing `[ORDON ACTIVE]` blocks. */
 export function formatBossFaultPauseReason(fault: BossFault): string {
 	return `Boss interrupted (${fault.en})`;
 }
 
 /** Human-facing bilingual summary for notifications and TUI status banners. */
-export function formatBossFaultLabel(fault: BossFault, lang: StewardLanguage): string {
+export function formatBossFaultLabel(fault: BossFault, lang: OrdonLanguage): string {
 	return pickLang(lang, { en: fault.en, zh: fault.zh });
 }

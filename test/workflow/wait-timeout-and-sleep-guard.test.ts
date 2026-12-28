@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bossBashGuard } from "../../src/extension/steward.js";
+import { bossBashGuard } from "../../src/extension/ordon.js";
 import { checkMemberWait } from "../../src/rack/rack-protocol.js";
 import {
 	checkWorktreeToolCall,
@@ -29,8 +29,8 @@ describe("wait tool without seconds parameter", () => {
 		expect("seconds" in (bossWait.parameters.properties ?? {})).toBe(false);
 		expect("seconds" in (memberWait.parameters.properties ?? {})).toBe(false);
 
-		const savedEnv = process.env.PI_STEWARD_WAIT_SECONDS;
-		delete process.env.PI_STEWARD_WAIT_SECONDS;
+		const savedEnv = process.env.PI_ORDON_WAIT_SECONDS;
+		delete process.env.PI_ORDON_WAIT_SECONDS;
 		try {
 			const res = await bossWait.execute(
 				"c1",
@@ -45,20 +45,20 @@ describe("wait tool without seconds parameter", () => {
 			const text = res.content.map((c) => ("text" in c ? c.text : "")).join("");
 			expect(text).toContain("built-in 30m fallback wake");
 		} finally {
-			if (savedEnv !== undefined) process.env.PI_STEWARD_WAIT_SECONDS = savedEnv;
+			if (savedEnv !== undefined) process.env.PI_ORDON_WAIT_SECONDS = savedEnv;
 		}
 	});
 
 	it("resolveWaitSeconds and formatWaitFallbackWindow respect configured waitTimeoutMs", () => {
-		const savedEnv = process.env.PI_STEWARD_WAIT_SECONDS;
-		delete process.env.PI_STEWARD_WAIT_SECONDS;
+		const savedEnv = process.env.PI_ORDON_WAIT_SECONDS;
+		delete process.env.PI_ORDON_WAIT_SECONDS;
 		try {
 			expect(resolveWaitSeconds(15 * 60_000)).toBe(900);
 			expect(resolveWaitSeconds(undefined)).toBe(3600);
 			expect(formatWaitFallbackWindow(900)).toBe("15m");
 			expect(formatWaitFallbackWindow(45)).toBe("45s");
 		} finally {
-			if (savedEnv !== undefined) process.env.PI_STEWARD_WAIT_SECONDS = savedEnv;
+			if (savedEnv !== undefined) process.env.PI_ORDON_WAIT_SECONDS = savedEnv;
 		}
 	});
 
@@ -138,7 +138,7 @@ describe("management-only pure shell sleep interception", () => {
 
 		const mgrWorktree = checkWorktreeToolCall(
 			{ toolName: "bash", input: { command: "sleep 15" } },
-			"/repo/.pi/steward/teams/default/departments/dept-1/worktree",
+			"/repo/.pi/ordon/teams/default/departments/dept-1/worktree",
 			{ isolated: true, role: "manager", repoRoot: "/repo" },
 		);
 		expect(mgrWorktree?.block).toBe(true);
@@ -156,7 +156,7 @@ describe("management-only pure shell sleep interception", () => {
 			expect(
 				checkWorktreeToolCall(
 					{ toolName: "bash", input: { command: "sleep 15" } },
-					"/repo/.pi/steward/teams/default/members/worker-a/worktrees/t-1",
+					"/repo/.pi/ordon/teams/default/members/worker-a/worktrees/t-1",
 					{ isolated: true, role, repoRoot: "/repo" },
 				),
 				`${role} in isolated worktree should be allowed to run sleep`,

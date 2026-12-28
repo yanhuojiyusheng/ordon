@@ -10,7 +10,7 @@ import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
-import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 import {
 	findReusableVerificationPass,
@@ -27,7 +27,7 @@ import {
 } from "../../src/workflow/verification-store.js";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	while (runtimes.length > 0) {
@@ -478,7 +478,7 @@ it("worktree content fingerprint changes on unstaged, staged, untracked, lockfil
 it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acceptance run, surfaces in worktree show/reviewOf/get_task, and invalidates on edit", async () => {
 	const dir = freshGitRepo("verify-e2e-reuse");
 	const bossMessages: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-verify-e2e",
 		idleCoalesceMs: 0,
@@ -512,8 +512,8 @@ it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acc
 	rt.start();
 
 	// Write a tiny check script outside the repo that counts how many times host actually executes it
-	const counterFile = join(dir, ".pi/steward/host-run-count.txt");
-	const checkScript = join(dir, ".pi/steward/run-check.mjs");
+	const counterFile = join(dir, ".pi/ordon/host-run-count.txt");
+	const checkScript = join(dir, ".pi/ordon/run-check.mjs");
 	writeFileSync(counterFile, "", "utf8");
 	writeFileSync(
 		checkScript,
@@ -623,7 +623,7 @@ it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acc
 
 it("E2E Option 2: tasks without acceptance.checks automatically capture recognized checks for worktree show and manual reviewOf", async () => {
 	const dir = freshGitRepo("verify-e2e-auto");
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "boss-verify-auto",
 		idleCoalesceMs: 0,

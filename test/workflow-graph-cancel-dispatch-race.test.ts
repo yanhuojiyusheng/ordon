@@ -2,15 +2,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { stewardPaths } from "../src/project/paths.ts";
+import { ordonPaths } from "../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../src/team/team.ts";
 import { readWorkflowLedger } from "../src/workflow/graph-store.ts";
-import { StewardRuntime } from "../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../src/workflow/runtime.ts";
 import { readTaskHistory } from "../src/workflow/task-history.ts";
 import { copyTemplateRepoInto } from "./helpers/fixture.ts";
 
 const tmpDirs: string[] = [];
-const runtimes: StewardRuntime[] = [];
+const runtimes: OrdonRuntime[] = [];
 
 afterEach(async () => {
 	for (const rt of runtimes.splice(0)) {
@@ -24,7 +24,7 @@ afterEach(async () => {
 });
 
 it("cancels the task created by an in-flight dispatch when its workflow was cancelled before dispatch returned", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-wf-cancel-dispatch-race-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-wf-cancel-dispatch-race-"));
 	tmpDirs.push(dir);
 	copyTemplateRepoInto(dir, {
 		branch: "master",
@@ -34,13 +34,13 @@ it("cancels the task created by an in-flight dispatch when its workflow was canc
 		commitMessage: "init",
 	});
 
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
@@ -62,7 +62,7 @@ it("cancels the task created by an in-flight dispatch when its workflow was canc
 	const originalCreateTask = rt.createTask.bind(rt);
 	let intercepted = false;
 	let createdTaskId: string | undefined;
-	rt.createTask = (async (...args: Parameters<StewardRuntime["createTask"]>) => {
+	rt.createTask = (async (...args: Parameters<OrdonRuntime["createTask"]>) => {
 		if (!intercepted) {
 			intercepted = true;
 			signalDispatchStarted();
@@ -71,7 +71,7 @@ it("cancels the task created by an in-flight dispatch when its workflow was canc
 		const res = await originalCreateTask(...args);
 		createdTaskId = res.taskId;
 		return res;
-	}) as StewardRuntime["createTask"];
+	}) as OrdonRuntime["createTask"];
 
 	const creating = rt.createWf("boss", {
 		name: "cancel-race",

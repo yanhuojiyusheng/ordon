@@ -13,12 +13,12 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	serializeArchivedWorkflowForJson,
 	serializeLiveWorkflowForJson,
@@ -49,7 +49,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "con
 
 it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools, departments, workflows, members, and enforces hierarchical folding + M13 redaction", async () => {
 	const dir = freshGitRepo("get-wf-json-boss");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -60,7 +60,7 @@ it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-get-wf-json-boss",
 		idleCoalesceMs: 0,
@@ -213,7 +213,7 @@ it("Boss get_wf({ format: 'json' }) returns scoped structured snapshot for pools
 
 it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical visibility and fails closed on corrupt ledger", async () => {
 	const dir = freshGitRepo("get-wf-json-member");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -225,7 +225,7 @@ it("Member & Manager disk-side get_wf({ format: 'json' }) enforces hierarchical 
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-get-wf-json-member",
 		idleCoalesceMs: 0,
@@ -460,7 +460,7 @@ it("serializeLiveWorkflowForJson exposes unified provenance (observed/reported/u
 
 it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement data, sub-dept ready outputs, and pool visibility", async () => {
 	const dir = freshGitRepo("get-wf-json-parity");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -482,7 +482,7 @@ it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement d
 	];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-get-wf-json-parity",
 		idleCoalesceMs: 0,
@@ -513,7 +513,7 @@ it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement d
 		mergeWorktree(leafWt, {
 			targetDir: subDeptWt.path,
 			strategy: "no-ff",
-			message: "Sub-dept output\n\nSteward-Unit: wf-sub0001",
+			message: "Sub-dept output\n\nOrdon-Unit: wf-sub0001",
 		}).ok,
 	).toBe(true);
 	// Make sure parentDeptWt exists in scope cleanly
@@ -669,7 +669,7 @@ it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement d
 
 it("allows Managers to query their own archived workflow via Rack disk and Host get_wf({ wfId, format: 'json' }) while enforcing owner isolation", async () => {
 	const dir = freshGitRepo("get-wf-json-archived");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -679,7 +679,7 @@ it("allows Managers to query their own archived workflow via Rack disk and Host 
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-get-wf-json-archived",
 		idleCoalesceMs: 0,
@@ -789,7 +789,7 @@ it("allows Managers to query their own archived workflow via Rack disk and Host 
 
 it("reports pipeline wt settlement instead of a dept-* merge for composite workflows whose manager node runs inside wt/<wfId> (Host and Rack JSON)", async () => {
 	const dir = freshGitRepo("get-wf-json-composite-mgr");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -799,7 +799,7 @@ it("reports pipeline wt settlement instead of a dept-* merge for composite workf
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "[REDACTED]",
 		idleCoalesceMs: 0,
@@ -918,7 +918,7 @@ it("reports pipeline wt settlement instead of a dept-* merge for composite workf
 
 it('get_wf({ section: "templates" }) deduplicates topologies, prioritizes multi-node pipelines, flags stale targets, isolates dept scope across Host & Rack, and clones via fromWfId', async () => {
 	const dir = freshGitRepo("get-wf-templates");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -932,7 +932,7 @@ it('get_wf({ section: "templates" }) deduplicates topologies, prioritizes multi-
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 	trackRuntime(rt);
 
 	const baseAt = Date.now() - 100_000;
@@ -1194,7 +1194,7 @@ it('get_wf({ section: "templates" }) deduplicates topologies, prioritizes multi-
 
 it('get_wf({ section: "templates" }) distinguishes loop budgets (max=1 vs max=5) and edge failure modes (failFast vs drain)', () => {
 	const dir = freshGitRepo("get-wf-templates-semantics");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1203,7 +1203,7 @@ it('get_wf({ section: "templates" }) distinguishes loop budgets (max=1 vs max=5)
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 	trackRuntime(rt);
 	const baseAt = Date.now() - 50_000;
 
@@ -1261,7 +1261,7 @@ it('get_wf({ section: "templates" }) distinguishes loop budgets (max=1 vs max=5)
 
 it("shared target-policy SSOT agrees identically across Host and Rack for nested sub-dept gates, vacant backstops, and pools", async () => {
 	const dir = freshGitRepo("target-policy-ssot");
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1274,7 +1274,7 @@ it("shared target-policy SSOT agrees identically across Host and Rack for nested
 	if (subDept) subDept.parent = "eng";
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 	trackRuntime(rt);
 
 	// Workflow historically owned by `m_eng` before `w_sub` moved under sitting sub-manager `m_sub`:

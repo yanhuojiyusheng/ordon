@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { memberDeliverableFile, memberDeliverablesDir, reportFile, stewardPaths } from "../../src/project/paths.ts";
+import { memberDeliverableFile, memberDeliverablesDir, reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { ROLE_TOOLS, type ClosingTurnSeal, type MemberRpcReply, type RackEvent, memberRpcCancelReply, memberRpcNotSentReply, sealClosingTurn, sealDeliveredTurn } from "../../src/rack/rack-protocol.ts";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -10,7 +10,7 @@ import { createDeliverTool } from "../../src/tools/member/deliver.ts";
 import { createMemberTools } from "../../src/tools/member/index.ts";
 import { createReportTool } from "../../src/tools/member/report.ts";
 import { readFacts } from "../../src/workflow/facts.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readReportDigest } from "../../src/workflow/suspend.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -169,9 +169,9 @@ it("deliver tool validation: auto-binds single task, allows omitting optional fi
 });
 
 it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches v1 path, v2 pointer receipt (>1000 chars), finish preserves v2 and archives history", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-runtime-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-runtime-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -181,7 +181,7 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 	saveTeam(paths, team);
 
 	const bossReceipts: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-deliver",
 		idleCoalesceMs: 0,
@@ -270,7 +270,7 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 		expect(v2Receipt).toContain("Summary: Handled trailing backslash escape");
 		expect(v2Receipt).toContain("Verification: pnpm check (all passed)");
 		expect(v2Receipt).toContain("Rework response: Added backslash escape guard");
-		expect(v2Receipt).toContain(`Deliverable v2: .pi/steward/teams/default/members/worker-Lin-w1/deliverables/${created.taskId}.v2.md (read for full details)`);
+		expect(v2Receipt).toContain(`Deliverable v2: .pi/ordon/teams/default/members/worker-Lin-w1/deliverables/${created.taskId}.v2.md (read for full details)`);
 
 		// finish_task preserves .v2.md untouched and archives deliverable metadata to task-history.jsonl
 		const finished = await rt.finishTask("boss", created.taskId, { outcome: "done", summary: "Accepted" });
@@ -350,9 +350,9 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 	expect(acceptedPreV1.details).toMatchObject({ status: "submitted", taskId: "t-pre", version: 1 });
 
 	// 3) Full runtime checks: plan archival, project-relative fact path, suspension digest, rework fallback isolation, and write failure resilience
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-edges-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-edges-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -363,7 +363,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 
 	const bossReceipts: string[] = [];
 	const warnings: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-edges",
 		idleCoalesceMs: 0,
@@ -474,7 +474,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		]);
 		expect(JSON.stringify(hist?.plan), "a refused pending_review rewrite must never be archived").not.toContain("Guard malformed input");
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
-		expect(fact?.report).toBe(`.pi/steward/teams/default/members/worker-Lin-w1/deliverables/${t1.taskId}.v2.md`);
+		expect(fact?.report).toBe(`.pi/ordon/teams/default/members/worker-Lin-w1/deliverables/${t1.taskId}.v2.md`);
 
 		// Write-failure resilience: when the deliverable write itself fails, the ledger records no dangling deliverablePath
 		const t2 = await rt.createTask("w2", "Test write failure fallback");
@@ -784,14 +784,14 @@ it("deliver: closure receipt matches v3 task semantics (workflow step / explorer
 	expect(explorerText).not.toContain("finish_wf closes it");
 
 	// Host deliver RPC round-trip on a workflow step emits closureMode: "workflow_step".
-	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-closure-mode-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-closure-mode-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
 	saveTeam(paths, team);
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true });
 	try {
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";

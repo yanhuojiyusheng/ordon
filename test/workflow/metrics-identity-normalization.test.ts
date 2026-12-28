@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import {
 	metricsRollupFile,
 	readMetricsRollup,
@@ -45,14 +45,14 @@ function rawRollupTask(overrides: Record<string, unknown> = {}): Record<string, 
 	};
 }
 
-function writeRollup(paths: ReturnType<typeof stewardPaths>, tasks: Record<string, unknown>[]): void {
+function writeRollup(paths: ReturnType<typeof ordonPaths>, tasks: Record<string, unknown>[]): void {
 	writeFileSync(metricsRollupFile(paths), `${JSON.stringify({ version: 1, tasks })}\n`, "utf8");
 }
 
 it("metrics detail: padded identity fields trim and a padded taskId merges with the canonical task", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-identity-detail-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-identity-detail-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.logs, { recursive: true });
 		const round1 = rawMetricRow();
 		const round2 = rawMetricRow({
@@ -87,9 +87,9 @@ it("metrics detail: padded identity fields trim and a padded taskId merges with 
 });
 
 it("metrics detail: an empty codename falls back to the trimmed member and blank identity rows are skipped", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-identity-blank-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-identity-blank-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.logs, { recursive: true });
 		const lines = [
 			rawMetricRow({ taskId: "t-valid", member: " w1 ", codename: "   ", department: "  fix  " }),
@@ -112,9 +112,9 @@ it("metrics detail: an empty codename falls back to the trimmed member and blank
 });
 
 it("metrics report: a padded member read from metrics.jsonl matches the roster instead of looking departed", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-identity-report-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-identity-report-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.logs, { recursive: true });
 		const usage = { input: 500, output: 100, cacheRead: 400, cacheWrite: 0, total: 1_000 };
 		writeFileSync(
@@ -144,9 +144,9 @@ it("metrics report: a padded member read from metrics.jsonl matches the roster i
 });
 
 it("metrics rollup: identity fields normalize and rows with blank taskId or member are skipped", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-identity-rollup-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-identity-rollup-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.logs, { recursive: true });
 		writeRollup(paths, [
 			rawRollupTask({ taskId: " t-1 ", member: " w1 ", codename: "  ", department: " fix " }),
@@ -171,9 +171,9 @@ it("metrics rollup: identity fields normalize and rows with blank taskId or memb
 });
 
 it("metrics rollup: a padded rollup task merges with its canonical detail row in the task summary", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-identity-merge-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-metrics-identity-merge-"));
 	try {
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		mkdirSync(paths.logs, { recursive: true });
 		writeRollup(paths, [rawRollupTask({ taskId: " t-1 ", member: " w1 ", cost: 0.01 })]);
 		writeFileSync(

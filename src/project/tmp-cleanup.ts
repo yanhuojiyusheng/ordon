@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withWorktreeLockRegistry } from "./lock.js";
-import { LEGACY_STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR } from "./paths.js";
+import { LEGACY_ORDON_DIR, ORDON_LOCK_DIR, TEAMS_DIR } from "./paths.js";
 import { MANAGED_TMP_MARKER, MANAGED_TMP_PREFIXES, markManagedTempDir, type TempOwnerMarker } from "./tmp-owner.js";
 
 export { MANAGED_TMP_MARKER, MANAGED_TMP_PREFIXES, markManagedTempDir };
@@ -69,7 +69,7 @@ function readManagedMarker(dir: string): string | null {
 		if (!st.isFile() || st.size > MAX_MARKER_BYTES) return null;
 		const raw = readFileSync(markerPath, "utf8");
 		const parsed = JSON.parse(raw) as Partial<TempOwnerMarker>;
-		if (parsed.version !== 1 || parsed.tool !== "pi-steward") return null;
+		if (parsed.version !== 1 || parsed.tool !== "ordon") return null;
 		return raw;
 	} catch {
 		return null;
@@ -166,7 +166,7 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 }
 
 /** Probe the direct `*.sqlite` lock files of one lock directory, never treating the resident registry as a checkout lock. */
-function hasActiveStewardLockInDir(lockDir: string): boolean {
+function hasActiveOrdonLockInDir(lockDir: string): boolean {
 	let entries: string[];
 	try {
 		entries = readdirSync(lockDir);
@@ -186,13 +186,13 @@ function hasActiveStewardLockInDir(lockDir: string): boolean {
 }
 
 /**
- * Detect whether the directory holds a Steward SQLite file lock held by a live process.
- * Covers both the legacy flat lock directory (`.pi/steward-locks/*.sqlite`) and the current per-team layout
- * (`.pi/steward-locks/teams/<team>/*.sqlite`), ignoring the resident worktree registry at either level.
+ * Detect whether the directory holds a Ordon SQLite file lock held by a live process.
+ * Covers both the legacy flat lock directory (`.pi/ordon-locks/*.sqlite`) and the current per-team layout
+ * (`.pi/ordon-locks/teams/<team>/*.sqlite`), ignoring the resident worktree registry at either level.
  */
-function hasActiveStewardLock(dir: string): boolean {
-	const lockRoot = join(dir, STEWARD_LOCK_DIR);
-	if (hasActiveStewardLockInDir(lockRoot)) return true;
+function hasActiveOrdonLock(dir: string): boolean {
+	const lockRoot = join(dir, ORDON_LOCK_DIR);
+	if (hasActiveOrdonLockInDir(lockRoot)) return true;
 	const teamsDir = join(lockRoot, TEAMS_DIR);
 	let teamNames: string[];
 	try {
@@ -216,7 +216,7 @@ function hasActiveStewardLock(dir: string): boolean {
 			return true;
 		}
 		if (teamStat.isSymbolicLink() || !teamStat.isDirectory()) continue;
-		if (hasActiveStewardLockInDir(teamDir)) return true;
+		if (hasActiveOrdonLockInDir(teamDir)) return true;
 	}
 	return false;
 }
@@ -228,7 +228,7 @@ function hasActiveStewardLock(dir: string): boolean {
  *   directories would be deleted);
  * - `process.cwd()` and the caller's `exclude` are excluded (including ancestors/descendants);
  * - a directory is deleted only after a deep check finds no writes within the last `maxAgeMs` (default 30 minutes)
- *   (when the scan exceeds the depth limit, "cannot confirm" means keep) and no active lock in `.pi/steward-locks/`
+ *   (when the scan exceeds the depth limit, "cannot confirm" means keep) and no active lock in `.pi/ordon-locks/`
  *   (legacy flat `*.sqlite` or current `teams/<team>/*.sqlite`);
  * - bounded by count and time budgets; exceptions are never thrown outward.
  */
@@ -299,7 +299,7 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 			continue;
 		}
 
-		if (hasActiveStewardLock(fullPath)) {
+		if (hasActiveOrdonLock(fullPath)) {
 			result.skippedLocked += 1;
 			continue;
 		}
@@ -324,9 +324,9 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 	return result;
 }
 
-/** Default TTL for stale entries in the project `.pi/steward/tmp/`: 24 hours. */
+/** Default TTL for stale entries in the project `.pi/ordon/tmp/`: 24 hours. */
 export const DEFAULT_PROJECT_TMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** Fallback size cap for the project `.pi/steward/tmp/`: 200 MiB. */
+/** Fallback size cap for the project `.pi/ordon/tmp/`: 200 MiB. */
 export const DEFAULT_PROJECT_TMP_MAX_BYTES = 200 * 1024 * 1024;
 /** Active-protection window during size eviction: entries changed within the last hour are never evicted early. */
 export const DEFAULT_PROJECT_TMP_ACTIVE_PROTECT_MS = 60 * 60 * 1000;
@@ -363,7 +363,7 @@ export interface SweepProjectTmpOptions {
 	maxDelete?: number;
 	/** Time budget in milliseconds per sweep (default 100ms). */
 	maxDurationMs?: number;
-	/** Explicit Steward lock root directory (e.g. `<projectRoot>/.pi/steward-locks`); overrides path-based detection. */
+	/** Explicit Ordon lock root directory (e.g. `<projectRoot>/.pi/ordon-locks`); overrides path-based detection. */
 	lockRoot?: string;
 }
 
@@ -371,7 +371,7 @@ export interface SweepProjectTmpResult {
 	removed: string[];
 	freedBytes: number;
 	skippedActive: number;
-	/** Entries kept because a live per-resource Steward lock names them (TTL and size-eviction branches alike). */
+	/** Entries kept because a live per-resource Ordon lock names them (TTL and size-eviction branches alike). */
 	skippedLocked: number;
 	skippedBudget: number;
 	errors: number;
@@ -381,7 +381,7 @@ interface ProjectTmpEntryMeta {
 	path: string;
 	latestMtimeMs: number;
 	bytes: number;
-	/** Whether the entry itself is a directory (only then can it hold its own `.pi/steward-locks/` locks). */
+	/** Whether the entry itself is a directory (only then can it hold its own `.pi/ordon-locks/` locks). */
 	isDirectory: boolean;
 	/**
 	 * Whether every descendant was inspected. A scan cut short by the node budget or the depth limit cannot prove the entry
@@ -407,7 +407,7 @@ function projectLockIdentity(lockName: string): string | undefined {
 /** Whether a temp entry name identifies the same resource as a lock identity (equal or containing the lock identity). */
 function entryMatchesLockIdentity(entryName: string, identity: string): boolean {
 	const name = entryName.toLowerCase();
-	// `steward-verify-t-2026...` style names embed the task id, so containment (not only a prefix) counts as the same resource;
+	// `ordon-verify-t-2026...` style names embed the task id, so containment (not only a prefix) counts as the same resource;
 	// do not match `identity.startsWith(name)`, which would shield an unrelated short entry like `work` under `worktree-workflow-...`.
 	return name.length >= PROJECT_LOCK_MIN_IDENTITY && (name === identity || name.includes(identity));
 }
@@ -451,26 +451,26 @@ function isProjectLockHeld(lockPath: string): boolean {
 }
 
 /**
- * Derive `<projectRoot>/.pi/steward-locks` from either `.pi/steward/tmp` (3 levels up) or legacy `.steward/tmp`
- * (2 levels up). Returns `undefined` for non-Steward directories so we never climb into a parent project's locks.
+ * Derive `<projectRoot>/.pi/ordon-locks` from either `.pi/ordon/tmp` (3 levels up) or legacy `.ordon/tmp`
+ * (2 levels up). Returns `undefined` for non-Ordon directories so we never climb into a parent project's locks.
  */
 function resolveProjectLockRoot(tmpDir: string): string | undefined {
 	const normalized = resolve(tmpDir);
 	if (basename(normalized) !== "tmp") return undefined;
-	const stewardBase = dirname(normalized);
-	const baseName = basename(stewardBase);
-	if (baseName === LEGACY_STEWARD_DIR) {
-		return join(dirname(stewardBase), STEWARD_LOCK_DIR);
+	const ordonBase = dirname(normalized);
+	const baseName = basename(ordonBase);
+	if (baseName === LEGACY_ORDON_DIR) {
+		return join(dirname(ordonBase), ORDON_LOCK_DIR);
 	}
-	if (baseName === "steward" && basename(dirname(stewardBase)) === ".pi") {
-		return join(dirname(dirname(stewardBase)), STEWARD_LOCK_DIR);
+	if (baseName === "ordon" && basename(dirname(ordonBase)) === ".pi") {
+		return join(dirname(dirname(ordonBase)), ORDON_LOCK_DIR);
 	}
 	return undefined;
 }
 
 /**
  * Collect the identities of every per-resource lock a live process holds in the project lock tree (`options.lockRoot` or
- * derived from `.pi/steward/tmp` / legacy `.steward/tmp`, scanning `*.sqlite` at the root and up to `teams/<name>/*.sqlite`).
+ * derived from `.pi/ordon/tmp` / legacy `.ordon/tmp`, scanning `*.sqlite` at the root and up to `teams/<name>/*.sqlite`).
  */
 function activeProjectLockIdentities(tmpDir: string, explicitLockRoot?: string): Set<string> {
 	const identities = new Set<string>();
@@ -574,7 +574,7 @@ function inspectProjectTmpEntry(entryPath: string): ProjectTmpEntryMeta | undefi
 }
 
 /**
- * Background sweep of the project-shared temp directory `.pi/steward/tmp/`:
+ * Background sweep of the project-shared temp directory `.pi/ordon/tmp/`:
  * 1. first delete first-level files/subdirectories idle beyond the TTL (default 24h, checking the latest nested mtime
  *    recursively, never deleting in-use logs by mistake); an entry is never TTL-swept or size-evicted while a live
  *    per-resource lock names it (a long-running member whose early artifacts went untouched for over 24h);
@@ -637,9 +637,9 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 		result.skippedActive += 1;
 	};
 	const isEntryLocked = (fullPath: string, name: string, meta: ProjectTmpEntryMeta): boolean =>
-		// Only a directory can carry its own `.pi/steward-locks/` locks (a file path would make that probe see ENOTDIR
+		// Only a directory can carry its own `.pi/ordon-locks/` locks (a file path would make that probe see ENOTDIR
 		// and report every stale file as locked).
-		(meta.isDirectory && hasActiveStewardLock(fullPath)) ||
+		(meta.isDirectory && hasActiveOrdonLock(fullPath)) ||
 		[...lockIdentities].some((identity) => entryMatchesLockIdentity(name, identity));
 	const budgetHit = (): boolean =>
 		result.removed.length >= maxDelete || performance.now() - startedAt >= maxDurationMs;
@@ -760,12 +760,12 @@ function clearManagedDirEntries(dir: string): { removed: string[]; freedBytes: n
 	return out;
 }
 
-/** Manually empty all entries in the project-shared temp directory `.pi/steward/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). Lock protection is deliberately absent: this is the user's explicit destructive `/steward clear --tmp`, unlike the silent background sweep. */
+/** Manually empty all entries in the project-shared temp directory `.pi/ordon/tmp/` (keeps the empty `tmp/` directory itself, never follows symlinks). Lock protection is deliberately absent: this is the user's explicit destructive `/ordon clear --tmp`, unlike the silent background sweep. */
 export function clearProjectTmpDir(tmpDir: string): { removed: string[]; freedBytes: number; errors: number } {
 	return clearManagedDirEntries(tmpDir);
 }
 
-/** Manually empty all entries in the project sandbox toolchain cache directory `.pi/steward/sandbox-cache/` (keeps the empty directory itself, never follows symlinks). Used by `/steward clear --cache` / `--all`. */
+/** Manually empty all entries in the project sandbox toolchain cache directory `.pi/ordon/sandbox-cache/` (keeps the empty directory itself, never follows symlinks). Used by `/ordon clear --cache` / `--all`. */
 export function clearProjectSandboxCacheDir(cacheDir: string): { removed: string[]; freedBytes: number; errors: number } {
 	return clearManagedDirEntries(cacheDir);
 }

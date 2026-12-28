@@ -41,7 +41,7 @@ it("project tmp sweep keeps a directory whose child cannot be stat'ed (ESTALE) i
 	try {
 		const tmpDir = projectTmpDir(root);
 		mkdirSync(tmpDir, { recursive: true });
-		const entry = join(tmpDir, "steward-estale");
+		const entry = join(tmpDir, "ordon-estale");
 		mkdirSync(join(entry, "nested"), { recursive: true });
 		writeFileSync(join(entry, "old.log"), "old\n", "utf8");
 		writeFileSync(join(entry, "nested", "fresh.log"), "still being written\n", "utf8");

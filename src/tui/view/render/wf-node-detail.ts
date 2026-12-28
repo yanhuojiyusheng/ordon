@@ -3,7 +3,7 @@ import { redactCommandSecrets } from "../../../workflow/report.js";
 import type { Canvas } from "../canvas.js";
 import { formatDuration } from "../messages.js";
 import type { ViewPalette } from "../palette.js";
-import { fill, labelPrefix, pickLang, type StewardLanguage, TXT } from "../text.js";
+import { fill, labelPrefix, pickLang, type OrdonLanguage, TXT } from "../text.js";
 import type { GateOutputView, TranscriptEntry, ViewSnapshot, ViewWfNode, ViewWorkflow } from "../types.js";
 import { wfClock, wfNodeVisual, wfStateWord } from "../wf-draw.js";
 import { wfStateIcon } from "../wf-layout.js";
@@ -26,7 +26,7 @@ export function drawWorkflowNodeOutputContent(input: {
 	maxY: number;
 	innerW: number;
 	palette: ViewPalette;
-	lang: StewardLanguage;
+	lang: OrdonLanguage;
 	snapshot: ViewSnapshot;
 	wf: ViewWorkflow;
 	node: ViewWfNode;

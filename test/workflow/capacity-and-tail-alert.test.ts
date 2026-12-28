@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
 import { BOSS_PROMPT } from "../../src/prompts/boss.ts";
 import { ROLE_PROMPTS } from "../../src/prompts/roles.ts";
 import { RackNotSentError } from "../../src/rack/host.ts";
@@ -34,7 +34,7 @@ import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import { createDeptTool } from "../../src/tools/boss/dept.ts";
 import { createHireTool } from "../../src/tools/boss/hire.ts";
 import { readHandover } from "../../src/workflow/handover.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
@@ -42,9 +42,9 @@ afterEach(() => {
 });
 
 it("capacity: formats role-grouped idle/busy capacity while preserving direct-chain isolation and excluding unavailable staff", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-unit-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-unit-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 
@@ -159,9 +159,9 @@ it("capacity: formats role-grouped idle/busy capacity while preserving direct-ch
 });
 
 it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-department alerts with edge/cooldown deduplication", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-alert-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-alert-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 
@@ -399,9 +399,9 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 });
 
 it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flush and preserves [Tail-alert] across transient front-end refusal", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-rt-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-rt-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -414,7 +414,7 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 
 	let bossAccepting = false;
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-cap-flush",
 		idleCoalesceMs: 0,
@@ -514,9 +514,9 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 });
 
 it("tail-alert lease: one enqueue per edge across concurrent flushes, released on refusal, permanent only once committed", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-lease-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-lease-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -578,9 +578,9 @@ it("tail-alert lease: one enqueue per edge across concurrent flushes, released o
 });
 
 it("tail-alert scheduling: next 15-minute threshold crossing and cooldown end drive a single unref'd wake", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-wake-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-wake-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -669,9 +669,9 @@ it("tail-alert scheduling: next 15-minute threshold crossing and cooldown end dr
 });
 
 it("tail-alert scheduling: reworkCount>=2 without roundStartedAt uses the same 15-minute baseline for rendering and wake", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-rework-baseline-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-rework-baseline-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -733,9 +733,9 @@ it("tail-alert scheduling: reworkCount>=2 without roundStartedAt uses the same 1
 });
 
 it("tail-alert scheduling: cross-department Trigger C is in scope for boss while a manager stays out of other departments", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-crossdept-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-crossdept-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -792,9 +792,9 @@ it("tail-alert scheduling: cross-department Trigger C is in scope for boss while
 });
 
 it("tail-alert scheduling: suppression is owner-scoped so a manager's cooldown or lease never delays the boss wake", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-owner-scope-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-owner-scope-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -844,9 +844,9 @@ it("tail-alert scheduling: suppression is owner-scoped so a manager's cooldown o
 it("tail-alert scheduling: one suppression defers only its own alert key, never a sibling alert of the same owner", () => {
 	// Failure-first: `earliestWakeAt(now, owner)` took the owner-wide minimum, so a cooldown armed for `t-a` pushed the wake of
 	// the unsuppressed sibling `t-b` from `now` to `t-a`'s cooldown end (the reviewer probe measured t0 -> t0+10m).
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-per-key-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-per-key-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -899,9 +899,9 @@ it("tail-alert scheduling: one suppression defers only its own alert key, never 
 it("tail-alert rendering: a cooled worse straggler never masks an eligible sibling winner", () => {
 	// Failure-first: the renderer picked `pickWorstBottleneck` first and only then asked whether its key was renderable, so
 	// when the *worse* task (t-a) was cooling down, the eligible sibling (t-b) was starved for the whole 10-minute cooldown.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-render-starve-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-render-starve-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -940,9 +940,9 @@ it("tail-alert rendering: a cooled worse straggler never masks an eligible sibli
 });
 
 it("tail-alert scheduling: a delivered accept edge is excluded instead of rescheduling itself forever", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-accept-seen-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-accept-seen-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -980,9 +980,9 @@ it("tail-alert scheduling: a delivered accept edge is excluded instead of resche
 });
 
 it("tail-alert ownership: Trigger B covers direct-tier owned tasks while department-scoped tasks stay out of its direct idle count", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-owned-vacant-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-owned-vacant-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1049,9 +1049,9 @@ it("tail-alert ownership: Trigger B covers direct-tier owned tasks while departm
 });
 
 it("tail-alert scheduling: render-eligibility (ownership and Trigger C scope) matches rendered alerts", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-eligibility-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-eligibility-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Ada", role: "manager", department: "" }]);
@@ -1089,9 +1089,9 @@ it("tail-alert scheduling: render-eligibility (ownership and Trigger C scope) ma
 });
 
 it("tail-alert scheduling: Trigger C review tasks match boss rendering, thresholds, and review key", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-c-review-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-c-review-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1141,9 +1141,9 @@ it("tail-alert scheduling: Trigger C review tasks match boss rendering, threshol
 });
 
 it("tail-alert scheduling: Trigger C orphan task (missing target member) shares its department key with rendering", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-c-orphan-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-c-orphan-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1177,9 +1177,9 @@ it("tail-alert scheduling: Trigger C orphan task (missing target member) shares 
 });
 
 it("forceFull re-renders refresh objective [Capacity] + [READY] without emitting any soft [Hint]", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-hint-forcefull-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-hint-forcefull-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1222,9 +1222,9 @@ it("forceFull re-renders refresh objective [Capacity] + [READY] without emitting
 it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss once, and cancelling stops the timer for good", async () => {
 	// Failure-first: before the delivery layer armed a wake, `nextTailAlertDueAt`/`createTailAlertWake` had no production
 	// caller, so a boss who never wrote a message learned about a straggler only on their next unrelated turn.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-runtime-wake-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-runtime-wake-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1242,7 +1242,7 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-runtime-wake",
 		idleCoalesceMs: 0,
@@ -1300,12 +1300,12 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 });
 
 it("runtime tail-alert wake: an exhausted retry budget stays quiet until a real outbound footer re-arms it", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-exhaust-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-exhaust-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, false);
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-exhaust",
 		idleCoalesceMs: 0,
@@ -1358,12 +1358,12 @@ it("runtime tail-alert wake: an exhausted retry budget stays quiet until a real 
 it("runtime tail-alert wake: settling a ticket re-arms a spent retry budget without any boss-bound chrome", async () => {
 	// Failure-first: the budget was only reset by a boss-bound outbound footer, so after 4 failed wakes a settled ticket
 	// left the remaining stragglers silent for the rest of the session.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-finish-rearm-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-finish-rearm-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, false);
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-finish-rearm",
 		idleCoalesceMs: 0,
@@ -1421,12 +1421,12 @@ it("runtime tail-alert wake: settling a ticket re-arms a spent retry budget with
 it("runtime tail-alert wake: a member run that ends on its own re-arms a spent retry budget while going idle", async () => {
 	// Failure-first: the budget was reset only by a boss-bound footer or a settled ticket, so a run that simply ended
 	// (member back to idle) left the wake silent for the rest of the session even though another straggler was still busy.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-idle-rearm-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-idle-rearm-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, false);
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-idle-rearm",
 		idleCoalesceMs: 0,
@@ -1491,7 +1491,7 @@ it("runtime tail-alert wake: a member run that ends on its own re-arms a spent r
 	}
 });
 
-function tailWakeTestTeam(paths: ReturnType<typeof stewardPaths>, withOps: boolean): void {
+function tailWakeTestTeam(paths: ReturnType<typeof ordonPaths>, withOps: boolean): void {
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths,
@@ -1520,12 +1520,12 @@ function tailWakeTestTeam(paths: ReturnType<typeof stewardPaths>, withOps: boole
 it("runtime tail-alert wake: a due wake that renders no alert retries at a bounded floor instead of spinning at 0ms", async () => {
 	// Failure-first: `fireTailAlertWake` re-armed through `decorateOutboundPayload` and returned without cancelling that
 	// timer, so a conservative due point that renders only `[Capacity]` scheduled itself again at 0ms forever.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-norender-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-norender-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, false);
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-norender",
 		idleCoalesceMs: 0,
@@ -1574,12 +1574,12 @@ it("runtime tail-alert wake: a due wake that renders no alert retries at a bound
 it("runtime tail-alert wake: a manager-dispatched task with no boss-bound message still arms a wake", async () => {
 	// Failure-first: wake was only armed by an outbound boss footer, so a task dispatched by a manager (receipt goes to the
 	// manager) left the boss with no timer at all.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-manager-dispatch-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-manager-dispatch-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, true);
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-manager-dispatch",
 		idleCoalesceMs: 0,
@@ -1610,13 +1610,13 @@ it("runtime tail-alert wake: a manager-dispatched task with no boss-bound messag
 
 it("runtime tail-alert wake: a refused wake retries with backoff and leaves the alert in place", async () => {
 	// Failure-first: refusal re-armed immediately, so a front end that keeps refusing spun at 0ms.
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-refuse-wake-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-refuse-wake-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, true);
 	let bossAccepting = false;
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-refuse-wake",
 		idleCoalesceMs: 0,
@@ -1662,9 +1662,9 @@ it("runtime tail-alert wake: a refused wake retries with backoff and leaves the 
 });
 
 it("runtime delivery: a refused boss delivery releases the alert lease so a later macrotask retry still carries [Tail-alert]", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-lease-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-lease-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1676,7 +1676,7 @@ it("runtime delivery: a refused boss delivery releases the alert lease so a late
 
 	let bossAccepting = false;
 	const bossPayloads: string[] = [];
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-cap-lease",
 		idleCoalesceMs: 0,
@@ -1735,9 +1735,9 @@ it("runtime delivery: a refused boss delivery releases the alert lease so a late
 });
 
 it("runtime delivery: a failed manager insert and follow-up flush replay the handover with one [Capacity] and its [Tail-alert]", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-handover-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-handover-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
@@ -1750,7 +1750,7 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 	]);
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-cap-handover", idleCoalesceMs: 0, deliverToBoss: () => true });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-cap-handover", idleCoalesceMs: 0, deliverToBoss: () => true });
 	rt.pool.say = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	// The manager rack is offline: every delivery to `dev-lead` fails, so both the direct receipt and the batched flush fall back
@@ -1818,9 +1818,9 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 });
 
 it("capacity footer: standalone empty-body payloads omit leading blank lines and round-trip through stripCapacityFooter", () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-standalone-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-standalone-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	tailWakeTestTeam(paths, true);
 	const team = loadTeam(paths);
 	const now = 2_000_000;
@@ -1850,9 +1850,9 @@ it("capacity footer: standalone empty-body payloads omit leading blank lines and
 });
 
 it("runtime tail-alert wake: defers while boss is running, skips auto-wake on abort, and delivers one non-blank wake on normal settle", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-tail-running-defer-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-tail-running-defer-"));
 	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
+	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1866,14 +1866,14 @@ it("runtime tail-alert wake: defers while boss is running, skips auto-wake on ab
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
-	let rt!: StewardRuntime;
-	rt = new StewardRuntime({
+	let rt!: OrdonRuntime;
+	rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-running-defer",
 		idleCoalesceMs: 0,
 		deliverToBoss: (text) => {
 			bossPayloads.push(text);
-			// Mirror steward.ts markBossWaking(): synchronously flip boss back to running when a wake is delivered.
+			// Mirror ordon.ts markBossWaking(): synchronously flip boss back to running when a wake is delivered.
 			rt.setBossState("running");
 			return true;
 		},
@@ -1917,9 +1917,9 @@ it("runtime tail-alert wake: defers while boss is running, skips auto-wake on ab
 });
 
 it("capacity: hire, dept, and create_wf tool receipts append a single-line [Capacity] snapshot for Boss and Managers (skipping preview)", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-cap-receipts-"));
+	const dir = mkdtempSync(join(tmpdir(), "ordon-cap-receipts-"));
 	tmpDirs.push(dir);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-cap-receipts",
 		deliverToBoss: () => true,

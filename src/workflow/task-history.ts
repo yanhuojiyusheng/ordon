@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, r
 import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
-import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { legacyLogFile, type OrdonPaths } from "../project/paths.js";
 import { isRole, type Role } from "../team/types.js";
 import {
 	mergeDismissedFindings,
@@ -38,7 +38,7 @@ const MIN_RETRY_INTERVAL_MS = 1;
 
 export type TaskHistoryOutcome = "done" | "cancelled" | "stopped";
 
-/* Closed or stopped historic task records (persisted to `.pi/steward/task-history.jsonl`). */
+/* Closed or stopped historic task records (persisted to `.pi/ordon/task-history.jsonl`). */
 export interface TaskHistoryRecord {
 	version: 1;
 	taskId: string;
@@ -182,7 +182,7 @@ function verificationStatsFields(
 /**
  * Parse-cache entry for one history file: identity+version fingerprint plus the parsed records.
  *
- * `/steward cost` (via `runtime.taskHistory()`) calls this on every refresh; the original implementation re-read and re-parsed
+ * `/ordon cost` (via `runtime.taskHistory()`) calls this on every refresh; the original implementation re-read and re-parsed
  * the whole ~1.2MB file each time. The fingerprint is `ino + mtimeMs + ctimeMs + size`, so an append (size), an in-place
  * rewrite of the same inode (mtime/ctime) and an atomic replacement/compaction (inode) all invalidate the entry; an external
  * test or editor rewriting the file is visible on the very next read.
@@ -430,7 +430,7 @@ function warnUnpersisted(options: AppendTaskHistoryOptions, message: string): vo
 		}
 		return;
 	}
-	console.warn(`[pi-steward] ${message}`);
+	console.warn(`[ordon] ${message}`);
 }
 
 /* Compresses a non-lock I/O error into one discriminable reason (code / errno / errcode / message). */
@@ -448,7 +448,7 @@ function describeError(error: unknown): string {
 }
 
 /**
- * Appends one closed/stopped task record to the active team's `.pi/steward/teams/<name>/logs/task-history.jsonl`.
+ * Appends one closed/stopped task record to the active team's `.pi/ordon/teams/<name>/logs/task-history.jsonl`.
  *
  * "Append one line + threshold compaction" both happen inside the same lock (`paths.locks/task-history.sqlite`, guarding task history only
  * and never contending with the main `state.sqlite`, so history writes add no synchronous delay to the roster/ledger main chain): another process's
@@ -594,7 +594,7 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 
 /** Append a history row; returns false when the history lock stayed busy through the retry budget (the row was not persisted). */
 export function appendTaskHistory(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	record: TaskHistoryRecord,
 	options: AppendTaskHistoryOptions = {},
 ): boolean {
@@ -644,7 +644,7 @@ export function appendTaskHistory(
  * runs after `finish_task` has already moved the task out of `tasks.json`.
  */
 export function patchTaskHistoryWorktreeStatus(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	taskId: string,
 	patch: { mergedAt?: number; droppedUnmergedAt?: number; dismissedFindings?: readonly DismissedFinding[] },
 	options: AppendTaskHistoryOptions = {},
@@ -737,11 +737,11 @@ export interface PendingWorktreeMergeMarker {
 	historyRecord?: TaskHistoryRecord;
 }
 
-function pendingWorktreeMergeMarkerFile(paths: Pick<StewardPaths, "taskHistory">): string {
+function pendingWorktreeMergeMarkerFile(paths: Pick<OrdonPaths, "taskHistory">): string {
 	return resolve(dirname(paths.taskHistory), "pending-worktree-merges.json");
 }
 
-function readPendingWorktreeMergeMarkers(paths: Pick<StewardPaths, "taskHistory">): PendingWorktreeMergeMarker[] {
+function readPendingWorktreeMergeMarkers(paths: Pick<OrdonPaths, "taskHistory">): PendingWorktreeMergeMarker[] {
 	try {
 		const text = readRegularFileSync(pendingWorktreeMergeMarkerFile(paths));
 		if (text === undefined) return [];
@@ -782,7 +782,7 @@ function readPendingWorktreeMergeMarkers(paths: Pick<StewardPaths, "taskHistory"
 
 /** Read a pending landed-merge marker (lock-free snapshot from the atomic marker file). */
 export function readPendingWorktreeMergeMarker(
-	paths: Pick<StewardPaths, "taskHistory">,
+	paths: Pick<OrdonPaths, "taskHistory">,
 	taskId: string,
 ): PendingWorktreeMergeMarker | undefined {
 	const cleanId = taskId.trim();
@@ -792,7 +792,7 @@ export function readPendingWorktreeMergeMarker(
 
 /** Persist a landed-merge marker under the task-history lock; returns false when no marker storage can be written. */
 export function writePendingWorktreeMergeMarker(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	taskId: string,
 	marker: { mergedAt: number; cleanupIncomplete?: boolean; historyRecord?: TaskHistoryRecord },
 ): boolean {
@@ -828,7 +828,7 @@ export function writePendingWorktreeMergeMarker(
 }
 
 /** Clear a pending landed-merge marker once the task closes or is reworked; best-effort. */
-export function clearPendingWorktreeMergeMarker(paths: StewardPaths, taskId: string): void {
+export function clearPendingWorktreeMergeMarker(paths: OrdonPaths, taskId: string): void {
 	const cleanId = taskId.trim();
 	if (!cleanId) return;
 	try {
@@ -849,7 +849,7 @@ export function clearPendingWorktreeMergeMarker(paths: StewardPaths, taskId: str
 
 /** Record dismissed findings onto an already-archived task in `task-history.jsonl` (merges by finding ref, M13-redacted). */
 export function recordHistoryDismissedFindings(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	taskId: string,
 	dismissedFindings: readonly DismissedFinding[],
 	options: AppendTaskHistoryOptions = {},
@@ -905,7 +905,7 @@ function countHistoryNewlines(filePath: string, threshold: number): number {
 }
 
 /* Compacts the file down to the most recent `MAX_TASK_HISTORY` entries once the threshold is exceeded (must run inside the caller's task-history lock). */
-function compactTaskHistory(paths: StewardPaths, options?: Pick<AppendTaskHistoryOptions, "maxEntries" | "compactThreshold">): void {
+function compactTaskHistory(paths: OrdonPaths, options?: Pick<AppendTaskHistoryOptions, "maxEntries" | "compactThreshold">): void {
 	try {
 		const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? MAX_TASK_HISTORY));
 		const threshold = Math.max(maxEntries, Math.floor(options?.compactThreshold ?? TASK_HISTORY_COMPACT_THRESHOLD));
@@ -942,7 +942,7 @@ export function replaceTaskHistoryAtomic(targetPath: string, content: string): v
 
 /* Performs the actual trim (the caller already holds both the task-history lock and the state lock). */
 function compactTaskHistoryLocked(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	currentEntry: HistoryFileCache,
 	legacyEntry: HistoryFileCache,
 	maxEntries: number,
@@ -1113,7 +1113,7 @@ function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] 
 }
 
 /* Reads every line of both history files (legacy location first, current file second, preserving old -> new order; `strict` is forwarded to the single-file reader). */
-function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">, strict = false): TaskHistoryRecord[] {
+function readAllHistoryRows(paths: Pick<OrdonPaths, "root" | "taskHistory">, strict = false): TaskHistoryRecord[] {
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
 	const legacyRows = legacy !== paths.taskHistory ? readHistoryFile(legacy, strict) : [];
 	const currentRows = readHistoryFile(paths.taskHistory, strict);
@@ -1125,7 +1125,7 @@ function readAllHistoryRows(paths: Pick<StewardPaths, "root" | "taskHistory">, s
  * O(1) with zero copying when unchanged, and O(delta) on monotonic appends. Callers must not mutate returned records.
  */
 export function readTaskHistoryMap(
-	paths: Pick<StewardPaths, "root" | "taskHistory">,
+	paths: Pick<OrdonPaths, "root" | "taskHistory">,
 	strict = false,
 ): ReadonlyMap<string, TaskHistoryRecord> {
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
@@ -1149,7 +1149,7 @@ export function readTaskHistoryMap(
 
 /** O(1) lookup of a single archived task record by `taskId` via the incremental history hash cache. */
 export function lookupTaskHistoryById(
-	paths: Pick<StewardPaths, "root" | "taskHistory">,
+	paths: Pick<OrdonPaths, "root" | "taskHistory">,
 	taskId: string,
 	strict = false,
 ): TaskHistoryRecord | undefined {
@@ -1163,8 +1163,8 @@ export function lookupTaskHistoryById(
 	return loadHistoryEntry(legacy, strict).byId.get(cleanId);
 }
 
-/* Reads the active team's `.pi/steward/teams/<name>/logs/task-history.jsonl` (merging the legacy flat location `<team-root>/task-history.jsonl`, old -> new order, at most the 200 most recent entries by default). */
-export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
+/* Reads the active team's `.pi/ordon/teams/<name>/logs/task-history.jsonl` (merging the legacy flat location `<team-root>/task-history.jsonl`, old -> new order, at most the 200 most recent entries by default). */
+export function readTaskHistory(paths: Pick<OrdonPaths, "root" | "taskHistory">, limit = 200): TaskHistoryRecord[] {
 	if (limit <= 0) return [];
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
 	const legacyRecords = legacy !== paths.taskHistory ? loadHistoryEntry(legacy, false).records : [];
@@ -1189,7 +1189,7 @@ export function readTaskHistory(paths: Pick<StewardPaths, "root" | "taskHistory"
  * Explicitly attaching or deriving a legacy parent must not look at the 200 most recent entries only: once history exceeds that window, still-valid parent chains are reported
  * as "parent task not found", and `rootTaskId` would derive to an intermediate task instead of the root.
  */
-export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
+export function readTaskHistoryAll(paths: Pick<OrdonPaths, "root" | "taskHistory">): TaskHistoryRecord[] {
  // Strict mode: read failures (EISDIR/EACCES...) throw instead of silently counting as empty history. The closeout guard and parent-chain walks rely on it;
  // silently degrading to "this parent is not in the history" would misjudge still-in-flight grandchildren as non-descendants and let the closeout fail open.
 	return readAllHistoryRows(paths, true);
@@ -1206,7 +1206,7 @@ export function readTaskHistoryAll(paths: Pick<StewardPaths, "root" | "taskHisto
  * closed parents still referenced by active tasks would be clipped and the closeout guard would not find the grandchildren once the ledger recovered.
  */
 function protectedAncestryIdsFromEntries(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	currentEntry: HistoryFileCache,
 	legacyEntry: HistoryFileCache,
 ): Set<string> | undefined {

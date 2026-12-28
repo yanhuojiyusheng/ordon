@@ -1,7 +1,7 @@
 /**
  * Read-only local environment readiness doctor (`src/workflow/env-doctor.ts`).
  *
- * Designed for `/steward doctor` and `/steward doctor --env`:
+ * Designed for `/ordon doctor` and `/ordon doctor --env`:
  * - 100% local and read-only: never writes files, never creates directories, never spawns real models,
  *   and never makes network/API requests.
  * - Reuses existing authoritative runtime probes (`rackRuntime`, `loadConfigForHost`, `loadTeam`,
@@ -10,13 +10,13 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import type { StewardLanguage } from "../i18n/index.js";
+import type { OrdonLanguage } from "../i18n/index.js";
 import { ConfigError, loadConfigForHost } from "../project/config.js";
-import { globalConfigPath, type StewardPaths } from "../project/paths.js";
+import { globalConfigPath, type OrdonPaths } from "../project/paths.js";
 import { formatRuntimeDriftDelta, inspectRuntimeVersion, type RuntimeVersionSnapshot } from "../project/runtime-version.js";
 import { rackRuntime } from "../rack/host.js";
 import { loadTeam } from "../team/team.js";
-import type { StewardConfig } from "../team/types.js";
+import type { OrdonConfig } from "../team/types.js";
 import { sandboxAvailable } from "./readonly.js";
 
 export const MIN_NODE_VERSION = "22.19.0";
@@ -174,7 +174,7 @@ export function defaultProbeGit(cwd: string): GitProbeResult {
 }
 
 function summarizeConfigSource(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	globalFile: string | undefined,
 ): { en: string; zh: string } {
 	const hasTeam = existsSync(paths.config);
@@ -204,7 +204,7 @@ function summarizeConfigSource(
  * Inspect local environment readiness without mutating files, spawning models, or calling remote APIs.
  */
 export function inspectEnvironmentReadiness(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	probes: EnvDoctorProbes = {},
 ): EnvDoctorReport {
 	const checks: EnvCheckItem[] = [];
@@ -345,7 +345,7 @@ export function inspectEnvironmentReadiness(
 
 	// 5. Team & layered configuration (read-only)
 	const globalFile = probes.globalConfigFile !== undefined ? probes.globalConfigFile : globalConfigPath();
-	let loadedConfig: StewardConfig | undefined;
+	let loadedConfig: OrdonConfig | undefined;
 	try {
 		const res = loadConfigForHost(paths, globalFile);
 		loadedConfig = res.config;
@@ -479,13 +479,13 @@ export function inspectEnvironmentReadiness(
 	return { status, checks, counts };
 }
 
-/** Format a bilingual, concise terminal-friendly `Steward Environment` readiness report. */
+/** Format a bilingual, concise terminal-friendly `Ordon Environment` readiness report. */
 export function formatEnvironmentReadinessReport(
 	report: EnvDoctorReport,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): string {
 	const zh = lang === "zh";
-	const lines: string[] = [zh ? "Steward 运行环境检查" : "Steward Environment", ""];
+	const lines: string[] = [zh ? "Ordon 运行环境检查" : "Ordon Environment", ""];
 	for (const item of report.checks) {
 		const icon = item.severity === "ok" ? "✓" : item.severity === "warn" ? "⚠" : "✗";
 		lines.push(`  ${icon} ${zh ? item.labelZh : item.labelEn}`);

@@ -5,7 +5,7 @@ import type { GateQueueEntryInfo } from "../../workflow/gate-queue.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
 import type { ViewFeed } from "./feed.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
 	DepartmentView,
 	MemberView,
@@ -51,7 +51,7 @@ export interface SnapshotContext {
 	bossUsage?: import("../../team/types.js").MemberUsage;
 	now?: number;
 	/** UI language: decides assignee/direct-department waiting display text (defaults to en; zh reuses the legacy Chinese wording verbatim). */
-	lang?: StewardLanguage;
+	lang?: OrdonLanguage;
 }
 
 /** Gather the current team, departments, state, messages and pending approvals into an immutable view snapshot. */

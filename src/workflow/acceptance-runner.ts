@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
-import type { StewardPaths } from "../project/paths.js";
+import type { OrdonPaths } from "../project/paths.js";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { resolveWorktreeBinDirs, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
 import type { Member } from "../team/types.js";
@@ -469,7 +469,7 @@ function safeFileSegment(raw: string): string {
 }
 
 export interface RunAcceptanceChecksOptions {
-	paths: StewardPaths;
+	paths: OrdonPaths;
 	taskId: string;
 	version: number;
 	owner: string;
@@ -502,7 +502,7 @@ interface ActiveAcceptanceRun {
 }
 
 /**
- * Manages asynchronous acceptance check runs owned by `StewardRuntime`.
+ * Manages asynchronous acceptance check runs owned by `OrdonRuntime`.
  * Supports cancellation on rework / finish / pause / shutdown and exposes running state for `wait()`.
  */
 export class AcceptanceRunner {
@@ -873,7 +873,7 @@ export class AcceptanceRunner {
 }
 
 export interface RunIntegrationCandidateOptions {
-	paths: StewardPaths;
+	paths: OrdonPaths;
 	taskId: string;
 	version: number;
 	owner: string;
@@ -986,18 +986,18 @@ export async function runIntegrationCandidateChecks(
 	mkdirSync(tmpRoot, { recursive: true });
 	const containerDir = join(
 		tmpRoot,
-		`steward-integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`,
+		`ordon-integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`,
 	);
-	// Mark the outer container directory (not the git checkout itself) so stale crash leftovers under `.pi/steward/tmp/`
-	// are reclaimed cleanly without adding an untracked `.steward-tmp-owner.json` inside the checked-out repository.
+	// Mark the outer container directory (not the git checkout itself) so stale crash leftovers under `.pi/ordon/tmp/`
+	// are reclaimed cleanly without adding an untracked `.ordon-tmp-owner.json` inside the checked-out repository.
 	markManagedTempDir(containerDir);
 	const tmpDir = join(containerDir, "wt");
 
 	const gitEnv = safeHostGitEnv(process.env, {
-		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "steward",
-		GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "steward@local",
-		GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "steward",
-		GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "steward@local",
+		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "ordon",
+		GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "ordon@local",
+		GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "ordon",
+		GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "ordon@local",
 		GIT_TERMINAL_PROMPT: "0",
 	});
 

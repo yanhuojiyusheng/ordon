@@ -2,20 +2,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { stewardPaths, taskBodyFile } from "../../src/project/paths.ts";
+import { ordonPaths, taskBodyFile } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { formatTaskBrief, makeStoredBrief } from "../../src/workflow/brief.ts";
 import { buildCapacityFooter, type CapacityTaskView, TAIL_ACCEPT_WAIT_MS, TAIL_LONG_TASK_MS } from "../../src/workflow/capacity.ts";
 import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { MEMBER_TASK_MAX_CHARS } from "../../src/workflow/inject.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { buildTeam, freshGitProject, ledgerBytes, runtimeInternals, sameBytes, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
 describe("pending-review-delivered-at", () => {
 	const tmpDirs: string[] = [];
-	const runtimes: StewardRuntime[] = [];
+	const runtimes: OrdonRuntime[] = [];
 
 	afterEach(async () => {
 		while (runtimes.length > 0) {
@@ -47,7 +47,7 @@ describe("pending-review-delivered-at", () => {
 	it("settle without deliver/report(done) stamps deliveredAt when entering pending_review (success and error branches)", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pending-review-delivered-at-"));
 		tmpDirs.push(dir);
-		const paths = stewardPaths(dir);
+		const paths = ordonPaths(dir);
 		ensureDirs(paths);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -56,7 +56,7 @@ describe("pending-review-delivered-at", () => {
 		]);
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({
+		const rt = new OrdonRuntime({
 			cwd: dir,
 			sessionId: "boss-pending-review-delivered-at",
 			idleCoalesceMs: 0,
@@ -149,7 +149,7 @@ describe("plan-pending-review-immutability", () => {
 	it("pending_review tasks keep their archived plan immutable across every plan-update source", async () => {
 		const fixture = freshGitProject("plan-pending-immutable");
 		buildTeam(fixture);
-		const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }));
+		const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }));
 		stubPool(rt);
 
 		const archivedPlan = {
@@ -282,7 +282,7 @@ describe("plan-pending-review-race", () => {
 	it("updatePlan rechecks pending_review inside the ledger lock when a concurrent deliver freezes the plan", async () => {
 		const fixture = freshGitProject("plan-pending-race");
 		buildTeam(fixture);
-		const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }));
+		const rt = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }));
 		stubPool(rt);
 
 		const activePlan = {
@@ -379,7 +379,7 @@ describe("plan-pending-review-race", () => {
 	it("member RPC plan forwards planStatus=archived when updatePlan loses the in-lock pending_review race", async () => {
 		const fixture = freshGitProject("plan-pending-rpc-race");
 		buildTeam(fixture);
-		const runtime = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+		const runtime = new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
 		const rt = runtimeInternals(runtime);
 		stubPool(rt);
 
@@ -468,7 +468,7 @@ describe("update-pending-review-guard", () => {
 		const fixture = freshGitProject("pending-review-update-task");
 		buildTeam(fixture);
 		const rt = runtimeInternals(
-			new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
+			new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
 		);
 		stubPool(rt);
 
@@ -561,7 +561,7 @@ describe("update-pending-review-guard", () => {
 		const fixture = freshGitProject("pending-review-update-wf");
 		buildTeam(fixture);
 		const rt = runtimeInternals(
-			new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
+			new OrdonRuntime({ cwd: fixture.dir, deliverToBoss: () => {} }),
 		);
 		stubPool(rt);
 

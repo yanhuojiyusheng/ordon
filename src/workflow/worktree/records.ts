@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { withStateLock } from "../../project/lock.js";
-import { DEFAULT_TEAM, memberDir, memberPathInside, stewardPaths, teamStateDirs } from "../../project/paths.js";
+import { DEFAULT_TEAM, memberDir, memberPathInside, ordonPaths, teamStateDirs } from "../../project/paths.js";
 import { writeJsonAtomic } from "../../team/team.js";
 import { readRegularFileSync } from "../safe-read-file.js";
 import { git, sanitizeWorktreeLandings, type WorktreeLandingRecord } from "../worktree-git-state.js";
@@ -331,7 +331,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 			...(isDepartment ? { kind: "department" as const } : looksLikeScratchId(taskId) ? { kind: "scratch" as const } : {}),
 		});
 	}
-	// Fallback scan: catch orphan directories not registered in git worktree or left behind by a corrupt index, so /steward clear never hangs forever unhandleable.
+	// Fallback scan: catch orphan directories not registered in git worktree or left behind by a corrupt index, so /ordon clear never hangs forever unhandleable.
 	const recordOrphanDir = (stateRoot: string, path: string, taskId: string, isDepartment: boolean) => {
 		if (records.has(path)) return;
 		const detected = currentBranch(path);
@@ -401,7 +401,7 @@ export function recordWorktreeLandings(
 	const teamName = options.teamName ?? DEFAULT_TEAM;
 	const indexPath = recordFile(record.path, record.taskId);
 	if (!existsSync(indexPath)) return undefined;
-	return withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+	return withStateLock(ordonPaths(record.stateRoot ?? record.root, teamName), () => {
 		const raw = readRegularFileSync(indexPath);
 		if (raw === undefined) return undefined;
 		let stored: Record<string, unknown>;
@@ -452,7 +452,7 @@ export function retargetWorktreeRecord(
 	const teamName = options.teamName ?? DEFAULT_TEAM;
 	const indexPath = recordFile(record.path, record.taskId);
 	if (!existsSync(indexPath)) return undefined;
-	return withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+	return withStateLock(ordonPaths(record.stateRoot ?? record.root, teamName), () => {
 		const raw = readRegularFileSync(indexPath);
 		if (raw === undefined) return undefined;
 		let stored: Record<string, unknown>;

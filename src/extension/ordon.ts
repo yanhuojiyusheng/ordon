@@ -12,8 +12,8 @@ import {
 	normalizeTeamName,
 	pauseStateFile,
 	resolveTeamName,
-	stewardPaths,
-	type StewardPaths,
+	ordonPaths,
+	type OrdonPaths,
 	teamExists,
 	writeActiveTeam,
 } from "../project/paths.js";
@@ -32,7 +32,7 @@ import {
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
-import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
+import { isThinkingLevel, type BossDelivery, type Role, type OrdonLanguage, type ThinkingLevel } from "../team/types.js";
 import { BgOverlayController, type BgOverlayHostBridge } from "../tui/bg-overlay.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
 import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, renderMemberFactsPlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
@@ -41,7 +41,7 @@ import {
 	createSessionUsageCache,
 	createTaskHistoryViewReader,
 	createWorktreeBranchesViewReader,
-	StewardViewController,
+	OrdonViewController,
 	ViewFeed,
 	type SnapshotSource,
 	type TasksTab,
@@ -57,7 +57,7 @@ import {
 	formatBossFaultPauseReason,
 	type BossFault,
 } from "../workflow/boss-fault.js";
-import { messageFrom, StewardRuntime, type PauseResult, type PauseWorkOptions, type ReloadTask, type ReloadWaitState, type ResumeResult } from "../workflow/runtime.js";
+import { messageFrom, OrdonRuntime, type PauseResult, type PauseWorkOptions, type ReloadTask, type ReloadWaitState, type ResumeResult } from "../workflow/runtime.js";
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
@@ -91,14 +91,14 @@ import {
 	formatAllCommandsHelp,
 	formatSubcommandHelp,
 	isSubcommandHelpRequest,
-	STEWARD_COMMAND_DESCRIPTION,
-	type StewardSubcommand,
+	ORDON_COMMAND_DESCRIPTION,
+	type OrdonSubcommand,
 } from "./command-help.js";
 import { pickLang, type BilingualText } from "../i18n/index.js";
 import { readPlanEntry, writePlanEntry, type PlanEntry } from "./plan-entry.js";
 import { compactMalformedToolArgErrors, LiveContext } from "./retention.js";
 import { MemberProfilesStoreError, profileStorageOf, resetMemberProfiles } from "../workflow/member-profile.js";
-import { StewardUI } from "../tui/ui.js";
+import { OrdonUI } from "../tui/ui.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
 function readPackageVersion(): string {
@@ -123,27 +123,27 @@ export function bossCloneEntries(manager?: { getHeader?: () => unknown; getEntri
 
 /**
  * Runtime warning persistence: reuses the global crash log's `appendCrashLog` (with its 2 MiB rotation, short-lock mutex and exception isolation,
- * view/clear it with `/steward logs`; `PI_STEWARD_CRASH_LOG` can change the path or be set to `none` to turn it off).
+ * view/clear it with `/ordon logs`; `PI_ORDON_CRASH_LOG` can change the path or be set to `none` to turn it off).
  * Every entry carries the project directory and team name, and summary/detail/exception stacks all pass M13 redaction first;
  * a write failure only drops this one entry (returns undefined, never throws) and never interrupts recovery, replay or session shutdown.
  */
 /**
- * Recovery-class `/steward team …` subcommands: the only ones reachable while the on-disk team state or project config is unreadable.
+ * Recovery-class `/ordon team …` subcommands: the only ones reachable while the on-disk team state or project config is unreadable.
  * Listing, switching, deleting and clearing are all team-level file operations, so an empty-roster runtime can still serve them.
  */
 const RECOVERY_TEAM_ACTIONS = new Set(["list", "ls", "use", "switch", "delete", "rm", "remove", "clear", "wipe", "reset"]);
 
 export function isRecoveryTeamCommand(args: string): boolean {
 	const tokens = args.trim().split(/\s+/).filter(Boolean);
-	// `/steward wipe` and `/steward reset` are the supported top-level aliases of `/steward team clear`.
+	// `/ordon wipe` and `/ordon reset` are the supported top-level aliases of `/ordon team clear`.
 	if (tokens[0] === "wipe" || tokens[0] === "reset") return true;
 	if (tokens[0] !== "team") return false;
-	// A bare `/steward team` is the listing.
+	// A bare `/ordon team` is the listing.
 	return RECOVERY_TEAM_ACTIONS.has((tokens[1] ?? "list").toLowerCase());
 }
 
 export function logRuntimeWarning(
-	paths: Pick<StewardPaths, "projectRoot" | "teamName">,
+	paths: Pick<OrdonPaths, "projectRoot" | "teamName">,
 	message: string,
 	extra: { detail?: string; error?: unknown; path?: string; maxBytes?: number } = {},
 ): string | undefined {
@@ -169,7 +169,7 @@ export function logRuntimeWarning(
 	);
 }
 
-/** `/steward` subcommand allowlist: only a first-word hit counts as a subcommand, otherwise the whole string is a task. */
+/** `/ordon` subcommand allowlist: only a first-word hit counts as a subcommand, otherwise the whole string is a task. */
 const SUBCOMMANDS = new Set([
 	"start",
 	"init",
@@ -243,7 +243,7 @@ export interface ToolCallRecord {
 export interface DraftGateDeps {
 	/** Non-empty = currently in the draft period/after a cancel, so file writes must be blocked. */
 	blocked?: string;
-	/** Project working directory; when present, `write` / `edit` strictly inside `<cwd>/.pi/steward/tmp/**` is permitted for bootstrap scratch files. */
+	/** Project working directory; when present, `write` / `edit` strictly inside `<cwd>/.pi/ordon/tmp/**` is permitted for bootstrap scratch files. */
 	cwd?: string;
 	/** Whether this shell command may run (`runtime.shellGate()`); undefined means no runtime is wired. */
 	shellGate?: (command: string | undefined) => { allow: boolean; argv?: string[] };
@@ -253,7 +253,7 @@ export interface DraftGateDeps {
  * `tool_call` gate for the first team build on an empty roster: return `{ block: true, reason }` to block, `undefined` to let it through.
  *
  * Three outcomes:
- * - `write` / `edit` → allow strictly inside `<cwd>/.pi/steward/tmp/**` (symlink-checked scratch area matching member read-only tasks), otherwise block;
+ * - `write` / `edit` → allow strictly inside `<cwd>/.pi/ordon/tmp/**` (symlink-checked scratch area matching member read-only tasks), otherwise block;
  * - `bash` / `powershell` → handed to `shellGate()`: when a sandbox is available the command is rewritten into its sandboxed form (in place on
  *   `record.args.command`) and let through; when no sandbox is available only allowlisted commands pass;
  * - team already on the roster (or there is no task yet) → not blocked (stray self-edits are recorded by the caller via `shouldWarnSelfEdit()`).
@@ -302,16 +302,16 @@ export function draftToolGate(
 	return {
 		block: true,
 		code: "EMPTY_TEAM_BOOTSTRAP" as const,
-		reason: `${deps.blocked}\n\n(Only read-only research and Steward team-control tools are allowed before the first team is hired; calling external tool ${name || "(unknown)"} — directly or via codemode — is blocked. Hire a team first.)`,
+		reason: `${deps.blocked}\n\n(Only read-only research and Ordon team-control tools are allowed before the first team is hired; calling external tool ${name || "(unknown)"} — directly or via codemode — is blocked. Hire a team first.)`,
 	};
 }
 
 /**
- * Foreground Boss shell guard active whenever Steward mode is on:
+ * Foreground Boss shell guard active whenever Ordon mode is on:
  * blocks symlinking the whole main-repo `node_modules` (or `.pnpm`) directory into any scratch/verification directory
- * (e.g. `.pi/steward/tmp/boss-verify/node_modules` or `/tmp/...`), because running `pnpm` inside such a directory follows
+ * (e.g. `.pi/ordon/tmp/boss-verify/node_modules` or `/tmp/...`), because running `pnpm` inside such a directory follows
  * the symlink and rewrites the main repo's `.pnpm/node_modules/*` hoisted links to the throwaway path, stranding every
- * dependency once the temp directory is removed and tripping Steward's worktree dependency-projection circuit breaker.
+ * dependency once the temp directory is removed and tripping Ordon's worktree dependency-projection circuit breaker.
  */
 export function bossBashGuard(record: ToolCallRecord): { block: true; reason: string } | undefined {
 	const name = record.toolName ?? "";
@@ -344,7 +344,7 @@ export interface BossActiveWorktreeGuardDeps {
  *
  * Exemptions:
  * - No active non-scratch worktrees (`activeWorktrees.length === 0`): allowed (tiny direct edits / solo wrap-up);
- * - Paths outside the repository root or inside `.pi/steward/tmp/` / `.pi/steward/patches/`: allowed;
+ * - Paths outside the repository root or inside `.pi/ordon/tmp/` / `.pi/ordon/patches/`: allowed;
  * - Active root merge/squash/rebase conflict (`hasRootConflict()`): allowed so Boss can resolve merge conflicts.
  */
 export function bossActiveWorktreeEditGuard(
@@ -371,13 +371,13 @@ export function bossActiveWorktreeEditGuard(
 		reason:
 			`Refused [ACTIVE_ISOLATED_WORKTREES]: cannot directly ${name} repository files while ${deps.activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}). ` +
 			"Editing root source behind in-flight worktrees pollutes the baseline and triggers avoidable merge conflicts. " +
-			"Delegate the change via create_wf(...), or merge/settle the active worktrees first via finish_wf (writes under .pi/steward/tmp/ and active root merge-conflict resolution remain allowed).",
+			"Delegate the change via create_wf(...), or merge/settle the active worktrees first via finish_wf (writes under .pi/ordon/tmp/ and active root merge-conflict resolution remain allowed).",
 	};
 }
 
 /**
  * Inject the Boss hard rules and persona into Pi 1.6's structured system prompt:
- * - prefer writing into `event.systemPromptOptions.sections["steward-boss"]`, to avoid returning `{ systemPrompt }` and
+ * - prefer writing into `event.systemPromptOptions.sections["ordon-boss"]`, to avoid returning `{ systemPrompt }` and
  *   triggering `forceSystemPrompt`, which folds the whole structured section diff back into `messages[0]`;
  * - fall back to returning `{ systemPrompt }` only on old hosts/test doubles without `systemPromptOptions`.
  */
@@ -388,20 +388,20 @@ export function applyBossSystemPrompt(
 	const options = event.systemPromptOptions;
 	if (options && typeof options === "object") {
 		// If a preceding third-party extension already returned `{ systemPrompt }` and set `forceSystemPrompt`,
-		// the Pi SDK ignores `sections` entirely; then `<steward-boss>` must be appended to `forceSystemPrompt` so the Boss hard rules are not silently swallowed.
+		// the Pi SDK ignores `sections` entirely; then `<ordon-boss>` must be appended to `forceSystemPrompt` so the Boss hard rules are not silently swallowed.
 		if (options.forceSystemPrompt !== undefined) {
-			const next = `${options.forceSystemPrompt}\n\n<steward-boss>\n${extra}\n</steward-boss>`;
+			const next = `${options.forceSystemPrompt}\n\n<ordon-boss>\n${extra}\n</ordon-boss>`;
 			options.forceSystemPrompt = next;
 			return { systemPrompt: next };
 		}
 		if (!options.sections || typeof options.sections !== "object") {
 			options.sections = {};
 		}
-		options.sections["steward-boss"] = extra;
+		options.sections["ordon-boss"] = extra;
 		return undefined;
 	}
 	return {
-		systemPrompt: `${event.systemPrompt ?? ""}\n\n<steward-boss>\n${extra}\n</steward-boss>`,
+		systemPrompt: `${event.systemPrompt ?? ""}\n\n<ordon-boss>\n${extra}\n</ordon-boss>`,
 	};
 }
 
@@ -418,13 +418,13 @@ export function toolArgsPath(args: Record<string, unknown> | undefined): string 
 }
 
 /**
- * All subcommands of `/steward` (extracted after report M12 so unit tests can call them directly).
+ * All subcommands of `/ordon` (extracted after report M12 so unit tests can call them directly).
  *
  * Why not inside the handler: the flaws of `attach / delivery / switch` (rewriting the title, taking only one character, not recognising codenames)
  * are all "argument parsing" problems, which must be testable directly.
  * Here only a very narrow interface is depended on (runtime + ui + ctx), and production and unit tests share the same code.
  */
-export interface StewardCommandDeps {
+export interface OrdonCommandDeps {
 	runtime: {
 		members(): string[];
 		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string; temporary?: boolean }>;
@@ -443,7 +443,7 @@ export interface StewardCommandDeps {
 		workflowHistory?(): import("../workflow/graph-model.js").GraphWorkflowHistoryRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string };
-		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
+		config: { bossDelivery: string } & Partial<import("../team/types.js").OrdonConfig>;
 		paths: {
 			config: string;
 			projectConfig?: string;
@@ -460,7 +460,7 @@ export interface StewardCommandDeps {
 			patch: import("../project/config.js").ConfigPatch,
 			options?: { scope?: import("../project/config.js").ConfigScope; globalConfigPath?: string },
 		): {
-			config: import("../team/types.js").StewardConfig;
+			config: import("../team/types.js").OrdonConfig;
 			path: string;
 			scope: import("../project/config.js").ConfigScope;
 			dirtyMembers: number;
@@ -571,7 +571,7 @@ export interface StewardCommandDeps {
 	reviewPendingHire(): Promise<void>;
 	/** Cancel boss wait timers and optionally abort an active boss turn before pausing; returns true when boss should be included in the pause. */
 	onPause?(): boolean | void;
-	/** Called after `/steward resume` succeeds so the host can refresh UI, flush buffered receipts, or wake boss. */
+	/** Called after `/ordon resume` succeeds so the host can refresh UI, flush buffered receipts, or wake boss. */
 	onResume?(info: {
 		bossPaused: boolean;
 		bossFault?: BossFault;
@@ -586,46 +586,46 @@ export interface StewardCommandDeps {
 	openBg?(initialTaskId?: string): boolean;
 	/** Record plan state onto the current session branch. */
 	writePlanEntry?(entry: PlanEntry): void;
-	/** Notify the Boss to re-anchor immediately next turn when the user rewrites external state via a `/steward` subcommand. */
+	/** Notify the Boss to re-anchor immediately next turn when the user rewrites external state via a `/ordon` subcommand. */
 	onExternalStateChange?(): void;
-	/** After `/steward settings` hot-updates the config, notify the host to sync the foreground Boss toolset and UI state. */
+	/** After `/ordon settings` hot-updates the config, notify the host to sync the foreground Boss toolset and UI state. */
 	onConfigUpdated?(info: { codemodeChanged: boolean }): void;
 	/** Return the team name active in the current session (defaults to `"default"`). */
 	currentTeam?(): string;
 	/** Hot team switching triggered only by a user command (fully transparent to the Boss; auto-pauses running tasks of the old team and re-anchors the dynamic state block). */
 	switchTeam?(teamName: string, options?: { skipPause?: boolean }): Promise<{ ok: boolean; message: string }>;
-	/** Return all skills currently loaded by Pi (for `/steward settings` per-role/level skill selection). */
+	/** Return all skills currently loaded by Pi (for `/ordon settings` per-role/level skill selection). */
 	getAvailableSkills?(): readonly import("../tui/settings.js").AvailableSkillOption[];
 }
 
 /**
- * Split a one-line `/steward` input.
+ * Split a one-line `/ordon` input.
  *
  * - a first-word subcommand hit → `{ sub, restText }`
  * - otherwise the whole string is a task (`{ sub: "", task }`)
  */
-export function parseStewardCommand(raw: string): { sub: string; rest: string[]; restText: string; task: string } {
+export function parseOrdonCommand(raw: string): { sub: string; rest: string[]; restText: string; task: string } {
 	const text = raw.trim();
 	const [first = "", ...rest] = text.split(/\s+/);
 	if (first === "-h" || first === "--help") {
 		return { sub: "help", rest, restText: rest.join(" ").trim(), task: text };
 	}
-	const sub = SUBCOMMANDS.has(first as StewardSubcommand) ? first : "";
+	const sub = SUBCOMMANDS.has(first as OrdonSubcommand) ? first : "";
 	return { sub, rest, restText: rest.join(" ").trim(), task: text };
 }
 
 /** Current language: same convention as `commands.ts`'s `langOf`, unset means English (`language ?? "en"`). */
-export function currentLang(config: { language?: StewardLanguage } | undefined): StewardLanguage {
+export function currentLang(config: { language?: OrdonLanguage } | undefined): OrdonLanguage {
 	return config?.language === "zh" ? "zh" : "en";
 }
 
-/** If the whole `/steward` input is asking for `-h` / `--help` / `help`, return the help text and level to show. */
+/** If the whole `/ordon` input is asking for `-h` / `--help` / `help`, return the help text and level to show. */
 export function resolveCommandHelp(
 	raw: string,
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): { text: string; level: "info" | "warning" } | undefined {
 	const [first = ""] = raw.trim().split(/\s+/);
-	const { sub, rest } = parseStewardCommand(raw);
+	const { sub, rest } = parseOrdonCommand(raw);
 	if (sub === "help") {
 		if (first === "help" && rest.length > 0 && rest.every((tok) => tok === "-h" || tok === "--help")) {
 			return { text: formatSubcommandHelp("help", lang) ?? formatAllCommandsHelp(lang), level: "info" };
@@ -651,7 +651,7 @@ const VIEW_UNAVAILABLE_MESSAGE: BilingualText = {
 
 /** The extension's single notify choke point (commands.ts `sanitizeNotifyText`): the notify sink is plain text, so every body is
  * sanitized line by line before it is handed over. */
-function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "warning" | "error" = "info"): void {
+function notify(ctx: OrdonCommandDeps["ctx"], text: string, level: "info" | "warning" | "error" = "info"): void {
 	ctx.ui.notify(sanitizeNotifyText(text), level);
 }
 
@@ -663,7 +663,7 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
  * `notifyReport` sanitizes once and writes the same body to both exits, so stderr never carries more than the TUI does.
  */
 function notifyReport(
-	ctx: StewardCommandDeps["ctx"],
+	ctx: OrdonCommandDeps["ctx"],
 	text: string,
 	level: "info" | "warning" | "error" = "info",
 ): void {
@@ -674,9 +674,9 @@ function notifyReport(
 
 /** Reset only profiles whose internal member name is literally `all` (case variants included), never the wipe-all branch. */
 function resetLiteralAllMemberProfile(
-	runtime: StewardCommandDeps["runtime"],
+	runtime: OrdonCommandDeps["runtime"],
 	memberName: string,
-	lang: StewardLanguage,
+	lang: OrdonLanguage,
 ): { ok: boolean; target: string; clearedCount: number; message: string } {
 	const paths = runtime.paths;
 	if (!paths.memberProfiles || !paths.locks || !paths.taskHistory) {
@@ -723,7 +723,7 @@ function resetLiteralAllMemberProfile(
 	}
 }
 
-export async function runStewardCommand(args: string, deps: StewardCommandDeps): Promise<void> {
+export async function runOrdonCommand(args: string, deps: OrdonCommandDeps): Promise<void> {
 	const { runtime, ui, ctx } = deps;
 	const lang = currentLang(runtime.config);
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
@@ -732,19 +732,19 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		notify(ctx, help.text, help.level);
 		return;
 	}
-	const { sub, rest, restText, task } = parseStewardCommand(args);
+	const { sub, rest, restText, task } = parseOrdonCommand(args);
 	switch (sub) {
 		case "attach": {
 			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
 			// (it used to call setTask(undefined) first, so one attach and the title was gone).
 			// The receipt promises input goes straight to boss: restore boss focus first (through focusOn so manual
-			// /steward switch and its reload handoff stay intact), otherwise a focused member keeps taking input.
+			// /ordon switch and its reload handoff stay intact), otherwise a focused member keeps taking input.
 			if (runtime.focus) runtime.focusOn(undefined);
 			ui.attach();
 			notify(ctx,
 				t(
-					`steward: ${runtime.members().length} member(s) online; your input goes straight to boss`,
-					`steward: ${runtime.members().length} 名成员在线；输入直接给 boss`,
+					`ordon: ${runtime.members().length} member(s) online; your input goes straight to boss`,
+					`ordon: ${runtime.members().length} 名成员在线；输入直接给 boss`,
 				),
 				"info",
 			);
@@ -752,15 +752,15 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "": {
 			if (!task.trim()) {
-				// A /steward without a task clears the current task, while attach keeps it.
+				// A /ordon without a task clears the current task, while attach keeps it.
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
 				deps.onExternalStateChange?.();
 				ui.attach();
 				notify(ctx,
 					t(
-						`steward: ${runtime.members().length} member(s) online; usage /steward <task>`,
-						`steward: ${runtime.members().length} 名成员在线；用法 /steward <任务>`,
+						`ordon: ${runtime.members().length} member(s) online; usage /ordon <task>`,
+						`ordon: ${runtime.members().length} 名成员在线；用法 /ordon <任务>`,
 					),
 					"info",
 				);
@@ -786,7 +786,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "init": {
 			const teamName = deps.currentTeam?.() ?? runtime.paths.teamName;
-			const paths = stewardPaths(ctx.cwd, teamName);
+			const paths = ordonPaths(ctx.cwd, teamName);
 			mkdirSync(paths.agents, { recursive: true });
 			const file = agentFile(paths, "boss");
 			if (!writeTextAtomicIfAbsent(file, `${BOSS_CUSTOM_TEMPLATE}\n`)) {
@@ -883,8 +883,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					notify(
 						ctx,
 						t(
-							"Usage: /steward profile reset <member|all>",
-							"用法：/steward profile reset <成员|all>",
+							"Usage: /ordon profile reset <member|all>",
+							"用法：/ordon profile reset <成员|all>",
 						),
 						"warning",
 					);
@@ -930,7 +930,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			let moduleFilter: string | undefined;
 			const memberParts: string[] = [];
-			const moduleUsage = t("Usage: /steward profile --module <module>", "用法：/steward profile --module <模块名>");
+			const moduleUsage = t("Usage: /ordon profile --module <module>", "用法：/ordon profile --module <模块名>");
 			for (let i = 0; i < rest.length; i += 1) {
 				const token = rest[i]!;
 				if (token === "--module" || token === "-m") {
@@ -1079,7 +1079,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const tail = readCrashLogTail(maxLines);
 			if (!tail.path) {
 				notify(ctx,
-					t("Global crash log disabled (PI_STEWARD_CRASH_LOG=none)", "全局崩溃日志已禁用（PI_STEWARD_CRASH_LOG=none）"),
+					t("Global crash log disabled (PI_ORDON_CRASH_LOG=none)", "全局崩溃日志已禁用（PI_ORDON_CRASH_LOG=none）"),
 					"warning",
 				);
 				return;
@@ -1158,7 +1158,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		}
 		case "stop": {
 			if (!restText) {
-				notify(ctx, t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
+				notify(ctx, t("Usage: /ordon stop <name|codename|all>", "用法：/ordon stop <成员名|代号|all>"), "warning");
 				return;
 			}
 			const parsedTarget = unquoteSingleArg(restText, lang);
@@ -1167,7 +1167,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			if (!parsedTarget.value) {
-				notify(ctx, t("Usage: /steward stop <name|codename|all>", "用法：/steward stop <成员名|代号|all>"), "warning");
+				notify(ctx, t("Usage: /ordon stop <name|codename|all>", "用法：/ordon stop <成员名|代号|all>"), "warning");
 				return;
 			}
 			const stopTarget = parsedTarget.value === "all" ? "all" : resolveMemberIdentifier(cliMemberRows(runtime), parsedTarget.value);
@@ -1186,8 +1186,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (!target) {
 				notify(ctx,
 					t(
-						"Usage: /steward compact <name|codename|all> [compaction instructions]",
-						"用法：/steward compact <成员名|代号|all> [压缩说明]",
+						"Usage: /ordon compact <name|codename|all> [compaction instructions]",
+						"用法：/ordon compact <成员名|代号|all> [压缩说明]",
 					),
 					"warning",
 				);
@@ -1212,15 +1212,15 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			if (parsed.flags.length > 0) {
 				notify(ctx,
 					t(
-						`fire does not accept flags ${parsed.flags.join(" ")}; no member was changed.\nUsage: /steward fire <name> [name ...]`,
-						`fire 不支持开关 ${parsed.flags.join(" ")}，未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+						`fire does not accept flags ${parsed.flags.join(" ")}; no member was changed.\nUsage: /ordon fire <name> [name ...]`,
+						`fire 不支持开关 ${parsed.flags.join(" ")}，未改动任何成员。\n用法：/ordon fire <name> [name ...]`,
 					),
 					"warning",
 				);
 				return;
 			}
 			if (parsed.names.length === 0) {
-				notify(ctx, t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
+				notify(ctx, t("Usage: /ordon fire <name> [name ...]", "用法：/ordon fire <name> [name ...]"), "warning");
 				return;
 			}
 			try {
@@ -1232,8 +1232,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (!(error instanceof InvalidNameError)) throw error;
 				notify(ctx,
 					t(
-						`fire rejected an invalid member name (${error.message}); no member was changed.\nUsage: /steward fire <name> [name ...]`,
-						`fire 拒绝了非法成员名（${error.message}），未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+						`fire rejected an invalid member name (${error.message}); no member was changed.\nUsage: /ordon fire <name> [name ...]`,
+						`fire 拒绝了非法成员名（${error.message}），未改动任何成员。\n用法：/ordon fire <name> [name ...]`,
 					),
 					"warning",
 				);
@@ -1259,7 +1259,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 }
 
 const reloadState = globalThis as typeof globalThis & {
-	__piStewardReload?: {
+	__piOrdonReload?: {
 		cwd: string;
 		sessionId: string;
 		teamName?: string;
@@ -1283,34 +1283,34 @@ const reloadState = globalThis as typeof globalThis & {
 	};
 };
 
-const inRackState = globalThis as typeof globalThis & { __piStewardInRack?: boolean };
+const inRackState = globalThis as typeof globalThis & { __piOrdonInRack?: boolean };
 
 export default function (pi: ExtensionAPI) {
-	// Skip pi-steward itself when the rack child process loads the user's global extensions, to prevent recursive nested loading.
-	if (inRackState.__piStewardInRack === true || process.env.PI_STEWARD_IN_RACK === "1") return;
-	let runtime: StewardRuntime | undefined;
+	// Skip ordon itself when the rack child process loads the user's global extensions, to prevent recursive nested loading.
+	if (inRackState.__piOrdonInRack === true || process.env.PI_ORDON_IN_RACK === "1") return;
+	let runtime: OrdonRuntime | undefined;
 	let runtimeSessionId: string | undefined;
 	/** Team name bound to the current session (multiple terminals of one project can each run a different team; switched only by a user command). */
 	let activeTeamName: string | undefined;
 	let activeTeamCwd: string | undefined;
-	let ui: StewardUI | undefined;
+	let ui: OrdonUI | undefined;
 	let lastCtx: ExtensionContext | undefined;
 
 	/**
 	 * Current language: follows `runtime.config.language` (`"en"` when unset/uninitialised).
 	 * Class A (model-visible text) is always English only and never goes through here; class B (human-visible) goes through `t()`, which returns `{en, zh}`.
 	 */
-	const lang = (): StewardLanguage => currentLang(runtime?.config);
-	const t = (en: string, zh: string, language: StewardLanguage = lang()): string =>
+	const lang = (): OrdonLanguage => currentLang(runtime?.config);
+	const t = (en: string, zh: string, language: OrdonLanguage = lang()): string =>
 		pickLang(language, { en, zh });
 	/**
-	 * Language for command handlers: `/steward -h` must answer help before the runtime exists,
+	 * Language for command handlers: `/ordon -h` must answer help before the runtime exists,
 	 * so use `runtime.config` when a runtime exists, otherwise read the language from disk and fall back to `en` when it cannot be read.
 	 */
-	const langForHelp = (helpCtx: ExtensionContext): StewardLanguage => {
+	const langForHelp = (helpCtx: ExtensionContext): OrdonLanguage => {
 		if (runtime) return currentLang(runtime.config);
 		try {
-			return currentLang(loadConfig(stewardPaths(helpCtx.cwd, resolveSessionTeam(helpCtx.cwd))));
+			return currentLang(loadConfig(ordonPaths(helpCtx.cwd, resolveSessionTeam(helpCtx.cwd))));
 		} catch {
 			return "en";
 		}
@@ -1344,7 +1344,7 @@ export default function (pi: ExtensionAPI) {
 	let lastBossAssistantOutcome: { stopReason?: string; errorMessage?: string } | undefined;
 	let activatedBossCodemode = false;
 	const viewFeed = new ViewFeed();
-	let viewController: StewardViewController | undefined;
+	let viewController: OrdonViewController | undefined;
 	let unregisterDialogGuard: (() => void) | undefined;
 	let costController: CostOverlayController | undefined;
 	let unregisterCostDialogGuard: (() => void) | undefined;
@@ -1359,7 +1359,7 @@ export default function (pi: ExtensionAPI) {
 
 	const emitBossTrace = (ctx: ExtensionContext | undefined, payload: TurnTracePayload): void => {
 		if (!ui?.inMode && !runtime) return;
-		const paths = runtime?.paths ?? (ctx?.cwd ? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd)) : undefined);
+		const paths = runtime?.paths ?? (ctx?.cwd ? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd)) : undefined);
 		if (!paths) return;
 		const written = appendTokenTrace(paths, {
 			version: 1,
@@ -1420,9 +1420,9 @@ export default function (pi: ExtensionAPI) {
 		bossWakingTimer.unref();
 	};
 
-	// Stat-cached per-team readers for `/steward view`: `getSource()` rebuilds the SnapshotSource wrapper every frame, so caches must outlive it.
+	// Stat-cached per-team readers for `/ordon view`: `getSource()` rebuilds the SnapshotSource wrapper every frame, so caches must outlive it.
 	const workflowReaders = new Map<string, ReturnType<typeof createWorkflowViewReader>>();
-	const workflowReaderOf = (rt: StewardRuntime) => {
+	const workflowReaderOf = (rt: OrdonRuntime) => {
 		let reader = workflowReaders.get(rt.paths.workflows);
 		if (!reader) {
 			reader = createWorkflowViewReader(rt.paths);
@@ -1431,7 +1431,7 @@ export default function (pi: ExtensionAPI) {
 		return reader;
 	};
 	const worktreeBranchReaders = new Map<string, ReturnType<typeof createWorktreeBranchesViewReader>>();
-	const worktreeBranchReaderOf = (rt: StewardRuntime) => {
+	const worktreeBranchReaderOf = (rt: OrdonRuntime) => {
 		let reader = worktreeBranchReaders.get(rt.paths.root);
 		if (!reader) {
 			reader = createWorktreeBranchesViewReader(rt.paths);
@@ -1440,7 +1440,7 @@ export default function (pi: ExtensionAPI) {
 		return reader;
 	};
 	const taskHistoryReaders = new Map<string, ReturnType<typeof createTaskHistoryViewReader>>();
-	const taskHistoryReaderOf = (rt: StewardRuntime) => {
+	const taskHistoryReaderOf = (rt: OrdonRuntime) => {
 		let reader = taskHistoryReaders.get(rt.paths.taskHistory);
 		if (!reader) {
 			reader = createTaskHistoryViewReader(rt.paths);
@@ -1449,7 +1449,7 @@ export default function (pi: ExtensionAPI) {
 		return reader;
 	};
 	const handoverCountReaders = new Map<string, ReturnType<typeof createHandoverCountsViewReader>>();
-	const handoverCountReaderOf = (rt: StewardRuntime) => {
+	const handoverCountReaderOf = (rt: OrdonRuntime) => {
 		let reader = handoverCountReaders.get(rt.paths.root);
 		if (!reader) {
 			reader = createHandoverCountsViewReader(rt.paths);
@@ -1459,7 +1459,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	const bossSessionUsageCache = createSessionUsageCache();
 
-	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
+	const snapshotSourceOf = (rt: OrdonRuntime): SnapshotSource => ({
 		cwd: rt.cwd,
 		teamRoot: rt.paths.root,
 		get team() {
@@ -1505,9 +1505,9 @@ export default function (pi: ExtensionAPI) {
 		return runtime ? runtime.syncBossUsage(sid, raw) : raw;
 	};
 
-	const ensureView = (): StewardViewController => {
+	const ensureView = (): OrdonViewController => {
 		if (!viewController) {
-			viewController = new StewardViewController(viewFeed, {
+			viewController = new OrdonViewController(viewFeed, {
 				getCtx: () => lastCtx,
 				getSource: () => (runtime ? snapshotSourceOf(runtime) : undefined),
 				isInMode: () => Boolean(ui?.inMode),
@@ -1534,7 +1534,7 @@ export default function (pi: ExtensionAPI) {
 		if (!costController) {
 			// The optional `CostHostBridge.getLanguage?()` signature is being added by the UI department at `src/tui/cost/controller.ts:21-26`;
 			// this branch's baseline does not have that field yet: wire it with an intersection type so no rework is needed once the controller lands, and it still falls back to "en" by default.
-			const bridge: CostHostBridge & { getLanguage: () => StewardLanguage } = {
+			const bridge: CostHostBridge & { getLanguage: () => OrdonLanguage } = {
 				getCtx: () => lastCtx,
 				getSnapshotInput: () => {
 					const synced = resolveBossUsage();
@@ -1590,7 +1590,7 @@ export default function (pi: ExtensionAPI) {
 		return bgController;
 	};
 
-	/** Activate codemode for the foreground boss when entering steward mode and the config allows it; restore the previous active set on exit or shutdown. */
+	/** Activate codemode for the foreground boss when entering ordon mode and the config allows it; restore the previous active set on exit or shutdown. */
 	const syncBossCodemode = (wantActive: boolean): void => {
 		try {
 			const active = pi.getActiveTools?.();
@@ -1613,13 +1613,13 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const createStewardUi = (active: StewardRuntime): StewardUI =>
-		new StewardUI(pi, active, () => lastCtx, (inMode) => {
+	const createOrdonUi = (active: OrdonRuntime): OrdonUI =>
+		new OrdonUI(pi, active, () => lastCtx, (inMode) => {
 			syncBossCodemode(inMode && active.config.codemode !== false);
 		});
 
 	/** Release the old instance's references and restore the UI. Stopping the old instance is wrapped up by the caller after detach returns (including its failure diagnostics). */
-	const detachRuntime = (): StewardRuntime | undefined => {
+	const detachRuntime = (): OrdonRuntime | undefined => {
 		const previous = runtime;
 		const previousSessionId = runtimeSessionId;
 		const previousCwd = previous?.cwd;
@@ -1696,10 +1696,10 @@ export default function (pi: ExtensionAPI) {
 
 	/**
 	 * Probe the on-disk task ledger for resumable tasks belonging to `sessionId` when no runtime has been initialised yet.
-	 * Mirrors `StewardRuntime.resumableDiskTasks()`: a corrupt `tasks.json` degrades cleanly with a warning instead of
+	 * Mirrors `OrdonRuntime.resumableDiskTasks()`: a corrupt `tasks.json` degrades cleanly with a warning instead of
 	 * throwing out of `session_start` or `"continue"` resume hooks.
 	 */
-	const hasSessionTasksOnDisk = (teamPaths: StewardPaths, sessionId: string | undefined, ctx: ExtensionContext): boolean => {
+	const hasSessionTasksOnDisk = (teamPaths: OrdonPaths, sessionId: string | undefined, ctx: ExtensionContext): boolean => {
 		if (!sessionId) return false;
 		try {
 			return readTasks(teamPaths).some((task) => task.sessionId === sessionId);
@@ -1733,13 +1733,13 @@ export default function (pi: ExtensionAPI) {
 		};
 	};
 
-	const ensureRuntime = (ctx: ExtensionContext): StewardRuntime => {
+	const ensureRuntime = (ctx: ExtensionContext): OrdonRuntime => {
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
 			// Warnings may fire during construction (e.g. a corrupt ledger): paths must be prepared ahead of time, not only once runtime is assigned.
-			const warnPaths = stewardPaths(ctx.cwd, teamName);
-			runtime = new StewardRuntime({
+			const warnPaths = ordonPaths(ctx.cwd, teamName);
+			runtime = new OrdonRuntime({
 				cwd: ctx.cwd,
 				teamName,
 				sessionId: runtimeSessionId,
@@ -1803,8 +1803,8 @@ export default function (pi: ExtensionAPI) {
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
 				const notice = t(
-					`Failed to read global config ${configNotice.path} (${configNotice.message}); global config ignored, started with project config. Fix the file or set PI_STEWARD_GLOBAL_CONFIG=none to silence this notice.`,
-					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_STEWARD_GLOBAL_CONFIG=none 可消除此提示。`,
+					`Failed to read global config ${configNotice.path} (${configNotice.message}); global config ignored, started with project config. Fix the file or set PI_ORDON_GLOBAL_CONFIG=none to silence this notice.`,
+					`全局配置 ${configNotice.path} 读取失败（${configNotice.message}），本次已忽略全局配置、按项目配置启动；修好该文件或设 PI_ORDON_GLOBAL_CONFIG=none 可消除此提示。`,
 				);
 				logRuntimeWarning(runtime.paths, notice);
 				if (ctx.hasUI) notify(ctx, notice, "warning");
@@ -1828,8 +1828,8 @@ export default function (pi: ExtensionAPI) {
 			return {
 				ok: false,
 				message: t(
-					`Team "${normalized}" does not exist; create it first with /steward team create ${normalized}`,
-					`团队「${normalized}」不存在，可先用 /steward team create ${normalized} 创建`,
+					`Team "${normalized}" does not exist; create it first with /ordon team create ${normalized}`,
+					`团队「${normalized}」不存在，可先用 /ordon team create ${normalized} 创建`,
 				),
 			};
 		}
@@ -1838,8 +1838,8 @@ export default function (pi: ExtensionAPI) {
 			return {
 				ok: true,
 				message: t(
-					`Already on team "${normalized}" (log dir: ${stewardPaths(ctx.cwd, normalized).logs})`,
-					`当前已在团队「${normalized}」（日志目录：${stewardPaths(ctx.cwd, normalized).logs}）`,
+					`Already on team "${normalized}" (log dir: ${ordonPaths(ctx.cwd, normalized).logs})`,
+					`当前已在团队「${normalized}」（日志目录：${ordonPaths(ctx.cwd, normalized).logs}）`,
 				),
 			};
 		}
@@ -1848,12 +1848,12 @@ export default function (pi: ExtensionAPI) {
 		if (!options?.skipPause && runtime) {
 			cancelBossWait();
 			try {
-				// Class A: persisted pause reasons are injected verbatim into the Boss `[STEWARD ACTIVE]` block, so keep them English-only.
+				// Class A: persisted pause reasons are injected verbatim into the Boss `[ORDON ACTIVE]` block, so keep them English-only.
 				const paused = await runtime.pauseWork(`Auto-paused by team switch (${prevTeam} -> ${normalized})`);
 				if (paused.ok && (paused.pausedTasks > 0 || paused.pausedMembers.length > 0)) {
 					pausedNote = t(
-						`; auto-paused ${paused.pausedTasks} task(s) of previous team "${prevTeam}" (${paused.pausedMembers.length} working member(s)); /steward resume restores them after switching back`,
-						`；已自动暂停原团队「${prevTeam}」的 ${paused.pausedTasks} 项任务（${paused.pausedMembers.length} 名工作成员），切回后可 /steward resume 恢复`,
+						`; auto-paused ${paused.pausedTasks} task(s) of previous team "${prevTeam}" (${paused.pausedMembers.length} working member(s)); /ordon resume restores them after switching back`,
+						`；已自动暂停原团队「${prevTeam}」的 ${paused.pausedTasks} 项任务（${paused.pausedMembers.length} 名工作成员），切回后可 /ordon resume 恢复`,
 					);
 				}
 			} catch {
@@ -1899,7 +1899,7 @@ export default function (pi: ExtensionAPI) {
 		const nextRuntime = ensureRuntime(ctx);
 		restoreSessionPlan(ctx);
 		if (wasInMode) {
-			ui = createStewardUi(nextRuntime);
+			ui = createOrdonUi(nextRuntime);
 			ui.attach();
 		}
 		queueMicrotask(() => {
@@ -1910,7 +1910,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		});
 		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks()
-			? t("; this team has paused work; run /steward resume to continue", "；该团队有待恢复任务，可 /steward resume 继续")
+			? t("; this team has paused work; run /ordon resume to continue", "；该团队有待恢复任务，可 /ordon resume 继续")
 			: "";
 		return {
 			ok: true,
@@ -1924,7 +1924,7 @@ export default function (pi: ExtensionAPI) {
 		};
 	};
 
-	const reviewPendingHire = async (activeRuntime: StewardRuntime, ctx: ExtensionContext): Promise<void> => {
+	const reviewPendingHire = async (activeRuntime: OrdonRuntime, ctx: ExtensionContext): Promise<void> => {
 		const result = await activeRuntime.reviewHireApproval();
 		if (!result) return;
 		notify(ctx, result.message, result.ok ? "info" : "warning");
@@ -1933,7 +1933,7 @@ export default function (pi: ExtensionAPI) {
 			ui?.inMode &&
 			(Object.keys(activeRuntime.team.members).length > 0 || Boolean(bossWait))
 		) {
-			activeRuntime.announceToBoss(messageFrom("steward", `[Hire approval] ${result.message}`), false, {
+			activeRuntime.announceToBoss(messageFrom("ordon", `[Hire approval] ${result.message}`), false, {
 				eventType: "approval",
 				guard: { category: "system", emittedAt: Date.now() },
 			});
@@ -1993,14 +1993,14 @@ export default function (pi: ExtensionAPI) {
 		// `await detachRuntime()` outside the critical section has already settled above), and JS is single-threaded, so a second start resuming reads
 		// `undefined` necessarily and lands in the else branch. `withStateLock` is deliberately not used here (`src/project/lock.ts:41`): it is a
 		// cross-process file lock, and wrapping it in the middle introduces exactly the new await gap that must be avoided.
-		const handoff = reloadState.__piStewardReload;
+		const handoff = reloadState.__piOrdonReload;
 		if (
 			event?.reason === "reload" &&
 			handoff &&
 			handoff.cwd === ctx.cwd &&
 			handoff.sessionId === ctx.sessionManager?.getSessionId?.()
 		) {
-			delete reloadState.__piStewardReload;
+			delete reloadState.__piOrdonReload;
 			if (handoff.teamName) {
 				activeTeamName = handoff.teamName;
 				activeTeamCwd = ctx.cwd;
@@ -2008,7 +2008,7 @@ export default function (pi: ExtensionAPI) {
 			const active = ensureRuntime(ctx);
 			active.restoreBossBranchPlan(handoff.plan);
 			if (handoff.inMode) {
-				ui = createStewardUi(active);
+				ui = createOrdonUi(active);
 				if (handoff.focus) active.focusOn(handoff.focus);
 				ui.attach();
 			}
@@ -2066,7 +2066,7 @@ export default function (pi: ExtensionAPI) {
 			restoreSessionPlan(ctx);
 			// On a cold restart without a PlanEntry, if an unreleased pause-state.json or an undelivered boss-buffer.json exists on disk,
 			// the runtime must still be initialised, to restore the pause prompt, replay buffered receipts and answer a bare "continue".
-			const coldPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
+			const coldPaths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 			// The session-bound shutdown buffer (written per original session on a non-reload exit) must also trigger a cold start, otherwise nobody picks it up when the original session returns.
 			const coldOwnerBuffer = sessionId ? bossBufferOwnerFile(coldPaths, sessionId) : undefined;
 			if (
@@ -2081,7 +2081,7 @@ export default function (pi: ExtensionAPI) {
 		const bossModel = bossModelOf(ctx);
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
-		const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
+		const teamPaths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const hasPaused =
 			runtime?.isPaused ||
 			(runtime?.hasPausedTasks() ??
@@ -2192,7 +2192,7 @@ export default function (pi: ExtensionAPI) {
 		lastCtx = undefined;
 		// Write the handoff to disk before shutting down: `stopAndWait()` rejects when rack does not confirm exit within 4s,
 		// and doing it after would lose the whole snapshot (in-flight tasks, paused plans, boss pending buffer) with the reload.
-		if (handoff) reloadState.__piStewardReload = handoff;
+		if (handoff) reloadState.__piOrdonReload = handoff;
 		try {
 			await previous?.stopAndWait();
 		} catch (error) {
@@ -2206,9 +2206,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	pi.registerCommand("steward", {
+	pi.registerCommand("ordon", {
 		// The static description lives in command-help.ts next to the `-h` table so both command lists stay in sync.
-		description: STEWARD_COMMAND_DESCRIPTION,
+		description: ORDON_COMMAND_DESCRIPTION,
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const help = resolveCommandHelp(args, langForHelp(ctx));
@@ -2216,7 +2216,7 @@ export default function (pi: ExtensionAPI) {
 				notify(ctx, help.text, help.level);
 				return;
 			}
-			let runtime: StewardRuntime;
+			let runtime: OrdonRuntime;
 			let degradedError: Error | undefined;
 			try {
 				runtime = ensureRuntime(ctx);
@@ -2226,7 +2226,7 @@ export default function (pi: ExtensionAPI) {
 				// team. Every other command — and every tool, which calls `ensureRuntime` itself — still rethrows, so writes stay fail-closed.
 				if (!isRecoveryTeamCommand(args)) throw error;
 				degradedError = error as Error;
-				runtime = new StewardRuntime({
+				runtime = new OrdonRuntime({
 					cwd: ctx.cwd,
 					teamName: resolveSessionTeam(ctx.cwd),
 					recovery: true,
@@ -2234,17 +2234,17 @@ export default function (pi: ExtensionAPI) {
 					deliverToBoss: () => false,
 				});
 				const notice = t(
-					`Team state is unreadable (${degradedError.message}): right now only /steward team list|use|delete|clear work. Fix or delete the broken team, then retry.`,
-					`团队状态无法读取（${degradedError.message}）：当前仅 /steward team list|use|delete|clear 可用。请修复或删除该团队后重试。`,
+					`Team state is unreadable (${degradedError.message}): right now only /ordon team list|use|delete|clear work. Fix or delete the broken team, then retry.`,
+					`团队状态无法读取（${degradedError.message}）：当前仅 /ordon team list|use|delete|clear 可用。请修复或删除该团队后重试。`,
 				);
 				logRuntimeWarning(runtime.paths, notice);
 				notify(ctx, notice, "warning");
 			}
 			// Never bind the session-level `ui` to a short-lived recovery runtime that is stopped in `finally`:
-			// otherwise subsequent normal commands (after manual repair or `/steward team list`) stay stuck on the dead empty-roster runtime.
-			const commandUi = degradedError ? createStewardUi(runtime) : (ui ??= createStewardUi(runtime));
+			// otherwise subsequent normal commands (after manual repair or `/ordon team list`) stay stuck on the dead empty-roster runtime.
+			const commandUi = degradedError ? createOrdonUi(runtime) : (ui ??= createOrdonUi(runtime));
 			try {
-				await runStewardCommand(args, {
+				await runOrdonCommand(args, {
 					runtime,
 					ui: commandUi,
 					ctx,
@@ -2287,10 +2287,10 @@ export default function (pi: ExtensionAPI) {
 								: "";
 						const capacityFooter = runtime.formatCapacityFooter("boss", { forceFull: true });
 						// Model-facing wake-up body: Class A, English only.
-						const wakeMsg = `[steward] Team resumed${faultNote}.${memberNote} Continue from where you left off.${capacityFooter}`;
+						const wakeMsg = `[ordon] Team resumed${faultNote}.${memberNote} Continue from where you left off.${capacityFooter}`;
 						markBossWaking();
 						pi.sendMessage(
-							{ customType: "steward-resume", content: wakeMsg, display: true },
+							{ customType: "ordon-resume", content: wakeMsg, display: true },
 							{ triggerTurn: true, deliverAs: "followUp" },
 						);
 					},
@@ -2315,7 +2315,7 @@ export default function (pi: ExtensionAPI) {
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
 						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
-						// `/steward settings` can hot-switch `config.language`; keep the feed in sync so closed-view tool summaries follow it too.
+						// `/ordon settings` can hot-switch `config.language`; keep the feed in sync so closed-view tool summaries follow it too.
 						viewFeed.setLanguage(currentLang(runtime.config));
 						commandUi.refresh();
 					},
@@ -2379,7 +2379,7 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait,
 	);
 
-	// After entering steward mode, the boss control prompt (including permanent org axioms) is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
+	// After entering ordon mode, the boss control prompt (including permanent org axioms) is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
 	pi.on("before_agent_start", async (event, ctx) => {
 		cancelBossWait();
 		clearBossWakingGuard();
@@ -2388,7 +2388,7 @@ export default function (pi: ExtensionAPI) {
 		const activeInMode = Boolean(ui?.inMode);
 		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
-		const paths = runtime?.paths ?? stewardPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
+		const paths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const extra = buildBossPrompt(paths, {
 			directSpanRemindThreshold: runtime?.config.directSpanRemindThreshold,
 		});
@@ -2399,7 +2399,7 @@ export default function (pi: ExtensionAPI) {
 	 * Hidden state block (modelled on pi-goal-x's one block / one position).
 	 *
 	 * After first anchoring at the history tail, the block freezes in place and is reused across turns to preserve the GPT/OpenAI prefix cache;
-	 * strongly consistent scope (first-build switch/approval/stall warnings) and external `/steward` commands (`requestReanchor`) re-anchor immediately,
+	 * strongly consistent scope (first-build switch/approval/stall warnings) and external `/ordon` commands (`requestReanchor`) re-anchor immediately,
 	 * while weakly consistent lazyScope (headcount/board/root-task/pause/closure wrap-up changes caused by the Boss's own tools) re-anchors piggybacked/fallback after explicit compaction, TTL expiry,
 	 * history rewrites (`session_compact` / `session_tree`) or reaching 33 turns after the first drift.
 	 */
@@ -2423,7 +2423,7 @@ export default function (pi: ExtensionAPI) {
 			compactMalformedToolArgErrors(event.messages as Array<Record<string, unknown>>),
 			ROLE_PREAMBLES.boss,
 		) as typeof event.messages;
-		const fresh = runtime.stewardState() ?? null;
+		const fresh = runtime.ordonState() ?? null;
 		const messages = live.apply(key, baseMessages, fresh);
 		bossTrace.onContext(messages, live.didReanchor(key));
 		return { messages };
@@ -2448,7 +2448,7 @@ export default function (pi: ExtensionAPI) {
 		if (!focusedMemberOwnsInput && (event.text.trim() === "继续" || event.text.trim().toLowerCase() === "continue")) {
 			const sessionId = savedSessionId(ctx);
 			const teamName = resolveSessionTeam(ctx.cwd);
-			const teamPaths = runtime?.paths ?? stewardPaths(ctx.cwd, teamName);
+			const teamPaths = runtime?.paths ?? ordonPaths(ctx.cwd, teamName);
 			const plan = readPlanEntry(ctx, teamName);
 			const paused =
 				runtime?.isPaused ||
@@ -2474,11 +2474,11 @@ export default function (pi: ExtensionAPI) {
 					} else {
 						resumedCount = active.resumeTasks();
 					}
-					ui ??= createStewardUi(active);
+					ui ??= createOrdonUi(active);
 					ui.attach();
 					active.focusOn(undefined);
 					live.requestReanchor(sessionKey(ctx));
-					const note = resumedCount ? `\n\n[steward] Resumed ${resumedCount} paused work item(s).` : "";
+					const note = resumedCount ? `\n\n[ordon] Resumed ${resumedCount} paused work item(s).` : "";
 					return { action: "transform", text: `${messageFrom("user", event.text)}${note}` };
 				} catch (error) {
 					notify(ctx, t(`Failed to resume work: ${(error as Error).message}`, `恢复任务失败：${(error as Error).message}`), "error");
@@ -2676,8 +2676,8 @@ export default function (pi: ExtensionAPI) {
 				if (pauseRes.ok) live.requestReanchor(sessionKey(ctx));
 				ui?.refresh();
 				const notice = pickLang(lang, {
-					en: `Boss interrupted (${faultLabel}); team auto-paused. Run /steward resume to continue.`,
-					zh: `boss 异常中断（${faultLabel}），团队已自动暂停。恢复请运行 /steward resume。`,
+					en: `Boss interrupted (${faultLabel}); team auto-paused. Run /ordon resume to continue.`,
+					zh: `boss 异常中断（${faultLabel}），团队已自动暂停。恢复请运行 /ordon resume。`,
 				});
 				viewFeed.pushMessage({
 					from: "system",
@@ -2688,8 +2688,8 @@ export default function (pi: ExtensionAPI) {
 				notify(ctx, notice, "warning");
 			} else {
 				const notice = pickLang(lang, {
-					en: `Boss interrupted (${faultLabel}). Send a message or run /steward resume to continue.`,
-					zh: `boss 异常中断（${faultLabel}）。恢复后发消息或运行 /steward resume 继续。`,
+					en: `Boss interrupted (${faultLabel}). Send a message or run /ordon resume to continue.`,
+					zh: `boss 异常中断（${faultLabel}）。恢复后发消息或运行 /ordon resume 继续。`,
 				});
 				viewFeed.pushMessage({
 					from: "system",
@@ -2740,8 +2740,8 @@ export default function (pi: ExtensionAPI) {
 			const capacityFooter = runtime?.formatCapacityFooter("boss", { forceFull: true }) ?? "";
 			// The wake-up body goes into the boss context: class A, English only.
 			const wakeMsg = progress
-				? `[steward] Wait timeout${enSuffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
-				: `[steward] Wait timeout${enSuffix}. Check current progress and continue.${capacityFooter}`;
+				? `[ordon] Wait timeout${enSuffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
+				: `[ordon] Wait timeout${enSuffix}. Check current progress and continue.${capacityFooter}`;
 			viewFeed.pushMessage({
 				from: "system",
 				to: "boss",
@@ -2750,7 +2750,7 @@ export default function (pi: ExtensionAPI) {
 			});
 			markBossWaking();
 			pi.sendMessage(
-				{ customType: "steward-wait", content: wakeMsg, display: true },
+				{ customType: "ordon-wait", content: wakeMsg, display: true },
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 		}, Math.max(0, wait.deadline - performance.now()));
@@ -2783,7 +2783,7 @@ export default function (pi: ExtensionAPI) {
 				});
 				markBossWaking();
 				pi.sendMessage(
-					{ customType: "steward-wait", content: wakeMsg, display: true },
+					{ customType: "ordon-wait", content: wakeMsg, display: true },
 					{ triggerTurn: true, deliverAs: "followUp" },
 				);
 			}, pollMs);

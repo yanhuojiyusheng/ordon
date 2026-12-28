@@ -7,7 +7,7 @@
  */
 
 import { withPathLock } from "../project/lock.js";
-import { assertSafeName, notesFile, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, notesFile, type OrdonPaths } from "../project/paths.js";
 import type { MemberRpcReply } from "../rack/rack-protocol.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, isSameOrDirectChildDepartment } from "../team/department.js";
@@ -33,7 +33,7 @@ import {
 import type { MutateAssignedTasksFn } from "./tasks/shared.js";
 
 export interface RuntimeNotesHost {
-	readonly paths: StewardPaths;
+	readonly paths: OrdonPaths;
 	readonly team: Team;
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
 	reload(): Team;

@@ -2,7 +2,7 @@
  * Language contract for the hire-approval dialog: default `en` (matching `DEFAULT_CONFIG.language`), and verbatim
  * identical to the pre-migration copy when `"zh"` is passed explicitly.
  *
- * The only production call site (`src/extension/steward.ts`) does not wire `config.language` in yet, so "omitting the
+ * The only production call site (`src/extension/ordon.ts`) does not wire `config.language` in yet, so "omitting the
  * 4th argument" here is the real output on a line without a configured language, and it must be entirely English.
  */
 import { expect, it } from "vitest";
@@ -49,7 +49,7 @@ it("hire dialog: fully English when no language is passed (including the default
 	expect(lines[2], `member row (ascii parentheses + English department): ${lines[2]}`).toBe("阿岩 (w1) · worker · Member of \"核心组\"");
 	expect(lines[3], `nested department + clone source: ${lines[3]}`).toBe("w2 (w2) · manager · 核心组/Member of \"体验\" · cloned from w1");
 	expect(lines[4], `empty department reads Boss direct, never blank: ${lines[4]}`).toBe("w3 (w3) · reviewer · Boss direct");
-	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc to defer · reopen with /steward status");
+	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc to defer · reopen with /ordon status");
 	expect(seen.options, `buttons should be English too: ${JSON.stringify(seen.options)}`).toEqual(["Approve hire", "Refuse hire"]);
 });
 
@@ -62,6 +62,6 @@ it("hire dialog: explicit zh matches the pre-migration text verbatim", async () 
 	expect(lines[2], `member row (full-width parentheses + Chinese department): ${lines[2]}`).toBe("阿岩（w1） · worker · 「核心组」部门");
 	expect(lines[3], `nested department + clone source: ${lines[3]}`).toBe("w2（w2） · manager · 核心组/「体验」部门 · 克隆自 w1");
 	expect(lines[4], `empty department reads boss 直属: ${lines[4]}`).toBe("w3（w3） · reviewer · boss 直属");
-	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc 暂缓 · /steward status 可重新打开");
+	expect(lines[5], `defer hint: ${lines[5]}`).toBe("Esc 暂缓 · /ordon status 可重新打开");
 	expect(seen.options, `buttons: ${JSON.stringify(seen.options)}`).toEqual(["同意雇佣", "拒绝雇佣"]);
 });

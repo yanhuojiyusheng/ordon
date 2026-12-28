@@ -2,7 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { WF_NOT_FOUND_PREFIX } from "../../workflow/graph-engine.js";
 import { WORKFLOW_LEDGER_UNREADABLE_PREFIX } from "../../workflow/graph-store.js";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.js";
-import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.js";
 import { bossGetWfParametersSchema, getWfOutputSchema, getWfToolDocs } from "../wf-schema.js";
@@ -10,7 +10,7 @@ import { bossGetWfParametersSchema, getWfOutputSchema, getWfToolDocs } from "../
 type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
 
 export function createGetWfTool(
-	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
+	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 ): ToolDefinition<typeof bossGetWfParametersSchema> {
 	const docs = getWfToolDocs("boss");
 	return {

@@ -1,9 +1,9 @@
 /**
- * High-level `create_task` orchestration for `StewardRuntime`:
+ * High-level `create_task` orchestration for `OrdonRuntime`:
  * - validates linkage combinations (`reviewOf`, `followUpOf`, `independent`, `dependsOn`, `readOnly`, `isolate`, `writeScope`)
  * - resolves homogeneous `MemberPool` claims and waiting-queue fallbacks
  * - builds clean-room `independent` explorer context, `reviewOf` verification headers, and `followUpOf` excerpts
- * - normalizes isolated write-task `.pi/steward/` reference file pointers to main-repo absolute paths
+ * - normalizes isolated write-task `.pi/ordon/` reference file pointers to main-repo absolute paths
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -166,7 +166,7 @@ export async function createTaskForHost(
 	let claimedFromPool: string | undefined;
 	if (matchedPool) {
 		if (hooks.isPaused()) {
-			throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
+			throw new Error("The team is paused; call resume (or /ordon resume) before dispatching tasks.");
 		}
 		if (matchedPool.members.length === 0) {
 			throw new Error(`Refused: pool "${matchedPool.name}" has no members; add or hire members first.`);
@@ -505,7 +505,7 @@ export async function createTaskForHost(
 			if (!p) return;
 			const trimmed = p.trim();
 			if (!trimmed || inheritedFiles.includes(trimmed)) return;
-			if (!allowInternal && /(?:^|\/)\.(?:pi\/)?steward(?:\/|$)/.test(trimmed.replace(/\\/g, "/"))) return;
+			if (!allowInternal && /(?:^|\/)\.(?:pi\/)?ordon(?:\/|$)/.test(trimmed.replace(/\\/g, "/"))) return;
 			inheritedFiles.push(trimmed);
 		};
 		if (reportPointer) addInheritedFile(reportPointer, true);
@@ -648,8 +648,8 @@ export async function createTaskForHost(
 		}
 	}
 
-	// For isolated write tasks, convert relative `.pi/steward/...` file pointers to main-repo absolute paths so
-	// workers inside a git worktree (where gitignored `.pi/steward/` does not exist) never hit ENOENT on first read.
+	// For isolated write tasks, convert relative `.pi/ordon/...` file pointers to main-repo absolute paths so
+	// workers inside a git worktree (where gitignored `.pi/ordon/` does not exist) never hit ENOENT on first read.
 	const willIsolateWriteTask =
 		resolved !== "boss" &&
 		!effectiveBrief?.readOnly &&
@@ -663,7 +663,7 @@ export async function createTaskForHost(
 			const pathPart = suffixMatch ? suffixMatch[1]! : trimmed;
 			const suffix = suffixMatch ? suffixMatch[2]! : "";
 			const posixPath = pathPart.replace(/\\/g, "/");
-			if (!/^(?:\.\/)?(?:\.pi\/steward|\.steward)(?:\/|$)/.test(posixPath)) return trimmed;
+			if (!/^(?:\.\/)?(?:\.pi\/ordon|\.ordon)(?:\/|$)/.test(posixPath)) return trimmed;
 			return `${resolve(host.cwd, pathPart)}${suffix}`;
 		});
 		effectiveBrief = { ...effectiveBrief, files: resolvedFiles };

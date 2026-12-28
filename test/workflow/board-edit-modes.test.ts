@@ -12,7 +12,7 @@ import {
 	formatBoardWriteNote,
 	MANAGER_OWN_BOARD_PREVIEW_CHARS,
 } from "../../src/workflow/board-edit.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -121,7 +121,7 @@ it("boss board tool: supports prepend, partial edit, 2000-char refusal, and depa
 	team.departments = [{ name: "eng", manager: "m1", members: ["m1"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	rt.pool.setContext = async () => {};
 	const tool = createBoardTool(() => rt);
 	const call = (params: Record<string, unknown>) =>
@@ -172,7 +172,7 @@ it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-cha
 	team.departments = [{ name: "eng", manager: "m1", members: ["m1", "w1"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	rt.pool.setContext = async () => {};
 	const memberTool = createMemberBoardTool(
 		1,
@@ -252,7 +252,7 @@ it("host-board-validation: executeMemberBoard rejects whitespace-only department
 	team.departments = [{ name: "core", manager: "m1", members: ["m1"] }];
 	saveTeam(paths, team);
 
-	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-host-board", deliverToBoss: () => {} });
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-host-board", deliverToBoss: () => {} });
 	try {
 		rt.writeDepartmentBoard("core", "original core board");
 

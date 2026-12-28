@@ -7,15 +7,15 @@ import {
 	type GateQueueConfig,
 	type MemberRole,
 	type RackConfig,
-	type StewardConfig,
-	type StewardLanguage,
+	type OrdonConfig,
+	type OrdonLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
 import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
-import { globalConfigPath, LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR, type StewardPaths } from "./paths.js";
+import { globalConfigPath, LEGACY_ORDON_DIR, ORDON_DIR, ORDON_LOCK_DIR, TEAMS_DIR, type OrdonPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
 const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
@@ -25,8 +25,8 @@ const MAX_RACK_ENV_VALUE_CHARS = 4_096;
 
 /** Kernel-owned environment variables that `rack.env` can never override or unset. */
 export const PROTECTED_RACK_ENV_KEYS: ReadonlySet<string> = new Set([
-	"PI_STEWARD_IN_RACK",
-	"PI_STEWARD_HOST_SDK",
+	"PI_ORDON_IN_RACK",
+	"PI_ORDON_HOST_SDK",
 ]);
 
 function isValidRackEnvValue(value: unknown): value is string | null {
@@ -230,13 +230,13 @@ export function mergeRawConfigs(
  * Deliberately no throws: config files are hand-written, and one typo must not prevent the whole extension from
  * starting. Only syntactically invalid JSON raises ConfigError.
  */
-export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEFAULT_CONFIG): StewardConfig {
+export function pickConfig(raw: unknown, path: string, base: OrdonConfig = DEFAULT_CONFIG): OrdonConfig {
 	if (raw === undefined) return { ...base };
 	if (!isRecord(raw)) throw new ConfigError("config must be a JSON object", path);
 
 	type NumberKey = {
-		[K in keyof StewardConfig]-?: StewardConfig[K] extends number ? K : never;
-	}[keyof StewardConfig];
+		[K in keyof OrdonConfig]-?: OrdonConfig[K] extends number ? K : never;
+	}[keyof OrdonConfig];
 
 	const pickNumber = (key: NumberKey, min: number, int = false, max?: number): number => {
 		const value = raw[key];
@@ -320,16 +320,16 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
-	const pickView = (): StewardConfig["view"] => {
+	const pickView = (): OrdonConfig["view"] => {
 		const rawView = isRecord(raw.view) ? raw.view : undefined;
 		if (!rawView) return base.view ? { ...base.view } : undefined;
-		const out: NonNullable<StewardConfig["view"]> = { ...(base.view ?? {}) };
+		const out: NonNullable<OrdonConfig["view"]> = { ...(base.view ?? {}) };
 		if (rawView.motion === "on" || rawView.motion === "off") out.motion = rawView.motion;
 		if (typeof rawView.ascii === "boolean") out.ascii = rawView.ascii;
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
-	const pickMemberCompaction = (): StewardConfig["memberCompaction"] => {
+	const pickMemberCompaction = (): OrdonConfig["memberCompaction"] => {
 		const rawMc = isRecord(raw.memberCompaction) ? raw.memberCompaction : undefined;
 		const fallback = base.memberCompaction ?? DEFAULT_CONFIG.memberCompaction;
 		if (!rawMc) return { ...fallback };
@@ -472,9 +472,9 @@ function withoutPath(message: string, path: string): string {
  * global file is read only once per startup.
  */
 export function loadConfigForHost(
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	globalPath: string | undefined = globalConfigPath(),
-): { config: StewardConfig; globalError?: GlobalConfigNotice } {
+): { config: OrdonConfig; globalError?: GlobalConfigNotice } {
 	try {
 		return { config: loadConfig(paths, globalPath) };
 	} catch (error) {
@@ -511,13 +511,13 @@ export type TeamConfigSeedSource = "project+global" | "project" | "global" | "de
 export interface SeedTeamConfigResult {
 	path: string;
 	source: TeamConfigSeedSource;
-	config: StewardConfig;
+	config: OrdonConfig;
 	/** Non-fatal notice when user-level global config could not be read and degraded during seeding. */
 	globalError?: GlobalConfigNotice;
 }
 
 /**
- * Compute the concrete initial `StewardConfig` snapshot for a newly created team without mutating disk:
+ * Compute the concrete initial `OrdonConfig` snapshot for a newly created team without mutating disk:
  * merges `DEFAULT_CONFIG` → user global config → project config (`project` overrides `global`), so later
  * edits to project or global config never retroactively drift an existing team's snapshot.
  *
@@ -525,7 +525,7 @@ export interface SeedTeamConfigResult {
  * whereas a corrupt user-level global config degrades gracefully and returns `globalError`.
  */
 export function resolveNewTeamSeedConfig(
-	paths: Pick<StewardPaths, "config" | "projectConfig">,
+	paths: Pick<OrdonPaths, "config" | "projectConfig">,
 	globalPath: string | undefined = globalConfigPath(),
 ): SeedTeamConfigResult {
 	const projectConfigPath = paths.projectConfig ?? paths.config;
@@ -548,7 +548,7 @@ export function resolveNewTeamSeedConfig(
 		}
 	}
 
-	let currentBase: StewardConfig = { ...DEFAULT_CONFIG };
+	let currentBase: OrdonConfig = { ...DEFAULT_CONFIG };
 	let mergedRaw: Record<string, unknown> | undefined;
 	if (globalRaw) {
 		currentBase = pickConfig(globalRaw, globalPath!, currentBase);
@@ -582,7 +582,7 @@ export function resolveNewTeamSeedConfig(
  * Never overwrites `paths.projectConfig`.
  */
 export function seedNewTeamConfig(
-	paths: Pick<StewardPaths, "config" | "projectConfig">,
+	paths: Pick<OrdonPaths, "config" | "projectConfig">,
 	globalPath: string | undefined = globalConfigPath(),
 ): SeedTeamConfigResult {
 	const prepared = resolveNewTeamSeedConfig(paths, globalPath);
@@ -603,16 +603,16 @@ export function seedNewTeamConfig(
 
 /**
  * Read config (three-layer inheritance, later overrides earlier):
- * 1. user-level global config `~/.pi/steward/config.json`;
- * 2. project-level shared config `.pi/steward/config.json` (`paths.projectConfig`);
- * 3. named-team config `.pi/steward/teams/<name>/config.json` (applies when `paths.config` differs from `projectConfig`).
+ * 1. user-level global config `~/.pi/ordon/config.json`;
+ * 2. project-level shared config `.pi/ordon/config.json` (`paths.projectConfig`);
+ * 3. named-team config `.pi/ordon/teams/<name>/config.json` (applies when `paths.config` differs from `projectConfig`).
  * When none exists, return the default config.
  *
  * A named-team config carrying [`TEAM_CONFIG_SNAPSHOT_MARKER`] is self-contained: it is read first and resolved against
  * `DEFAULT_CONFIG` immediately, before the global/project layers are read (so corrupt lower-layer files cannot fail a
  * snapshot team load). Hand-written/legacy team configs without the marker keep the incremental three-layer merge.
  */
-export function loadConfig(paths: StewardPaths, globalPath: string | undefined = globalConfigPath()): StewardConfig {
+export function loadConfig(paths: OrdonPaths, globalPath: string | undefined = globalConfigPath()): OrdonConfig {
 	const projectConfigPath = paths.projectConfig ?? paths.config;
 	const hasTeamConfig = resolve(paths.config) !== resolve(projectConfigPath);
 	const teamRaw = hasTeamConfig ? readRawConfigFile(paths.config) : undefined;
@@ -644,9 +644,9 @@ export function loadConfig(paths: StewardPaths, globalPath: string | undefined =
 /** Config write layer: project-shared, user global or named-team specific. */
 export type ConfigScope = "project" | "global" | "team";
 
-/** Local config patch for `/steward settings` and hot reload (`null` means explicitly clear the override). */
+/** Local config patch for `/ordon settings` and hot reload (`null` means explicitly clear the override). */
 export interface ConfigPatch {
-	language?: StewardLanguage;
+	language?: OrdonLanguage;
 	bossDelivery?: BossDelivery;
 	codemode?: boolean;
 	readonlySandbox?: boolean;
@@ -691,14 +691,14 @@ export interface ConfigPatch {
 }
 
 /** Whether the current team is independent of the default project config (the `team` write layer is shown/enabled only for named teams). */
-export function hasDedicatedTeamConfig(paths: Pick<StewardPaths, "config"> & { projectConfig?: string }): boolean {
+export function hasDedicatedTeamConfig(paths: Pick<OrdonPaths, "config"> & { projectConfig?: string }): boolean {
 	const projectPath = paths.projectConfig ?? paths.config;
 	return resolve(paths.config) !== resolve(projectPath);
 }
 
 /** Resolve the on-disk file path for the given config layer. */
 export function resolveConfigScopePath(
-	paths: Pick<StewardPaths, "config"> & { projectConfig?: string },
+	paths: Pick<OrdonPaths, "config"> & { projectConfig?: string },
 	scope: ConfigScope,
 	globalPathOverride?: string,
 ): string {
@@ -713,55 +713,55 @@ export function resolveConfigScopePath(
 	return paths.config;
 }
 
-const STEWARD_DIR_SEGMENTS = STEWARD_DIR.split("/");
+const ORDON_DIR_SEGMENTS = ORDON_DIR.split("/");
 
 /**
- * Map a config file living inside a steward state directory to its lock file under `.pi/steward-locks/`, which no
- * `wipeStewardState` / `deleteTeamState` cleanup ever deletes. Returns `undefined` for config files outside the state
+ * Map a config file living inside a ordon state directory to its lock file under `.pi/ordon-locks/`, which no
+ * `wipeOrdonState` / `deleteTeamState` cleanup ever deletes. Returns `undefined` for config files outside the state
  * tree (e.g. a custom global path), whose sibling `<path>.lock` is already safe.
  */
 function stateConfigLockPath(resolvedTarget: string): string | undefined {
 	const parts = resolvedTarget.split(sep);
 	const fileIdx = parts.length - 1;
 	if (fileIdx < 1 || parts[fileIdx] !== "config.json") return undefined;
-	const isStewardDirAt = (index: number): boolean =>
+	const isOrdonDirAt = (index: number): boolean =>
 		index >= 0 &&
-		index + STEWARD_DIR_SEGMENTS.length <= parts.length &&
-		STEWARD_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
+		index + ORDON_DIR_SEGMENTS.length <= parts.length &&
+		ORDON_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
 	let stateIdx: number;
 	let tail: string[];
-	if (fileIdx >= STEWARD_DIR_SEGMENTS.length && isStewardDirAt(fileIdx - STEWARD_DIR_SEGMENTS.length)) {
-		// Project layer: <root>/.pi/steward/config.json
-		stateIdx = fileIdx - STEWARD_DIR_SEGMENTS.length;
+	if (fileIdx >= ORDON_DIR_SEGMENTS.length && isOrdonDirAt(fileIdx - ORDON_DIR_SEGMENTS.length)) {
+		// Project layer: <root>/.pi/ordon/config.json
+		stateIdx = fileIdx - ORDON_DIR_SEGMENTS.length;
 		tail = [];
-	} else if (fileIdx >= 1 && parts[fileIdx - 1] === LEGACY_STEWARD_DIR) {
-		// Legacy project layer: <root>/.steward/config.json
+	} else if (fileIdx >= 1 && parts[fileIdx - 1] === LEGACY_ORDON_DIR) {
+		// Legacy project layer: <root>/.ordon/config.json
 		stateIdx = fileIdx - 1;
 		tail = [];
 	} else if (
-		fileIdx >= STEWARD_DIR_SEGMENTS.length + 2 &&
+		fileIdx >= ORDON_DIR_SEGMENTS.length + 2 &&
 		parts[fileIdx - 2] === TEAMS_DIR &&
-		isStewardDirAt(fileIdx - STEWARD_DIR_SEGMENTS.length - 2)
+		isOrdonDirAt(fileIdx - ORDON_DIR_SEGMENTS.length - 2)
 	) {
-		// Team layer: <root>/.pi/steward/teams/<name>/config.json
-		stateIdx = fileIdx - STEWARD_DIR_SEGMENTS.length - 2;
+		// Team layer: <root>/.pi/ordon/teams/<name>/config.json
+		stateIdx = fileIdx - ORDON_DIR_SEGMENTS.length - 2;
 		tail = [TEAMS_DIR, parts[fileIdx - 1] ?? ""];
-	} else if (fileIdx >= 3 && parts[fileIdx - 2] === TEAMS_DIR && parts[fileIdx - 3] === LEGACY_STEWARD_DIR) {
-		// Legacy team layer: <root>/.steward/teams/<name>/config.json
+	} else if (fileIdx >= 3 && parts[fileIdx - 2] === TEAMS_DIR && parts[fileIdx - 3] === LEGACY_ORDON_DIR) {
+		// Legacy team layer: <root>/.ordon/teams/<name>/config.json
 		stateIdx = fileIdx - 3;
 		tail = [TEAMS_DIR, parts[fileIdx - 1] ?? ""];
 	} else {
 		return undefined;
 	}
 	const rootDir = parts.slice(0, stateIdx).join(sep) || sep;
-	return join(rootDir, STEWARD_LOCK_DIR, ...tail, "config.json.lock");
+	return join(rootDir, ORDON_LOCK_DIR, ...tail, "config.json.lock");
 }
 
 /**
- * Lock file guarding one config layer's read-merge-write cycle. Project/team config files inside `.pi/steward/` map to
- * the permanent lock directory `.pi/steward-locks/` so `wipeStewardState` / `deleteTeamState` cannot unlink a lock file
+ * Lock file guarding one config layer's read-merge-write cycle. Project/team config files inside `.pi/ordon/` map to
+ * the permanent lock directory `.pi/ordon-locks/` so `wipeOrdonState` / `deleteTeamState` cannot unlink a lock file
  * still held by a live writer (which would let a second writer create a new inode and double-hold). A global path under
- * `.pi/steward/` maps to its own `.pi/steward-locks/` lock as well; custom paths outside the state tree keep the sibling
+ * `.pi/ordon/` maps to its own `.pi/ordon-locks/` lock as well; custom paths outside the state tree keep the sibling
  * `<path>.lock`. Each layer stays distinct so unrelated writers never exclude each other.
  */
 export function configLockPath(targetPath: string): string {

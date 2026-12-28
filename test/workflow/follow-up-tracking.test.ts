@@ -13,7 +13,7 @@ import {
 	normalizeDismissedFindingsStrict,
 	normalizeFindingRef,
 } from "../../src/workflow/brief.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	appendTaskHistory,
 	readTaskHistoryAll,
@@ -22,12 +22,12 @@ import {
 import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
 
 function freshGitRepo(tag: string): string {
-	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".steward-tmp-owner.json\n", "src/workflow/profile.ts": "export const ok = true;\n", "src/workflow/cli.ts": "export const cli = true;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
+	return freshTemplateRepo(tag, { branch: "master", files: { ".gitignore": ".ordon-tmp-owner.json\n", "src/workflow/profile.ts": "export const ok = true;\n", "src/workflow/cli.ts": "export const cli = true;\n" }, userName: "Test", userEmail: "test@example.com", commitMessage: "init repo" });
 }
 
 function setupRuntime(tag: string) {
 	const dir = freshGitRepo(tag);
-	const rt = new StewardRuntime({
+	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: `sess-${tag}`,
 		idleCoalesceMs: 0,
@@ -203,7 +203,7 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			fields: {
 				summary: "Found 3 issues: #1 corrupt storage, #2 CLI reset crash, #3 legacy fallback",
 				problem: "#1 parseStore throws unhandled on invalid JSON; #2 CLI swallows error; #3 legacy fallback uses flat path",
-				verification: "Repro: corrupt member-profiles.json and run /steward profile reset",
+				verification: "Repro: corrupt member-profiles.json and run /ordon profile reset",
 			},
 			body: "full body",
 			expectedVersion: 1,

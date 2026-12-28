@@ -1,5 +1,5 @@
 /**
- * Tree data builders for the `/steward view` task pane (`k`):
+ * Tree data builders for the `/ordon view` task pane (`k`):
  * - `buildInflightTaskTreeRows`: in-flight task tree (expanded by `parentTaskId`, closed parents kept as gray placeholders to preserve lineage);
  * - `buildWaitingTreeRows`: waiting/blocking tree (rooted at the waiter, recursively expanding "whom it waits for / which task → whether that party is running, awaiting acceptance, or itself waiting");
  * - `buildHistoryTaskTreeRows`: historical delivery tree (aggregates every target tree that has history records by `rootTaskId`,
@@ -7,7 +7,7 @@
  */
 
 import { deriveTaskTitle, taskDisplayTitle } from "../../workflow/brief.js";
-import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { MemberView, RoleTaskEntry, ViewSnapshot, ViewTaskHistoryItem, ViewTaskItem } from "./types.js";
 
 export interface TaskAncestorRef {
@@ -74,7 +74,7 @@ interface UnifiedTreeNode {
 	history?: ViewTaskHistoryItem;
 }
 
-function stateLabelOf(node: UnifiedTreeNode, lang: StewardLanguage = "en"): string {
+function stateLabelOf(node: UnifiedTreeNode, lang: OrdonLanguage = "en"): string {
 	if (node.kind === "inflight" && node.inflight) {
 		if (node.inflight.state === "pending_review") return pickLang(lang, TXT.tree.toVerify);
 		if (node.inflight.state === "queued") return pickLang(lang, TXT.tree.queued);
@@ -176,7 +176,7 @@ interface CachedHistoryTreeEntry {
 	rows: TaskTreeRow[];
 }
 
-const historyTreeCache = new WeakMap<readonly ViewTaskHistoryItem[], Map<StewardLanguage, CachedHistoryTreeEntry>>();
+const historyTreeCache = new WeakMap<readonly ViewTaskHistoryItem[], Map<OrdonLanguage, CachedHistoryTreeEntry>>();
 
 function liveTasksTreeSignature(tasks: readonly ViewTaskItem[]): string {
 	if (tasks.length === 0) return "";
@@ -203,7 +203,7 @@ function buildRowsFromSubset(
 	includedIds: ReadonlySet<string>,
 	allNodes: ReadonlyMap<string, UnifiedTreeNode>,
 	mode: "inflight" | "history",
-	lang: StewardLanguage = "en",
+	lang: OrdonLanguage = "en",
 ): TaskTreeRow[] {
 	const childrenMap = new Map<string, UnifiedTreeNode[]>();
 	const roots: UnifiedTreeNode[] = [];
@@ -328,7 +328,7 @@ function buildRowsFromSubset(
 }
 
 /** Build "1: task tree" (in-flight task tree): all in-flight tasks plus their closed ancestors as placeholders. */
-export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
+export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: OrdonLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.tasks.length === 0) return [];
 	// Build only the live nodes plus closed ancestors actually referenced by them (O(liveTasks) instead of scanning all 5,000 history rows).
 	const nodes = new Map<string, UnifiedTreeNode>();
@@ -368,7 +368,7 @@ export function buildInflightTaskTreeRows(snapshot: ViewSnapshot, lang: StewardL
  *
  * Memoized by `(snapshot.taskHistory reference, live tasks signature, lang)` so 5,000-entry scrolling and frame ticks are O(1).
  */
-export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): TaskTreeRow[] {
+export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: OrdonLanguage = "en"): TaskTreeRow[] {
 	if (snapshot.taskHistory.length === 0) return [];
 	const histSig = historyArraySignature(snapshot.taskHistory);
 	const tasksSig = liveTasksTreeSignature(snapshot.tasks);
@@ -422,7 +422,7 @@ export function buildHistoryTaskTreeRows(snapshot: ViewSnapshot, lang: StewardLa
 }
 
 /** Build "2: waiting tree": rooted at the waiting node, recursively expanding the blocking chain (who waits for whom / which task). */
-export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLanguage = "en"): WaitingTreeRow[] {
+export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: OrdonLanguage = "en"): WaitingTreeRow[] {
 	const memberById = new Map<string, MemberView>();
 	for (const dept of snapshot.departments) {
 		for (const m of dept.members) memberById.set(m.name, m);

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { RackProcess } from "../../src/rack/host.ts";
-import type { StewardPaths } from "../../src/project/paths.ts";
+import type { OrdonPaths } from "../../src/project/paths.ts";
 import type { Department, Member, Team } from "../../src/team/types.ts";
 import * as __load1 from "../../src/project/config.ts";
 import * as hostModule from "../../src/rack/host.ts";
@@ -108,7 +108,7 @@ it("batch fire: 3 members are fired at once", () => {
 	]);
 	fireMembers(team, paths, ["a", "b", "c"]);
 	expect(Object.keys(team.members).length, "everyone should be fired").toBe(0);
-// The department stays but the manager seat is empty: dissolving is boss's explicit decision (/steward dept, later suspend),
+// The department stays but the manager seat is empty: dissolving is boss's explicit decision (/ordon dept, later suspend),
 // so firing someone must not delete the department as a side effect, which would turn "re-appointing a manager" into silently creating a new one.
 	expect(team.departments.length, "the department should stay (waiting for a new manager or dissolution)").toBe(1);
 	expect(team.departments[0]!.manager, "with everyone gone the manager seat should be vacant").toBe("");
@@ -280,7 +280,7 @@ it("model tiers: hire persists a per-member model/thinkingLevel and refuses an i
 	expect(/thinkingLevel/.test(threw), `an invalid thinkingLevel should refuse the whole batch: ${threw}`).toBeTruthy();
 });
 
-it("config merge: ~/.pi/steward/config.json and the project config.json merge per field and per role, and the project can clear a global override", async () => {
+it("config merge: ~/.pi/ordon/config.json and the project config.json merge per field and per role, and the project can clear a global override", async () => {
 	const { mkdirSync, writeFileSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
 	
@@ -288,7 +288,7 @@ it("config merge: ~/.pi/steward/config.json and the project config.json merge pe
 	const { resolveMemberModelConfig } = __load2;
 	const { dir, paths } = freshProject("global-config-merge");
 
-	const globalFile = join(dir, "fake-home", ".pi", "steward", "config.json");
+	const globalFile = join(dir, "fake-home", ".pi", "ordon", "config.json");
 	mkdirSync(dirname(globalFile), { recursive: true });
 	writeFileSync(globalFile, JSON.stringify({
 		rackSize: 8,
@@ -334,7 +334,7 @@ it("config merge: an invalid project role value falls back to the upper valid va
 	const { loadConfig } = __load1;
 	const { dir, paths } = freshProject("invalid-role-merge");
 
-	const globalFile = join(dir, "fake-home", ".pi", "steward", "config.json");
+	const globalFile = join(dir, "fake-home", ".pi", "ordon", "config.json");
 	mkdirSync(dirname(globalFile), { recursive: true });
 	writeFileSync(globalFile, JSON.stringify({
 		roleModels: { worker: "provider/worker", reviewer: "provider/reviewer" },
@@ -418,10 +418,10 @@ it("session files: generation 2 of a standalone member gets its own suffixed fol
 });
 
 // ---- ledger lookup under the per-member directory layout ----
-it("session files: under the per-member directory layout members can still locate the real ledger (stewardRoot sent down + layout-derived fallback)", async () => {
+it("session files: under the per-member directory layout members can still locate the real ledger (ordonRoot sent down + layout-derived fallback)", async () => {
 	const { existsSync, writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
-	const { resolveStewardRoot } = __load4;
+	const { resolveOrdonRoot } = __load4;
 	const { RackPool } = hostModule;
 	const { dir, paths, team } = freshProject("session-ns6");
 	hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }]);
@@ -431,14 +431,14 @@ it("session files: under the per-member directory layout members can still locat
 	const memberFile = loadTeam(paths).members.a!.sessionFile;
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
 	expect(memberFile, `generation 2 of a should live at members/worker-甲-a-g2/session.jsonl, got ${memberFile}`).toBe(join(paths.members, "worker-甲-a-g2", "session.jsonl"));
-	// 1) Without stewardRoot from the foreground, the fallback must derive the real .pi/steward/teams/<team> from the layout shape.
-	const derived = resolveStewardRoot({ sessionFile: memberFile, cwd: dir });
+	// 1) Without ordonRoot from the foreground, the fallback must derive the real .pi/ordon/teams/<team> from the layout shape.
+	const derived = resolveOrdonRoot({ sessionFile: memberFile, cwd: dir });
 	expect(derived, `the per-member fallback should derive ${paths.root}, got ${derived}`).toBe(paths.root);
 	expect(join(derived, "assigned-tasks.json"), `the derived ledger path should point at the real ledger, got ${join(derived, "assigned-tasks.json")}`).toBe(paths.assignedTasks);
-	expect(resolveStewardRoot({ sessionFile: join(paths.members, "a", "session.jsonl"), cwd: dir }), "gen-1 per-member fallback derivation is wrong").toBe(paths.root);
-	// 2) An explicitly delivered stewardRoot wins, and is really sent to the member side in the spawn frame.
-	expect(resolveStewardRoot({ stewardRoot: paths.root, sessionFile: memberFile, cwd: dir }), "an explicit stewardRoot should win").toBe(paths.root);
-	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members, stewardRoot: paths.root });
+	expect(resolveOrdonRoot({ sessionFile: join(paths.members, "a", "session.jsonl"), cwd: dir }), "gen-1 per-member fallback derivation is wrong").toBe(paths.root);
+	// 2) An explicitly delivered ordonRoot wins, and is really sent to the member side in the spawn frame.
+	expect(resolveOrdonRoot({ ordonRoot: paths.root, sessionFile: memberFile, cwd: dir }), "an explicit ordonRoot should win").toBe(paths.root);
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members, ordonRoot: paths.root });
 	try {
 		pool.bindRole("a", "worker", "You are a worker", {
 			codename: "甲",
@@ -458,7 +458,7 @@ it("session files: under the per-member directory layout members can still locat
 		const frame = frames.at(-1)!;
 		expect(frame.type === "cwd" && frame.name === "a", `a frame for member a should be emitted: ${JSON.stringify(frames)}`).toBeTruthy();
 		expect(frame.sessionFile, `the frame should carry the per-member sessionFile, got ${frame.sessionFile}`).toBe(memberFile);
-		expect(frame.stewardRoot, `the frame must send stewardRoot=${paths.root}, got ${frame.stewardRoot}`).toBe(paths.root);
+		expect(frame.ordonRoot, `the frame must send ordonRoot=${paths.root}, got ${frame.ordonRoot}`).toBe(paths.root);
 		expect(existsSync(paths.root), "the ledger directory should really exist").toBeTruthy();
 		writeFileSync(paths.assignedTasks, `${JSON.stringify({ version: 1, tasks: [{ taskId: "t-probe", target: "a", state: "active", text: "per-member ledger probe" }] })}\n`);
 		expect(existsSync(join(derived, "assigned-tasks.json")), `the derived ledger must exist, got ${join(derived, "assigned-tasks.json")}`).toBeTruthy();
@@ -485,7 +485,7 @@ const recallMember = (
 	sessionFile,
 });
 const seedRecallTeam = async (
-	paths: StewardPaths,
+	paths: OrdonPaths,
 	dir: string,
 	recalls: Array<Record<string, unknown>>,
 	members: Record<string, Member> = {},
@@ -498,7 +498,7 @@ const seedRecallTeam = async (
 it("session files: on a recall directory clash the binding of the recall round matches the one after restart and never lands on the clashing file", async () => {
 	const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall");
 	const clash = join(paths.members, "a-g2", "session.jsonl");
 	const sentinel = '{"type":"session","note":"ONLY-A-GEN2-HISTORY"}\n';
@@ -508,7 +508,7 @@ it("session files: on a recall directory clash the binding of the recall round m
 	await seedRecallTeam(paths, dir, [
 		{ name: "a", member: recallMember("a", "a", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
 	], { "a-g2": recallMember("a-g2", "a-g2", 1, clash) });
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const recalled = await runtime.recall("a");
 		expect(recalled.ok, `the recall should succeed: ${recalled.message}`).toBeTruthy();
@@ -527,14 +527,14 @@ it("session files: on a recall directory clash the binding of the recall round m
 it("session files: without a clash the recall returns to the original per-member folder and preserves history", async () => {
 	const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall-keep");
 	const orig = join(paths.members, "a", "session.jsonl");
 	const sentinel = '{"type":"session","note":"BEFORE-FIRE"}\n';
 	mkdirSync(dirname(orig), { recursive: true });
 	writeFileSync(orig, sentinel);
 	await seedRecallTeam(paths, dir, [], { a: recallMember("a", "甲", 1, orig) });
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		runtime.start();
 		const fired = await runtime.fire(["a"]);
@@ -553,7 +553,7 @@ it("session files: without a clash the recall returns to the original per-member
 it("session files: after a whole-department recall batch restore, every member's binding matches the one after restart", async () => {
 	const { mkdirSync, writeFileSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("session-recall-dept");
 	const clash = join(paths.members, "b-g2", "session.jsonl");
 	mkdirSync(dirname(clash), { recursive: true });
@@ -563,7 +563,7 @@ it("session files: after a whole-department recall batch restore, every member's
 		{ name: "b", member: recallMember("b", "乙", 2, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
 		{ name: "b-g2", member: recallMember("b-g2", "点乙", 1, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
 	], {}, [{ name: "ops", manager: "", members: [] }]);
-	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	try {
 		const recalled = await runtime.recall("ops", { department: true });
 		expect(recalled.ok, `the department recall should succeed: ${recalled.message}`).toBeTruthy();
@@ -578,13 +578,13 @@ it("session files: after a whole-department recall batch restore, every member's
 	}
 });
 
-it("session files: a member literally named `members` derives stewardRoot correctly", async () => {
+it("session files: a member literally named `members` derives ordonRoot correctly", async () => {
 	const { join } = await import("node:path");
-	const { resolveStewardRoot } = __load4;
+	const { resolveOrdonRoot } = __load4;
 	const { dir, paths } = freshProject("session-members-name");
 	expect(
-		resolveStewardRoot({ sessionFile: join(paths.members, "members", "session.jsonl"), cwd: dir }),
-		"with a member named exactly `members` the fallback should still point back to stewardRoot",
+		resolveOrdonRoot({ sessionFile: join(paths.members, "members", "session.jsonl"), cwd: dir }),
+		"with a member named exactly `members` the fallback should still point back to ordonRoot",
 	).toBe(paths.root);
 });
 
@@ -677,10 +677,10 @@ it("session files: an out-of-root recorded path falls back to canonical with a v
 it("hire persona: an unwritable persona file degrades with a warning instead of half-committing an unwired member", async () => {
 	const { mkdirSync, rmSync } = await import("node:fs");
 	const { join } = await import("node:path");
-	const { StewardRuntime } = runtimeModule;
+	const { OrdonRuntime } = runtimeModule;
 	const { dir, paths } = freshProject("hire-persona-degrade");
 	const warnings: string[] = [];
-	const runtime = new StewardRuntime({
+	const runtime = new OrdonRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
 		onChange: () => {},
