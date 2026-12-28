@@ -1841,13 +1841,13 @@ export class OrdonRuntime {
 		return membersOf(this.team, "").filter((m) => !m.temporary && !m.pool).map((m) => m.name);
 	}
 
-	/** Effective permanent direct span breakdown for boss (unpooled direct staff + standing L1 managers + standing direct pools at 50%). */
+	/** Effective permanent direct span breakdown for boss (unpooled direct staff + standing L1 managers + standing direct pools at 80%). */
 	permanentDirectSpanSummary(): PermanentDirectSpan {
 		this.reload();
 		return permanentDirectSpan(this.team, "", directReportsOf(this.team, "boss"));
 	}
 
-	/** Effective permanent direct span for boss (unpooled direct staff + standing L1 managers + standing direct pools at 50%). */
+	/** Effective permanent direct span for boss (unpooled direct staff + standing L1 managers + standing direct pools at 80%). */
 	permanentDirectSpanCount(): number {
 		return this.permanentDirectSpanSummary().spanCount;
 	}

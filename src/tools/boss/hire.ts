@@ -93,14 +93,14 @@ export function createHireTool(
 					const poolMemberCount = spanSummary?.poolMemberCount ?? 0;
 					const poolNote =
 						poolSpanUnits > 0
-							? `; includes ${poolSpanUnits} from ${standingPoolsCount} direct pool(s) [${poolMemberCount} members at 50%]`
+							? `; includes ${poolSpanUnits} from ${standingPoolsCount} direct pool(s) [${poolMemberCount} members at 80%]`
 							: "";
 					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of
 					// appending a second reminder: the model must see exactly one span reminder (same prefix on both sides).
 					const reminder =
 						directMembers.length > 0
 							? `[org span warning] You now have ${directSpan} direct members (${directMembers.length} ungrouped: ${directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ")}${poolNote}). Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (for coordinated streams; never name a department after a code module) or pool({ action: "create", ... }) (for homogeneous queues), and route new work through managers or pools.`
-							: `[org span warning] You now have ${directSpan} direct span units (standing direct pools count at 50%: ${oversizedDirectPools.map((p) => `${p.name}(${p.role}×${p.memberCount}→${p.spanUnits})`).join(", ")}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into departments with a manager via dept({ action: "create", ... }) or hire({ departments }) (never name a department after a code module).`;
+							: `[org span warning] You now have ${directSpan} direct span units (standing direct pools count at 80%: ${oversizedDirectPools.map((p) => `${p.name}(${p.role}×${p.memberCount}→${p.spanUnits})`).join(", ")}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into departments with a manager via dept({ action: "create", ... }) or hire({ departments }) (never name a department after a code module).`;
 					text = text.includes("\n[org suggestion] ")
 						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
 						: `${text}\n${reminder}`;

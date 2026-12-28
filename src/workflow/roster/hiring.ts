@@ -552,7 +552,7 @@ function publishHireResult(
 
 /**
  * Evaluate the caller's post-hire permanent direct span (excluding temporary members/pools and counting each standing
- * direct pool at 50% of its live permanent members, rounded up, min 1), appending at most one `[org suggestion]` line
+ * direct pool at 80% of its live permanent members, rounded up, min 1), appending at most one `[org suggestion]` line
  * and optionally pushing `[span reminder]`.
  */
 export function applyDirectSpanCheck(
@@ -575,7 +575,7 @@ export function applyDirectSpanCheck(
 
 	const poolNote =
 		span.poolSpanUnits > 0
-			? `; includes ${span.poolSpanUnits} from ${span.standingPoolsCount} direct pool(s) [${span.poolMemberCount} members at 50%]`
+			? `; includes ${span.poolSpanUnits} from ${span.standingPoolsCount} direct pool(s) [${span.poolMemberCount} members at 80%]`
 			: "";
 	const oversizedList = span.oversizedDirectPools
 		.map((p) => `${p.name}(${p.role}×${p.memberCount}→${p.spanUnits})`)
@@ -589,9 +589,9 @@ export function applyDirectSpanCheck(
 			updated = `${message}\n[org suggestion] You now have ${span.spanCount} direct reports (≥${remindThreshold}${poolNote}); Before dispatch, group idle staff within "${scopeDept}" into sub-departments via dept({ action: "create", name, manager, members }) or homogeneous queues via pool({ action: "create", ... }) to reduce your span of control.`;
 		}
 	} else if (actor === "boss") {
-		updated = `${message}\n[org suggestion] You now have ${span.spanCount} direct span units (≥${remindThreshold}; standing direct pools count at 50%: ${oversizedList}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into departments with a manager via dept({ action: "create", ... }) or hire({ departments }).`;
+		updated = `${message}\n[org suggestion] You now have ${span.spanCount} direct span units (≥${remindThreshold}; standing direct pools count at 80%: ${oversizedList}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into departments with a manager via dept({ action: "create", ... }) or hire({ departments }).`;
 	} else {
-		updated = `${message}\n[org suggestion] You now have ${span.spanCount} direct span units in "${scopeDept}" (≥${remindThreshold}; standing direct pools count at 50%: ${oversizedList}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into sub-departments with a manager via dept({ action: "create", ... }) or hire({ departments }).`;
+		updated = `${message}\n[org suggestion] You now have ${span.spanCount} direct span units in "${scopeDept}" (≥${remindThreshold}; standing direct pools count at 80%: ${oversizedList}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into sub-departments with a manager via dept({ action: "create", ... }) or hire({ departments }).`;
 	}
 	if (options?.notifyDirectSpan !== false) {
 		notifyDirectSpanOverflow(host, actor, span, maxDepth, remindThreshold);
@@ -624,10 +624,10 @@ function notifyDirectSpanOverflow(
 		if (maxDepth < 1) return;
 		const prompt =
 			span.ungrouped.length > 0
-				? `[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${span.spanCount} in total; ${span.ungrouped.length} ungrouped: ${span.ungrouped.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ")}${span.poolSpanUnits > 0 ? `; ${span.poolSpanUnits} from direct pool(s) at 50%: ${poolBreakdown}` : ""}). ` +
+				? `[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${span.spanCount} in total; ${span.ungrouped.length} ungrouped: ${span.ungrouped.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ")}${span.poolSpanUnits > 0 ? `; ${span.poolSpanUnits} from direct pool(s) at 80%: ${poolBreakdown}` : ""}). ` +
 					`Before dispatch, group idle staff by function into departments via dept({ action: "create" | "move", ... }) (for coordinated streams; never use code module names) or into homogeneous queues via pool({ action: "create" | "add", ... }). ` +
 					`Route new work through managers or pools. Let in-flight tasks finish before moving their owners.`
-				: `[span reminder] After this hire your direct span reached ${span.spanCount} (≥${remindThreshold}; standing direct pools count at 50%: ${oversizedBreakdown}). ` +
+				: `[span reminder] After this hire your direct span reached ${span.spanCount} (≥${remindThreshold}; standing direct pools count at 80%: ${oversizedBreakdown}). ` +
 					`Direct pools reduce dispatch friction but still leave coordination with you; before dispatch, consider grouping coordinated streams into departments with a manager via dept({ action: "create" | "move", ... }) or hire({ departments }) (never use code module names). ` +
 					`Let in-flight tasks finish before moving their owners.`;
 		host.emitViz({
@@ -646,10 +646,10 @@ function notifyDirectSpanOverflow(
 	if (host.stoppingMembers.has(actor) || host.pausedTarget(actor)) return;
 	const prompt =
 		span.ungrouped.length > 0
-			? `[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${span.spanCount} in total; ${span.ungrouped.length} ungrouped: ${span.ungrouped.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ")}${span.poolSpanUnits > 0 ? `; ${span.poolSpanUnits} from direct pool(s) at 50%: ${poolBreakdown}` : ""}). ` +
+			? `[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${span.spanCount} in total; ${span.ungrouped.length} ungrouped: ${span.ungrouped.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ")}${span.poolSpanUnits > 0 ? `; ${span.poolSpanUnits} from direct pool(s) at 80%: ${poolBreakdown}` : ""}). ` +
 				`Before dispatch, group idle staff by function into sub-departments via dept({ action: "create" | "move", ... }) (for coordinated streams) or into homogeneous queues via pool({ action: "create" | "add", ... }). ` +
 				`Route new work through managers or pools. Let in-flight tasks finish before moving their owners.`
-			: `[span reminder] After this hire your direct span in "${actorDept}" reached ${span.spanCount} (≥${remindThreshold}; standing direct pools count at 50%: ${oversizedBreakdown}). ` +
+			: `[span reminder] After this hire your direct span in "${actorDept}" reached ${span.spanCount} (≥${remindThreshold}; standing direct pools count at 80%: ${oversizedBreakdown}). ` +
 				`Direct pools reduce dispatch friction but still leave coordination with you; before dispatch, consider grouping coordinated streams into sub-departments with a manager via dept({ action: "create" | "move", ... }) or hire({ departments }). ` +
 				`Let in-flight tasks finish before moving their owners.`;
 	host.emitViz({

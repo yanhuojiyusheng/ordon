@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Raised standing direct `pool` span weighting in `permanentDirectSpan` from `50%` to `80%` (`Math.max(1, Math.ceil(count * 0.8))`, temporary pools still exempt) so large direct pools surface department-organization reminders earlier.
+
 ## [0.9.0] - 2026-12-28
 
 ### New Features

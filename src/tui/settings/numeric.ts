@@ -129,8 +129,8 @@ export const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		id: "directSpanRemindThreshold",
 		title: { en: "Dept Split Reminder Threshold", zh: "划分部门直属提醒人数" },
 		description: {
-			en: "Soft reminder to organize into departments once direct reports reach this count (default 8; 0 = Off; standing direct pools count at 50%)",
-			zh: "直属下属达到该人数时提示按职能划分部门/子部门（纯提醒不拦截；默认 8，0 = 关闭；直属常驻池按 50% 计入）",
+			en: "Soft reminder to organize into departments once direct reports reach this count (default 8; 0 = Off; standing direct pools count at 80%)",
+			zh: "直属下属达到该人数时提示按职能划分部门/子部门（纯提醒不拦截；默认 8，0 = 关闭；直属常驻池按 80% 计入）",
 		},
 		min: 0,
 		max: 100,

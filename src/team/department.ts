@@ -341,12 +341,12 @@ export function actingSuperiorOfMember(team: Team, member: Member): string | und
 	return parent ? actingSuperiorOfDepartment(team, parent) : undefined;
 }
 
-/** Weight applied to standing (non-temporary) direct pool members when computing effective direct span (50%, rounded up, min 1). */
-export const DIRECT_POOL_SPAN_WEIGHT = 0.5;
+/** Weight applied to standing (non-temporary) direct pool members when computing effective direct span (80%, rounded up, min 1). */
+export const DIRECT_POOL_SPAN_WEIGHT = 0.8;
 
 /** Effective direct-span units contributed by a standing (non-temporary) direct pool. */
 export function directPoolSpanUnits(livePermanentMemberCount: number): number {
-	return Math.max(1, Math.ceil(livePermanentMemberCount * DIRECT_POOL_SPAN_WEIGHT));
+	return Math.max(1, Math.ceil((livePermanentMemberCount * Math.round(DIRECT_POOL_SPAN_WEIGHT * 100)) / 100));
 }
 
 export interface PermanentDirectPoolSpan {
@@ -370,7 +370,7 @@ export interface PermanentDirectSpan {
  * Effective permanent direct span for a tier (`""` = boss direct; non-empty = department):
  * - each unpooled permanent direct staff member counts as 1;
  * - each permanent child-department manager in `reports` counts as 1;
- * - each standing (non-temporary) pool in this tier counts at 50% of its live permanent members (rounded up, min 1).
+ * - each standing (non-temporary) pool in this tier counts at 80% of its live permanent members (rounded up, min 1).
  * Temporary members, temporary pools, and pooled members are never counted as ungrouped direct staff.
  */
 export function permanentDirectSpan(
