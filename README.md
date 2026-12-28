@@ -16,6 +16,55 @@ pi install ./pi-steward        # or: pi -e ./pi-steward
 
 Node.js >= 22.19.0 is required. The rack sources inside the extension run through Node's built-in TypeScript erasure, so Node must be a build that enables it at compile time (official releases do). Distribution-packaged `node` binaries (Debian/Ubuntu and friends) often disable Amaro at compile time (`process.config.variables.node_use_amaro === false`); run `pnpm build` (compiling `tsconfig.build.json` and copying `src/prompts/*.md` into `dist/`) to run against `dist/rack/rack.js`, or switch to an official Node.js >= 22.19.0 / 24.x build. A parent process carrying `--no-experimental-strip-types` makes no difference (the child process enables it explicitly).
 
+## 5-Minute Walkthrough
+
+New to `pi-steward`? Follow these five steps to see a full multi-agent run end to end:
+
+1. **Verify your local environment (zero API cost, zero file writes)**
+
+   ```bash
+   /steward doctor --env
+   ```
+
+   ```text
+   Steward Environment
+
+     ✓ Node.js v24.x.y
+     ✓ TypeScript runtime (native strip-types)
+     ✓ Git repository (main)
+     ✓ Worktree support
+     ✓ Team configuration (team: default, built-in defaults)
+     ✓ Runtime version (v0.8.12)
+     ✓ Worker model configured (inherits active Pi session model)
+     ✓ Explorer model configured (inherits active Pi session model)
+     ✓ Read-only execution sandbox (bwrap)
+
+   Ready to start
+   ```
+
+2. **Give the boss a real natural-language task**
+
+   ```bash
+   /steward Refactor the auth token cache, add concurrency tests, and verify edge cases
+   ```
+
+3. **Boss investigates, forms a team, and runs parallel work with automated verification & rework**
+
+   - The boss first runs a read-only investigation of the repository, then automatically recruits an initial team (within `maxTeamSize`, no approval popup).
+   - Parallel write tasks run in isolated git worktrees (`wt/<wfId>`) with `writeScope` guards, chained into automated `{ run }` checks and independent `explorer` verification — failing checks route straight back for rework without manual copy-paste.
+
+4. **Watch the live team and workflow progress in `/steward view`**
+
+   Open the full-screen team overview at any time with `/steward view` (`Tab` / arrow keys to inspect any member, `k` for the live tasks/plans/workflows drawer, `t` for the message timeline, `Esc` to close):
+
+   ![pi-steward live team overview (/steward view)](docs/images/steward-view.svg)
+
+5. **Review the delivered commit and inspect spend in `/steward cost`**
+
+   Once verified, the boss settles and merges the verified changes into your main branch as a clean linear commit. Run `/steward cost` (`--plain` for text output) to inspect total spend, prompt cache hit rate, parallelism timeline, and per-member token breakdown:
+
+   ![pi-steward cost and efficiency overview (/steward cost)](docs/images/steward-cost.svg)
+
 ## Usage
 
 ```bash
@@ -54,7 +103,7 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 | `/steward worktree` | Insights & isolation | Inspect, merge or clean up isolated worktrees of parallel writing tasks |
 | `/steward logs` | Insights & isolation | Show or clear the user-level global crash log |
 | `/steward bg` | Insights & isolation | Inspect running and recent background commands and their live output |
-| `/steward doctor` | Insights & isolation | Inspect cross-ledger state consistency and preview/apply safe idempotent repairs |
+| `/steward doctor` | Insights & isolation | Check local environment readiness and cross-ledger state consistency (preview/apply safe repairs) |
 | `/steward team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
 | `/steward clear` | Teams & cleanup | Clear the project temp directory .pi/steward/tmp/ (pure temp-file cleanup, no team data touched) |
 <!-- AUTO-GENERATED:COMMANDS:END -->
@@ -62,7 +111,7 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 Key CLI notes:
 - `/steward attach` re-opens the panel without touching the current task (attach no longer clears the task title above the editor; a bare `/steward` clears it).
 - `/steward delivery auto|steer|queue`: a bad argument only prints the current value and usage, never a half-written config.
-- `/steward plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/steward bg` opens the half-screen background `bg_task` output viewer (`/steward bg --plain` prints plain text); `/steward doctor` (alias `/steward reconcile`) previews cross-ledger consistency repairs read-only by default and runs safe idempotent repairs with `--fix` / `--apply`; `/steward dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/steward wipe` / `/steward reset` remain legacy names for `/steward team clear`.
+- `/steward plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/steward bg` opens the half-screen background `bg_task` output viewer (`/steward bg --plain` prints plain text); `/steward doctor` (alias `/steward reconcile`) runs read-only local environment readiness checks (`--env` for environment only) and previews cross-ledger consistency repairs by default, running safe idempotent state repairs with `--fix` / `--apply` (never auto-modifying environment or config); `/steward dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/steward wipe` / `/steward reset` remain legacy names for `/steward team clear`.
 
 Once the mode is on, every input goes straight to the boss. After exiting, the boss stays online, background work keeps running to completion, and reports are still written.
 

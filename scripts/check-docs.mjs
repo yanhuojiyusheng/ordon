@@ -972,7 +972,9 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	// 1200-character rework_task body cap wording.
 	const reworkDocs = [
 		...BUDGET_DOC_READMES,
-		...readdirSync(join(root, "docs")).map((name) => `docs/${name}`),
+		...readdirSync(join(root, "docs"))
+			.filter((name) => name.endsWith(".md"))
+			.map((name) => `docs/${name}`),
 	];
 	if (extraDocFile) reworkDocs.push(extraDocFile);
 	const reworkDocsText = reworkDocs.map(readDoc).join("\n");

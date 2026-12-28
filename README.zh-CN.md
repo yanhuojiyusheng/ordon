@@ -16,6 +16,55 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时可运行 `pnpm build`（按 `tsconfig.build.json` 编译并同步 `src/prompts/*.md` 到 `dist/`）基于 `dist/rack/rack.js` 运行，或换用官方 Node.js ≥ 22.19.0 / 24.x 构建。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
 
+## 5 分钟上手体验
+
+第一次使用 `pi-steward`？按下面五步即可完整体验一次多智能体并行协作与自动验收：
+
+1. **检查本地环境是否就绪（零 API 费用、零写盘）**
+
+   ```bash
+   /steward doctor --env
+   ```
+
+   ```text
+   Steward 运行环境检查
+
+     ✓ Node.js v24.x.y
+     ✓ TypeScript 运行时（原生 strip-types）
+     ✓ Git 仓库（main）
+     ✓ Worktree 隔离支持
+     ✓ 团队配置（团队：default，内置默认）
+     ✓ 运行时版本（v0.8.12）
+     ✓ Worker 模型已就绪（默认继承当前 Pi 会话模型）
+     ✓ Explorer 模型已就绪（默认继承当前 Pi 会话模型）
+     ✓ 只读执行沙箱可用（bwrap）
+
+   Ready to start · 环境就绪，可以开始使用
+   ```
+
+2. **用自然语言下达一个真实任务**
+
+   ```bash
+   /steward 重构认证令牌缓存，补齐并发测试并通过独立盲验
+   ```
+
+3. **Boss 自动调研、组建团队，并发起并行开发与自动校验/返工**
+
+   - Boss 先只读调研仓库，随后在 `maxTeamSize` 上限内自动招募初始团队（无需弹窗审批）。
+   - 并行写任务各自运行在隔离 Git Worktree（`wt/<wfId>`）并受 `writeScope` 保护，流水线自动衔接 `{ run }` 检查与独立 `explorer` 盲验；未通过时携带复现证据自动回流返工，无需手工来回搬运。
+
+4. **打开 `/steward view` 实时查看团队与工作流进展**
+
+   随时输入 `/steward view` 打开全屏团队全景视图（`Tab`/方向键查看任意成员详情，按 `k` 展开任务/计划/工作流面板，按 `t` 切换时间线，按 `Esc` 退出）：
+
+   ![pi-steward 实时团队全景视图（/steward view）](docs/images/steward-view.zh-CN.svg)
+
+5. **验收交付结果，并用 `/steward cost` 查看花费与效能**
+
+   验收通过后，Boss 会将已验证的成果以干净的线性提交合入主分支。随时运行 `/steward cost`（加 `--plain` 输出纯文本）查看总费用、提示词缓存命中率、并行时间线及各成员 Token 占比：
+
+   ![pi-steward 成本与效能总览（/steward cost）](docs/images/steward-cost.zh-CN.svg)
+
 ## 用法
 
 ```bash
@@ -54,7 +103,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 | `/steward worktree` | 观测与隔离 | 查看、验收合并或清理并行写任务的隔离 worktree |
 | `/steward logs` | 观测与隔离 | 查看或清空用户级全局崩溃日志 |
 | `/steward bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
-| `/steward doctor` | 观测与隔离 | 检查跨账本状态一致性，并支持预览与安全幂等修复 |
+| `/steward doctor` | 观测与隔离 | 检查本地环境就绪状态与跨账本状态一致性（支持预览与安全幂等修复） |
 | `/steward team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
 | `/steward clear` | 多团队与清理 | 清空项目临时目录 .pi/steward/tmp/（纯粹临时文件清理，不动任何团队数据） |
 <!-- AUTO-GENERATED:COMMANDS:END -->
@@ -62,7 +111,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 常用 CLI 说明：
 - `/steward attach` 重新挂上面板且保留当前任务标题（不清空任务；空 `/steward` 才清空）。
 - `/steward delivery auto|steer|queue`：参数写错只提示当前值与用法，不会把半截词写进配置。
-- `/steward plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/steward bg` 打开半屏分栏后台任务输出查看器（`/steward bg --plain` 输出纯文本）；`/steward doctor`（别名 `/steward reconcile`）默认只读预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全修复；`/steward dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/steward wipe` / `/steward reset` 为 `/steward team clear` 兼容别名。
+- `/steward plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/steward bg` 打开半屏分栏后台任务输出查看器（`/steward bg --plain` 输出纯文本）；`/steward doctor`（别名 `/steward reconcile`）默认只读检查本地运行环境就绪状态（传 `--env` 仅查环境）并预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全状态修复（绝不自动修改环境或用户配置）；`/steward dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/steward wipe` / `/steward reset` 为 `/steward team clear` 兼容别名。
 
 进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
 
