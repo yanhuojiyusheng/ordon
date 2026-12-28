@@ -18,6 +18,8 @@ import {
 	fmtTok,
 	fmtUsd,
 	formatTriggerKey,
+	METER_FILL_CHAR,
+	METER_TRACK_CHAR,
 	padCols,
 } from "./render-format.js";
 import type { CostSnapshot, CostViewState } from "./types.js";
@@ -109,8 +111,8 @@ export function renderDiagTab(
 				.sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
 			const labelW = Math.max(14, ...activeCats.map((c) => visibleWidth(bossSchedulingCategoryLabel(c.key, lang))));
 			const barW = Math.max(8, Math.min(18, Math.floor((w - 58) / 2)));
-			const fillChar = palette.ascii ? "#" : "█";
-			const emptyChar = palette.ascii ? "." : "░";
+			const fillChar = palette.ascii ? "#" : METER_FILL_CHAR;
+			const emptyChar = palette.ascii ? "." : METER_TRACK_CHAR;
 			for (const cat of activeCats) {
 				const label = padCols(bossSchedulingCategoryLabel(cat.key, lang), labelW);
 				const filled = Math.round(Math.min(1, Math.max(0, cat.tokenShare)) * barW);

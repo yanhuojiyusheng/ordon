@@ -1102,7 +1102,7 @@ it("cost view: long member names keep columns aligned, the right progress bar in
 		).toBeTruthy();
 
 		const memberLines = plainLines.filter(
-			(l) => /[\d.]+[kMB]? tok/.test(l) && (l.includes("█") || l.includes("░")),
+			(l) => /[\d.]+[kMB]? tok/.test(l) && (l.includes("▮") || l.includes("▯")),
 		);
 		expect(
 			memberLines.length,
@@ -1113,7 +1113,7 @@ it("cost view: long member names keep columns aligned, the right progress bar in
 		const barStarts = new Set();
 		const tokEnds = new Set();
 		for (const ml of memberLines) {
-			const barMatch = /[█░]{6,24}/.exec(ml);
+			const barMatch = /[▮▯]{6,24}/.exec(ml);
 			if (!barMatch) throw new Error(`@${width} member row is missing its token bar: ${ml}`);
 			const barStartCol = visibleWidth(ml.slice(0, barMatch.index));
 			barStarts.add(barStartCol);

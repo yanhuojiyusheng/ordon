@@ -326,6 +326,9 @@ export function drawRightText(
 	canvas.drawText(rx, y, clipped, style, colW, false, ascii);
 }
 
+export const METER_FILL_CHAR = "▮";
+export const METER_TRACK_CHAR = "▯";
+
 export function drawBoxSection(
 	canvas: Canvas,
 	x: number,
@@ -336,11 +339,13 @@ export function drawBoxSection(
 	palette: ViewPalette,
 	rightTitle?: string,
 ): { ix: number; iy: number; iw: number; ih: number } {
+	const paddedTitle = w >= 14 ? ` ${title} ` : title;
+	const paddedRight = rightTitle ? (w >= 24 ? ` ${rightTitle} ` : rightTitle) : undefined;
 	canvas.drawBox(x, y, w, h, palette.style("borderMuted"), {
 		kind: borderKind(palette),
-		title,
+		title: paddedTitle,
 		titleStyle: palette.style("accent", { bold: true }),
-		...(rightTitle ? { rightTitle, rightTitleStyle: palette.style("dim") } : {}),
+		...(paddedRight ? { rightTitle: paddedRight, rightTitleStyle: palette.style("dim") } : {}),
 		ascii: palette.ascii,
 	});
 	return {
@@ -364,8 +369,8 @@ export function drawMeterBar(
 	if (barWidth <= 0) return;
 	const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
 	const filled = clamped > 0 ? Math.max(1, Math.round(clamped * barWidth)) : 0;
-	const fillChar = ascii ? "#" : "█";
-	const trackChar = ascii ? "." : "░";
+	const fillChar = ascii ? "#" : METER_FILL_CHAR;
+	const trackChar = ascii ? "." : METER_TRACK_CHAR;
 	for (let i = 0; i < barWidth; i++) {
 		canvas.setCell(x + i, y, i < filled ? fillChar : trackChar, i < filled ? fillStyle : trackStyle);
 	}
