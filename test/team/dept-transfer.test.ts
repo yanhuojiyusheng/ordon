@@ -444,3 +444,157 @@ it("doctor reconcile detects and idempotently repairs WORKFLOW_OWNERSHIP_DRIFT l
 	expect(repairedTask.assigner).toBe("m1");
 	expect(repairedTask.assignerDepartment).toBe("runtime");
 });
+
+it("doctor does not revert subordinate tasks to former manager after normal manager replacement (m1 -> m2)", async () => {
+	const dir = freshTemplateRepo("dept-transfer-mgr-replace-doctor");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+		{ name: "m2", codename: "Noah", role: "worker", department: "runtime" },
+		{ name: "an", codename: "An", role: "worker", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wf = await rt.createWf("m1", { target: "an", goal: "Build runtime fix", writeScope: ["r.ts"] });
+	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
+	await waitUntil(
+		() => rt.assignedTasksOf("an").some((t) => t.workflowId === wf.wfId && t.assigner === "m1"),
+		5_000,
+		"an task dispatched by m1",
+	);
+
+	// Appoint m2 as the new sitting manager of runtime; an's live task transfers to m2 while wf.owner stays historical m1.
+	const deptTool = createDeptTool(() => rt);
+	const appoint = await deptTool.execute(
+		"appoint-m2",
+		{ action: "lead", department: "runtime", manager: "m2" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(appoint.isError).toBeFalsy();
+	expect(loadTeam(paths).departments.find((d) => d.name === "runtime")?.manager).toBe("m2");
+	expect(readWorkflowLedgerStrict(paths).workflows[wf.wfId!]?.owner).toBe("m1");
+	expect(rt.assignedTasksOf("an").find((t) => t.workflowId === wf.wfId)?.assigner).toBe("m2");
+
+	const host = (rt as unknown as { host: Parameters<typeof inspectRuntimeStateForHost>[0] }).host;
+	const inspectBefore = inspectRuntimeStateForHost(host);
+	expect(inspectBefore.findings.filter((f) => f.code === "WORKFLOW_OWNERSHIP_DRIFT")).toHaveLength(0);
+
+	// Running doctor --fix must preserve m2 as assigner and never revert back to former manager m1!
+	const fixed = await reconcileRuntimeStateForHost(
+		host,
+		(rt as unknown as { workflowEngineHooks(): Parameters<typeof reconcileRuntimeStateForHost>[1] }).workflowEngineHooks(),
+		{ apply: true },
+	);
+	expect(fixed.after.findings.filter((f) => f.code === "WORKFLOW_OWNERSHIP_DRIFT")).toHaveLength(0);
+	const taskAfter = rt.assignedTasksOf("an").find((t) => t.workflowId === wf.wfId)!;
+	expect(taskAfter.assigner).toBe("m2");
+	expect(taskAfter.assignerDepartment).toBe("runtime");
+});
+
+it("rolls back earlier retargeted worktrees completely when a subsequent worktree fails mid-batch", async () => {
+	const dir = freshTemplateRepo("dept-transfer-partial-wt-rollback");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "an", codename: "An", role: "worker", department: "" },
+		{ name: "bo", codename: "Bo", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wfA = await rt.createWf("boss", { target: "an", goal: "Task A", writeScope: ["a.ts"] });
+	const wfB = await rt.createWf("boss", { target: "bo", goal: "Task B", writeScope: ["b.ts"] });
+	expect(wfA.ok && wfA.wfId, wfA.message).toBeTruthy();
+	expect(wfB.ok && wfB.wfId, wfB.message).toBeTruthy();
+	await waitUntil(
+		() => Boolean(rt.worktreeOf(wfA.wfId!)) && Boolean(rt.worktreeOf(wfB.wfId!)),
+		5_000,
+		"both pipeline worktrees ready",
+	);
+	const wtABefore = rt.worktreeOf(wfA.wfId!)!;
+	const wtBBefore = rt.worktreeOf(wfB.wfId!)!;
+	const origBase = wtABefore.base;
+	expect(origBase).toBe("main");
+	expect(wtABefore.parentTaskId).toBeUndefined();
+	expect(wtBBefore.base).toBe(origBase);
+
+	// Trigger a deterministic mid-batch failure on Worktree B inside the commit lock after Worktree A has already been retargeted.
+	const origWorktreeOf = rt.worktreeOf.bind(rt);
+	let wfBLookups = 0;
+	rt.worktreeOf = ((id: string) => {
+		const rec = origWorktreeOf(id);
+		if (id === wfB.wfId && rec) {
+			wfBLookups += 1;
+			// Preview calls worktreeOf(wfB) first; inside the commit lock return a record whose index file does not exist so retargetWorktreeRecord fails on B after A succeeds.
+			if (wfBLookups >= 2) {
+				return { ...rec, taskId: "wf-missing-index-sim" };
+			}
+		}
+		return rec;
+	}) as typeof rt.worktreeOf;
+
+	const failed = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["an", "bo"],
+		workflows: [wfA.wfId!, wfB.wfId!],
+	});
+	rt.worktreeOf = origWorktreeOf;
+
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("Transfer rolled back due to persistence error");
+
+	// Both workflows AND Worktree A (which had already succeeded before Worktree B failed!) must be completely rolled back!
+	expect(readWorkflowLedgerStrict(paths).workflows[wfA.wfId!]?.owner).toBe("boss");
+	expect(readWorkflowLedgerStrict(paths).workflows[wfB.wfId!]?.owner).toBe("boss");
+	expect(loadTeam(paths).members.an?.department).toBe("");
+	expect(loadTeam(paths).members.bo?.department).toBe("");
+	const wtAAfter = rt.worktreeOf(wfA.wfId!)!;
+	expect(wtAAfter.base).toBe(origBase);
+	expect(wtAAfter.parentTaskId).toBeUndefined();
+	expect(wtAAfter.department).toBe("");
+	const wtBAfter = rt.worktreeOf(wfB.wfId!)!;
+	expect(wtBAfter.base).toBe(origBase);
+	expect(wtBAfter.parentTaskId).toBeUndefined();
+});
+
+it("transfer preview explicitly surfaces manager-to-worker demotion and vacated source departments", async () => {
+	const dir = freshTemplateRepo("dept-transfer-mgr-demotion-preview");
+	tmpDirs.push(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+
+	const hired = await rt.hire([
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+		{ name: "m2", codename: "Gabe", role: "manager", department: "graph" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const preview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["m2"],
+		preview: true,
+	});
+	expect(preview.ok, preview.message).toBe(true);
+	expect(preview.preview).toBe(true);
+	expect(preview.message).toContain("Role changes");
+	expect(preview.message).toContain("m2 (Gabe): manager -> worker");
+	expect(preview.message).toContain("Vacated departments");
+	expect(preview.message).toContain("graph: m2 (Gabe) -> vacant");
+});

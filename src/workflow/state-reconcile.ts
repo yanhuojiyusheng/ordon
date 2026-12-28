@@ -15,9 +15,10 @@
 import { existsSync } from "node:fs";
 import type { StewardLanguage } from "../i18n/index.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { isWorkflowQuiescent } from "./graph-model.js";
+import type { Team } from "../team/types.js";
+import { isWorkflowQuiescent, type GraphWorkflowRecord } from "./graph-model.js";
 import { ownWorkflow, readWorkflowHistoryMap, readWorkflowLedgerStrict } from "./graph-store.js";
-import { hasPendingExternal } from "./graph/context.js";
+import { hasPendingExternal, resolveWorkflowEffectiveActor } from "./graph/context.js";
 import { executeEffects } from "./graph/effects.js";
 import {
 	classifyOrphanWorkflowStepTask,
@@ -86,6 +87,26 @@ export interface StateReconcileResult {
 	after: StateReconcileReport;
 	appliedCount: number;
 	actions: Array<{ en: string; zh: string }>;
+}
+
+/**
+ * Resolve the authoritative current department-manager owner for cross-ledger drift checks.
+ * Uses `resolveWorkflowEffectiveActor` so normal manager replacement (`m1 -> m2`) keeps tasks and worktrees
+ * bound to the sitting manager `m2` instead of reverting them to historical `wf.owner` (`m1`).
+ * Returns `undefined` when the workflow is root-owned or when `wf.ownerDepartment` is currently vacant
+ * (vacant departments route via acting-superior handover rather than rewriting task assigners).
+ */
+function resolveExpectedWorkflowOwnership(
+	team: Team,
+	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
+): { owner: string; department: string } | undefined {
+	const dept = (wf.ownerDepartment ?? "").trim();
+	if (wf.owner === "boss" || !dept) return undefined;
+	const effectiveOwner = resolveWorkflowEffectiveActor(team, wf);
+	if (effectiveOwner === "boss") return undefined;
+	const member = team.members[effectiveOwner];
+	if (!member || (member.department ?? "").trim() !== dept) return undefined;
+	return { owner: effectiveOwner, department: dept };
 }
 
 /**
@@ -264,6 +285,7 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 	}
 
 	// 2. Inspect `workflows.json` for terminal-but-unarchived rows, quiescent running rows, ghost running nodes, and missing worktrees.
+	const teamForInspect = host.reload();
 	for (const wf of Object.values(wfLedger.workflows)) {
 		if (wf.status === "completed" || wf.status === "cancelled") {
 			const blockedBy = terminalArchiveBlockedBy(host, wf);
@@ -290,6 +312,7 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 			continue;
 		}
 
+		const expectedOwnership = resolveExpectedWorkflowOwnership(teamForInspect, wf);
 		if (wf.worktreeId) {
 			const wt = host.worktreeOf(wf.worktreeId);
 			if (wt && !isDepartmentWorktree(wt) && !existsSync(wt.path)) {
@@ -306,12 +329,12 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 						'Manual action required: restore worktree or cancel with finish_wf({ outcome: "cancelled" })',
 					plannedChangeZh: '需手动处理：恢复工作树目录，或用 finish_wf({ outcome: "cancelled" }) 明确废弃',
 				});
-			} else if (wt && !isDepartmentWorktree(wt) && wf.owner !== "boss" && wf.ownerDepartment) {
-				const deptWt = host.worktrees.departmentWorktreeOf(wf.ownerDepartment);
+			} else if (wt && !isDepartmentWorktree(wt) && expectedOwnership) {
+				const deptWt = host.worktrees.departmentWorktreeOf(expectedOwnership.department);
 				if (
 					deptWt &&
 					existsSync(deptWt.path) &&
-					(wt.department !== wf.ownerDepartment ||
+					(wt.department !== expectedOwnership.department ||
 						wt.parentTaskId !== deptWt.taskId ||
 						wt.base !== deptWt.branch)
 				) {
@@ -324,8 +347,8 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 						subjectKind: "worktree",
 						subjectId: wt.taskId,
 						workflowId: wf.id,
-						summary: `Workflow ${wf.id} belongs to ${wf.owner} (${wf.ownerDepartment}) but worktree ${wt.taskId} still targets ${wt.parentTaskId ?? "root"} (${wt.base || "unknown"})`,
-						summaryZh: `工作流 ${wf.id} 已归属 ${wf.owner}（${wf.ownerDepartment}），但工作树 ${wt.taskId} 仍指向 ${wt.parentTaskId ?? "主仓"}（${wt.base || "未知"}）`,
+						summary: `Workflow ${wf.id} belongs to ${expectedOwnership.owner} (${expectedOwnership.department}) but worktree ${wt.taskId} still targets ${wt.parentTaskId ?? "root"} (${wt.base || "unknown"})`,
+						summaryZh: `工作流 ${wf.id} 已归属 ${expectedOwnership.owner}（${expectedOwnership.department}），但工作树 ${wt.taskId} 仍指向 ${wt.parentTaskId ?? "主仓"}（${wt.base || "未知"}）`,
 						plannedChange: ancOk
 							? `worktree-index: retarget ${wt.taskId} -> ${deptWt.taskId} (${deptWt.branch})`
 							: `Manual action required: sync ${deptWt.taskId} before retargeting ${wt.taskId}`,
@@ -337,10 +360,10 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 			}
 		}
 
-		if (wf.owner !== "boss" && wf.ownerDepartment) {
+		if (expectedOwnership) {
 			for (const rec of liveTasks.values()) {
-				if (rec.workflowId !== wf.id || rec.target === wf.owner) continue;
-				if (rec.assigner !== wf.owner || rec.assignerDepartment !== wf.ownerDepartment) {
+				if (rec.workflowId !== wf.id || rec.target === expectedOwnership.owner) continue;
+				if (rec.assigner !== expectedOwnership.owner || rec.assignerDepartment !== expectedOwnership.department) {
 					findings.push({
 						code: "WORKFLOW_OWNERSHIP_DRIFT",
 						severity: "warn",
@@ -348,10 +371,10 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 						subjectKind: "task",
 						subjectId: rec.taskId,
 						workflowId: wf.id,
-						summary: `Step task ${rec.taskId} of ${wf.id} still lists assigner=${rec.assigner} (${rec.assignerDepartment || "root"}) instead of ${wf.owner} (${wf.ownerDepartment})`,
-						summaryZh: `工作流 ${wf.id} 的步骤任务 ${rec.taskId} 仍记录派发方为 ${rec.assigner}（${rec.assignerDepartment || "主仓"}），与当前归属 ${wf.owner}（${wf.ownerDepartment}）不一致`,
-						plannedChange: `tasks.json: rebind ${rec.taskId} assigner -> ${wf.owner} (${wf.ownerDepartment})`,
-						plannedChangeZh: `tasks.json：将 ${rec.taskId} 派发方重绑至 ${wf.owner}（${wf.ownerDepartment}）`,
+						summary: `Step task ${rec.taskId} of ${wf.id} still lists assigner=${rec.assigner} (${rec.assignerDepartment || "root"}) instead of ${expectedOwnership.owner} (${expectedOwnership.department})`,
+						summaryZh: `工作流 ${wf.id} 的步骤任务 ${rec.taskId} 仍记录派发方为 ${rec.assigner}（${rec.assignerDepartment || "主仓"}），与当前归属 ${expectedOwnership.owner}（${expectedOwnership.department}）不一致`,
+						plannedChange: `tasks.json: rebind ${rec.taskId} assigner -> ${expectedOwnership.owner} (${expectedOwnership.department})`,
+						plannedChangeZh: `tasks.json：将 ${rec.taskId} 派发方重绑至 ${expectedOwnership.owner}（${expectedOwnership.department}）`,
 					});
 				}
 			}
@@ -586,17 +609,18 @@ export async function reconcileRuntimeStateForHost(
 	const stepRebinds: Array<{ taskId: string; wfId: string; owner: string; dept: string; label: string; gen: number }> = [];
 	for (const wf of Object.values(wfLedger.workflows)) {
 		if (wf.status === "completed" || wf.status === "cancelled") continue;
-		if (wf.owner === "boss" || !wf.ownerDepartment) continue;
+		const expectedOwnership = resolveExpectedWorkflowOwnership(teamForDrift, wf);
+		if (!expectedOwnership) continue;
 		if (wf.worktreeId) {
 			const wt = host.worktreeOf(wf.worktreeId);
-			const deptWt = host.worktrees.departmentWorktreeOf(wf.ownerDepartment);
+			const deptWt = host.worktrees.departmentWorktreeOf(expectedOwnership.department);
 			if (
 				wt &&
 				!isDepartmentWorktree(wt) &&
 				existsSync(wt.path) &&
 				deptWt &&
 				existsSync(deptWt.path) &&
-				(wt.department !== wf.ownerDepartment ||
+				(wt.department !== expectedOwnership.department ||
 					wt.parentTaskId !== deptWt.taskId ||
 					wt.base !== deptWt.branch) &&
 				(!wt.baseCommit || isCommitAncestorOf(wt.root, wt.baseCommit, deptWt.branch) === "yes")
@@ -604,8 +628,8 @@ export async function reconcileRuntimeStateForHost(
 				const updated = retargetWorktreeRecord(
 					wt,
 					{
-						department: wf.ownerDepartment,
-						assigner: wf.owner,
+						department: expectedOwnership.department,
+						assigner: expectedOwnership.owner,
 						base: deptWt.branch,
 						parentPath: deptWt.path,
 						parentTaskId: deptWt.taskId,
@@ -620,17 +644,17 @@ export async function reconcileRuntimeStateForHost(
 				}
 			}
 		}
-		const ownerMember = teamForDrift.members[wf.owner];
-		const ownerLabel = ownerMember?.codename ?? wf.owner;
+		const ownerMember = teamForDrift.members[expectedOwnership.owner];
+		const ownerLabel = ownerMember?.codename ?? expectedOwnership.owner;
 		const ownerGen = ownerMember?.generation ?? 1;
 		for (const rec of host.assignedTasks.values()) {
-			if (rec.workflowId !== wf.id || rec.target === wf.owner) continue;
-			if (rec.assigner !== wf.owner || rec.assignerDepartment !== wf.ownerDepartment) {
+			if (rec.workflowId !== wf.id || rec.target === expectedOwnership.owner) continue;
+			if (rec.assigner !== expectedOwnership.owner || rec.assignerDepartment !== expectedOwnership.department) {
 				stepRebinds.push({
 					taskId: rec.taskId,
 					wfId: wf.id,
-					owner: wf.owner,
-					dept: wf.ownerDepartment,
+					owner: expectedOwnership.owner,
+					dept: expectedOwnership.department,
 					label: ownerLabel,
 					gen: ownerGen,
 				});

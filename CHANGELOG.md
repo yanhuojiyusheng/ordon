@@ -49,6 +49,9 @@
 
 ### Fixed
 
+- Fixed `WORKFLOW_OWNERSHIP_DRIFT` detection and auto-repair in `src/workflow/state-reconcile.ts` to resolve the authoritative current department manager via `resolveWorkflowEffectiveActor` instead of historical `wf.owner`, preventing `/steward doctor --fix` from reverting subordinate step tasks back to a former manager after normal manager replacement (and avoiding spurious assigner rewrites on vacant departments).
+- Fixed partial multi-worktree rollback in `src/workflow/roster/transfer.ts`: each worktree's raw index snapshot is now recorded prior to retargeting and restored in reverse order on any mid-batch failure, ensuring earlier succeeded worktrees never remain split from rolled-back workflow/team state.
+- Surfaced explicit `Role changes` (`manager -> worker` demotion) and `Vacated departments` (`<dept>: <mgr> -> vacant`) sections in `dept({ action: "transfer", preview: true })` (`src/workflow/roster/transfer.ts`) whenever a sitting manager is transferred into another department.
 - Refused blocked loop-unlock `update_wf({ extendCycles })` when the combined required retries plus already-spent runs would exceed the per-round `MAX_TOTAL_LOOP_RUNS` ceiling (`src/workflow/graph/update-wf-helpers.ts`), leaving the workflow state unchanged.
 - Manager capacity summaries no longer count other departments' staff as a manager's own direct staff while a manager seat is vacant.
 - Manager board receipts and tool hints now correctly say that a manager's own department board preview shows 400 characters instead of 800.

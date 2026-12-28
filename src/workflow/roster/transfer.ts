@@ -59,6 +59,20 @@ export interface DepartmentTransferPreview {
 	fromOwner: string;
 	membersToMove: string[];
 	membersAlreadyInDept: string[];
+	/** Role changes incurred by moving sitting managers into another department (demoted to worker). */
+	roleChanges: Array<{
+		member: string;
+		codename: string;
+		fromRole: "manager";
+		toRole: "worker";
+	}>;
+	/** Source departments that will become vacant because their sitting manager is being transferred out. */
+	vacatedDepartments: Array<{
+		department: string;
+		manager: string;
+		managerCodename: string;
+		temporary: boolean;
+	}>;
 	workflows: Array<{
 		id: string;
 		status: GraphWorkflowRecord["status"];
@@ -440,6 +454,33 @@ export function planDepartmentTransferForHost(
 		}
 	}
 
+	const roleChanges: DepartmentTransferPreview["roleChanges"] = [];
+	const vacatedDepartments: DepartmentTransferPreview["vacatedDepartments"] = [];
+	for (const memberName of membersToMove) {
+		const m = team.members[memberName];
+		if (!m) continue;
+		if (m.role === "manager") {
+			roleChanges.push({
+				member: m.name,
+				codename: m.codename,
+				fromRole: "manager",
+				toRole: "worker",
+			});
+		}
+		const curDept = departmentOf(m);
+		if (curDept && curDept !== targetDeptName) {
+			const prevDeptRec = departmentBy(team, curDept);
+			if (prevDeptRec && prevDeptRec.manager === m.name) {
+				vacatedDepartments.push({
+					department: curDept,
+					manager: m.name,
+					managerCodename: m.codename,
+					temporary: prevDeptRec.temporary === true,
+				});
+			}
+		}
+	}
+
 	const unselectedMemberWorkflows: string[] = [];
 	if (membersToMove.length > 0) {
 		for (const wf of Object.values(liveWorkflows)) {
@@ -458,6 +499,8 @@ export function planDepartmentTransferForHost(
 		fromOwner: actor,
 		membersToMove,
 		membersAlreadyInDept,
+		roleChanges,
+		vacatedDepartments,
 		workflows,
 		runningWorkflows,
 		awaitingSettlement,
@@ -501,6 +544,25 @@ export function formatDepartmentTransferPreview(
 	}
 	if (plan.workflows.length > 0) {
 		lines.push(`  Workflows: ${plan.workflows.map((w) => `${w.id} (${w.status})`).join(", ")}`);
+	}
+
+	if (plan.roleChanges.length > 0) {
+		lines.push("", "Role changes");
+		for (const rc of plan.roleChanges) {
+			const label = rc.codename && rc.codename !== rc.member ? `${rc.member} (${rc.codename})` : rc.member;
+			lines.push(`  ${label}: ${rc.fromRole} -> ${rc.toRole}`);
+		}
+	}
+
+	if (plan.vacatedDepartments.length > 0) {
+		lines.push("", "Vacated departments");
+		for (const vd of plan.vacatedDepartments) {
+			const mgrLabel =
+				vd.managerCodename && vd.managerCodename !== vd.manager
+					? `${vd.manager} (${vd.managerCodename})`
+					: vd.manager;
+			lines.push(`  ${vd.department}${vd.temporary ? " (temporary)" : ""}: ${mgrLabel} -> vacant`);
+		}
 	}
 
 	lines.push("", "Workspace baseline");
@@ -658,18 +720,16 @@ export async function transferToDepartmentForHost(
 		// Capture rollback snapshots before mutating any file.
 		const teamSnapshot = structuredClone(diskTeam);
 		const wfSnapshot = structuredClone(wfLedger);
-		const worktreeRawSnapshots: Array<{ path: string; raw: string }> = [];
-		const liveWorktreesToRetarget: WorktreeRecord[] = [];
+		const liveWorktreesToRetarget: Array<{ wt: WorktreeRecord; rawSnap: { path: string; raw: string } | undefined }> = [];
 		for (const att of plan.attachedWorktrees) {
 			const wt = host.worktreeOf(att.worktreeId);
 			if (!wt || isDepartmentWorktree(wt)) {
 				commitError = `Worktree "${att.worktreeId}" disappeared concurrently; refresh and retry.`;
 				return;
 			}
-			const snap = readWorktreeIndexRaw(wt);
-			if (snap) worktreeRawSnapshots.push(snap);
-			liveWorktreesToRetarget.push(wt);
+			liveWorktreesToRetarget.push({ wt, rawSnap: readWorktreeIndexRaw(wt) });
 		}
+		const attemptedWorktreeSnapshots: Array<{ path: string; raw: string }> = [];
 		const pendingAssignerRollbacks: Array<{
 			taskId: string;
 			assigner?: string;
@@ -679,7 +739,6 @@ export async function transferToDepartmentForHost(
 		}> = [];
 
 		let wroteTeam = false;
-		let wroteWorktrees = false;
 		let wroteWorkflows = false;
 		try {
 			// A) Move members into target department in team.json.
@@ -703,8 +762,10 @@ export async function transferToDepartmentForHost(
 			}
 
 			// B) Retarget attached pipeline worktrees in worktree-index/*.json (preserving baseCommit & Git history).
+			// Record each snapshot BEFORE mutating so any mid-batch failure rolls back every prior retarget in reverse order.
 			if (liveWorktreesToRetarget.length > 0 && targetDeptWt) {
-				for (const wt of liveWorktreesToRetarget) {
+				for (const { wt, rawSnap } of liveWorktreesToRetarget) {
+					if (rawSnap) attemptedWorktreeSnapshots.push(rawSnap);
 					const updated = retargetWorktreeRecord(
 						wt,
 						{
@@ -721,7 +782,6 @@ export async function transferToDepartmentForHost(
 					}
 					retargetedWorktreeIds.push(wt.taskId);
 				}
-				wroteWorktrees = true;
 			}
 
 			// C) Transfer live workflow ownership in workflows.json.
@@ -823,13 +883,11 @@ export async function transferToDepartmentForHost(
 					// Best-effort rollback; doctor reconciler can also repair.
 				}
 			}
-			if (wroteWorktrees) {
-				for (const snap of worktreeRawSnapshots) {
-					try {
-						restoreWorktreeIndexRaw(snap);
-					} catch {
-						// Best-effort rollback.
-					}
+			for (let i = attemptedWorktreeSnapshots.length - 1; i >= 0; i -= 1) {
+				try {
+					restoreWorktreeIndexRaw(attemptedWorktreeSnapshots[i]!);
+				} catch {
+					// Best-effort rollback.
 				}
 			}
 			if (wroteTeam) {
