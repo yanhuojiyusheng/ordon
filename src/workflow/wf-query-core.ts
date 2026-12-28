@@ -56,6 +56,8 @@ import {
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
+	type GetWfJsonTemplateEntry,
+	type GetWfJsonTemplateRebindIssue,
 	type GetWfJsonVerificationRun,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.ts";
@@ -1270,6 +1272,14 @@ export function applyJsonMaxCharsBudget(snapshot: GetWfJsonSnapshot, maxChars: n
 		s5 = emit();
 	}
 	if (s5.length <= maxChars) return s5;
+	if (work.templates && work.templates.length > 0) {
+		markOmitted("templatesTail");
+		while (work.templates.length > 0 && emit().length > maxChars) {
+			work.templates.pop();
+		}
+		s5 = emit();
+	}
+	if (s5.length <= maxChars) return s5;
 	// Ultimate safe fallback: minimal valid envelope guaranteed under budget.
 	const minimal: GetWfJsonSnapshot = {
 		schemaVersion: 1,
@@ -1889,6 +1899,503 @@ export function formatCapabilitiesJsonEnvelope(input: {
 		section: "capabilities",
 		generatedAt: input.now,
 		capabilities: input.capabilities,
+	};
+	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
+}
+
+// ---------------------------------------------------------------------------
+// Reusable workflow templates / topologies discovery (`section: "templates"`)
+// ---------------------------------------------------------------------------
+
+export interface TemplateRosterView {
+	members?: Record<string, { name?: string; role?: string; department?: string }>;
+	departments?:
+		| readonly { name?: string; manager?: string; parent?: string }[]
+		| Record<string, { name?: string; manager?: string; parent?: string }>;
+	pools?:
+		| readonly { name?: string; role?: string; department?: string; members?: readonly string[] }[]
+		| Record<string, { name?: string; role?: string; department?: string; members?: readonly string[] }>;
+}
+
+export interface BuildWorkflowTemplatesInput {
+	liveWorkflows: readonly GraphWorkflowRecord[];
+	archivedWorkflows: readonly GraphWorkflowHistoryRecord[];
+	team: TemplateRosterView;
+	actor: string;
+	actorRole: string;
+	actorDepartment: string;
+	detail?: GetWfDetailLevel;
+}
+
+interface RawTemplateNode {
+	id: string;
+	kind: "agent" | "run" | "join";
+	target?: string;
+	readOnly?: boolean;
+	independent?: boolean;
+	snapshotId?: string;
+	join?: string | number;
+	hasGoal: boolean;
+}
+
+interface RawTemplateEdge {
+	from: string;
+	to: string;
+	when: string;
+	back: boolean;
+	max?: number;
+}
+
+interface RawTemplateCandidate {
+	wfId: string;
+	name?: string;
+	source: "live" | "archived";
+	status: string;
+	lastUsedAt: number;
+	nodes: RawTemplateNode[];
+	edges: RawTemplateEdge[];
+	entryNodes: string[];
+	signature: string;
+	complete: boolean;
+	missingGoals: string[];
+}
+
+function toNamedMap<T extends { name?: string }>(
+	input: readonly T[] | Record<string, T> | undefined,
+): Record<string, T> {
+	const out: Record<string, T> = Object.create(null);
+	if (!input) return out;
+	if (Array.isArray(input)) {
+		for (const item of input) {
+			const name = item?.name?.trim();
+			if (name) out[name] = item;
+		}
+		return out;
+	}
+	for (const [key, item] of Object.entries(input)) {
+		if (!Object.hasOwn(input, key) || !item) continue;
+		const name = item.name?.trim() || key.trim();
+		if (name) out[name] = item;
+	}
+	return out;
+}
+
+function isDepartmentInActorScope(
+	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
+	targetDept: string,
+	actorDept: string,
+): boolean {
+	const cleanTarget = targetDept.trim();
+	const cleanActor = actorDept.trim();
+	if (!cleanActor) return true;
+	if (!cleanTarget) return false;
+	let cur: string | undefined = cleanTarget;
+	const seen = new Set<string>();
+	while (cur && !seen.has(cur)) {
+		if (cur === cleanActor) return true;
+		seen.add(cur);
+		cur = Object.hasOwn(departments, cur) ? departments[cur]?.parent?.trim() : undefined;
+	}
+	return false;
+}
+
+function evaluateTemplateTargets(
+	nodes: readonly RawTemplateNode[],
+	team: TemplateRosterView,
+	actor: string,
+	actorDepartment: string,
+): GetWfJsonTemplateRebindIssue[] {
+	const isBoss = actor === "boss";
+	const members = team.members ?? {};
+	const departments = toNamedMap(team.departments);
+	const pools = toNamedMap(team.pools);
+	const issues: GetWfJsonTemplateRebindIssue[] = [];
+
+	for (const node of nodes) {
+		if (node.kind !== "agent") continue;
+		const rawTarget = node.target?.trim();
+		if (!rawTarget) continue;
+
+		if (rawTarget.startsWith("pool:")) {
+			const poolName = rawTarget.slice(5).trim();
+			const pool = poolName && Object.hasOwn(pools, poolName) ? pools[poolName] : undefined;
+			if (!pool || !Array.isArray(pool.members) || pool.members.length === 0) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "pool_missing" });
+			} else if (!isBoss && !isDepartmentInActorScope(departments, pool.department ?? "", actorDepartment)) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+			}
+			continue;
+		}
+
+		if (Object.hasOwn(members, rawTarget)) {
+			const mem = members[rawTarget];
+			if (!isBoss && rawTarget !== actor && !isDepartmentInActorScope(departments, mem?.department ?? "", actorDepartment)) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+			}
+			continue;
+		}
+
+		if (Object.hasOwn(pools, rawTarget)) {
+			const pool = pools[rawTarget];
+			if (!pool || !Array.isArray(pool.members) || pool.members.length === 0) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "pool_missing" });
+			} else if (!isBoss && !isDepartmentInActorScope(departments, pool.department ?? "", actorDepartment)) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+			}
+			continue;
+		}
+
+		if (Object.hasOwn(departments, rawTarget)) {
+			const dept = departments[rawTarget];
+			const mgr = dept?.manager?.trim();
+			if (!mgr || !Object.hasOwn(members, mgr)) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
+			} else if (!isBoss && !isDepartmentInActorScope(departments, rawTarget, actorDepartment)) {
+				issues.push({ nodeId: node.id, target: rawTarget, reason: "out_of_scope" });
+			}
+			continue;
+		}
+
+		issues.push({ nodeId: node.id, target: rawTarget, reason: "member_missing" });
+	}
+	return issues;
+}
+
+function buildTemplateFlowSummary(
+	nodes: readonly RawTemplateNode[],
+	edges: readonly RawTemplateEdge[],
+): string {
+	if (nodes.length === 0) return "(empty)";
+	const nodeById = new Map(nodes.map((n) => [n.id, n] as const));
+	const forwardEdges = edges.filter((e) => !e.back && nodeById.has(e.from) && nodeById.has(e.to));
+	const backEdges = edges.filter((e) => e.back || e.max !== undefined);
+
+	const level = new Map<string, number>();
+	for (const n of nodes) level.set(n.id, 0);
+	for (let pass = 0; pass < nodes.length; pass += 1) {
+		let changed = false;
+		for (const e of forwardEdges) {
+			const nextLv = (level.get(e.from) ?? 0) + 1;
+			if (nextLv > (level.get(e.to) ?? 0)) {
+				level.set(e.to, nextLv);
+				changed = true;
+			}
+		}
+		if (!changed) break;
+	}
+
+	const groups = new Map<number, RawTemplateNode[]>();
+	for (const n of nodes) {
+		const lv = level.get(n.id) ?? 0;
+		const bucket = groups.get(lv) ?? [];
+		bucket.push(n);
+		groups.set(lv, bucket);
+	}
+	const sortedLevels = [...groups.keys()].sort((a, b) => a - b);
+
+	const formatNode = (n: RawTemplateNode): string => {
+		if (n.kind === "run") return `${n.id}(run)`;
+		if (n.kind === "join") return `${n.id}(join:${n.join ?? "all"})`;
+		const suffix = n.target ? `(${n.target})` : n.readOnly ? "(ro)" : "";
+		return `${n.id}${suffix}`;
+	};
+
+	const stageParts = sortedLevels.map((lv) => {
+		const bucket = groups.get(lv)!;
+		if (bucket.length === 1) return formatNode(bucket[0]!);
+		const shown = bucket.slice(0, 4).map(formatNode);
+		if (bucket.length > 4) shown.push(`+${bucket.length - 4}`);
+		return `{${shown.join(", ")}}`;
+	});
+	let flow = stageParts.join(" → ");
+
+	if (backEdges.length > 0) {
+		const loopParts = backEdges.slice(0, 3).map((e) => `${e.from}→${e.to}${e.max !== undefined ? ` max=${e.max}` : ""}`);
+		if (backEdges.length > 3) loopParts.push(`+${backEdges.length - 3}`);
+		flow += ` [loop: ${loopParts.join("; ")}]`;
+	}
+	return clipText(redactCommandSecrets(flow), 180, "…");
+}
+
+function buildTemplateSignature(nodes: readonly RawTemplateNode[], edges: readonly RawTemplateEdge[]): string {
+	const nodeSig = nodes
+		.map((n) => {
+			if (n.kind === "run") return `${n.id}:run${n.snapshotId ? ":snap" : ""}`;
+			if (n.kind === "join") return `${n.id}:join:${n.join ?? "all"}`;
+			const mode = n.independent ? "ind" : n.readOnly ? "ro" : "w";
+			return `${n.id}:agent:${mode}${n.snapshotId ? ":snap" : ""}${n.join !== undefined ? `:j=${n.join}` : ""}`;
+		})
+		.join("|");
+	const edgeSig = [...edges]
+		.map((e) => `${e.from}->${e.to}:${e.when}:${e.back ? "b" : "f"}`)
+		.sort()
+		.join("|");
+	return `${nodeSig}::${edgeSig}`;
+}
+
+function candidateFromLiveWorkflow(wf: GraphWorkflowRecord): RawTemplateCandidate | undefined {
+	const order = topologicalNodeOrder(wf);
+	const nodes: RawTemplateNode[] = [];
+	const missingGoals: string[] = [];
+	for (const id of order) {
+		const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n) continue;
+		const hasGoal = Boolean(n.goal && n.goal.trim());
+		if (n.kind === "agent" && !n.independent && !hasGoal) missingGoals.push(id);
+		nodes.push({
+			id,
+			kind: n.kind,
+			...(n.target ? { target: n.target } : {}),
+			...(n.readOnly ? { readOnly: true } : {}),
+			...(n.independent ? { independent: true } : {}),
+			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
+			...(n.join !== undefined ? { join: n.join } : {}),
+			hasGoal,
+		});
+	}
+	if (nodes.length === 0) return undefined;
+	const edges: RawTemplateEdge[] = wf.edges.map((e) => ({
+		from: e.from,
+		to: e.to,
+		when: e.when,
+		back: e.back === true,
+		...(e.max !== undefined ? { max: e.max } : {}),
+	}));
+	return {
+		wfId: wf.id,
+		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
+		source: "live",
+		status: wf.status,
+		lastUsedAt: wf.updatedAt,
+		nodes,
+		edges,
+		entryNodes: [...wf.entryNodes],
+		signature: buildTemplateSignature(nodes, edges),
+		complete: missingGoals.length === 0,
+		missingGoals,
+	};
+}
+
+function candidateFromArchivedWorkflow(hist: GraphWorkflowHistoryRecord): RawTemplateCandidate | undefined {
+	if (!hist.topology) return undefined;
+	const rawIds = Object.keys(hist.topology.nodes);
+	if (rawIds.length === 0) return undefined;
+	const rawEdges: RawTemplateEdge[] = hist.topology.edges.map((e) => ({
+		from: e.from,
+		to: e.to,
+		when: e.when,
+		back: e.back === true,
+		...(e.max !== undefined ? { max: e.max } : {}),
+	}));
+	const order = topologicalNodeOrder({
+		nodeOrder: rawIds,
+		edges: rawEdges.map((e, i) => ({
+			id: `e${i}`,
+			from: e.from,
+			to: e.to,
+			when: e.when as "always" | "pass" | "fail",
+			back: e.back,
+		})),
+	});
+	const nodes: RawTemplateNode[] = [];
+	const missingGoals: string[] = [];
+	for (const id of order) {
+		const n = Object.hasOwn(hist.topology.nodes, id) ? hist.topology.nodes[id] : undefined;
+		if (!n) continue;
+		const kind: "agent" | "run" | "join" =
+			!n.target && !n.run?.length && n.join !== undefined ? "join" : n.run?.length ? "run" : "agent";
+		const hasGoal = Boolean(n.goal && n.goal.trim());
+		if (kind === "agent" && !n.independent && !hasGoal) missingGoals.push(id);
+		nodes.push({
+			id,
+			kind,
+			...(n.target ? { target: n.target } : {}),
+			...(n.readOnly ? { readOnly: true } : {}),
+			...(n.independent ? { independent: true } : {}),
+			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
+			...(n.join !== undefined ? { join: n.join } : {}),
+			hasGoal,
+		});
+	}
+	if (nodes.length === 0) return undefined;
+	return {
+		wfId: hist.id,
+		...(hist.name ? { name: redactCommandSecrets(hist.name) } : {}),
+		source: "archived",
+		status: hist.status,
+		lastUsedAt: hist.finishedAt,
+		nodes,
+		edges: rawEdges,
+		entryNodes: [...hist.topology.entryNodes],
+		signature: buildTemplateSignature(nodes, rawEdges),
+		complete: missingGoals.length === 0,
+		missingGoals,
+	};
+}
+
+/**
+ * Extract deduplicated, clone-ready recent workflow topologies visible to the caller, prioritizing
+ * multi-node pipelines first and checking live target validity against the current team roster.
+ */
+export function buildWorkflowTemplatesList(input: BuildWorkflowTemplatesInput): GetWfJsonTemplateEntry[] {
+	const byWfId = new Map<string, RawTemplateCandidate>();
+	for (const wf of input.liveWorkflows) {
+		const cand = candidateFromLiveWorkflow(wf);
+		if (cand) byWfId.set(cand.wfId, cand);
+	}
+	for (const hist of input.archivedWorkflows) {
+		if (byWfId.has(hist.id)) continue;
+		const cand = candidateFromArchivedWorkflow(hist);
+		if (cand) byWfId.set(cand.wfId, cand);
+	}
+
+	const groups = new Map<string, { rep: RawTemplateCandidate; uses: number; latestAt: number }>();
+	const preferRep = (incoming: RawTemplateCandidate, current: RawTemplateCandidate): boolean => {
+		if (incoming.complete !== current.complete) return incoming.complete;
+		const incomingCancelled = incoming.status === "cancelled";
+		const currentCancelled = current.status === "cancelled";
+		if (incomingCancelled !== currentCancelled) return !incomingCancelled;
+		return incoming.lastUsedAt > current.lastUsedAt;
+	};
+
+	for (const cand of byWfId.values()) {
+		const existing = groups.get(cand.signature);
+		if (!existing) {
+			groups.set(cand.signature, { rep: cand, uses: 1, latestAt: cand.lastUsedAt });
+		} else {
+			existing.uses += 1;
+			if (cand.lastUsedAt > existing.latestAt) existing.latestAt = cand.lastUsedAt;
+			if (preferRep(cand, existing.rep)) existing.rep = cand;
+		}
+	}
+
+	const multi: Array<{ rep: RawTemplateCandidate; uses: number; latestAt: number }> = [];
+	const single: Array<{ rep: RawTemplateCandidate; uses: number; latestAt: number }> = [];
+	for (const g of groups.values()) {
+		if (g.rep.nodes.length > 1) multi.push(g);
+		else single.push(g);
+	}
+
+	const sortGroups = (
+		list: Array<{ rep: RawTemplateCandidate; uses: number; latestAt: number }>,
+	): void => {
+		list.sort((a, b) => {
+			if (a.rep.complete !== b.rep.complete) return a.rep.complete ? -1 : 1;
+			if (b.latestAt !== a.latestAt) return b.latestAt - a.latestAt;
+			return b.uses - a.uses;
+		});
+	};
+	sortGroups(multi);
+	sortGroups(single);
+
+	const detail = input.detail ?? "standard";
+	const maxTotal = detail === "compact" ? 5 : detail === "full" ? 20 : 10;
+	const maxSingle = detail === "compact" ? 2 : detail === "full" ? 20 : 3;
+	const selected = [
+		...multi.slice(0, maxTotal),
+		...single.slice(0, Math.min(maxSingle, Math.max(0, maxTotal - multi.length))),
+	];
+
+	return selected.map(({ rep, uses, latestAt }) => {
+		const nodeById = new Map(rep.nodes.map((n) => [n.id, n] as const));
+		const agentNodes = rep.nodes.filter((n) => n.kind === "agent").map((n) => n.id);
+		const entryAgents = rep.entryNodes.filter((id) => nodeById.get(id)?.kind === "agent");
+		const soleEntryAgent = entryAgents.length === 1 ? entryAgents[0] : undefined;
+		const loopCount = rep.edges.filter((e) => e.back || e.max !== undefined).length;
+		const joinCount = rep.nodes.filter((n) => n.kind === "join" || n.join !== undefined).length;
+		const rebindNeeded = evaluateTemplateTargets(rep.nodes, input.team, input.actor, input.actorDepartment);
+
+		return {
+			wfId: rep.wfId,
+			...(rep.name ? { name: rep.name } : {}),
+			source: rep.source,
+			status: rep.status,
+			lastUsedAt: latestAt,
+			uses,
+			nodeCount: rep.nodes.length,
+			edgeCount: rep.edges.length,
+			loopCount,
+			joinCount,
+			flow: buildTemplateFlowSummary(rep.nodes, rep.edges),
+			nodes: rep.nodes.map((n) => n.id),
+			complete: rep.complete,
+			...(rep.missingGoals.length > 0 ? { missingGoals: [...rep.missingGoals] } : {}),
+			overrideMode: soleEntryAgent ? "top_level_or_nodes" : "nodes",
+			...(soleEntryAgent ? { soleEntryAgent } : {}),
+			agentNodes,
+			...(rebindNeeded.length > 0 ? { rebindNeeded } : {}),
+		};
+	});
+}
+
+/** Render objective text view for `get_wf({ section: "templates" })` symmetrically across Host and Rack. */
+export function formatWorkflowTemplatesText(
+	templates: readonly GetWfJsonTemplateEntry[],
+	detail: GetWfDetailLevel = "standard",
+): string {
+	if (templates.length === 0) {
+		return '[WORKFLOW TEMPLATES] No reusable workflow topologies found in scope yet. Launch a workflow with create_wf({ nodes, edges }) and it will appear here for cloning via create_wf({ fromWfId }).';
+	}
+	const lines: string[] = [
+		`[WORKFLOW TEMPLATES] ${templates.length} reusable ${templates.length === 1 ? "topology" : "topologies"} (clone via create_wf({ fromWfId }) · full spec via get_wf({ wfId, format: "definition" }))`,
+	];
+	for (const tpl of templates) {
+		const stats: string[] = [
+			`${tpl.nodeCount} ${tpl.nodeCount === 1 ? "node" : "nodes"}`,
+			`${tpl.edgeCount} ${tpl.edgeCount === 1 ? "edge" : "edges"}`,
+		];
+		if (tpl.loopCount > 0) stats.push(`${tpl.loopCount} ${tpl.loopCount === 1 ? "loop" : "loops"}`);
+		if (tpl.joinCount > 0) stats.push(`${tpl.joinCount} ${tpl.joinCount === 1 ? "join" : "joins"}`);
+		if (tpl.uses > 1) stats.push(`used ${tpl.uses}×`);
+		stats.push(tpl.status);
+		const namePart = tpl.name ? `  "${clipText(tpl.name, 48, "…")}"` : "";
+		lines.push("", `  ${tpl.wfId}  ${stats.join(" · ")}${namePart}`, `    ${tpl.flow}`);
+
+		const metaParts: string[] = [];
+		if (tpl.rebindNeeded && tpl.rebindNeeded.length > 0) {
+			const rebinds = tpl.rebindNeeded
+				.slice(0, 4)
+				.map((r) => `${r.nodeId} (${r.target}: ${r.reason})`)
+				.join(", ");
+			const more = tpl.rebindNeeded.length > 4 ? ` +${tpl.rebindNeeded.length - 4}` : "";
+			metaParts.push(`rebind: ${rebinds}${more}`);
+		} else if (detail !== "compact") {
+			metaParts.push("targets: ok");
+		}
+		if (!tpl.complete && tpl.missingGoals?.length) {
+			metaParts.push(`skeleton (supply goal on: ${tpl.missingGoals.join(", ")})`);
+		}
+		if (detail !== "compact") {
+			if (tpl.overrideMode === "top_level_or_nodes" && tpl.soleEntryAgent) {
+				metaParts.push(
+					`override: top-level goal/context/files/snapshotId (entry: ${tpl.soleEntryAgent}) or nodes: { ${tpl.agentNodes.slice(0, 5).join(", ")}${tpl.agentNodes.length > 5 ? ", …" : ""} }`,
+				);
+			} else if (tpl.agentNodes.length > 0) {
+				metaParts.push(
+					`override: nodes: { ${tpl.agentNodes.slice(0, 6).join(", ")}${tpl.agentNodes.length > 6 ? ", …" : ""} }`,
+				);
+			}
+		}
+		if (metaParts.length > 0) {
+			lines.push(`    ${metaParts.join(" · ")}`);
+		}
+	}
+	return lines.join("\n");
+}
+
+/** Shared JSON envelope for `get_wf({ section: "templates", format: "json" })` across Host and Rack. */
+export function formatTemplatesJsonEnvelope(input: {
+	scope: WfQueryScope;
+	now: number;
+	templates: GetWfJsonTemplateEntry[];
+	maxChars?: number;
+}): string {
+	const snapshot: GetWfJsonSnapshot = {
+		schemaVersion: 1,
+		scope: input.scope,
+		section: "templates",
+		generatedAt: input.now,
+		templates: input.templates,
 	};
 	return applyJsonMaxCharsBudget(snapshot, input.maxChars);
 }

@@ -24,7 +24,7 @@ export interface MemberTasksWorkerRequest {
 	role: string;
 	taskId?: string;
 	generation?: number;
-	section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities";
+	section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities" | "templates";
 	filter?: { member?: string; module?: string };
 	modelContextWindows?: Record<string, number>;
 	format?: "text" | "json" | "definition";

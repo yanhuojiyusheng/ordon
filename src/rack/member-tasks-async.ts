@@ -56,7 +56,12 @@ export function shouldOffloadMemberTaskQuery(request: MemberTasksWorkerRequest):
 	if (request.format === "definition") return false;
 	if (request.taskId?.trim() || (request.wfIds && request.wfIds.length > 0)) return true;
 	if (request.include?.some((item) => item === "integration" || item === "diff")) return true;
-	if (request.section === "changes" || request.section === "profiles" || request.section === "capabilities") {
+	if (
+		request.section === "changes" ||
+		request.section === "profiles" ||
+		request.section === "capabilities" ||
+		request.section === "templates"
+	) {
 		return false;
 	}
 	if (!request.section && (request.filter?.member?.trim() || request.filter?.module?.trim())) {

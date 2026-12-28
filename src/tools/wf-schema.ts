@@ -294,7 +294,8 @@ const commonCreateWfProps = {
 	fromWfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Existing live or archived wfId to clone as template into a new independent workflow (mutually exclusive with wfId; inherits edges/output and unmentioned nodes)",
+			description:
+				'Existing live or archived wfId to clone as template into a new independent workflow (browse recent reusable topologies via get_wf({ section: "templates" }); mutually exclusive with wfId; inherits edges/output and unmentioned nodes)',
 		}),
 	),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
@@ -562,9 +563,9 @@ export const bossGetWfParametersSchema = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities"], {
+		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
-				'Without wfId: assigned (default), changes (incremental diff since last overview/decisions/changes check; initializes baseline on first call), ready (settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), decisions (one-shot objective dashboard: TEAM, REQUIRES ATTENTION, all-dept DELIVERY, VERIFICATION bg_tasks, ACTIVE members & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all',
+				'Without wfId: assigned (default), changes (incremental diff since last overview/decisions/changes check; initializes baseline on first call), ready (settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), decisions (one-shot objective dashboard: TEAM, REQUIRES ATTENTION, all-dept DELIVERY, VERIFICATION bg_tasks, ACTIVE members & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), templates (deduplicated recent reusable workflow topologies with flow, live target rebind checks & fromWfId override hints), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -612,9 +613,9 @@ export const memberGetWfParametersSchema = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities"], {
+		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
-				'Without wfId: all (default), changes (incremental diff since last all/decisions/changes check; initializes baseline on first call), ready (managers: settlement dossiers), decisions (managers: one-shot objective dashboard covering TEAM, REQUIRES ATTENTION, sub-dept DELIVERY, VERIFICATION, ACTIVE & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), profiles, or capabilities (live tool exposure & dynamic restrictions)',
+				'Without wfId: all (default), changes (incremental diff since last all/decisions/changes check; initializes baseline on first call), ready (managers: settlement dossiers), decisions (managers: one-shot objective dashboard covering TEAM, REQUIRES ATTENTION, sub-dept DELIVERY, VERIFICATION, ACTIVE & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), templates (deduplicated recent reusable workflow topologies in scope with live target rebind checks & fromWfId override hints), profiles, or capabilities (live tool exposure & dynamic restrictions)',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),

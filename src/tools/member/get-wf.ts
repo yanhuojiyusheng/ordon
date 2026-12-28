@@ -19,7 +19,7 @@ type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["exec
 export function createMemberGetWfTool(
 	readWorkflows: (
 		wfId?: string,
-		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities",
+		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities" | "templates",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
 		include?: readonly GetWfIncludeItem[],

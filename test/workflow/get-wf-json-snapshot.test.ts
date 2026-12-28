@@ -915,3 +915,271 @@ it("reports pipeline wt settlement instead of a dept-* merge for composite workf
 		for (const resolve of gates) resolve({ status: "done", text: "cleanup" });
 	}
 });
+
+it('get_wf({ section: "templates" }) deduplicates topologies, prioritizes multi-node pipelines, flags stale targets, isolates dept scope across Host & Rack, and clones via fromWfId', async () => {
+	const dir = freshGitRepo("get-wf-templates");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "alice", codename: "Ada", role: "worker", department: "" },
+		{ name: "exp1", codename: "Lens", role: "explorer", department: "" },
+		{ name: "mgr_eng", codename: "EngMgr", role: "manager", department: "eng" },
+		{ name: "eng_w", codename: "EngW", role: "worker", department: "eng" },
+		{ name: "eng_e", codename: "EngE", role: "explorer", department: "eng" },
+		{ name: "mgr_ops", codename: "OpsMgr", role: "manager", department: "ops" },
+		{ name: "ops_w", codename: "OpsW", role: "worker", department: "ops" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	trackRuntime(rt);
+
+	const baseAt = Date.now() - 100_000;
+	// 1) Two archived runs of the same 3-node loop topology (root Boss scope) -> should deduplicate with uses=2 & latest wfId
+	const makeLoopHist = (id: string, finishedAt: number, name: string): GraphWorkflowHistoryRecord => ({
+		version: 3,
+		id,
+		name,
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["alice"],
+		status: "completed",
+		nodeCount: 3,
+		edgeCount: 3,
+		createdAt: finishedAt - 5_000,
+		finishedAt,
+		nodeSummary: [
+			{ id: "produce", kind: "agent", state: "done", activations: 1, assignedMember: "alice" },
+			{ id: "check", kind: "run", state: "passed", activations: 1, verdict: "pass" },
+			{ id: "evaluate", kind: "agent", state: "passed", activations: 1, assignedMember: "exp1", verdict: "pass" },
+		],
+		topology: {
+			entryNodes: ["produce"],
+			outputNodes: ["evaluate"],
+			nodes: {
+				produce: { target: "alice", goal: "Implement change" },
+				check: { run: ["echo ok"] },
+				evaluate: { target: "exp1", goal: "Independent verify", readOnly: true, independent: true },
+			},
+			edges: [
+				{ from: "produce", to: "check", when: "always", back: false },
+				{ from: "check", to: "evaluate", when: "pass", back: false },
+				{ from: "evaluate", to: "produce", when: "fail", back: true, max: 2 },
+			],
+		},
+	});
+	appendWorkflowHistory(paths, makeLoopHist("wf-loop-old", baseAt + 1_000, "First loop run"));
+	appendWorkflowHistory(paths, makeLoopHist("wf-loop-new", baseAt + 5_000, "Second loop run"));
+
+	// 2) Archived 4-node parallel-join topology with stale temporary member + missing pool -> rebindNeeded flagged
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-join-stale",
+		name: "Parallel audit",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: "completed",
+		nodeCount: 4,
+		edgeCount: 3,
+		createdAt: baseAt + 2_000,
+		finishedAt: baseAt + 4_000,
+		nodeSummary: [
+			{ id: "a", kind: "agent", state: "done", activations: 1 },
+			{ id: "b", kind: "agent", state: "done", activations: 1 },
+			{ id: "collect", kind: "join", state: "passed", activations: 1 },
+			{ id: "review", kind: "agent", state: "passed", activations: 1 },
+		],
+		topology: {
+			entryNodes: ["a", "b"],
+			outputNodes: ["review"],
+			nodes: {
+				a: { target: "tmp_gone", goal: "Audit A", readOnly: true },
+				b: { target: "pool:gone_pool", goal: "Audit B", readOnly: true },
+				collect: { join: "all" },
+				review: { target: "exp1", goal: "Synthesize", readOnly: true },
+			},
+			edges: [
+				{ from: "a", to: "collect", when: "pass", back: false },
+				{ from: "b", to: "collect", when: "pass", back: false },
+				{ from: "collect", to: "review", when: "pass", back: false },
+			],
+		},
+	});
+
+	// 3) Archived 1-node shortcut (newer timestamp than multi-node, yet multi-node MUST rank first!)
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-single-latest",
+		name: "Quick fix",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["alice"],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: baseAt + 9_000,
+		finishedAt: baseAt + 10_000,
+		nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1, assignedMember: "alice" }],
+		topology: {
+			entryNodes: ["step"],
+			outputNodes: ["step"],
+			nodes: { step: { target: "alice", goal: "Small tweak" } },
+			edges: [],
+		},
+	});
+
+	// 4) Department-scoped archived templates: one in `eng`, one in `ops` (isolation check)
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-eng-pipe",
+		name: "Eng pipeline",
+		owner: "mgr_eng",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["eng_w"],
+		status: "completed",
+		nodeCount: 2,
+		edgeCount: 1,
+		createdAt: baseAt + 6_000,
+		finishedAt: baseAt + 7_000,
+		nodeSummary: [
+			{ id: "build", kind: "agent", state: "done", activations: 1, assignedMember: "eng_w" },
+			{ id: "verify", kind: "agent", state: "passed", activations: 1, assignedMember: "eng_e" },
+		],
+		topology: {
+			entryNodes: ["build"],
+			outputNodes: ["verify"],
+			nodes: {
+				build: { target: "eng_w", goal: "Build eng patch" },
+				verify: { target: "eng_e", goal: "Verify eng patch", readOnly: true },
+			},
+			edges: [{ from: "build", to: "verify", when: "always", back: false }],
+		},
+	});
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-ops-pipe",
+		name: "Ops secret pipeline",
+		owner: "mgr_ops",
+		ownerDepartment: "ops",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["ops_w"],
+		status: "completed",
+		nodeCount: 2,
+		edgeCount: 1,
+		createdAt: baseAt + 8_000,
+		finishedAt: baseAt + 9_000,
+		nodeSummary: [{ id: "run_ops", kind: "agent", state: "done", activations: 1, assignedMember: "ops_w" }],
+		topology: {
+			entryNodes: ["run_ops"],
+			outputNodes: ["gate_ops"],
+			nodes: {
+				run_ops: { target: "ops_w", goal: "Ops job" },
+				gate_ops: { run: ["echo ops"] },
+			},
+			edges: [{ from: "run_ops", to: "gate_ops", when: "always", back: false }],
+		},
+	});
+
+	// Boss JSON view: multi-node prioritized over newer single-node, loop deduped (uses=2 -> wf-loop-new), stale targets flagged
+	const bossJson = JSON.parse(
+		rt.getWfText("boss", { section: "templates", format: "json" }),
+	) as GetWfJsonSnapshot;
+	expect(bossJson.section).toBe("templates");
+	const tpls = bossJson.templates ?? [];
+	expect(tpls.length).toBe(5);
+	// First 4 are multi-node (newest first), last is the 1-node shortcut despite having the newest timestamp!
+	expect(tpls.slice(0, 4).every((t) => t.nodeCount > 1)).toBe(true);
+	expect(tpls[4]!.wfId).toBe("wf-single-latest");
+	expect(tpls[4]!.overrideMode).toBe("top_level_or_nodes");
+	expect(tpls[4]!.soleEntryAgent).toBe("step");
+
+	const loopTpl = tpls.find((t) => t.wfId === "wf-loop-new")!;
+	expect(loopTpl).toBeDefined();
+	expect(loopTpl.uses).toBe(2);
+	expect(loopTpl.nodeCount).toBe(3);
+	expect(loopTpl.edgeCount).toBe(3);
+	expect(loopTpl.loopCount).toBe(1);
+	expect(loopTpl.rebindNeeded).toBeUndefined();
+	expect(loopTpl.flow).toContain("produce(alice)");
+	expect(loopTpl.flow).toContain("check(run)");
+	expect(loopTpl.flow).toContain("evaluate(exp1)");
+	expect(loopTpl.flow).toContain("loop:");
+
+	const joinTpl = tpls.find((t) => t.wfId === "wf-join-stale")!;
+	expect(joinTpl).toBeDefined();
+	expect(joinTpl.joinCount).toBe(1);
+	expect(joinTpl.overrideMode).toBe("nodes");
+	expect(joinTpl.rebindNeeded).toEqual([
+		{ nodeId: "a", target: "tmp_gone", reason: "member_missing" },
+		{ nodeId: "b", target: "pool:gone_pool", reason: "pool_missing" },
+	]);
+
+	// Boss text view renders compact readable summary with rebind & override guidance
+	const bossText = rt.getWfText("boss", { section: "templates" });
+	expect(bossText).toContain("[WORKFLOW TEMPLATES]");
+	expect(bossText).toContain("wf-loop-new");
+	expect(bossText).toContain("used 2×");
+	expect(bossText).toContain("1 loop");
+	expect(bossText).toContain("rebind: a (tmp_gone: member_missing), b (pool:gone_pool: pool_missing)");
+
+	// Host & Rack Manager scope isolation: `mgr_eng` sees ONLY `wf-eng-pipe` (never root or `ops`)!
+	const hostEngJson = JSON.parse(
+		rt.getWfText("mgr_eng", { section: "templates", format: "json" }),
+	) as GetWfJsonSnapshot;
+	const rackEngJson = JSON.parse(
+		readMemberTasksFromDisk(
+			paths.root,
+			"mgr_eng",
+			"manager",
+			undefined,
+			undefined,
+			"templates",
+			undefined,
+			undefined,
+			"json",
+		),
+	) as GetWfJsonSnapshot;
+	expect(hostEngJson.templates?.map((t) => t.wfId)).toEqual(["wf-eng-pipe"]);
+	expect(rackEngJson.templates?.map((t) => t.wfId)).toEqual(["wf-eng-pipe"]);
+	expect(rackEngJson.templates?.[0]?.rebindNeeded).toBeUndefined();
+
+	const rackEngText = readMemberTasksFromDisk(
+		paths.root,
+		"mgr_eng",
+		"manager",
+		undefined,
+		undefined,
+		"templates",
+	);
+	expect(rackEngText).toContain("wf-eng-pipe");
+	expect(rackEngText).not.toContain("wf-ops-pipe");
+	expect(rackEngText).not.toContain("wf-loop-new");
+
+	// Tight maxChars budget degrades cleanly to valid JSON
+	const tight = JSON.parse(
+		rt.getWfText("boss", { section: "templates", format: "json", maxChars: 420 }),
+	) as GetWfJsonSnapshot;
+	expect(tight.section).toBe("templates");
+	expect(tight.truncated).toBe(true);
+
+	// Direct round-trip: discovered wfId clones cleanly via `create_wf({ fromWfId, preview: true })`
+	const clonedPreview = await rt.createWf("boss", {
+		fromWfId: loopTpl.wfId,
+		nodes: { produce: { goal: "New cloned task" } },
+		preview: true,
+	});
+	expect(clonedPreview.ok, clonedPreview.message).toBe(true);
+	expect(clonedPreview.message).toContain("produce");
+	expect(clonedPreview.message).toContain("evaluate");
+});

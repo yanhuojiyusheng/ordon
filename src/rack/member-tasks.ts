@@ -56,6 +56,7 @@ import {
 import {
 	applyJsonMaxCharsBudget,
 	applyTextMaxCharsBudget,
+	buildWorkflowTemplatesList,
 	computeOrchestrationStats,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
@@ -67,6 +68,8 @@ import {
 	formatCapabilitiesJsonEnvelope,
 	formatProfilesJsonEnvelope,
 	formatSingleTaskJsonEnvelope,
+	formatTemplatesJsonEnvelope,
+	formatWorkflowTemplatesText,
 	normalizeGetWfDetail,
 	normalizeGetWfMaxChars,
 	normalizeRequestedWfIds,
@@ -893,6 +896,27 @@ function formatDiskWfJsonSnapshot(input: {
 		});
 	}
 
+	if (section === "templates") {
+		const visibleArchived = [...readDiskWorkflowHistoryMap(stewardRoot).values()].filter((h) =>
+			actorScope.canViewArchivedWorkflow(h),
+		);
+		const templates = buildWorkflowTemplatesList({
+			liveWorkflows: visibleWorkflows,
+			archivedWorkflows: visibleArchived,
+			team: diskTeam,
+			actor: memberName,
+			actorRole: role ?? "worker",
+			actorDepartment: myDept,
+			detail,
+		});
+		return formatTemplatesJsonEnvelope({
+			scope,
+			now,
+			templates,
+			...(maxChars !== undefined ? { maxChars } : {}),
+		});
+	}
+
 	const key = diskWfChangesKey(stewardRoot, memberName);
 	const selfGen = diskTeam.members?.[memberName]?.generation;
 	if (section === "changes") {
@@ -1039,7 +1063,7 @@ export function readMemberTasksFromDisk(
 	role: string,
 	taskId?: string,
 	generation?: number,
-	section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities",
+	section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities" | "templates",
 	filter?: { member?: string; module?: string },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 	format?: "text" | "json" | "definition",
@@ -1576,6 +1600,23 @@ export function readMemberTasksFromDisk(
 				}),
 			),
 		);
+	}
+
+	if (section === "templates") {
+		const dept = (diskTeam.members?.[memberName]?.department ?? "").trim();
+		const visibleArchived = [...readDiskWorkflowHistoryMap(stewardRoot).values()].filter((h) =>
+			actorScope.canViewArchivedWorkflow(h),
+		);
+		const templates = buildWorkflowTemplatesList({
+			liveWorkflows: visibleWorkflows,
+			archivedWorkflows: visibleArchived,
+			team: diskTeam,
+			actor: memberName,
+			actorRole: role ?? "worker",
+			actorDepartment: dept,
+			detail,
+		});
+		return withDiagnostics(formatWorkflowTemplatesText(templates, detail));
 	}
 
 	const changesKey = diskWfChangesKey(stewardRoot, memberName);

@@ -563,6 +563,41 @@ export interface GetWfJsonOrchestration {
 	peakOpenWorkflows: number;
 }
 
+export interface GetWfJsonTemplateRebindIssue {
+	nodeId: string;
+	target: string;
+	reason: "member_missing" | "pool_missing" | "dept_vacant" | "out_of_scope";
+}
+
+export interface GetWfJsonTemplateEntry {
+	wfId: string;
+	name?: string;
+	source: "live" | "archived";
+	status: string;
+	lastUsedAt: number;
+	uses: number;
+	nodeCount: number;
+	edgeCount: number;
+	loopCount: number;
+	joinCount: number;
+	/** Concise topological flow summary (e.g. `produce(alice) → check(run) → evaluate(pool:rev) [loop: evaluate→produce max=2]`). */
+	flow: string;
+	/** Node IDs in topological order. */
+	nodes: string[];
+	/** True when every non-independent agent node retains its static `goal` (directly cloneable via `fromWfId`). */
+	complete: boolean;
+	/** Agent node IDs missing `goal` on legacy archive skeletons (present only when `!complete`). */
+	missingGoals?: string[];
+	/** Supported override shape for `create_wf({ fromWfId })`. */
+	overrideMode: "top_level_or_nodes" | "nodes";
+	/** Sole entry agent node ID when `overrideMode === "top_level_or_nodes"`. */
+	soleEntryAgent?: string;
+	/** Agent node IDs that can be patched via `nodes: { <id>: { ... } }`. */
+	agentNodes: string[];
+	/** Targets that no longer resolve in the current team/scope and need rebinding before cloning. */
+	rebindNeeded?: GetWfJsonTemplateRebindIssue[];
+}
+
 export interface GetWfJsonSnapshot {
 	schemaVersion: 1;
 	scope: { actor: string; role: string; department: string };
@@ -610,6 +645,8 @@ export interface GetWfJsonSnapshot {
 	};
 	/** Runtime capability & dynamic restriction view (populated when `section === "capabilities"`). */
 	capabilities?: GetWfJsonCapabilities;
+	/** Reusable recent workflow topologies in scope (populated when `section === "templates"`). */
+	templates?: GetWfJsonTemplateEntry[];
 	/** Process-level runtime drift snapshot (populated on overview snapshots ONLY when `runtime.drifted === true`). */
 	runtime?: RuntimeVersionSnapshot;
 	/** Ordered batch zero-side-effect integration preview (populated when `include` contains `"integration"`). */

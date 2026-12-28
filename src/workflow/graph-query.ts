@@ -71,6 +71,7 @@ import {
 	applyTextMaxCharsBudget,
 	buildNoIntegrableWorktreesAttachment,
 	buildSerializedIntegrationAttachment,
+	buildWorkflowTemplatesList,
 	computeOrchestrationStats,
 	executeBatchWfJsonQuery,
 	executeBatchWfTextQuery,
@@ -82,6 +83,8 @@ import {
 	formatCapabilitiesJsonEnvelope,
 	formatProfilesJsonEnvelope,
 	formatSingleTaskJsonEnvelope,
+	formatTemplatesJsonEnvelope,
+	formatWorkflowTemplatesText,
 	normalizeGetWfDetail,
 	normalizeGetWfMaxChars,
 	normalizeRequestedWfIds,
@@ -1139,6 +1142,27 @@ function getWfJsonForHost(
 			...(maxChars !== undefined ? { maxChars } : {}),
 		});
 	}
+	if (section === "templates") {
+		const visibleLive = Object.values(ledger.workflows).filter((w) => actorScope.canViewWorkflow(w));
+		const visibleArchived = [...readWorkflowHistoryMap(host.paths).values()].filter((h) =>
+			actorScope.canViewArchivedWorkflow(h),
+		);
+		const templates = buildWorkflowTemplatesList({
+			liveWorkflows: visibleLive,
+			archivedWorkflows: visibleArchived,
+			team,
+			actor,
+			actorRole: actor === "boss" ? "boss" : (team.members[actor]?.role ?? "worker"),
+			actorDepartment: actorScope.ownerDept,
+			detail,
+		});
+		return formatTemplatesJsonEnvelope({
+			scope,
+			now,
+			templates,
+			...(maxChars !== undefined ? { maxChars } : {}),
+		});
+	}
 
 	if (section === "plan") {
 		const rootRec = [...host.assignedTasks.values()].find((r) => r.target === "boss" && r.state === "active");
@@ -1561,6 +1585,22 @@ export function getWfTextForHost(
 	}
 	if (section === "capabilities") {
 		return applyTextMaxCharsBudget(formatCapabilitiesText(buildHostCapabilities(host, actor, team)), maxChars);
+	}
+	if (section === "templates") {
+		const visibleLive = Object.values(ledger.workflows).filter((w) => actorScope.canViewWorkflow(w));
+		const visibleArchived = [...readWorkflowHistoryMap(host.paths).values()].filter((h) =>
+			actorScope.canViewArchivedWorkflow(h),
+		);
+		const templates = buildWorkflowTemplatesList({
+			liveWorkflows: visibleLive,
+			archivedWorkflows: visibleArchived,
+			team,
+			actor,
+			actorRole: actor === "boss" ? "boss" : (team.members[actor]?.role ?? "worker"),
+			actorDepartment: actorScope.ownerDept,
+			detail,
+		});
+		return applyTextMaxCharsBudget(formatWorkflowTemplatesText(templates, detail), maxChars);
 	}
 	if (section === "plan") {
 		return applyTextMaxCharsBudget(hooks.getTaskText({ section: "plan" }), maxChars);

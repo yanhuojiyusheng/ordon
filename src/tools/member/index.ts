@@ -28,7 +28,7 @@ export function createMemberTools(
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (
 		taskId?: string,
-		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities",
+		section?: "all" | "changes" | "ready" | "decisions" | "profiles" | "capabilities" | "templates",
 		filter?: { member?: string; module?: string },
 		format?: "text" | "json" | "definition",
 		include?: readonly GetWfIncludeItem[],
