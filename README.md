@@ -11,7 +11,7 @@ A multi-agent collaboration plugin for [pi](https://pi.dev): the foreground sess
 
 > **Let the model handle judgment, planning, creation, and acceptance; let the program handle recording, synchronization, scheduling, and repetitive operations.**
 
-Status: **v0.8.12** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/ordon <any text>` to start a task, `/ordon cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/ordon/`.
+Status: **v0.9.0** — hierarchical teams (boss → manager → worker/reviewer/explorer), members with codenames, bulk hire/fire, a shared board, per-turn state injection, a **single-line status bar** interface (no full-screen frame, no proxying the footer), `/ordon <any text>` to start a task, `/ordon cost` to inspect spend, and **`Task` contracts decoupled from `Plan` self-drive**: everyone shares a popup-free three-state `plan` tool, and hiring joins directly within `maxTeamSize` (no approval popups). State lives in `.pi/ordon/`.
 
 ## Install
 
@@ -505,7 +505,7 @@ One project directory holds one `.pi/ordon/`; two bosses never share state. Mult
 ## Configuration Defaults
 
 <!-- AUTO-GENERATED:CONFIG:START -->
-> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.8.12` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
+> Auto-synced from `DEFAULT_CONFIG` in `src/team/types.ts` and `package.json` (version `v0.9.0` · Node `>=22.19.0`; refresh with `pnpm docs:sync`).
 
 | Config Key | Default |
 | --- | --- |

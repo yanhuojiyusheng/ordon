@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-28
+
 ### New Features
 
 - **Direct Integration Snapshot Binding for Read-Only Workflows (`create_wf({ snapshotId })` / `nodes[id].snapshotId` / `presets[p].snapshotId`)**: Extended integration snapshots (`snap-*`) directly to read-only Agent steps (`explorer`, `reviewer`, `independent: true`, `readOnly: true`) and `{ run }` gates across 1-node shortcuts, multi-node graphs, presets, clones (`fromWfId`), and `update_wf` topology edits (`src/tools/wf-schema.ts`, `src/workflow/graph-types.ts`, `src/workflow/graph-compiler.ts`, `src/workflow/graph-sanitize.ts`, `src/workflow/graph-store.ts`, `src/workflow/graph/context.ts`, `src/workflow/graph/create-wf.ts`, `src/workflow/graph/update-wf-topology.ts`, `src/workflow/graph/transitions.ts`, `src/workflow/graph/effects.ts`, `src/workflow/tasks/execution.ts`, `src/workflow/tasks/dispatch.ts`, `src/workflow/runtime.ts`, `src/workflow/wf-snapshot.ts`, `src/tui/view/wf-code.ts`):

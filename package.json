@@ -1,6 +1,6 @@
 {
 	"name": "ordon-core",
-	"version": "0.8.12",
+	"version": "0.9.0",
 	"description": "Domain-agnostic multi-agent collaboration microkernel for pi",
 	"type": "module",
 	"repository": {
