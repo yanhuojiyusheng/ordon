@@ -850,7 +850,8 @@ export async function insertTaskForHost(
 	if (sessionId) host.releaseTaskSession ??= lockTaskSession(host.paths, sessionId);
 	// Pre-sample worktree metadata BEFORE entering `mutateAssignedTasks` so single-record lookups and dependency
 	// checks never spawn git worktree discovery inside the 500ms `state.sqlite` lock.
-	const preWorktreeBranch = opts.worktreeId ? host.worktreeOf(opts.worktreeId)?.branch : undefined;
+	const preWorktree = opts.worktreeId ? host.worktreeOf(opts.worktreeId) : undefined;
+	const preWorktreeBranch = preWorktree && !isSnapshotWorktree(preWorktree) ? preWorktree.branch : undefined;
 	const preDepWorktrees = new Map<string, boolean>();
 	if (normalizedDeps && normalizedDeps.length > 0) {
 		for (const dep of normalizedDeps) {

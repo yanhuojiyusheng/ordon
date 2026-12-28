@@ -3540,8 +3540,10 @@ export class StewardRuntime {
 			return this.worktrees.bindMemberWorktree(member, home);
 		}
 		if (currentDir && !isActiveTaskWriter) {
-			const isDeptDir = this.worktrees.worktreeList().some((wt) => wt.kind === "department" && wt.path === currentDir);
-			if (isDeptDir) return this.worktrees.releaseWorktree(member);
+			const isDeptOrSnapDir = this.worktrees
+				.worktreeList()
+				.some((wt) => (wt.kind === "department" || wt.kind === "snapshot") && wt.path === currentDir);
+			if (isDeptOrSnapDir) return this.worktrees.releaseWorktree(member);
 		}
 		return undefined;
 	}
@@ -3745,9 +3747,13 @@ export class StewardRuntime {
 				if (wf.status === "completed" || wf.status === "cancelled") continue;
 				let runningNode = false;
 				for (const node of Object.values(wf.nodes)) {
-					if (node.state !== "running") continue;
-					runningNode = true;
-					if (node.snapshotWorktreeId) workflow.add(node.snapshotWorktreeId);
+					if (node.state === "running") {
+						runningNode = true;
+						if (node.snapshotWorktreeId) workflow.add(node.snapshotWorktreeId);
+						if (node.snapshotId) workflow.add(node.snapshotId);
+					} else if (node.state === "waiting" && node.snapshotId) {
+						workflow.add(node.snapshotId);
+					}
 				}
 				if (runningNode) runningWorkflowIds.add(wf.id);
 				for (const drain of wf.drainingTasks ?? []) {

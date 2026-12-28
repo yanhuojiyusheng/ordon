@@ -24,6 +24,7 @@ import {
 	activeManagerOfDepartment,
 	ancestorManagersOf,
 	departmentOf,
+	isSameOrDirectChildDepartment,
 	resolveDepartmentManagerTarget,
 } from "../../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
@@ -80,6 +81,8 @@ import {
 	formatDeliverWorktreeDiffDetailed,
 	git,
 	headCommitOf,
+	headTreeOf,
+	inspectWorkingTreeDirtiness,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
@@ -190,6 +193,7 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
 			...(defNode.readOnly !== undefined ? { readOnly: defNode.readOnly } : {}),
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
+			...(defNode.snapshotId ? { snapshotId: defNode.snapshotId } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
 			// `pipe` is allowed on agent and pure join nodes: run nodes carry `pipe: "none"` in the record, and re-injecting it
@@ -248,12 +252,15 @@ export function mergePartialWorkflowNodes(
 		}
 		if (patch.run !== undefined) {
 			const nextIntegration = patch.integration ?? base.integration;
+			const nextSnapshotId =
+				patch.snapshotId !== undefined ? patch.snapshotId.trim() || undefined : base.snapshotId;
 			const nextJoin = patch.join ?? base.join;
 			const nextCancelRest = patch.cancelRest ?? base.cancelRest;
 			const nextOnFail = patch.onFail ?? base.onFail;
 			merged[nid] = {
 				run: Array.isArray(patch.run) ? [...patch.run] : patch.run,
 				...(nextIntegration !== undefined ? { integration: nextIntegration } : {}),
+				...(nextSnapshotId ? { snapshotId: nextSnapshotId } : {}),
 				...(nextJoin !== undefined ? { join: nextJoin } : {}),
 				...(nextCancelRest !== undefined ? { cancelRest: nextCancelRest } : {}),
 				...(nextOnFail !== undefined ? { onFail: nextOnFail } : {}),
@@ -280,6 +287,11 @@ export function mergePartialWorkflowNodes(
 		if (patch.refs !== undefined) next.refs = [...patch.refs];
 		if (patch.readOnly !== undefined) next.readOnly = patch.readOnly;
 		if (patch.isolate !== undefined) next.isolate = patch.isolate;
+		if (patch.snapshotId !== undefined) {
+			const cleanSnap = patch.snapshotId.trim();
+			if (cleanSnap) next.snapshotId = cleanSnap;
+			else delete next.snapshotId;
+		}
 		if (patch.contextMode !== undefined) next.contextMode = patch.contextMode;
 		if (patch.independent !== undefined) {
 			next.independent = patch.independent;
@@ -332,6 +344,7 @@ export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryR
 			...(defNode.writeScope !== undefined ? { writeScope: [...defNode.writeScope] } : {}),
 			...(defNode.readOnly !== undefined ? { readOnly: defNode.readOnly } : {}),
 			...(defNode.isolate !== undefined ? { isolate: defNode.isolate } : {}),
+			...(defNode.snapshotId ? { snapshotId: defNode.snapshotId } : {}),
 			...(origNode?.contextMode !== undefined ? { contextMode: origNode.contextMode } : {}),
 			...(defNode.independent !== undefined ? { independent: defNode.independent } : {}),
 			// `pipe` is allowed on agent and pure join nodes (never on run nodes).
@@ -1287,6 +1300,211 @@ export function firstBlockedNonBossRunCommand(
 	return undefined;
 }
 
+export interface IntegrationSnapshotTreeSample {
+	ok: true;
+	treeSha: string;
+	headCommit?: string;
+}
+
+export interface IntegrationSnapshotTreeSampleError {
+	ok: false;
+	reason: string;
+}
+
+/**
+ * Sample an integration snapshot checkout's live Git tree and fail closed if it is missing,
+ * dirty, unreadable, or diverged from the captured `snapshotMeta.treeSha`.
+ */
+export function sampleIntegrationSnapshotTree(
+	snapRec: WorktreeRecord,
+): IntegrationSnapshotTreeSample | IntegrationSnapshotTreeSampleError {
+	if (!existsSync(snapRec.path)) {
+		return { ok: false, reason: `snapshot checkout directory is missing on disk (${snapRec.path})` };
+	}
+	const dirtiness = inspectWorkingTreeDirtiness(snapRec.path);
+	if (!dirtiness.ok) {
+		return { ok: false, reason: "snapshot working tree status is unreadable" };
+	}
+	if (dirtiness.count > 0) {
+		const sample = dirtiness.files.slice(0, 3).join(", ");
+		return {
+			ok: false,
+			reason: `snapshot checkout has ${dirtiness.count} uncommitted modification(s)${sample ? ` (${sample})` : ""}`,
+		};
+	}
+	const liveTree = headTreeOf(snapRec.path);
+	if (!liveTree) {
+		return { ok: false, reason: "could not read Git tree SHA from snapshot HEAD" };
+	}
+	const expectedTree = snapRec.snapshotMeta?.treeSha?.trim();
+	if (expectedTree && liveTree !== expectedTree) {
+		return {
+			ok: false,
+			reason: `snapshot HEAD tree (${liveTree.slice(0, 12)}) differs from recorded tree (${expectedTree.slice(0, 12)})`,
+		};
+	}
+	const headCommit = headCommitOf(snapRec.path);
+	return { ok: true, treeSha: liveTree, ...(headCommit ? { headCommit } : {}) };
+}
+
+/**
+ * Validate that `actor` may bind a read-only Agent or `{ run }` node to an existing user-created
+ * integration snapshot (`snap-*`), and that the snapshot checkout is intact and unmutated.
+ */
+export function validateNodeSnapshotBinding(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	nodeId: string,
+	snapshotId: string,
+): { ok: true; record: WorktreeRecord; treeSha: string; headCommit?: string } | { ok: false; message: string } {
+	const cleanId = snapshotId.trim();
+	if (!cleanId) {
+		return { ok: false, message: `node "${nodeId}": snapshotId must be a non-empty string.` };
+	}
+	const wt = host.worktreeOf(cleanId);
+	if (!wt || !existsSync(wt.path)) {
+		return {
+			ok: false,
+			message: `node "${nodeId}": integration snapshot "${cleanId}" does not exist (create one first with worktree({ action: "snapshot", ... })).`,
+		};
+	}
+	if (!isSnapshotWorktree(wt) || !wt.snapshotMeta) {
+		return {
+			ok: false,
+			message: `node "${nodeId}": "${cleanId}" is not a user-created integration snapshot.`,
+		};
+	}
+	if (actor !== "boss") {
+		const mgr = findMember(team, actor);
+		const mgrDept = (mgr?.department ?? "").trim();
+		const wtDept = (wt.department ?? "").trim();
+		const inDeptScope = Boolean(
+			mgrDept &&
+				wtDept &&
+				(wtDept === mgrDept ||
+					isSameOrDirectChildDepartment(team, wtDept, mgrDept) ||
+					actingSuperiorOfDepartment(team, wtDept) === actor),
+		);
+		const authorized = wt.owner === actor || inDeptScope;
+		if (!authorized) {
+			return {
+				ok: false,
+				message: `node "${nodeId}": integration snapshot "${cleanId}" is outside your department's scope.`,
+			};
+		}
+	}
+	const sampled = sampleIntegrationSnapshotTree(wt);
+	if (!sampled.ok) {
+		return {
+			ok: false,
+			message: `node "${nodeId}": integration snapshot "${cleanId}" failed integrity check (${sampled.reason}); recreate the snapshot before inspecting it.`,
+		};
+	}
+	return {
+		ok: true,
+		record: wt,
+		treeSha: sampled.treeSha,
+		...(sampled.headCommit ? { headCommit: sampled.headCommit } : {}),
+	};
+}
+
+/** Validate every explicit `node.snapshotId` across one or more compiled workflow components. */
+export function validateWorkflowSnapshotBindings(
+	host: RuntimeHost,
+	team: Team,
+	actor: string,
+	nodeLists: readonly (readonly GraphNodeRecord[])[],
+): { ok: true } | { ok: false; message: string } {
+	const validated = new Map<string, { ok: true } | { ok: false; message: string }>();
+	for (const list of nodeLists) {
+		for (const node of list) {
+			if (!node.snapshotId) continue;
+			if (node.kind === "agent" && !node.readOnly) {
+				return {
+					ok: false,
+					message: `Refused: node "${node.id}": snapshotId requires a read-only agent node (explorer, reviewer, independent: true, or readOnly: true).`,
+				};
+			}
+			const cacheKey = `${actor}\0${node.snapshotId}`;
+			const cached = validated.get(cacheKey);
+			if (cached) {
+				if (!cached.ok) {
+					return { ok: false, message: `Refused: ${cached.message.replace(/^node "[^"]+": /, `node "${node.id}": `)}` };
+				}
+				continue;
+			}
+			const res = validateNodeSnapshotBinding(host, team, actor, node.id, node.snapshotId);
+			if (!res.ok) {
+				validated.set(cacheKey, res);
+				return { ok: false, message: `Refused: ${res.message}` };
+			}
+			validated.set(cacheKey, { ok: true });
+		}
+	}
+	return { ok: true };
+}
+
+/** Build the structured `[SNAPSHOT SUBJECT]` context header injected into read-only agents bound to an integration snapshot. */
+export function buildSnapshotSubjectBlock(
+	snapRec: WorktreeRecord,
+	headCommit: string | undefined,
+	treeSha: string,
+): string {
+	const meta = snapRec.snapshotMeta;
+	const baseRev = snapRec.baseCommit ? `${snapRec.base}@${snapRec.baseCommit.slice(0, 8)}` : snapRec.base || "unknown";
+	const headTag = headCommit ? headCommit.slice(0, 8) : "?";
+	const inputsText = meta?.inputs?.length
+		? meta.inputs.map((item) => `${item.id}@${item.commit.slice(0, 8)}`).join(", ")
+		: "(none)";
+	const lines = [
+		`[SNAPSHOT SUBJECT] ${snapRec.taskId}`,
+		`Worktree: ${snapRec.path} (read-only integration snapshot; session [CWD] bound directly)`,
+		`HEAD: ${headTag} · Tree: ${treeSha.slice(0, 12)} (${treeSha}) · Mode: ${meta?.mode ?? "squash"} · Base: ${baseRev}`,
+		`Inputs (${meta?.inputs?.length ?? 0}): ${inputsText}`,
+		"Target note: your session [CWD] is bound directly to this read-only integration snapshot. Inspect files and run read-only checks relative to [CWD] — do not evaluate the main repository branch instead.",
+	];
+	const diff = formatDeliverWorktreeDiffDetailed(snapRec);
+	if (diff?.text) {
+		lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
+	}
+	return lines.join("\n");
+}
+
+/** Build the snapshot verification metadata payload shared by reviewer and `{ run }` tree attestations. */
+export function snapshotVerificationMetaOf(
+	snapRec: WorktreeRecord,
+	fallbackOwner: string,
+): {
+	snapshot: {
+		treeSha: string;
+		mode: NonNullable<WorktreeRecord["snapshotMeta"]>["mode"];
+		baseBranch: string;
+		baseCommit: string;
+		targetDir: string;
+		owner: string;
+		department?: string;
+		inputs: Array<{ id: string; commit: string }>;
+		subjectId?: string;
+	};
+} | undefined {
+	const meta = snapRec.snapshotMeta;
+	if (!meta?.treeSha) return undefined;
+	return {
+		snapshot: {
+			treeSha: meta.treeSha,
+			mode: meta.mode,
+			baseBranch: snapRec.base,
+			baseCommit: snapRec.baseCommit ?? "",
+			targetDir: snapRec.parentPath ?? snapRec.root,
+			owner: snapRec.owner ?? fallbackOwner,
+			...(snapRec.department ? { department: snapRec.department } : {}),
+			inputs: meta.inputs.map((item) => ({ id: item.id, commit: item.commit })),
+			...(meta.subjectId ? { subjectId: meta.subjectId } : {}),
+		},
+	};
+}
+
 export function validateNonBossRunNodes(
 	host: RuntimeHost,
 	owner: string,
@@ -1296,9 +1514,11 @@ export function validateNonBossRunNodes(
 	existing?: GraphWorkflowRecord,
 ): { ok: true } | { ok: false; message: string } {
 	if (owner === "boss") return { ok: true };
-	const baseCwd = workflowRunGuardBaseCwd(host, wfId, ownerDepartment, existing);
+	const defaultBaseCwd = workflowRunGuardBaseCwd(host, wfId, ownerDepartment, existing);
 	for (const node of Object.values(nodes)) {
 		if (node.kind !== "run" || !node.run?.length) continue;
+		const snapWt = node.snapshotId ? host.worktreeOf(node.snapshotId) : undefined;
+		const baseCwd = snapWt && isSnapshotWorktree(snapWt) ? snapWt.path : defaultBaseCwd;
 		const bad = firstBlockedNonBossRunCommand(host, owner, wfId, baseCwd, node.run);
 		if (bad) {
 			return {
@@ -1346,7 +1566,7 @@ export function workflowHasMutatingRun(host: RuntimeHost, wf: GraphWorkflowRecor
 	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
 	return wf.nodeOrder.some((id) => {
 		const node = ownNode(wf, id);
-		if (!node || node.state === "skipped" || node.kind !== "run" || !node.run?.length) return false;
+		if (!node || node.state === "skipped" || node.kind !== "run" || !node.run?.length || node.snapshotId) return false;
 		return !runNodeIsReadOnly(node, baseCwd);
 	});
 }
@@ -1631,6 +1851,27 @@ export function formatCompletedOrSettlementCard(
 	}
 	const wtLine = formatWorktreeSummaryLine(host, wf);
 	if (wtLine) lines.push(wtLine);
+	const snapNodes = wf.nodeOrder
+		.map((id) => ownNode(wf, id))
+		.filter((n): n is GraphNodeRecord => Boolean(n?.snapshotId && n.state !== "skipped" && n.state !== "waiting"));
+	if (snapNodes.length > 0) {
+		const snapParts: string[] = [];
+		const seen = new Set<string>();
+		for (const n of snapNodes) {
+			const sid = n.snapshotId!;
+			const status = n.artifactStaleOnComplete
+				? "DRIFTED (attestation skipped)"
+				: n.artifactDigest?.startsWith("git:")
+					? `tree ${n.artifactDigest.slice(4, 16)}${n.verdict ? ` (${n.verdict} attested)` : " (clean)"}`
+					: "bound";
+			const entry = `${sid} · ${status}`;
+			if (!seen.has(entry)) {
+				seen.add(entry);
+				snapParts.push(entry);
+			}
+		}
+		if (snapParts.length > 0) lines.push(`Snapshot: ${snapParts.join(" ; ")}`);
+	}
 
 	const outputNodes = wf.outputNodes
 		.map((id) => ownNode(wf, id))
@@ -1710,6 +1951,27 @@ export function formatBlockedCard(
 	}
 	const wtLine = formatWorktreeSummaryLine(host, wf);
 	if (wtLine) lines.push(wtLine);
+	const snapNodes = wf.nodeOrder
+		.map((id) => ownNode(wf, id))
+		.filter((n): n is GraphNodeRecord => Boolean(n?.snapshotId && n.state !== "skipped" && n.state !== "waiting"));
+	if (snapNodes.length > 0) {
+		const snapParts: string[] = [];
+		const seen = new Set<string>();
+		for (const n of snapNodes) {
+			const sid = n.snapshotId!;
+			const status = n.artifactStaleOnComplete
+				? "DRIFTED (attestation skipped)"
+				: n.artifactDigest?.startsWith("git:")
+					? `tree ${n.artifactDigest.slice(4, 16)}${n.verdict ? ` (${n.verdict} attested)` : " (clean)"}`
+					: "bound";
+			const entry = `${sid} · ${status}`;
+			if (!seen.has(entry)) {
+				seen.add(entry);
+				snapParts.push(entry);
+			}
+		}
+		if (snapParts.length > 0) lines.push(`Snapshot: ${snapParts.join(" ; ")}`);
+	}
 	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 900, "…")}`);
 	if (node.gateResults?.length) {
 		lines.push(`Run: ${formatGateSummary(node.gateResults)}`);

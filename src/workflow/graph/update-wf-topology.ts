@@ -49,6 +49,7 @@ import {
 	resolveActorScope,
 	staleWorkflowActor,
 	validateNonBossRunNodes,
+	validateWorkflowSnapshotBindings,
 } from "./context.js";
 import { executeEffects } from "./effects.js";
 import { advanceInLock, newEffects, ownEdgeStateOf } from "./transitions.js";
@@ -1027,6 +1028,16 @@ export async function applyInFlightGraphPatchForHost(
 			if (!checkedRefs.ok) {
 				return { ok: false, status: "error", wfId: cleanId, message: `Refused: node "${id}": ${checkedRefs.error}` };
 			}
+		}
+	}
+
+	// Validate explicit integration snapshot bindings on newly added / modified nodes.
+	if (touchedIds.length > 0) {
+		const snapGuard = validateWorkflowSnapshotBindings(host, team, actor, [
+			touchedIds.map((id) => compiled.nodes[id]!),
+		]);
+		if (!snapGuard.ok) {
+			return { ok: false, status: "blocked", wfId: cleanId, message: snapGuard.message };
 		}
 	}
 

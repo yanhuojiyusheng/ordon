@@ -1740,3 +1740,471 @@ describe("snapshot-verified atomic department merge (worktree merge snapshotId)"
 		expect(dirtyMerge.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toContain("uncommitted changes");
 	});
 });
+
+describe("workflow explicit integration snapshot binding (create_wf snapshotId)", () => {
+	it("binds Explorer cwd read-only to snap-*, holds snapshot during inspection, releases without deleting, and records Tree Provenance attestation", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "alice", role: "worker", department: "" },
+			{ name: "exp1", codename: "Scout", role: "explorer", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		writeFileSync(join(wtA.path, "feature.txt"), "from-wf-a\n");
+		git(wtA.path, ["add", "feature.txt"]);
+		git(wtA.path, ["commit", "-m", "feat: add feature.txt"]);
+
+		const bossMessages: string[] = [];
+		const rt = createRuntime(dir, bossMessages);
+		const setDirs: Array<{ member: string; dir: string | undefined }> = [];
+		const releasedDirs: Array<{ member: string; expectedDir?: string }> = [];
+		const runPrompts: Array<{ member: string; prompt: string }> = [];
+		let resolveExplorer!: (out: { status: "done" | "failed"; text: string }) => void;
+
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async (member: string, targetDir: string | undefined) => {
+			setDirs.push({ member, dir: targetDir });
+		};
+		rt.pool.releaseMemberDir = async (member: string, expectedDir?: string) => {
+			releasedDirs.push({ member, expectedDir });
+			return { confirmed: true };
+		};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (member: string, prompt: string) => {
+			runPrompts.push({ member, prompt });
+			return new Promise((resolve) => {
+				resolveExplorer = resolve;
+			});
+		};
+
+		const snapRes = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(snapRes.ok, snapRes.message).toBe(true);
+		const snapRec = snapRes.ok ? snapRes.record : undefined;
+		expect(snapRec).toBeDefined();
+		const snapId = snapRec!.taskId;
+		const snapTree = snapRec!.snapshotMeta!.treeSha;
+
+		// 1) Preview shows snapshot binding & automatic settlement without side effects
+		const preview = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: snapId,
+			goal: "Independently inspect this integration snapshot",
+			preview: true,
+		});
+		expect(preview.ok, preview.message).toBe(true);
+		expect(preview.preview).toBe(true);
+		expect(preview.message).toContain(`snapshot=${snapId}`);
+		expect(preview.message).toContain("read-only integration snapshot");
+		expect(preview.message).toContain("automatic");
+
+		// 2) Launch 1-node shortcut bound directly to snap-*
+		const launched = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: snapId,
+			goal: "Independently inspect this integration snapshot",
+		});
+		expect(launched.ok, launched.message).toBe(true);
+		const wfId = launched.wfId!;
+
+		await waitFor(() => runPrompts.length === 1);
+
+		// Session cwd was bound directly to the snapshot worktree (read-only, no pipeline worktree created)
+		expect(setDirs.some((e) => e.member === "exp1" && e.dir === snapRec!.path)).toBe(true);
+		const liveWf = readWorkflowLedger(paths).workflows[wfId];
+		expect(liveWf?.worktreeId).toBeUndefined();
+		expect(liveWf?.nodes.step?.snapshotId).toBe(snapId);
+		expect(liveWf?.nodes.step?.startArtifactDigest).toBe(`git:${snapTree}`);
+
+		// Assigned task brief carries structured [SNAPSHOT SUBJECT] with path, HEAD, Tree, Base, Inputs, and soft verdict hint
+		const stepTaskId = liveWf!.nodes.step!.taskId!;
+		const assigned = rt.assignedTasks.get(stepTaskId);
+		const briefContext = assigned?.brief?.context ?? "";
+		expect(briefContext).toContain(`[SNAPSHOT SUBJECT] ${snapId}`);
+		expect(briefContext).toContain(snapRec!.path);
+		expect(briefContext).toContain(snapTree.slice(0, 12));
+		expect(briefContext).toContain("wf-a");
+		expect(assigned?.text ?? "").toContain('deliver({ verdict: "pass" | "fail" })');
+
+		// 3) Snapshot is held while inspection is running: drop is refused
+		const wtTool = createWorktreeTool(() => rt);
+		const blockedDrop = await wtTool.execute(
+			"drop-held",
+			{ action: "drop", id: snapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(blockedDrop.isError).toBe(true);
+		expect(blockedDrop.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")).toMatch(/running workflow|in use/i);
+
+		// 4) Explorer delivers verdict: "pass" -> auto-completes, releases hold & cwd, preserves snapshot, records Tree Provenance
+		const sender = rt.reload().members.exp1!;
+		const deliv = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: "pass" | "fail" };
+						},
+					) => { ok: boolean; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId: stepTaskId,
+			expectedVersion: 1,
+			fields: {
+				summary: "Verified integration snapshot cleanly",
+				verdict: "pass",
+			},
+		});
+		expect(deliv.ok, deliv.text).toBe(true);
+		resolveExplorer({ status: "done", text: "delivered" });
+
+		await waitFor(() => !readWorkflowLedger(paths).workflows[wfId]);
+		await waitFor(() => releasedDirs.some((e) => e.member === "exp1" && e.expectedDir === snapRec!.path));
+
+		// Snapshot itself MUST remain intact on disk for subsequent merge/drop!
+		expect(rt.worktreeOf(snapId)).toBeDefined();
+		expect(existsSync(snapRec!.path)).toBe(true);
+
+		// Reviewer attestation is recorded in verification/<snapId>.json bound to exact treeSha
+		const verLedger = readTaskVerification(paths, snapId);
+		const revEntry = verLedger.entries.find((e) => e.source === "reviewer" && e.verificationId === `${wfId}/step`);
+		expect(revEntry).toBeDefined();
+		expect(revEntry?.ok).toBe(true);
+		expect(revEntry?.verificationScope).toBe("git_tree");
+		expect(revEntry?.fingerprint).toBe(`git:${snapTree}`);
+		expect(revEntry?.actor).toBe("exp1");
+
+		// worktree show surfaces the verified reviewer attestation in Tree Provenance
+		const shown = rt.inspectWorktree(snapId, { detail: "summary" });
+		expect(shown.ok).toBe(true);
+		expect(shown.message).toContain("current");
+		expect(shown.message).toContain(`${wfId}/step`);
+
+		// Completion card surfaces snapshot provenance
+		expect(bossMessages.some((m) => m.includes("[WF COMPLETED]") && m.includes(snapId) && m.includes("pass attested"))).toBe(true);
+
+		// Now that inspection finished, dropping the snapshot succeeds cleanly
+		const dropAfter = await wtTool.execute(
+			"drop-after",
+			{ action: "drop", id: snapId },
+			undefined,
+			undefined,
+			fakeCtx(),
+		);
+		expect(dropAfter.isError, JSON.stringify(dropAfter.content)).toBeFalsy();
+		expect(rt.worktreeOf(snapId)).toBeUndefined();
+	});
+
+	it("supports presets and { run, snapshotId } -> Explorer pipeline, holding snapshot for waiting nodes and recording both host & reviewer attestations", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "alice", role: "worker", department: "" },
+			{ name: "exp1", codename: "Lens", role: "explorer", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		writeFileSync(join(wtA.path, "only-in-snap.txt"), "hello-snap\n");
+		git(wtA.path, ["add", "only-in-snap.txt"]);
+		git(wtA.path, ["commit", "-m", "feat: only-in-snap"]);
+
+		const rt = createRuntime(dir);
+		const runPrompts: Array<{ member: string; prompt: string }> = [];
+		let resolveExplorer!: (out: { status: "done" | "failed"; text: string }) => void;
+
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (member: string, prompt: string) => {
+			runPrompts.push({ member, prompt });
+			return new Promise((resolve) => {
+				resolveExplorer = resolve;
+			});
+		};
+
+		const snapRes = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(snapRes.ok, snapRes.message).toBe(true);
+		const snapRec = snapRes.ok ? snapRes.record : undefined;
+		expect(snapRec).toBeDefined();
+		const snapId = snapRec!.taskId;
+		const snapTree = snapRec!.snapshotMeta!.treeSha;
+
+		// `only-in-snap.txt` does NOT exist in master root — only in snap-*!
+		expect(existsSync(join(dir, "only-in-snap.txt"))).toBe(false);
+
+		const created = await rt.createWf("boss", {
+			presets: {
+				snapAudit: {
+					target: "exp1",
+					independent: true,
+					snapshotId: snapId,
+					instructions: "Verify only-in-snap.txt strictly inside the snapshot.",
+				},
+			},
+			nodes: {
+				check: { run: ["test -f only-in-snap.txt"], snapshotId: snapId },
+				inspect: { use: "snapAudit", goal: "Inspect snapshot contents" },
+			},
+			edges: "check -> inspect",
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		await waitFor(() => runPrompts.length === 1);
+		const liveWf = readWorkflowLedger(paths).workflows[wfId];
+		expect(liveWf?.nodes.check?.state).toBe("passed");
+		expect(liveWf?.nodes.check?.artifactDigest).toBe(`git:${snapTree}`);
+		expect(liveWf?.worktreeId).toBeUndefined();
+
+		// Host check attestation is already recorded on snap-*
+		const verAfterCheck = readTaskVerification(paths, snapId);
+		expect(verAfterCheck.entries.some((e) => e.source === "host" && e.verificationId === `${wfId}/check` && e.ok)).toBe(true);
+
+		const stepTaskId = liveWf!.nodes.inspect!.taskId!;
+		const sender = rt.reload().members.exp1!;
+		const delivPipe = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: "pass" | "fail" };
+						},
+					) => { ok: boolean; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId: stepTaskId,
+			expectedVersion: 1,
+			fields: {
+				summary: "Independent inspection passed",
+				verdict: "pass",
+			},
+		});
+		expect(delivPipe.ok, delivPipe.text).toBe(true);
+		resolveExplorer({ status: "done", text: "done" });
+
+		await waitFor(() => !readWorkflowLedger(paths).workflows[wfId]);
+		const verFinal = readTaskVerification(paths, snapId);
+		expect(verFinal.entries.some((e) => e.source === "host" && e.verificationId === `${wfId}/check` && e.ok)).toBe(true);
+		expect(verFinal.entries.some((e) => e.source === "reviewer" && e.verificationId === `${wfId}/inspect` && e.ok)).toBe(true);
+		expect(rt.worktreeOf(snapId)).toBeDefined();
+	});
+
+	it("skips Tree Provenance attestation and warns if snapshot mutates during review", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "alice", role: "worker", department: "" },
+			{ name: "exp1", codename: "Watch", role: "explorer", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		writeFileSync(join(wtA.path, "clean.txt"), "v1\n");
+		git(wtA.path, ["add", "clean.txt"]);
+		git(wtA.path, ["commit", "-m", "feat: clean"]);
+
+		const bossMessages: string[] = [];
+		const warnings: string[] = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				bossMessages.push(text);
+				return true;
+			},
+			onWarning: (w) => warnings.push(w),
+			idleCoalesceMs: 0,
+		});
+		runtimes.push(rt);
+		let resolveExplorer!: (out: { status: "done" | "failed"; text: string }) => void;
+		let started = false;
+
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async () => {
+			started = true;
+			return new Promise((resolve) => {
+				resolveExplorer = resolve;
+			});
+		};
+
+		const snapRes = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(snapRes.ok).toBe(true);
+		const snapRec = snapRes.ok ? snapRes.record : undefined;
+		const snapId = snapRec!.taskId;
+
+		const launched = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: snapId,
+			goal: "Inspect clean snapshot",
+		});
+		expect(launched.ok, launched.message).toBe(true);
+		const wfId = launched.wfId!;
+		await waitFor(() => started);
+
+		// Tamper with snapshot directory mid-review
+		writeFileSync(join(snapRec!.path, "tamper.txt"), "dirty\n");
+
+		const stepTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.step!.taskId!;
+		const sender = rt.reload().members.exp1!;
+		const delivDrift = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: "pass" | "fail" };
+						},
+					) => { ok: boolean; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId: stepTaskId,
+			expectedVersion: 1,
+			fields: {
+				summary: "Looks good",
+				verdict: "pass",
+			},
+		});
+		expect(delivDrift.ok, delivDrift.text).toBe(true);
+		resolveExplorer({ status: "done", text: "done" });
+
+		await waitFor(() => !readWorkflowLedger(paths).workflows[wfId]);
+		const verLedger = readTaskVerification(paths, snapId);
+		expect(verLedger.entries.filter((e) => e.source === "reviewer")).toHaveLength(0);
+		expect(warnings.some((w) => w.includes(snapId) && w.includes("drifted"))).toBe(true);
+		expect(bossMessages.some((m) => m.includes("DRIFTED (attestation skipped)"))).toBe(true);
+	});
+
+	it("fails closed on writable targets, pure joins, missing/non-snapshot IDs, dirty snapshots, and out-of-scope managers", async () => {
+		const dir = initRepo();
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "alice", role: "worker", department: "" },
+			{ name: "exp1", codename: "Audit", role: "explorer", department: "" },
+			{ name: "m_eng", role: "manager", department: "eng" },
+			{ name: "eng_exp", codename: "EngExp", role: "explorer", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const wtA = createWorktree({ root: dir, taskId: "wf-a", owner: "alice" });
+		writeFileSync(join(wtA.path, "x.txt"), "x\n");
+		git(wtA.path, ["add", "x.txt"]);
+		git(wtA.path, ["commit", "-m", "feat: x"]);
+
+		const rt = createRuntime(dir);
+		const bossSnap = rt.createIntegrationSnapshot(["wf-a"], { owner: "boss" });
+		expect(bossSnap.ok).toBe(true);
+		const bossSnapRec = bossSnap.ok ? bossSnap.record : undefined;
+		expect(bossSnapRec).toBeDefined();
+		const snapId = bossSnapRec!.taskId;
+
+		// 1) Writable worker without readOnly is refused
+		const writableRefused = await rt.createWf("boss", {
+			target: "alice",
+			snapshotId: snapId,
+			goal: "Edit snapshot",
+		});
+		expect(writableRefused.ok).toBe(false);
+		expect(writableRefused.message).toMatch(/read-only/i);
+
+		// 2) Pure join node with snapshotId is refused
+		const joinRefused = await rt.createWf("boss", {
+			nodes: {
+				a: { target: "exp1", independent: true, goal: "Check" },
+				j: { join: "all", snapshotId: snapId },
+			},
+			edges: "a -> j",
+		});
+		expect(joinRefused.ok).toBe(false);
+		expect(joinRefused.message).toMatch(/Join node "j"/);
+
+		// 3) Missing snapshotId or non-snapshot worktree ID is refused
+		const missingRefused = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: "snap-missing00",
+			goal: "Check missing",
+		});
+		expect(missingRefused.ok).toBe(false);
+		expect(missingRefused.message).toMatch(/does not exist/i);
+
+		const nonSnapRefused = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: "wf-a",
+			goal: "Check wf-a",
+		});
+		expect(nonSnapRefused.ok).toBe(false);
+		expect(nonSnapRefused.message).toMatch(/not a user-created integration snapshot/i);
+
+		// 4) Out-of-scope Manager cannot bind Boss's snapshot
+		const outOfScopeRefused = await rt.createWf("m_eng", {
+			target: "eng_exp",
+			independent: true,
+			snapshotId: snapId,
+			goal: "Inspect boss snapshot",
+		});
+		expect(outOfScopeRefused.ok).toBe(false);
+		expect(outOfScopeRefused.message).toMatch(/outside your department's scope/i);
+
+		// 5) Dirty snapshot is refused at creation time
+		writeFileSync(join(bossSnapRec!.path, "dirty.txt"), "bad\n");
+		const dirtyRefused = await rt.createWf("boss", {
+			target: "exp1",
+			independent: true,
+			snapshotId: snapId,
+			goal: "Inspect dirty snapshot",
+		});
+		expect(dirtyRefused.ok).toBe(false);
+		expect(dirtyRefused.message).toMatch(/integrity check|uncommitted/i);
+	});
+});

@@ -715,6 +715,7 @@ function isValidArchivedTopology(raw: unknown): boolean {
 		if (node.pipe !== undefined && typeof node.pipe !== "string") return false;
 		if (node.refs !== undefined && (!Array.isArray(node.refs) || !node.refs.every((r) => typeof r === "string"))) return false;
 		if (node.integration !== undefined && typeof node.integration !== "string") return false;
+		if (node.snapshotId !== undefined && typeof node.snapshotId !== "string") return false;
 		if (node.run !== undefined && (!Array.isArray(node.run) || !node.run.every((c) => typeof c === "string"))) return false;
 		if (
 			node.join !== undefined &&

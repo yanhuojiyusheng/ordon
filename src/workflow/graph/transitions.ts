@@ -1913,6 +1913,8 @@ export type TaskDeliveredTransitionResult =
 			verdict?: "pass" | "fail";
 			/** Evaluated content digest bound to the node at delivery time (e.g. `"git:<treeSha>"`). */
 			artifactDigest?: string;
+			/** True when the bound content or integration snapshot drifted/changed during execution. */
+			artifactStaleOnComplete?: boolean;
 			/** Workflow worktree ID associated with this workflow when isolated. */
 			worktreeId?: string;
 			/** Present when this delivery completed a cooperative `effective: "handoff"` and re-dispatched the same node to `handoffTo`. */
@@ -2084,7 +2086,23 @@ export function applyTaskDeliveredInLock(
 	if (input.safeBrief) node.deliverableBrief = input.safeBrief;
 	else delete node.deliverableBrief;
 	node.evaluatedVersion = input.deliverableVersion;
-	if (workflowHasMutableContent(wf)) {
+	if (node.readOnly && node.snapshotId) {
+		const startDigest = node.startArtifactDigest;
+		const endDigest = input.preEndDigest;
+		if (startDigest && endDigest && startDigest === endDigest && endDigest.startsWith("git:")) {
+			node.artifactDigest = endDigest;
+			delete node.artifactStaleOnComplete;
+		} else if (startDigest || endDigest) {
+			node.artifactStaleOnComplete = true;
+			delete node.artifactDigest;
+			delete node.artifactRev;
+		} else {
+			delete node.artifactDigest;
+			delete node.artifactRev;
+			delete node.artifactStaleOnComplete;
+		}
+		delete node.startArtifactDigest;
+	} else if (workflowHasMutableContent(wf)) {
 		const pinnedOnSnapshot = Boolean(node.snapshotWorktreeId);
 		const endDigest = pinnedOnSnapshot ? (node.startArtifactDigest ?? input.preEndDigest) : input.preEndDigest;
 		if (node.readOnly) {
@@ -2178,6 +2196,7 @@ export function applyTaskDeliveredInLock(
 		wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
 		verdict: node.verdict,
 		...(node.artifactDigest ? { artifactDigest: node.artifactDigest } : {}),
+		...(node.artifactStaleOnComplete ? { artifactStaleOnComplete: true } : {}),
 		...(wf.worktreeId ? { worktreeId: wf.worktreeId } : {}),
 	};
 }

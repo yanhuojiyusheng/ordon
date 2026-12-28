@@ -157,6 +157,7 @@ export interface GetWfJsonNode {
 	handingOffTo?: string;
 	attempts?: GetWfJsonNodeAttempt[];
 	readOnly: boolean;
+	snapshotId?: string;
 	verdict?: "pass" | "fail";
 	taskId?: string;
 	blockReason?: string;
@@ -1625,6 +1626,7 @@ export function serializeLiveWorkflowForJson(
 			...(n.pendingHandoff ? { handingOffTo: n.pendingHandoff.toTarget } : {}),
 			...(attempts ? { attempts } : {}),
 			readOnly: n.kind === "run" || n.kind === "join" ? true : n.readOnly === true,
+			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 			...(n.verdict ? { verdict: n.verdict } : {}),
 			...(n.taskId ? { taskId: n.taskId } : {}),
 			...(blockReason ? { blockReason } : {}),
@@ -1795,6 +1797,7 @@ export interface GetWfDefinitionNode {
 	readOnly?: boolean;
 	context?: string;
 	isolate?: boolean;
+	snapshotId?: string;
 	contextMode?: string;
 	independent?: boolean;
 	pipe?: string;
@@ -1894,6 +1897,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			nodes[id] = {
 				run: (n.run ?? []).map((cmd) => redactCommandSecrets(cmd)),
 				...(n.integration ? { integration: n.integration } : {}),
+				...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
 			...(n.onFail ? { onFail: n.onFail } : {}),
@@ -1910,6 +1914,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			...(n.readOnly === true ? { readOnly: true } : {}),
 			...(n.context ? { context: redactCommandSecrets(n.context) } : {}),
 			...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 			...(n.contextMode ? { contextMode: n.contextMode } : {}),
 			...(n.independent === true ? { independent: true } : {}),
 			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
@@ -1979,6 +1984,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 			nodes[id] = {
 				run: n.run.map((cmd) => redactCommandSecrets(cmd)),
 				...(n.integration ? { integration: n.integration } : {}),
+				...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
 			...(n.onFail ? { onFail: n.onFail } : {}),
@@ -1993,6 +1999,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 				...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
 				...(n.readOnly === true ? { readOnly: true } : {}),
 				...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+				...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 				...(n.contextMode ? { contextMode: n.contextMode } : {}),
 				...(n.independent === true ? { independent: true } : {}),
 				...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
@@ -2184,6 +2191,7 @@ export function serializeArchivedWorkflowForJson(
 				...(topoNode?.onFail ? { onFail: topoNode.onFail } : {}),
 				...(n.assignedMember ? { assignedMember: n.assignedMember } : {}),
 				readOnly: n.kind === "run" || n.kind === "join" ? true : Boolean(topoNode?.readOnly),
+				...(topoNode?.snapshotId ? { snapshotId: topoNode.snapshotId } : {}),
 				...(n.verdict ? { verdict: n.verdict } : {}),
 				...(n.taskId ? { taskId: n.taskId } : {}),
 				...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
@@ -2339,6 +2347,7 @@ export function describeWorkflowSettlementMechanics(
 		nonSkippedNodes.some(
 			(n) =>
 				n.kind === "run" &&
+				!n.snapshotId &&
 				Array.isArray(n.run) &&
 				n.run.length > 0 &&
 				!n.run.every((cmd) => isReadOnlyCommand(cmd, options?.runBaseCwd)),
@@ -2351,7 +2360,8 @@ export function describeWorkflowSettlementMechanics(
 
 	const guaranteedPipelineWt =
 		hasPipelineWt ||
-		(canAllocatePipelineWt && nonSkippedNodes.some((n) => hasStarted(n) && (n.kind === "run" || usesPipelineWt(n))));
+		(canAllocatePipelineWt &&
+			nonSkippedNodes.some((n) => hasStarted(n) && ((n.kind === "run" && !n.snapshotId) || usesPipelineWt(n))));
 	const hasStartedNonReadOnlyManager =
 		Boolean(recordedDeptWtId) ||
 		(!isMgr && Boolean(deptWtId)) ||

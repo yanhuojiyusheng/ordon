@@ -54,6 +54,7 @@ import {
 import {
 	buildDownstreamGateBlock,
 	buildPriorRoundBlock,
+	buildSnapshotSubjectBlock,
 	buildTaskHistoryMap,
 	buildUpstreamPipeBlock,
 	buildWfHistoryMap,
@@ -76,8 +77,10 @@ import {
 	resolveWorkflowEffectiveActor,
 	resolveWorkflowNotificationRecipient,
 	resolveWorkflowRunTarget,
+	sampleIntegrationSnapshotTree,
 	sampleNodeWorkspaceRef,
 	sampleWorkflowLiveDigest,
+	snapshotVerificationMetaOf,
 	workflowNeedsPipelineWorktree,
 	workflowOwnerOwnWorktreesDir,
 	workflowParticipantMembers,
@@ -491,17 +494,36 @@ async function dispatchAgent(
 			if (refsRes.ok && refsRes.block) parts.push(refsRes.block);
 		}
 		let pinnedSnapshot: ReturnType<typeof ensureWorkflowDrainSnapshot>;
+		let explicitSnapshot: { record: WorktreeRecord; treeSha: string; headCommit?: string } | undefined;
 		let pinnedPreStartDigest: string | undefined;
 		if (node.readOnly) {
 			for (const c of refreshedWf.contributors) {
 				if (!excludeTargets.includes(c)) excludeTargets.push(c);
 			}
-			pinnedSnapshot = ensureWorkflowDrainSnapshot(host, refreshedWf);
-			if (pinnedSnapshot && workflowHasMutableContent(refreshedWf)) {
-				pinnedPreStartDigest = sampleWorkflowLiveDigest(host, refreshedWf);
+			if (node.snapshotId) {
+				const snapRec = host.worktreeOf(node.snapshotId);
+				if (!snapRec || !isSnapshotWorktree(snapRec) || !snapRec.snapshotMeta) {
+					throw new Error(`integration snapshot "${node.snapshotId}" is missing or no longer a valid snapshot.`);
+				}
+				const sampled = sampleIntegrationSnapshotTree(snapRec);
+				if (!sampled.ok) {
+					throw new Error(`integration snapshot "${node.snapshotId}" failed integrity check (${sampled.reason}).`);
+				}
+				explicitSnapshot = {
+					record: snapRec,
+					treeSha: sampled.treeSha,
+					...(sampled.headCommit ? { headCommit: sampled.headCommit } : {}),
+				};
+				pinnedPreStartDigest = `git:${sampled.treeSha}`;
+				parts.push(buildSnapshotSubjectBlock(snapRec, sampled.headCommit, sampled.treeSha));
+			} else {
+				pinnedSnapshot = ensureWorkflowDrainSnapshot(host, refreshedWf);
+				if (pinnedSnapshot && workflowHasMutableContent(refreshedWf)) {
+					pinnedPreStartDigest = sampleWorkflowLiveDigest(host, refreshedWf);
+				}
+				const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files, wfHistoryMap, pinnedSnapshot);
+				if (subjectBlock) parts.push(subjectBlock);
 			}
-			const subjectBlock = buildWorkflowWorktreeSubjectBlock(host, refreshedWf, files, wfHistoryMap, pinnedSnapshot);
-			if (subjectBlock) parts.push(subjectBlock);
 		} else if (assignedWorktreeId && nodeIsNonReadOnlyManager(host, refreshedNode)) {
 			parts.push(
 				`[PIPELINE WORKTREE] Executing inside shared workflow worktree ${assignedWorktreeId}; child write workflows created under this task automatically branch from and merge back into ${assignedWorktreeId}.`,
@@ -513,7 +535,9 @@ async function dispatchAgent(
 		const requireVerdict = nodeRequiresExplicitVerdict(refreshedWf, node);
 		const goal = requireVerdict
 			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`.trim()
-			: (node.goal ?? "");
+			: explicitSnapshot
+				? `${node.goal ?? ""}\n\nOptional: pass deliver({ verdict: "pass" | "fail" }) to record your conclusion in snapshot ${explicitSnapshot.record.taskId}'s Tree Provenance.`.trim()
+				: (node.goal ?? "");
 		const effectiveActor = options?.actor ?? resolveWorkflowEffectiveActor(host.reload(), refreshedWf);
 		const effectiveGeneration = options?.actor !== undefined ? options.actorGeneration : undefined;
 		const res = await hooks.dispatchWorkflowTask({
@@ -527,7 +551,13 @@ async function dispatchAgent(
 			...(files.length ? { files } : {}),
 			...(node.writeScope?.length ? { writeScope: node.writeScope } : {}),
 			...(node.readOnly ? { readOnly: true } : {}),
-			...(assignedWorktreeId && !node.readOnly ? { worktreeId: assignedWorktreeId, isolate: true } : node.isolate !== undefined ? { isolate: node.isolate } : {}),
+			...(explicitSnapshot
+				? { worktreeId: explicitSnapshot.record.taskId }
+				: assignedWorktreeId && !node.readOnly
+					? { worktreeId: assignedWorktreeId, isolate: true }
+					: node.isolate !== undefined
+						? { isolate: node.isolate }
+						: {}),
 			...(node.contextMode ? { contextMode: node.contextMode } : {}),
 			...(node.independent ? { independent: true } : {}),
 			...(wf.parentWfId && (effectiveActor === wf.owner || effectiveActor === "boss")
@@ -562,12 +592,16 @@ async function dispatchAgent(
 			}
 			cur.taskId = res.taskId;
 			delete cur.handoffContext;
-			if (pinnedSnapshot) {
+			if (explicitSnapshot) {
+				cur.snapshotWorktreeId = explicitSnapshot.record.taskId;
+				if (explicitSnapshot.headCommit) cur.snapshotCommit = explicitSnapshot.headCommit;
+				cur.startArtifactDigest = `git:${explicitSnapshot.treeSha}`;
+			} else if (pinnedSnapshot) {
 				cur.snapshotWorktreeId = pinnedSnapshot.record.taskId;
 				cur.snapshotCommit = pinnedSnapshot.commit;
 				if (pinnedSnapshot.rev !== undefined) cur.snapshotRev = pinnedSnapshot.rev;
 			}
-			if (cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
+			if (!explicitSnapshot && cur.readOnly === true && workflowHasMutableContent(liveWf) && preStartDigest) {
 				recordWorkflowContentRevision(liveWf, preStartDigest, Date.now());
 				cur.startArtifactDigest = preStartDigest;
 			}
@@ -765,13 +799,33 @@ export function launchRun(
 		return { failure: { nodeId: node!.id, reason } };
 	};
 
+	const explicitSnapId = node.snapshotId?.trim() || undefined;
+	let explicitSnapRec: WorktreeRecord | undefined;
+	let explicitSnapPreTree: string | undefined;
+	if (explicitSnapId) {
+		const rec = host.worktreeOf(explicitSnapId);
+		if (!rec || !isSnapshotWorktree(rec) || !rec.snapshotMeta) {
+			return blockRun(
+				`integration snapshot "${explicitSnapId}" for run node "${node.id}" is missing or no longer a valid snapshot.`,
+			);
+		}
+		const sampled = sampleIntegrationSnapshotTree(rec);
+		if (!sampled.ok) {
+			return blockRun(
+				`integration snapshot "${explicitSnapId}" for run node "${node.id}" failed integrity check (${sampled.reason}).`,
+			);
+		}
+		explicitSnapRec = rec;
+		explicitSnapPreTree = sampled.treeSha;
+	}
+
 	// A write pipeline executes its run nodes inside the workflow's own pipeline worktree (never the repository root or
 	// the department main-branch worktree). This check must run on every launch — including workflows whose worktree was
 	// already allocated once (`wf.worktreeId === wf.id`) — because the directory can vanish while the ledger record/index
 	// survives; a missing or unusable worktree fails closed instead of falling back to the main repository/department
 	// directory. Outside a git repository (when no worktree was ever allocated), fall back to the main directory just
 	// like `dispatchAgent`.
-	const needsPipelineWorktree = workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id;
+	const needsPipelineWorktree = !explicitSnapRec && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id);
 	let allowNonGitFallback = false;
 	if (needsPipelineWorktree) {
 		if (wf.owner !== "boss" && wf.worktreeId !== wf.id) {
@@ -800,7 +854,14 @@ export function launchRun(
 		wf = ensured.wf;
 		node = ownNode(wf, nodeId) ?? node;
 	}
-	const target = resolveWorkflowRunTarget(host, wf);
+	const target = explicitSnapRec
+		? {
+				cwd: explicitSnapRec.path,
+				targetDir: explicitSnapRec.parentPath ?? explicitSnapRec.root,
+				isolated: false as const,
+				baseBranch: explicitSnapRec.base,
+			}
+		: resolveWorkflowRunTarget(host, wf);
 	if (needsPipelineWorktree && !allowNonGitFallback && !target.isolated) {
 		const reason = `failed to resolve isolated worktree for run node "${node.id}"`;
 		return blockRun(reason);
@@ -816,7 +877,7 @@ export function launchRun(
 	}
 
 	emitRunLaunchViz(host, wf, node, commands, triggerSender);
-	const runStartDigest = sampleWorkflowLiveDigest(host, wf);
+	const runStartDigest = explicitSnapPreTree ? `git:${explicitSnapPreTree}` : sampleWorkflowLiveDigest(host, wf);
 
 	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
@@ -896,29 +957,73 @@ export function launchRun(
 				}
 			}
 		}
-		const runEndDigest = sampleWorkflowLiveDigest(host, wf);
-		if (runEndDigest?.startsWith("git:") && (!runStartDigest || runStartDigest === runEndDigest) && results.length > 0) {
-			const wtRec = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
-			const fp = (wtRec && existsSync(wtRec.path) ? computeWorktreeContentFingerprint(wtRec.path) : undefined) ?? runEndDigest;
-			const ledgerTargetId = wf.worktreeId ?? wf.id;
-			const nowAt = Date.now();
-			for (const checkRes of results) {
-				recordTaskVerification(host.paths, ledgerTargetId, {
-					verificationId: `${wfId}/${nodeId}`,
-					command: checkRes.command,
-					relCwd: ".",
-					fingerprint: fp,
-					contentDigest: runEndDigest,
-					ok: checkRes.ok,
-					exitCode: checkRes.exitCode ?? null,
-					durationMs: checkRes.durationMs,
-					source: "host",
-					verificationScope: "git_tree",
-					actor: wf.owner,
-					...(checkRes.summary?.length ? { summary: checkRes.summary } : {}),
-					...(checkRes.errorSnippet ? { errorSnippet: checkRes.errorSnippet } : {}),
-					at: nowAt,
-				});
+		let runEndDigest: string | undefined;
+		let explicitSnapDriftReason: string | undefined;
+		if (explicitSnapRec && explicitSnapPreTree) {
+			const postSnap = sampleIntegrationSnapshotTree(explicitSnapRec);
+			if (postSnap.ok && postSnap.treeSha === explicitSnapPreTree) {
+				runEndDigest = `git:${postSnap.treeSha}`;
+				if (results.length > 0) {
+					const nowAt = Date.now();
+					const snapMeta = snapshotVerificationMetaOf(explicitSnapRec, wf.owner);
+					for (const checkRes of results) {
+						recordTaskVerification(
+							host.paths,
+							explicitSnapRec.taskId,
+							{
+								verificationId: `${wfId}/${nodeId}`,
+								command: checkRes.command,
+								relCwd: ".",
+								fingerprint: runEndDigest,
+								contentDigest: runEndDigest,
+								ok: checkRes.ok,
+								exitCode: checkRes.exitCode ?? null,
+								durationMs: checkRes.durationMs,
+								source: "host",
+								verificationScope: "git_tree",
+								actor: wf.owner,
+								...(checkRes.summary?.length ? { summary: checkRes.summary } : {}),
+								...(checkRes.errorSnippet ? { errorSnippet: checkRes.errorSnippet } : {}),
+								at: nowAt,
+							},
+							snapMeta,
+						);
+					}
+				}
+			} else {
+				explicitSnapDriftReason = postSnap.ok
+					? `snapshot tree changed during check (${explicitSnapPreTree.slice(0, 12)} -> ${postSnap.treeSha.slice(0, 12)})`
+					: postSnap.reason;
+				runEndDigest = `drifted:${explicitSnapDriftReason}`;
+				host.onWarning(
+					`Workflow ${wfId}/${nodeId}: integration snapshot ${explicitSnapRec.taskId} changed during run (${explicitSnapDriftReason}); tree attestation skipped.`,
+				);
+			}
+		} else {
+			runEndDigest = sampleWorkflowLiveDigest(host, wf);
+			if (runEndDigest?.startsWith("git:") && (!runStartDigest || runStartDigest === runEndDigest) && results.length > 0) {
+				const wtRec = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
+				const fp = (wtRec && existsSync(wtRec.path) ? computeWorktreeContentFingerprint(wtRec.path) : undefined) ?? runEndDigest;
+				const ledgerTargetId = wf.worktreeId ?? wf.id;
+				const nowAt = Date.now();
+				for (const checkRes of results) {
+					recordTaskVerification(host.paths, ledgerTargetId, {
+						verificationId: `${wfId}/${nodeId}`,
+						command: checkRes.command,
+						relCwd: ".",
+						fingerprint: fp,
+						contentDigest: runEndDigest,
+						ok: checkRes.ok,
+						exitCode: checkRes.exitCode ?? null,
+						durationMs: checkRes.durationMs,
+						source: "host",
+						verificationScope: "git_tree",
+						actor: wf.owner,
+						...(checkRes.summary?.length ? { summary: checkRes.summary } : {}),
+						...(checkRes.errorSnippet ? { errorSnippet: checkRes.errorSnippet } : {}),
+						at: nowAt,
+					});
+				}
 			}
 		}
 		await applyRunOutcome(host, hooks, wfId, nodeId, activation, (n, liveWf, now) => {
@@ -926,11 +1031,23 @@ export function launchRun(
 			n.state = ok ? "passed" : "failed";
 			n.evaluatedVersion = liveWf.round;
 			n.gateResults = results;
-			n.outputSummary = formatGateSummary(results);
+			n.outputSummary = explicitSnapDriftReason
+				? `${formatGateSummary(results)} [snapshot drifted: ${explicitSnapDriftReason}]`
+				: formatGateSummary(results);
 			if (runStartDigest && runEndDigest && runStartDigest !== runEndDigest) {
 				n.artifactStaleOnComplete = true;
 				delete n.artifactDigest;
 				delete n.artifactRev;
+			} else if (runEndDigest && runEndDigest.startsWith("git:")) {
+				if (explicitSnapRec) {
+					n.artifactDigest = runEndDigest;
+					delete n.artifactStaleOnComplete;
+				} else {
+					const rev = recordWorkflowContentRevision(liveWf, runEndDigest, now);
+					n.artifactDigest = runEndDigest;
+					if (rev !== undefined) n.artifactRev = rev;
+					delete n.artifactStaleOnComplete;
+				}
 			} else if (runEndDigest) {
 				const rev = recordWorkflowContentRevision(liveWf, runEndDigest, now);
 				n.artifactDigest = runEndDigest;
@@ -1103,8 +1220,12 @@ export async function executeEffects(
 		if (fx.runs.length > 0 || fx.dispatch.length > 0) {
 			const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			if (wf && wf.status === "running") {
+				const hasNonSnapshotRun = fx.runs.some((run) => {
+					const node = ownNode(wf, run.nodeId);
+					return Boolean(node && !node.snapshotId);
+				});
 				const needsWorktreeNow =
-					(fx.runs.length > 0 && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
+					(hasNonSnapshotRun && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
 					fx.dispatch.some((item) => {
 						const node = ownNode(wf, item.nodeId);
 						return Boolean(node && nodeUsesPipelineWorktree(host, node, wf));
@@ -1459,10 +1580,28 @@ export function onWorkflowTaskDeliveredForHost(
 					},
 				}
 			: before;
-	const preEndDigest =
-		!isDrainingTask && workflowHasMutableContent(digestView)
-			? sampleWorkflowLiveDigest(host, digestView)
-			: undefined;
+	let preEndDigest: string | undefined;
+	let explicitSnapDriftReason: string | undefined;
+	if (!isDrainingTask && nodeBefore?.readOnly && nodeBefore.snapshotId) {
+		const snapRec = host.worktreeOf(nodeBefore.snapshotId);
+		if (!snapRec || !isSnapshotWorktree(snapRec) || !snapRec.snapshotMeta) {
+			explicitSnapDriftReason = `integration snapshot "${nodeBefore.snapshotId}" vanished during review`;
+			preEndDigest = `drifted:${explicitSnapDriftReason}`;
+		} else {
+			const sampled = sampleIntegrationSnapshotTree(snapRec);
+			if (sampled.ok) {
+				preEndDigest = `git:${sampled.treeSha}`;
+				if (nodeBefore.startArtifactDigest && nodeBefore.startArtifactDigest !== preEndDigest) {
+					explicitSnapDriftReason = `snapshot tree changed during review (${nodeBefore.startArtifactDigest.slice(4, 16)} -> ${sampled.treeSha.slice(0, 12)})`;
+				}
+			} else {
+				explicitSnapDriftReason = sampled.reason;
+				preEndDigest = `drifted:${sampled.reason}`;
+			}
+		}
+	} else if (!isDrainingTask && workflowHasMutableContent(digestView)) {
+		preEndDigest = sampleWorkflowLiveDigest(host, digestView);
+	}
 	const preWorkspace =
 		!isDrainingTask && nodeBefore && !nodeBefore.readOnly
 			? sampleNodeWorkspaceRef(host, before, input.sender.name)
@@ -1507,13 +1646,17 @@ export function onWorkflowTaskDeliveredForHost(
 		return res;
 	});
 	if (typeof routed !== "object" || routed.status !== "routed") return { suppressDefaultReceipt: false };
+	if (!isDrainingTask && nodeBefore?.readOnly && nodeBefore.snapshotId && routed.artifactStaleOnComplete) {
+		host.onWarning(
+			`Workflow ${input.workflowId}/${input.workflowNodeId}: integration snapshot ${nodeBefore.snapshotId} drifted during review (${explicitSnapDriftReason ?? "tree digest changed"}); tree attestation skipped.`,
+		);
+	}
 	if (
 		!isDrainingTask &&
 		nodeBefore?.readOnly &&
 		(routed.verdict === "pass" || routed.verdict === "fail") &&
 		routed.artifactDigest?.startsWith("git:")
 	) {
-		const attestationTargetId = routed.worktreeId ?? input.workflowId;
 		const reviewEntry = {
 			verificationId: `${input.workflowId}/${input.workflowNodeId}`,
 			command: `review: ${clipText(summaryLine || routed.verdict, 120, "…")}`,
@@ -1529,23 +1672,29 @@ export function onWorkflowTaskDeliveredForHost(
 			actor: input.sender.name,
 			at: now,
 		};
-		recordTaskVerification(host.paths, attestationTargetId, reviewEntry);
-		if (nodeBefore.snapshotWorktreeId && nodeBefore.snapshotWorktreeId !== attestationTargetId) {
-			const snapRec = host.worktreeOf(nodeBefore.snapshotWorktreeId);
+		if (nodeBefore.snapshotId) {
+			const snapRec = host.worktreeOf(nodeBefore.snapshotId);
 			if (snapRec && isSnapshotWorktree(snapRec) && snapRec.snapshotMeta?.treeSha) {
-				recordTaskVerification(host.paths, snapRec.taskId, reviewEntry, {
-					snapshot: {
-						treeSha: snapRec.snapshotMeta.treeSha,
-						mode: snapRec.snapshotMeta.mode,
-						baseBranch: snapRec.base,
-						baseCommit: snapRec.baseCommit ?? "",
-						targetDir: snapRec.parentPath ?? snapRec.root,
-						owner: snapRec.owner ?? routed.wf.owner,
-						...(snapRec.department ? { department: snapRec.department } : {}),
-						inputs: snapRec.snapshotMeta.inputs.map((item) => ({ id: item.id, commit: item.commit })),
-						...(snapRec.snapshotMeta.subjectId ? { subjectId: snapRec.snapshotMeta.subjectId } : {}),
-					},
-				});
+				recordTaskVerification(
+					host.paths,
+					snapRec.taskId,
+					reviewEntry,
+					snapshotVerificationMetaOf(snapRec, routed.wf.owner),
+				);
+			}
+		} else {
+			const attestationTargetId = routed.worktreeId ?? input.workflowId;
+			recordTaskVerification(host.paths, attestationTargetId, reviewEntry);
+			if (nodeBefore.snapshotWorktreeId && nodeBefore.snapshotWorktreeId !== attestationTargetId) {
+				const snapRec = host.worktreeOf(nodeBefore.snapshotWorktreeId);
+				if (snapRec && isSnapshotWorktree(snapRec) && snapRec.snapshotMeta?.treeSha) {
+					recordTaskVerification(
+						host.paths,
+						snapRec.taskId,
+						reviewEntry,
+						snapshotVerificationMetaOf(snapRec, routed.wf.owner),
+					);
+				}
 			}
 		}
 	}

@@ -271,6 +271,9 @@ function sanitizeStoredNode(
 	if (typeof n.onFail === "string" && ON_FAIL_SET.has(n.onFail)) {
 		node.onFail = n.onFail as GraphJoinOnFailMode;
 	}
+	if (typeof n.snapshotId === "string" && n.snapshotId.trim()) {
+		node.snapshotId = n.snapshotId.trim();
+	}
 	if (typeof n.snapshotWorktreeId === "string" && n.snapshotWorktreeId.trim()) {
 		node.snapshotWorktreeId = n.snapshotWorktreeId.trim();
 	}

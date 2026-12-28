@@ -74,6 +74,14 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 			),
 		),
 		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
+		snapshotId: Type.Optional(
+			Type.String({
+				minLength: 1,
+				...d(
+					'Bind an existing integration snapshot ("snap-*") directly to this read-only Agent or { run } step: mounts session [CWD] read-only on the snapshot, holds it against drop/eviction/merge until completion, verifies Git tree integrity before & after, and records verdict/check attestation into the snapshot\'s Tree Provenance',
+				),
+			}),
+		),
 		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
 		independent: Type.Optional(
 			Type.Boolean(d('Explorer clean-room read-only run (forces pipe="none" and context reset)')),
@@ -177,6 +185,12 @@ export const wfPresetSchema = Type.Object(
 		contextMode: Type.Optional(contextModeSchema),
 		pipe: Type.Optional(pipeSchema),
 		isolate: Type.Optional(Type.Boolean({ description: "Default worktree isolation flag" })),
+		snapshotId: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description: 'Default integration snapshot ("snap-*") bound read-only to referencing Agent nodes',
+			}),
+		),
 	},
 	{
 		description:
@@ -339,6 +353,7 @@ export interface NormalizedWfPreset {
 	contextMode?: ContextMode;
 	pipe?: GraphPipeMode;
 	isolate?: boolean;
+	snapshotId?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +762,7 @@ const TOP_SINGLE_ONLY_KEYS = [
 	"context",
 	"refs",
 	"isolate",
+	"snapshotId",
 	"contextMode",
 	"independent",
 ] as const;
@@ -764,6 +780,7 @@ const ALLOWED_PRESET_KEYS = new Set([
 	"contextMode",
 	"pipe",
 	"isolate",
+	"snapshotId",
 ]);
 const VALID_CONTEXT_MODES = new Set<string>(["continue", "fresh", "distilled"]);
 const VALID_PIPE_MODES = new Set<string>(["summary", "full", "none"]);
@@ -860,7 +877,7 @@ function validateAndNormalizePresets(rawPresets: unknown): Record<string, Normal
 			}
 			if (!ALLOWED_PRESET_KEYS.has(key)) {
 				throw new Error(
-					`Preset "${name}": unknown field "${key}" (allowed: target, instructions, context, files, refs, readOnly, independent, contextMode, pipe, isolate).`,
+					`Preset "${name}": unknown field "${key}" (allowed: target, instructions, context, files, refs, readOnly, independent, contextMode, pipe, isolate, snapshotId).`,
 				);
 			}
 		}
@@ -920,6 +937,12 @@ function validateAndNormalizePresets(rawPresets: unknown): Record<string, Normal
 			if (typeof def.isolate !== "boolean") throw new Error(`Preset "${name}": isolate must be a boolean.`);
 			preset.isolate = def.isolate;
 		}
+		if (def.snapshotId !== undefined) {
+			if (typeof def.snapshotId !== "string" || !def.snapshotId.trim()) {
+				throw new Error(`Preset "${name}": snapshotId must be a non-empty string.`);
+			}
+			preset.snapshotId = def.snapshotId.trim();
+		}
 		if (def.contextMode !== undefined) {
 			if (typeof def.contextMode !== "string" || !VALID_CONTEXT_MODES.has(def.contextMode)) {
 				throw new Error(`Preset "${name}": contextMode must be "continue", "fresh", or "distilled".`);
@@ -951,6 +974,9 @@ function validateAndNormalizePresets(rawPresets: unknown): Record<string, Normal
 		}
 		if (preset.readOnly === true && preset.isolate === true) {
 			throw new Error(`Preset "${name}": readOnly: true presets cannot set isolate: true.`);
+		}
+		if (preset.snapshotId && preset.isolate === true) {
+			throw new Error(`Preset "${name}": snapshotId presets are read-only and cannot set isolate: true.`);
 		}
 
 		out[name] = preset;
@@ -1016,6 +1042,12 @@ export function applyPresetToNode(
 			: preset.isolate !== undefined
 				? preset.isolate
 				: effectiveBase?.isolate;
+	const snapshotId =
+		patch.snapshotId !== undefined
+			? patch.snapshotId.trim() || undefined
+			: preset.snapshotId !== undefined
+				? preset.snapshotId
+				: effectiveBase?.snapshotId;
 	let contextMode =
 		patch.contextMode !== undefined
 			? patch.contextMode
@@ -1124,6 +1156,7 @@ export function applyPresetToNode(
 		...(writeScope !== undefined ? { writeScope } : {}),
 		...(readOnly !== undefined ? { readOnly } : {}),
 		...(isolate !== undefined ? { isolate } : {}),
+		...(snapshotId !== undefined ? { snapshotId } : {}),
 		...(contextMode !== undefined ? { contextMode } : {}),
 		...(independent !== undefined ? { independent } : {}),
 		...(pipe !== undefined ? { pipe } : {}),
@@ -1200,6 +1233,7 @@ function parseCreateNodesWithPresets(
 			...(def.writeScope !== undefined ? { writeScope: def.writeScope } : {}),
 			...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
 			...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
+			...(def.snapshotId !== undefined ? { snapshotId: def.snapshotId } : {}),
 			...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
 			...(def.independent !== undefined ? { independent: def.independent } : {}),
 			...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
@@ -1349,6 +1383,7 @@ export type NormalizedCreateWfRequest =
 			writeScope?: string[];
 			context?: string;
 			refs?: string[];
+			snapshotId?: string;
 			overrideManager?: boolean;
 			includeDeptChanges?: boolean;
 			preview?: boolean;
@@ -1370,6 +1405,7 @@ export type NormalizedCreateWfRequest =
 			writeScope?: string[];
 			context?: string;
 			refs?: string[];
+			snapshotId?: string;
 			overrideManager?: boolean;
 			includeDeptChanges?: boolean;
 			preview?: boolean;
@@ -1468,7 +1504,7 @@ export function normalizeCreateWfRequest(
 			raw.independent !== undefined
 		) {
 			throw new Error(
-				"create_wf({ fromWfId, ... }) without nodes only accepts name, parentWfId, title, goal, files, writeScope, context, preview, and overrideManager; pass nodes to change execution mode.",
+				"create_wf({ fromWfId, ... }) without nodes only accepts name, parentWfId, title, goal, files, writeScope, context, refs, snapshotId, preview, and overrideManager; pass nodes to change execution mode.",
 			);
 		}
 		return {
@@ -1482,6 +1518,7 @@ export function normalizeCreateWfRequest(
 			...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
 			...(raw.context !== undefined ? { context: raw.context } : {}),
 			...(raw.refs !== undefined ? { refs: raw.refs } : {}),
+			...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
 			...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
@@ -1559,7 +1596,7 @@ export function normalizeCreateWfRequest(
 				raw.independent !== undefined
 			) {
 				throw new Error(
-					"create_wf({ wfId, ... }) topology-clone rework only accepts name, title, goal, files, writeScope, context, preview, and overrideManager; pass nodes explicitly to change topology or execution mode.",
+					"create_wf({ wfId, ... }) topology-clone rework only accepts name, title, goal, files, writeScope, context, refs, snapshotId, preview, and overrideManager; pass nodes explicitly to change topology or execution mode.",
 				);
 			}
 			const topOverride = (raw as BossCreateWfParams).overrideManager === true;
@@ -1573,6 +1610,7 @@ export function normalizeCreateWfRequest(
 				...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
 				...(raw.context !== undefined ? { context: raw.context } : {}),
 				...(raw.refs !== undefined ? { refs: raw.refs } : {}),
+				...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
 				...(topOverride ? { overrideManager: true } : {}),
 				...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 				...(raw.preview === true ? { preview: true } : {}),
@@ -1619,12 +1657,13 @@ export function normalizeCreateWfRequest(
 			raw.writeScope !== undefined ||
 			raw.readOnly !== undefined ||
 			raw.isolate !== undefined ||
+			raw.snapshotId !== undefined ||
 			raw.contextMode !== undefined ||
 			raw.independent !== undefined ||
 			raw.refs !== undefined
 		) {
 			throw new Error(
-				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, contextMode, independent, refs).',
+				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, snapshotId, contextMode, independent, refs).',
 			);
 		}
 		if (!goal) throw new Error('create_wf({ target: "boss" }) requires a non-empty goal.');
@@ -1654,6 +1693,7 @@ export function normalizeCreateWfRequest(
 		...(raw.writeScope !== undefined ? { writeScope: raw.writeScope } : {}),
 		...(raw.readOnly !== undefined ? { readOnly: raw.readOnly } : {}),
 		...(raw.isolate !== undefined ? { isolate: raw.isolate } : {}),
+		...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
 		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode as ContextMode } : {}),
 		...(independent ? { independent: true } : {}),
 	};

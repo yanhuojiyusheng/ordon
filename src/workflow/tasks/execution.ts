@@ -40,6 +40,7 @@ import { resolveWaitSeconds, type NotificationGuard } from "../wait-barrier.js";
 import {
 	diffWorkingTreeSnapshot,
 	headCommitOf,
+	isSnapshotWorktree,
 	listChangedFiles,
 	pendingGitState,
 	repoRoot,
@@ -248,6 +249,7 @@ async function prepareTaskWorkspace(
 	startedAt: number;
 	prior: TaskStart | undefined;
 	isolation: ReturnType<RuntimeHost["isolateFor"]>;
+	readOnlySnapshotBound?: boolean;
 	releaseMainWriter: (() => void) | undefined;
 } | undefined> {
 	const { target } = pending;
@@ -323,10 +325,23 @@ async function prepareTaskWorkspace(
 	host.onChange();
 
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
+	let readOnlySnapshotBound = false;
 	let releaseMainWriter: (() => void) | undefined;
 	let stepStartCommit: string | undefined;
 	try {
-		if (pending.worktreeId) {
+		if (pending.readOnly === true && pending.worktreeId) {
+			const snapWt = host.worktreeOf(pending.worktreeId);
+			if (!snapWt || !isSnapshotWorktree(snapWt) || !existsSync(snapWt.path)) {
+				throw new Error(
+					`Cannot bind integration snapshot ${pending.worktreeId}: snapshot worktree is missing on disk.`,
+				);
+			}
+			const snapWarn = await host.bindMemberWorktree(target, snapWt);
+			if (snapWarn) {
+				throw new Error(`Cannot bind integration snapshot ${pending.worktreeId}: ${snapWarn}`);
+			}
+			readOnlySnapshotBound = true;
+		} else if (pending.worktreeId) {
 			const sharedWt = host.worktreeOf(pending.worktreeId);
 			if (!sharedWt || !existsSync(sharedWt.path)) {
 				throw new Error(`Cannot bind pipeline worktree ${pending.worktreeId}: worktree is missing on disk.`);
@@ -408,9 +423,9 @@ async function prepareTaskWorkspace(
 			pending.started = started;
 		}
 		(pending as PendingWithDir).dirReady = false;
-		return { member, startedAt, prior, isolation, releaseMainWriter };
+		return { member, startedAt, prior, isolation, ...(readOnlySnapshotBound ? { readOnlySnapshotBound: true } : {}), releaseMainWriter };
 	} catch (error) {
-		if (isolation.isolation) {
+		if (isolation.isolation || readOnlySnapshotBound) {
 			await host.releaseWorktree(target).catch(() => {});
 		}
 		host.worktrees.writers.delete(taskId);
@@ -1557,6 +1572,7 @@ export async function executeTaskBodyForHost(
 	let startedAt = pending.started?.at ?? Date.now();
 	let releaseMainWriter: (() => void) | undefined;
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
+	let readOnlySnapshotBound = false;
 	let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 	let cleanupWarning: string | undefined;
 	let retries = 0;
@@ -1589,6 +1605,7 @@ export async function executeTaskBodyForHost(
 		const { member, prior } = prepared;
 		startedAt = prepared.startedAt;
 		isolation = prepared.isolation;
+		readOnlySnapshotBound = prepared.readOnlySnapshotBound === true;
 		releaseMainWriter = prepared.releaseMainWriter;
 		memberRole = member.role;
 		memberDepartment = member.department;
@@ -1812,7 +1829,7 @@ export async function executeTaskBodyForHost(
 	} catch (error) {
 		outcome = { status: "failed", text: "", error: (error as Error).message };
 	} finally {
-		if (isolation.isolation && !host.stopped) {
+		if ((isolation.isolation || readOnlySnapshotBound) && !host.stopped) {
 			try {
 				cleanupWarning = await host.releaseWorktree(target);
 			} catch (error) {

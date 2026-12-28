@@ -242,7 +242,7 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		for (const stray of [{ context: "extra facts" }, { pipe: "full" as const }]) {
 			expect(() =>
 				compileWorkflowComponents({ nodes: { gate: { run: ["echo ok"], ...stray } } }, compileOpts()),
-			).toThrow(/Run node "gate" only accepts run and integration \(got (context|pipe)\)/);
+			).toThrow(/Run node "gate" only accepts run, integration, and snapshotId \(got (context|pipe)\)/);
 		}
 
 		// Valid run nodes (bare string or array run + integration) keep compiling.

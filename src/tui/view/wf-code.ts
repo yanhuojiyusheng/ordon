@@ -466,6 +466,7 @@ export function buildWorkflowCodeLines(wf: ViewWorkflow, contentWidth: number, o
 			if (nodeDef.readOnly === true) propList.push({ kind: "scalar", key: "readOnly", value: true });
 			if (nodeDef.independent === true) propList.push({ kind: "scalar", key: "independent", value: true });
 			if (nodeDef.isolate !== undefined) propList.push({ kind: "scalar", key: "isolate", value: nodeDef.isolate });
+			if (nodeDef.snapshotId) propList.push({ kind: "scalar", key: "snapshotId", value: nodeDef.snapshotId });
 			if (nodeDef.title) propList.push({ kind: "string", key: "title", value: nodeDef.title });
 			if (nodeDef.goal !== undefined) propList.push({ kind: "string", key: "goal", value: nodeDef.goal });
 			if (nodeDef.writeScope?.length) propList.push({ kind: "array", key: "writeScope", value: nodeDef.writeScope });

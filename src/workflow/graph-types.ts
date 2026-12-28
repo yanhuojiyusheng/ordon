@@ -144,6 +144,7 @@ export interface GraphNodeInput {
 	writeScope?: string[];
 	readOnly?: boolean;
 	isolate?: boolean;
+	snapshotId?: string;
 	contextMode?: ContextMode;
 	independent?: boolean;
 	pipe?: GraphPipeMode;
@@ -267,6 +268,8 @@ export interface GraphNodeRecord {
 	writeScope?: WriteScopeEntry[];
 	readOnly?: boolean;
 	isolate?: boolean;
+	/** Explicit user-created integration snapshot (`snap-*`) bound for read-only evaluation or `{ run }` verification. */
+	snapshotId?: string;
 	contextMode?: ContextMode;
 	independent?: boolean;
 	refs?: string[];
@@ -808,6 +811,7 @@ export interface GraphArchivedNode {
 	writeScope?: string[];
 	readOnly?: boolean;
 	isolate?: boolean;
+	snapshotId?: string;
 	contextMode?: ContextMode;
 	independent?: boolean;
 	pipe?: GraphPipeMode;
@@ -888,6 +892,7 @@ export function archivedTopologyOf(
 			nodes[id] = {
 				...(n.run?.length ? { run: [...n.run] } : {}),
 				...(n.integration !== undefined ? { integration: n.integration } : {}),
+				...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest ? { cancelRest: true } : {}),
 				...(n.onFail ? { onFail: n.onFail } : {}),
@@ -903,6 +908,7 @@ export function archivedTopologyOf(
 			...(ws?.length ? { writeScope: ws } : {}),
 			...(n.readOnly ? { readOnly: true } : {}),
 			...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+			...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 			...(n.contextMode ? { contextMode: n.contextMode } : {}),
 			...(n.independent ? { independent: true } : {}),
 			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),

@@ -520,6 +520,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 				"files",
 				"readOnly",
 				"isolate",
+				"snapshotId",
 				"independent",
 				"contextMode",
 				"context",
@@ -565,8 +566,15 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		] as const).filter((k) => input[k] !== undefined);
 		if (stray.length) {
 			throw new Error(
-				`Run node "${id}" only accepts run and integration (got ${stray.join(", ")}); put agent fields on a separate target node and link them via edges.`,
+				`Run node "${id}" only accepts run, integration, and snapshotId (got ${stray.join(", ")}); put agent fields on a separate target node and link them via edges.`,
 			);
+		}
+		let snapshotId: string | undefined;
+		if (input.snapshotId !== undefined) {
+			if (typeof input.snapshotId !== "string" || !input.snapshotId.trim()) {
+				throw new Error(`Run node "${id}": snapshotId must be a non-empty string.`);
+			}
+			snapshotId = input.snapshotId.trim();
 		}
 		const rawRun = typeof input.run === "string" ? [input.run] : Array.isArray(input.run) ? input.run : [];
 		const run = validateRunCommands(id, rawRun);
@@ -576,6 +584,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			pipe: "none",
 			run,
 			...(input.integration ? { integration: input.integration } : {}),
+			...(snapshotId ? { snapshotId } : {}),
 			...(joinPolicy !== undefined ? { join: joinPolicy } : {}),
 			...(input.cancelRest === true ? { cancelRest: true } : {}),
 			...(onFailMode ? { onFail: onFailMode } : {}),
@@ -600,6 +609,18 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	if (readOnly && input.isolate === true) {
 		throw new Error(`Agent node "${id}" is read-only and cannot request isolate.`);
 	}
+	let snapshotId: string | undefined;
+	if (input.snapshotId !== undefined) {
+		if (typeof input.snapshotId !== "string" || !input.snapshotId.trim()) {
+			throw new Error(`Agent node "${id}": snapshotId must be a non-empty string.`);
+		}
+		snapshotId = input.snapshotId.trim();
+		if (!readOnly) {
+			throw new Error(
+				`Agent node "${id}": snapshotId binds a read-only integration snapshot and requires a read-only target (explorer, reviewer, independent: true, or readOnly: true).`,
+			);
+		}
+	}
 	const title = input.title?.trim() || undefined;
 	const context = input.context?.trim() || undefined;
 	const files = input.files?.map((f) => f.trim()).filter(Boolean);
@@ -620,6 +641,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		...(writeScope?.length ? { writeScope } : {}),
 		...(readOnly ? { readOnly: true } : {}),
 		...(input.isolate !== undefined ? { isolate: input.isolate } : {}),
+		...(snapshotId ? { snapshotId } : {}),
 		...(input.contextMode ? { contextMode: input.contextMode } : {}),
 		...(independent ? { independent: true } : {}),
 		...(joinPolicy !== undefined ? { join: joinPolicy } : {}),

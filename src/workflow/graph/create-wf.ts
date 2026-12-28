@@ -68,6 +68,7 @@ import {
 	runNodeIsReadOnly,
 	staleWorkflowActor,
 	validateNonBossRunNodes,
+	validateWorkflowSnapshotBindings,
 	workflowHasMutatingRun,
 	workflowNeedsPipelineWorktree,
 } from "./context.js";
@@ -321,6 +322,13 @@ function formatWorkflowPreview(
 		const standingDeptWtId = standingPrimaryDept
 			? (standingDeptWtExisting?.taskId ?? departmentWorktreeId(standingPrimaryDept))
 			: undefined;
+		const boundSnapIds = [
+			...new Set(
+				comp.nodeOrder
+					.map((id) => comp.nodes[id]?.snapshotId)
+					.filter((id): id is string => Boolean(id)),
+			),
+		];
 		const sharedWorkspaceDesc = reusesWt
 			? `pipeline wt/${options.reworkExisting!.worktreeId} (reused across stages)`
 			: needsWt
@@ -331,9 +339,11 @@ function formatWorkflowPreview(
 					? inGitRepo
 						? `standing dept:${standingPrimaryDept} (${standingDeptWtId}${standingDeptWtExisting ? "" : ", lazy"} — separate from wt/<wfId>)`
 						: `main directory (non-git; dept:${standingMgrDepts.join(", ")})`
-					: hasWritableAgent || hasWritableRun
-						? "root main directory (direct edits; no isolated worktree)"
-						: "none (read-only)";
+					: boundSnapIds.length > 0
+						? `read-only integration snapshot (${boundSnapIds.join(", ")}; held until completion, never auto-deleted)`
+						: hasWritableAgent || hasWritableRun
+							? "root main directory (direct edits; no isolated worktree)"
+							: "none (read-only)";
 
 		// Share the exact same settlement prediction core used by live `get_wf({ format: "json" })` and `settleQuiescenceInLock`.
 		const settlementPred = describeWorkflowSettlementMechanics(tempWf, {
@@ -418,9 +428,10 @@ function formatWorkflowPreview(
 			if (node.kind === "run") {
 				const cmds = node.run ?? [];
 				const integ = node.integration ? `, integration=${node.integration}` : "";
+				const snapTag = node.snapshotId ? `, snapshot=${node.snapshotId}` : "";
 				const joinTag = node.join !== undefined ? `, join=${node.join}${node.cancelRest ? "+cancelRest" : ""}` : "";
-				const runAccess = runNodeIsReadOnly(node, runBaseCwd) ? "read-only" : "writable";
-				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}${joinTag}, 0-token host gate, ${runAccess})`);
+				const runAccess = node.snapshotId || runNodeIsReadOnly(node, runBaseCwd) ? "read-only" : "writable";
+				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}${snapTag}${joinTag}, 0-token host gate, ${runAccess})`);
 				continue;
 			}
 			const target = node.target ?? "?";
@@ -437,6 +448,7 @@ function formatWorkflowPreview(
 			else tags.push("writer");
 			if (!node.readOnly && node.isolate === false) tags.push("isolate=false");
 			if (node.independent) tags.push("independent");
+			if (node.snapshotId) tags.push(`snapshot=${node.snapshotId}`);
 			if (nodeRequiresExplicitVerdict(tempWf, node)) tags.push("verdict required");
 			if (node.join !== undefined) tags.push(`join=${node.join}${node.cancelRest ? "+cancelRest" : ""}`);
 			if (node.writeScope && node.writeScope.length > 0) tags.push(`writeScope:${node.writeScope.length}`);
@@ -677,6 +689,7 @@ export async function createWfForHost(
 		if (req.writeScope !== undefined) overrideKeys.push("writeScope");
 		if (req.context !== undefined) overrideKeys.push("context");
 		if (req.refs !== undefined) overrideKeys.push("refs");
+		if (req.snapshotId !== undefined) overrideKeys.push("snapshotId");
 		if (overrideKeys.length > 0) {
 			const entryAgents = existing.entryNodes.filter((id) => ownNode(existing, id)?.kind === "agent");
 			if (entryAgents.length !== 1) {
@@ -704,6 +717,11 @@ export async function createWfForHost(
 			if (req.files !== undefined) entryNode.files = req.files;
 			if (req.writeScope !== undefined) entryNode.writeScope = req.writeScope;
 			if (req.refs !== undefined) entryNode.refs = req.refs;
+			if (req.snapshotId !== undefined) {
+				const cleanSnap = req.snapshotId.trim();
+				if (cleanSnap) entryNode.snapshotId = cleanSnap;
+				else delete entryNode.snapshotId;
+			}
 		}
 		const clonedName = req.name ?? cloned.name;
 		req = {
@@ -786,6 +804,7 @@ export async function createWfForHost(
 			if (req.writeScope !== undefined) overrideKeys.push("writeScope");
 			if (req.context !== undefined) overrideKeys.push("context");
 			if (req.refs !== undefined) overrideKeys.push("refs");
+			if (req.snapshotId !== undefined) overrideKeys.push("snapshotId");
 			if (overrideKeys.length > 0) {
 				const entryAgents = baseEntryNodes.filter((id) => {
 					const n = Object.hasOwn(finalNodes, id) ? finalNodes[id] : undefined;
@@ -816,6 +835,11 @@ export async function createWfForHost(
 				if (req.files !== undefined) entryNode.files = req.files;
 				if (req.writeScope !== undefined) entryNode.writeScope = req.writeScope;
 				if (req.refs !== undefined) entryNode.refs = req.refs;
+				if (req.snapshotId !== undefined) {
+					const cleanSnap = req.snapshotId.trim();
+					if (cleanSnap) entryNode.snapshotId = cleanSnap;
+					else delete entryNode.snapshotId;
+				}
 			}
 		}
 
@@ -953,6 +977,15 @@ export async function createWfForHost(
 			}
 		}
 	}
+
+	// Upfront fail-closed validation of explicit integration snapshot bindings (`snapshotId`).
+	const snapGuard = validateWorkflowSnapshotBindings(
+		host,
+		team,
+		actor,
+		components.map((comp) => comp.nodeOrder.map((nid) => comp.nodes[nid]!)),
+	);
+	if (!snapGuard.ok) return { ok: false, message: snapGuard.message };
 
 	// 2a) Rework round N+1 on an existing wfId!
 	if (req.wfId) {
