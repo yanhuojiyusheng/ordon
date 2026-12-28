@@ -46,6 +46,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/report.ts": 1,
 	"workflow/roster/hiring.ts": 3,
 	"workflow/roster/recall.ts": 2,
+	"workflow/roster/transfer.ts": 1,
 	"workflow/runtime-delivery.ts": 3,
 	"workflow/runtime-notes.ts": 1,
 	"workflow/runtime-roster.ts": 1,
@@ -59,7 +60,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/verification-store.ts": 3,
 	"workflow/worktree/lifecycle.ts": 4,
 	"workflow/worktree/locks.ts": 2,
-	"workflow/worktree/records.ts": 1,
+	"workflow/worktree/records.ts": 2,
 };
 
 it("L3: display width matches pi-tui (emoji, variation selectors, and ANSI are not counted separately)", () => {
