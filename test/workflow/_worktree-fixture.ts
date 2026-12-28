@@ -7,7 +7,7 @@
  */
 
 import { type ChildProcess, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,7 +45,7 @@ export function freshRepo(tag: string, withGit = true): string {
 			commitMessage: "init",
 		});
 	}
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const dir = trackTempDir(realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	return dir;
 }

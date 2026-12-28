@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -507,7 +507,7 @@ it("resolveHostCodingAgentEntry forwards the host pi SDK entry via PI_ORDON_HOST
 		writeFileSync(indexPath, "export {};\n", "utf8");
 		symlinkSync(cliPath, symlinkBin);
 
-		const expectedHref = pathToFileURL(indexPath).href;
+		const expectedHref = pathToFileURL(realpathSync(indexPath)).href;
 		expect(resolveHostCodingAgentEntry(symlinkBin, {})).toBe(expectedHref);
 		expect(rackSpawnEnv(4, {}, symlinkBin).PI_ORDON_HOST_SDK).toBe(expectedHref);
 		expect(resolveHostCodingAgentEntry(symlinkBin, { PI_ORDON_HOST_SDK: "file:///override/index.js" })).toBe(

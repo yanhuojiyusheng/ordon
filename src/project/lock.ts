@@ -1,5 +1,5 @@
-import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { OrdonPaths } from "./paths.js";
 
@@ -153,10 +153,33 @@ const LOCK_BUSY = Symbol("lock-busy");
  * When `busy` is set, lock contention does not throw `ProjectBusyError` but returns the marker, leaving the caller to
  * decide.
  */
+/** Canonicalize a lock path by resolving symlinks up to the nearest existing ancestor so re-entrancy matches across symlink aliases (e.g. macOS `/var` vs `/private/var`). */
+function canonicalLockKey(target: string): string {
+	const abs = resolve(target);
+	try {
+		return realpathSync(abs);
+	} catch {
+		const suffix: string[] = [];
+		let cur = abs;
+		for (;;) {
+			const parent = dirname(cur);
+			if (parent === cur) return abs;
+			suffix.unshift(basename(cur));
+			cur = parent;
+			try {
+				return join(realpathSync(cur), ...suffix);
+			} catch {
+				// Keep walking up until an existing ancestor is found.
+			}
+		}
+	}
+}
+
 function lockPathOnce<T>(path: string, run: () => T, busy?: undefined, timeoutMs?: number): T;
 function lockPathOnce<T>(path: string, run: () => T, busy: typeof LOCK_BUSY, timeoutMs?: number): T | typeof LOCK_BUSY;
 function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY, timeoutMs = 0): T | typeof LOCK_BUSY {
-	if (heldPathLocks.has(path)) return run();
+	const key = canonicalLockKey(path);
+	if (heldPathLocks.has(key)) return run();
 	let release: () => void;
 	try {
 		release = acquireProjectLock(path, "exclusive", timeoutMs);
@@ -164,11 +187,11 @@ function lockPathOnce<T>(path: string, run: () => T, busy?: typeof LOCK_BUSY, ti
 		if (busy === LOCK_BUSY && error instanceof ProjectBusyError) return LOCK_BUSY;
 		throw error;
 	}
-	heldPathLocks.add(path);
+	heldPathLocks.add(key);
 	try {
 		return run();
 	} finally {
-		heldPathLocks.delete(path);
+		heldPathLocks.delete(key);
 		release();
 	}
 }

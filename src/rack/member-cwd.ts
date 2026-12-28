@@ -12,7 +12,7 @@
  */
 
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { FreshBlock } from "../extension/retention.ts";
 
@@ -21,7 +21,19 @@ function canonicalPath(target: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
-		return abs;
+		const suffix: string[] = [];
+		let cur = abs;
+		for (;;) {
+			const parent = dirname(cur);
+			if (parent === cur) return abs;
+			suffix.unshift(basename(cur));
+			cur = parent;
+			try {
+				return join(realpathSync(cur), ...suffix);
+			} catch {
+				// Keep walking up until an existing ancestor is found.
+			}
+		}
 	}
 }
 

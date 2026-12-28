@@ -10,7 +10,7 @@
 
 import { type ChildProcess, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { afterEach } from "vitest";
@@ -202,7 +202,7 @@ export function copyTemplateRepoInto(destDir: string, options: TemplateRepoOptio
  * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
  */
 export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
-	const dir = mkdtempSync(join(tmpdir(), `ordon-${tag}-`));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	copyTemplateRepoInto(dir, options);
 	return trackTempDir(dir);
 }
@@ -212,7 +212,7 @@ export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}
  * up automatically when the test ends.
  */
 export function freshProject(tag: string): { dir: string; paths: OrdonPaths; team: Team } {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const dir = trackTempDir(realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };

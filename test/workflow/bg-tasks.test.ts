@@ -60,7 +60,10 @@ async function waitForReal(predicate: () => boolean, timeoutMs = 3_000): Promise
 }
 
 function escapedSleepCommand(pidFile: string): string {
-	return `setsid bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 20'`;
+	// Portable across Linux and macOS (which lacks `setsid`): spawn a detached descendant that inherits stdio and records its PID.
+	const childCode = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 20_000);`;
+	const launcherCode = `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "inherit" }); c.unref();`;
+	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(launcherCode)}`;
 }
 
 function killRecordedProcess(pidFile: string): void {

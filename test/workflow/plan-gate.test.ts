@@ -253,9 +253,9 @@ it("gate: during the draft phase read-only commands pass while write commands st
 		"pnpm run run",
 	];
 	for (const command of blocked) expect(!isReadOnlyCommand(command), `must be blocked: ${command}`).toBeTruthy();
-	// Real run of what the new blocks prevent: the very same switches really do execute an external program (`--compress-program` gets invoked on the
-	// temporaries produced once the input exceeds `-S`) and really do write into the directory given to `-T`. The gate must refuse both before any spawn.
-	if (process.platform !== "win32") {
+	// Real run of what the new blocks prevent: GNU sort's `--compress-program`, getopt_long prefixes (`--com`/`--tem`/`--t`),
+	// and `-T` really execute/write on Linux (BSD sort on macOS has different flag semantics). The gate itself is still tested on every OS above.
+	if (process.platform === "linux") {
 		const sortProbeDir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sort-probe-")));
 		const probeScript = join(sortProbeDir, "compress-probe.sh");
 		writeFileSync(probeScript, "#!/bin/sh\ntouch \"$(dirname \"$0\")/EXECUTED\"\nexec cat\n", { mode: 0o755 });
@@ -302,7 +302,7 @@ it("gate: during the draft phase read-only commands pass while write commands st
 	expect(isCoveredByTmpfs("/tmp") && isCoveredByTmpfs("/tmp/sub/dir"), "/tmp and its subdirectories must be judged as hidden by tmpfs").toBeTruthy();
 	expect(!isCoveredByTmpfs("/srv/example-project"), "directories outside /tmp must not be wrongly judged as hidden").toBeTruthy();
 	// A symlinked cwd pointing at /tmp must be recognized as covered by tmpfs through realpathSync, so bwrap --tmpfs /tmp does not shadow the cwd itself.
-	const tmpTarget = trackTemp(mkdtempSync(join(tmpdir(), "ordon-sym-target-")));
+	const tmpTarget = trackTemp(mkdtempSync(join(process.platform === "linux" ? tmpdir() : "/tmp", "ordon-sym-target-")));
 	let linkRoot;
 	try {
 		try {

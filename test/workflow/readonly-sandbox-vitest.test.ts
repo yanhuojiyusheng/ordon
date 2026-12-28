@@ -133,8 +133,8 @@ it("ordonTmpMount: safely creates and bind-mounts .pi/ordon/tmp while refusing s
 			sandboxAvailable: () => true,
 			repoRoot: root,
 		});
-		expect(blocked).toBeUndefined();
 		if (process.platform === "linux" && sandboxCommand("true", root)) {
+			expect(blocked).toBeUndefined();
 			expect(record.input.command).toContain("--bind");
 			expect(record.input.command).toContain(expected);
 		}

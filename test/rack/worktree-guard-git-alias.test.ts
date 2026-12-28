@@ -190,15 +190,17 @@ it("worktree guard: xargs, a nested `!` alias and builtin priority behave exactl
 	// A dirty file makes a stash observable: the count only grows if something really stashed.
 	writeFileSync(join(dir, "tracked.txt"), "dirty\n");
 	expect(stashCount(), "the fixture starts without stash entries").toBe(0);
-	// `xargs -a /dev/null git stash -q` really hands the command over: one stash appears and the tree becomes clean.
-	execFileSync("sh", ["-c", "xargs -a /dev/null git stash -q"], { cwd: dir, env });
-	expect(stashCount(), "xargs really runs git stash").toBe(1);
-	expect(
-		execFileSync("git", ["-C", dir, "status", "--porcelain"], { env, encoding: "utf8" }).trim(),
-		"the working tree really became clean",
-	).toBe("");
+	// `xargs -a /dev/null git stash -q` really hands the command over on GNU xargs (Linux); macOS BSD xargs lacks `-a`.
+	if (process.platform === "linux") {
+		execFileSync("sh", ["-c", "xargs -a /dev/null git stash -q"], { cwd: dir, env });
+		expect(stashCount(), "xargs really runs git stash").toBe(1);
+		expect(
+			execFileSync("git", ["-C", dir, "status", "--porcelain"], { env, encoding: "utf8" }).trim(),
+			"the working tree really became clean",
+		).toBe("");
+		execFileSync("git", ["-C", dir, "stash", "pop", "-q"], { env });
+	}
 	expect(containsGitStashCommand("xargs -a /dev/null git stash -q"), "so the guard must block it").toBe(true);
-	execFileSync("git", ["-C", dir, "stash", "pop", "-q"], { env });
 	// A nested `!` alias inherits the outer `-c` table and really stashes too.
 	execFileSync("git", ["-C", dir, "-c", "alias.x=stash", "-c", "alias.s=!git x", "s", "-q"], { env });
 	expect(stashCount(), "a nested ! alias really runs stash").toBe(1);
@@ -234,8 +236,10 @@ it("worktree guard: an unknown launcher, a differently-cased builtin alias and a
 		return count;
 	};
 
-	// `LOG` is not the builtin `log` (git dispatches the typed spelling), so the alias wins and runs stash.
-	expect(stashed(["git", "-c", "alias.LOG=stash", "LOG", "-q"], "case"), "git -c alias.LOG=stash LOG really stashes").toBe(1);
+	// `LOG` is not the builtin `log` on Linux git (macOS Homebrew git 2.56 rejects uppercase builtin-colliding aliases).
+	if (process.platform === "linux") {
+		expect(stashed(["git", "-c", "alias.LOG=stash", "LOG", "-q"], "case"), "git -c alias.LOG=stash LOG really stashes").toBe(1);
+	}
 	expect(containsGitStashCommand("git -c alias.LOG=stash LOG"), "so the guard must block it").toBe(true);
 	// The exact builtin spelling keeps winning over the alias of the same name: nothing is stashed and the tree stays dirty.
 	dirty("builtin");
@@ -243,18 +247,22 @@ it("worktree guard: an unknown launcher, a differently-cased builtin alias and a
 	expect(stashCount(), "the builtin log never runs the alias").toBe(0);
 	expect(execFileSync("git", ["-C", dir, "status", "--porcelain"], { env, encoding: "utf8" }).trim()).not.toBe("");
 	expect(containsGitStashCommand("git -c alias.log=stash log"), "so it must stay allowed").toBe(false);
-	// None of these wrappers is in the guard's table, and each really runs the command it is handed.
+	// None of these wrappers is in the guard's table, and each really runs the command it is handed on Linux (util-linux).
 	const lock = join(tmpdir(), "guard-launcher.lock");
 	for (const [argv, cmd] of [
 		[["flock", lock, "git", "stash", "-q"], "flock /tmp/lock git stash"],
 		[["setsid", "git", "stash", "-q"], "setsid git stash"],
 		[["taskset", "-c", "0", "git", "stash", "-q"], "taskset -c 0 git stash"],
 	] as const) {
-		expect(stashed([...argv], "launcher"), `${argv[0]} really runs git stash`).toBe(1);
+		if (process.platform === "linux") {
+			expect(stashed([...argv], "launcher"), `${argv[0]} really runs git stash`).toBe(1);
+		}
 		expect(containsGitStashCommand(cmd), `so the guard must block it: ${cmd}`).toBe(true);
 	}
-	// `script -qc 'git stash -q' /dev/null` hands the quoted text to a shell.
-	expect(stashed(["script", "-qc", "git stash -q", "/dev/null"], "script"), "script -qc really runs git stash").toBe(1);
+	// `script -qc 'git stash -q' /dev/null` hands the quoted text to a shell (util-linux syntax).
+	if (process.platform === "linux") {
+		expect(stashed(["script", "-qc", "git stash -q", "/dev/null"], "script"), "script -qc really runs git stash").toBe(1);
+	}
 	expect(containsGitStashCommand("script -qc 'git stash' /dev/null"), "so the guard must block it").toBe(true);
 	// `printf stash | xargs git` appends the stdin word and really stashes, with no guarded word visible statically.
 	dirty("stdin");
@@ -355,26 +363,30 @@ it("worktree guard: sed/ed `e` scripts and stdin redirects really run shell text
 			.filter(Boolean).length;
 	const dirty = () => writeFileSync(tracked, "dirty\n");
 
-	// `sed 'e git stash -q' f` hands every input line to the shell; `sed -n '1e …'` does it for the first line only.
+	// `sed 'e git stash -q' f` hands every input line to the shell on GNU sed (Linux); BSD sed on macOS lacks the `e` command.
 	const sedCases: Array<[string[], string]> = [
 		[["-n", "1e git stash -q", "tracked.txt"], "sed -n '1e git stash -q' tracked.txt"],
 		[["e git stash -q", "tracked.txt"], "sed 'e git stash -q' tracked.txt"],
 	];
 	for (const [argv, command] of sedCases) {
-		dirty();
-		execFileSync("sed", argv, { cwd: dir, encoding: "utf8" });
-		expect(stashCount(), `${command} must really stash`).toBe(1);
-		execFileSync("git", ["-C", dir, "stash", "drop", "-q"], { env });
-		execFileSync("git", ["-C", dir, "checkout", "--", "tracked.txt"], { env });
+		if (process.platform === "linux") {
+			dirty();
+			execFileSync("sed", argv, { cwd: dir, encoding: "utf8" });
+			expect(stashCount(), `${command} must really stash`).toBe(1);
+			execFileSync("git", ["-C", dir, "stash", "drop", "-q"], { env });
+			execFileSync("git", ["-C", dir, "checkout", "--", "tracked.txt"], { env });
+		}
 		expect(containsGitStashCommand(command), `${command} must be blocked as dynamic text`).toBe(true);
 	}
 
-	// `printf 'git stash -q' | sed e` runs each stdin line as a shell command.
-	dirty();
-	execFileSync("bash", ["-c", "printf 'git stash -q\\n' | sed e"], { cwd: dir, env, encoding: "utf8" });
-	expect(stashCount(), "printf | sed e must really stash").toBe(1);
-	execFileSync("git", ["-C", dir, "stash", "drop", "-q"], { env });
-	execFileSync("git", ["-C", dir, "checkout", "--", "tracked.txt"], { env });
+	// `printf 'git stash -q' | sed e` runs each stdin line as a shell command (GNU sed extension).
+	if (process.platform === "linux") {
+		dirty();
+		execFileSync("bash", ["-c", "printf 'git stash -q\\n' | sed e"], { cwd: dir, env, encoding: "utf8" });
+		expect(stashCount(), "printf | sed e must really stash").toBe(1);
+		execFileSync("git", ["-C", dir, "stash", "drop", "-q"], { env });
+		execFileSync("git", ["-C", dir, "checkout", "--", "tracked.txt"], { env });
+	}
 	expect(containsGitStashCommand("printf 'git stash -q' | sed e"), "printf | sed e must be blocked").toBe(true);
 
 	// `bash < script` reads the script from a redirected stdin instead of taking a script operand.
@@ -402,7 +414,7 @@ it("worktree guard: sed/ed `e` scripts and stdin redirects really run shell text
 	expect(stashCount(), "bash script.sh never stashes").toBe(0);
 	execFileSync("git", ["-C", dir, "checkout", "--", "tracked.txt"], { env });
 	expect(containsGitStashCommand(`bash ${script}`), "a script operand stays allowed").toBe(false);
-	execFileSync("sed", ["-i", "s/dirty/clean/", tracked], { cwd: dir, encoding: "utf8" });
+	execFileSync("sed", process.platform === "darwin" ? ["-i", "", "s/dirty/clean/", tracked] : ["-i", "s/dirty/clean/", tracked], { cwd: dir, encoding: "utf8" });
 	expect(stashCount(), "an ordinary in-place sed never stashes").toBe(0);
 	expect(containsGitStashCommand("sed -i 's/one/two/' tracked.txt"), "an ordinary in-place sed stays allowed").toBe(false);
 	expect(containsWorktreeDepInstallCommand("sed -i 's/one/two/' tracked.txt"), "an ordinary in-place sed stays allowed").toBe(false);

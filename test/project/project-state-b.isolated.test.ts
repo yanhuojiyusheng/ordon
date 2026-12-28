@@ -33,6 +33,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -130,7 +131,7 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 
 /** A one-off git repo (worktree cases need a real repo; the boundary forbids touching `test/helpers/`, so this file keeps its own). */
 const freshRepo = (tag: string, withGit = true): string => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const dir = trackTemp(realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
 	writeFileSync(join(dir, "README.md"), "hello\n");
 	if (withGit) {
 		const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });

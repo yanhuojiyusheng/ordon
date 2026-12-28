@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import {
 	ARRAY_SUBSCRIPT_BUILTINS,
@@ -1700,7 +1700,19 @@ function canonicalPath(path: string): string {
 	try {
 		return realpathSync(abs);
 	} catch {
-		return abs;
+		const suffix: string[] = [];
+		let cur = abs;
+		for (;;) {
+			const parent = dirname(cur);
+			if (parent === cur) return abs;
+			suffix.unshift(basename(cur));
+			cur = parent;
+			try {
+				return join(realpathSync(cur), ...suffix);
+			} catch {
+				// Keep walking up until an existing ancestor is found.
+			}
+		}
 	}
 }
 

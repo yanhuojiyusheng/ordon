@@ -287,7 +287,18 @@ function memberOwnedWorktreePath(state: string, path: string): boolean {
 	const members = resolve(state, "members");
 	const candidate = resolve(path);
 	const rel = relative(members, candidate);
-	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+	if (rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) return true;
+	// Match across ancestor symlinks (e.g. macOS `/var` vs `/private/var`) without following any symlink inside `members/`.
+	const realState = canonicalDir(state);
+	let cur = dirname(candidate);
+	for (;;) {
+		if (basename(cur) === "members" && canonicalDir(dirname(cur)) === realState) {
+			return true;
+		}
+		const parent = dirname(cur);
+		if (parent === cur) return false;
+		cur = parent;
+	}
 }
 
 /**

@@ -227,8 +227,9 @@ export function claimVerdict(claim: string): "live" | "stale" | "gone" {
 	return ageMs > CLAIM_PARSE_GRACE_MS ? "stale" : "live";
 }
 
-/** Whether the pid of an over-age placeholder started only after the placeholder was written, i.e. an unrelated process (PID reuse). Treats it as alive when /proc is unreadable. */
+/** Whether the pid of an over-age placeholder started only after the placeholder was written, i.e. an unrelated process (PID reuse). On platforms without `/proc` (macOS/Windows), falls back to the age gate just like fingerprinted claims do when `/proc` is unavailable. */
 function pidStartedAfter(pid: number, claimMtimeMs: number): boolean {
+	if (process.platform !== "linux") return true;
 	try {
 		// An empty cmdline = zombie/terminated: no real holder, no need to look at the start time.
 		if (readFileSync(`/proc/${pid}/cmdline`, "utf8").trim() === "") return true;
