@@ -599,7 +599,7 @@ it("transfer preview explicitly surfaces manager-to-worker demotion and vacated 
 	expect(preview.message).toContain("graph: m2 (Gabe) -> vacant");
 });
 
-it("transfer preview surfaces non-blocking rework target rebind hints for awaiting_settlement workflows whose worker stays outside target department", async () => {
+it("transfer preview rework rebind hints match live create_wf rework dispatchability (peer OK, self-target & cross-branch warned)", async () => {
 	const dir = freshTemplateRepo("dept-transfer-rework-rebind-hint");
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
@@ -612,39 +612,98 @@ it("transfer preview surfaces non-blocking rework target rebind hints for awaiti
 	const hired = await rt.hire([
 		{ name: "an", codename: "An", role: "worker", department: "" },
 		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+		{ name: "m2", codename: "OpsLead", role: "manager", department: "ops" },
+		{ name: "w_ops", codename: "OpsW", role: "worker", department: "ops" },
 	]);
 	expect(hired.ok, hired.message).toBe(true);
 
-	const wf = await rt.createWf("boss", { target: "an", goal: "Initial fix", writeScope: ["f.ts"] });
-	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
-	await waitUntil(() => Boolean(rt.worktreeOf(wf.wfId!)), 5_000, "wf worktree ready");
-
-	// Mark workflow as awaiting_settlement (already returned, ready for manager settlement).
+	// 1) Boss-direct worker `an` is a fractal peer of 1st-level manager `m1`: preview must NOT falsely warn,
+	//    and live round #2 rework by `m1` succeeds verbatim without rebinding!
+	const wfPeer = await rt.createWf("boss", { target: "an", goal: "Peer fix", writeScope: ["p.ts"] });
+	expect(wfPeer.ok && wfPeer.wfId, wfPeer.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(wfPeer.wfId!)), 5_000, "wfPeer worktree ready");
 	mutateWorkflowLedger(paths, (ledger, markDirty) => {
-		const live = ledger.workflows[wf.wfId!]!;
+		const live = ledger.workflows[wfPeer.wfId!]!;
 		live.status = "awaiting_settlement";
 		live.nodes.step!.state = "done";
 		markDirty();
 	});
 
-	// Transferring without moving `an` succeeds cleanly (Conflicts: None), while clearly warning that future rework needs rebinding.
-	const withoutMember = await rt.transferToDepartment({
+	const peerPreview = await rt.transferToDepartment({
 		department: "runtime",
-		workflows: [wf.wfId!],
+		workflows: [wfPeer.wfId!],
 		preview: true,
 	});
-	expect(withoutMember.ok, withoutMember.message).toBe(true);
-	expect(withoutMember.message).toContain("Conflicts\n  None");
-	expect(withoutMember.message).toContain("Rework targets requiring rebind");
-	expect(withoutMember.message).toContain(`${wf.wfId!}/step -> an (outside target department "runtime" (boss-direct))`);
+	expect(peerPreview.ok, peerPreview.message).toBe(true);
+	expect(peerPreview.message).not.toContain("Rework targets requiring rebind");
+	const peerTransfer = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wfPeer.wfId!],
+	});
+	expect(peerTransfer.ok, peerTransfer.message).toBe(true);
+	const peerRework = await rt.createWf("m1", { wfId: wfPeer.wfId!, context: "Round 2 tweak" });
+	expect(peerRework.ok, peerRework.message).toBe(true);
 
-	// When `an` IS moved alongside the workflow, no rework rebind hint is needed.
-	const withMember = await rt.transferToDepartment({
+	// 2) Workflow whose executor IS the receiving manager `m1`: preview MUST warn (cannot self-dispatch),
+	//    matching live round #2 rework refusal!
+	const wfSelf = await rt.createWf("boss", { target: "m1", goal: "Manager deliverable" });
+	expect(wfSelf.ok && wfSelf.wfId, wfSelf.message).toBeTruthy();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wfSelf.wfId!]!;
+		live.status = "awaiting_settlement";
+		live.nodes.step!.state = "done";
+		markDirty();
+	});
+	const selfPreview = await rt.transferToDepartment({
 		department: "runtime",
-		members: ["an"],
-		workflows: [wf.wfId!],
+		workflows: [wfSelf.wfId!],
 		preview: true,
 	});
-	expect(withMember.ok, withMember.message).toBe(true);
-	expect(withMember.message).not.toContain("Rework targets requiring rebind");
+	expect(selfPreview.ok, selfPreview.message).toBe(true);
+	expect(selfPreview.message).toContain("Conflicts\n  None");
+	expect(selfPreview.message).toContain("Rework targets requiring rebind");
+	expect(selfPreview.message).toContain(`${wfSelf.wfId!}/step -> m1`);
+	expect(selfPreview.message).toContain("cannot dispatch a workflow to itself");
+	const selfTransfer = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wfSelf.wfId!],
+	});
+	expect(selfTransfer.ok, selfTransfer.message).toBe(true);
+	const selfRework = await rt.createWf("m1", { wfId: wfSelf.wfId!, context: "Round 2 self" });
+	expect(selfRework.ok).toBe(false);
+	expect(selfRework.message).toContain("cannot create_wf for yourself");
+
+	// 3) Cross-department worker `w_ops` (in staffed `ops`) stays out of scope for `m1`: preview warns,
+	//    and live round #2 rework is refused; moving `w_ops` into `runtime` clears the warning!
+	const wfCross = await rt.createWf("boss", {
+		target: "w_ops",
+		goal: "Cross-branch work",
+		writeScope: ["o.ts"],
+		overrideManager: true,
+	});
+	expect(wfCross.ok && wfCross.wfId, wfCross.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(wfCross.wfId!)), 5_000, "wfCross worktree ready");
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wfCross.wfId!]!;
+		live.status = "awaiting_settlement";
+		live.nodes.step!.state = "done";
+		markDirty();
+	});
+	const crossWithoutMove = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wfCross.wfId!],
+		preview: true,
+	});
+	expect(crossWithoutMove.ok, crossWithoutMove.message).toBe(true);
+	expect(crossWithoutMove.message).toContain("Rework targets requiring rebind");
+	expect(crossWithoutMove.message).toContain(`${wfCross.wfId!}/step -> w_ops`);
+
+	const crossWithMove = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["w_ops"],
+		workflows: [wfCross.wfId!],
+		preview: true,
+	});
+	expect(crossWithMove.ok, crossWithMove.message).toBe(true);
+	expect(crossWithMove.message).not.toContain("Rework targets requiring rebind");
 });

@@ -381,7 +381,10 @@ export function evaluateDispatchTargetPolicy(
 				return {
 					ok: false,
 					code: check.code,
-					message: `Cannot target department "${deptRec.name}" (${mgrName}) from ${input.actor}.`,
+					message:
+						check.code === "self_target"
+							? `Manager "${input.actor}" cannot dispatch a workflow to itself (via department "${deptRec.name}").`
+							: `Cannot target department "${deptRec.name}" (${mgrName}) from ${input.actor}.`,
 				};
 			}
 		}
@@ -417,7 +420,10 @@ export function evaluateDispatchTargetPolicy(
 			return {
 				ok: false,
 				code: check.code,
-				message: `Cannot target "${memberHit.name}" from ${input.actor}.`,
+				message:
+					check.code === "self_target"
+						? `Manager "${input.actor}" cannot dispatch a workflow to itself.`
+						: `Cannot target "${memberHit.name}" from ${input.actor}.`,
 			};
 		}
 	}

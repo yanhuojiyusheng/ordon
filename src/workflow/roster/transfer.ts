@@ -338,6 +338,58 @@ export function planDepartmentTransferForHost(
 		activeBgByTarget.set(target, list);
 	}
 
+	// Build the post-transfer projected team once so `awaiting_settlement` rework target checks reflect
+	// exact post-move member roles/departments, vacated source managers, and pool memberships.
+	const projectedTeam = targetDept
+		? (() => {
+				const projectedMembers: Record<
+					string,
+					{ name?: string; codename?: string; role?: string; department?: string; pool?: string }
+				> = {};
+				for (const [mName, m] of Object.entries(team.members)) {
+					if (!Object.hasOwn(team.members, mName) || !m) continue;
+					const moved = resolvedMoveSet.has(mName);
+					const nextDept = moved ? targetDept.name : m.department;
+					const deptChanged = moved && departmentOf(m) !== targetDept.name;
+					projectedMembers[mName] = {
+						name: m.name,
+						codename: m.codename,
+						role: moved && m.role === "manager" ? "worker" : m.role,
+						department: nextDept,
+						...(!deptChanged && m.pool ? { pool: m.pool } : {}),
+					};
+				}
+				const projectedDepartments = team.departments.map((d) => {
+					const mgr = d.manager?.trim() ?? "";
+					const vacated = Boolean(mgr && resolvedMoveSet.has(mgr) && d.name !== targetDept.name);
+					return {
+						name: d.name,
+						parent: d.parent,
+						manager: vacated ? "" : d.manager,
+						temporary: d.temporary,
+					};
+				});
+				const projectedPools = (team.pools ?? []).map((p) => {
+					const pDept = (p.department ?? "").trim();
+					const remainingMembers = p.members.filter(
+						(mName) => !(resolvedMoveSet.has(mName) && pDept !== targetDept.name),
+					);
+					return {
+						name: p.name,
+						role: p.role,
+						department: p.department,
+						temporary: p.temporary,
+						members: remainingMembers,
+					};
+				});
+				return {
+					members: projectedMembers,
+					departments: projectedDepartments,
+					pools: projectedPools,
+				};
+			})()
+		: undefined;
+
 	const workflows: DepartmentTransferPreview["workflows"] = [];
 	const attachedWorktrees: DepartmentTransferPreview["attachedWorktrees"] = [];
 	const reworkRebindNotes: DepartmentTransferPreview["reworkRebindNotes"] = [];
@@ -391,75 +443,27 @@ export function planDepartmentTransferForHost(
 			}
 
 			// For already-returned `awaiting_settlement` workflows, transferring for settlement/merge is valid without
-			// moving historical workers, but inform the receiving manager if round N+1 rework would require rebinding targets.
-			if (wf.status === "awaiting_settlement") {
-				const projectedMembers: Record<string, { name?: string; codename?: string; role?: string; department?: string; pool?: string }> = {};
-				for (const [mName, m] of Object.entries(team.members)) {
-					if (!Object.hasOwn(team.members, mName) || !m) continue;
-					const moved = resolvedMoveSet.has(mName);
-					projectedMembers[mName] = {
-						name: m.name,
-						codename: m.codename,
-						role: moved && m.role === "manager" ? "worker" : m.role,
-						department: moved ? targetDept.name : m.department,
-						...(m.pool ? { pool: m.pool } : {}),
-					};
-				}
-				const projectedTeam = {
-					members: projectedMembers,
-					departments: team.departments,
-					pools: team.pools,
-				};
+			// moving historical workers; evaluate round N+1 rework dispatchability strictly via the shared target policy
+			// against the post-transfer projected team so preview and live `create_wf({ wfId })` agree 100%.
+			if (wf.status === "awaiting_settlement" && targetManagerName && projectedTeam) {
 				for (const nodeId of wf.nodeOrder) {
 					const node = wf.nodes[nodeId];
 					if (!node || node.kind !== "agent") continue;
 					const rawTarget = node.target?.trim();
-					if (!rawTarget || rawTarget === targetManagerName) continue;
-					const targetPool = poolBy(team, rawTarget);
-					if (targetPool) {
-						const pDept = (targetPool.department ?? "").trim();
-						if (pDept !== targetDept.name || targetPool.members.length === 0) {
-							reworkRebindNotes.push({
-								wfId: wf.id,
-								nodeId,
-								target: rawTarget,
-								reason:
-									targetPool.members.length === 0
-										? "pool has no active members"
-										: `pool outside target department "${targetDept.name}" (${pDept || "boss-direct"})`,
-							});
-						}
-						continue;
-					}
-					if (!willBeInsideTargetDept(rawTarget)) {
-						const m = team.members[rawTarget];
-						const where = m ? departmentOf(m) || "boss-direct" : "not on roster";
+					if (!rawTarget) continue;
+					const verdict = evaluateDispatchTargetPolicy(projectedTeam, {
+						actor: targetManagerName,
+						ownerDepartment: targetDept.name,
+						rawTarget,
+						overrideManager: false,
+					});
+					if (!verdict.ok) {
 						reworkRebindNotes.push({
 							wfId: wf.id,
 							nodeId,
 							target: rawTarget,
-							reason: m
-								? `outside target department "${targetDept.name}" (${where})`
-								: "member no longer on roster",
+							reason: verdict.message,
 						});
-						continue;
-					}
-					// Even inside a descendant department, verify the receiving manager can actually dispatch directly via the shared target policy.
-					if (targetManagerName) {
-						const verdict = evaluateDispatchTargetPolicy(projectedTeam, {
-							actor: targetManagerName,
-							ownerDepartment: targetDept.name,
-							rawTarget,
-							overrideManager: false,
-						});
-						if (!verdict.ok) {
-							reworkRebindNotes.push({
-								wfId: wf.id,
-								nodeId,
-								target: rawTarget,
-								reason: verdict.message,
-							});
-						}
 					}
 				}
 			}
