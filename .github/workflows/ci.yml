@@ -81,7 +81,7 @@ jobs:
             if (forbidden.length > 0) throw new Error("unexpected tarball files: " + forbidden.slice(0, 10).join(", "));
             console.log(`npm pack verified: ${pkg.files.length} files, ${pkg.size} bytes`);
           '
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         if: matrix.python_selfcheck
         with:
           python-version: '3.12'
