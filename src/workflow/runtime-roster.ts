@@ -52,6 +52,11 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import {
+	transferToDepartmentForHost,
+	type DepartmentTransferRequest,
+	type DepartmentTransferResult,
+} from "./roster/transfer.js";
+import {
 	applyDirectSpanCheck,
 	approveHireForHost,
 	hireForHost,
@@ -1261,6 +1266,23 @@ export class RosterController {
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
 		}
+	}
+
+	async transferToDepartment(request: DepartmentTransferRequest): Promise<DepartmentTransferResult> {
+		return transferToDepartmentForHost(
+			this.host,
+			{
+				teamBindingMap: (team) => this.teamBindingMap(team),
+				teamRoleMap: (team) => this.teamRoleMap(team),
+				changedBindingNames: (depts, before, exclude) => this.changedBindingNames(depts, before, exclude),
+				syncRestructuredMembers: (names, reasonFor, beforeRoles) =>
+					this.syncRestructuredMembers(names, reasonFor, beforeRoles),
+				refreshSubordinateBindings: (names) => this.refreshSubordinateBindings(names),
+				deliverHandover: (dept) => this.deliverHandover(dept),
+				drainManagerFollowUpsToHandover: (mgr, dept) => this.drainManagerFollowUpsToHandover(mgr, dept),
+			},
+			request,
+		);
 	}
 
 	async appointManager(

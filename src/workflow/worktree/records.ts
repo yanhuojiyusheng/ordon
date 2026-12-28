@@ -419,3 +419,68 @@ export function recordWorktreeLandings(
 		return { ...record, landings: merged };
 	});
 }
+
+export interface RetargetWorktreePatch {
+	department: string;
+	assigner: string;
+	base: string;
+	parentPath?: string;
+	parentTaskId?: string;
+}
+
+/** Read raw `worktree-index/<slug>.json` text for rollback snapshotting (returns `undefined` if absent). */
+export function readWorktreeIndexRaw(record: Pick<WorktreeRecord, "path" | "taskId">): { path: string; raw: string } | undefined {
+	const indexPath = recordFile(record.path, record.taskId);
+	const raw = readRegularFileSync(indexPath);
+	return raw !== undefined ? { path: indexPath, raw } : undefined;
+}
+
+/** Restore a raw `worktree-index/<slug>.json` snapshot atomically (used for rollback on failed multi-store transfers). */
+export function restoreWorktreeIndexRaw(snapshot: { path: string; raw: string }): void {
+	writeJsonAtomic(snapshot.path, JSON.parse(snapshot.raw));
+}
+
+/**
+ * Atomically retarget an existing `worktree-index/<slug>.json` record's ownership and merge target
+ * without touching any Git commit, branch ref, or working directory file (preserves `baseCommit` intact).
+ */
+export function retargetWorktreeRecord(
+	record: WorktreeRecord,
+	patch: RetargetWorktreePatch,
+	options: { teamName?: string } = {},
+): WorktreeRecord | undefined {
+	const teamName = options.teamName ?? DEFAULT_TEAM;
+	const indexPath = recordFile(record.path, record.taskId);
+	if (!existsSync(indexPath)) return undefined;
+	return withStateLock(stewardPaths(record.stateRoot ?? record.root, teamName), () => {
+		const raw = readRegularFileSync(indexPath);
+		if (raw === undefined) return undefined;
+		let stored: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(raw);
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+			stored = parsed as Record<string, unknown>;
+		} catch {
+			return undefined;
+		}
+		const next: Record<string, unknown> = {
+			...stored,
+			department: patch.department,
+			assigner: patch.assigner,
+			base: patch.base,
+		};
+		if (patch.parentPath) next.parentPath = patch.parentPath;
+		else delete next.parentPath;
+		if (patch.parentTaskId) next.parentTaskId = patch.parentTaskId;
+		else delete next.parentTaskId;
+		writeJsonAtomic(indexPath, next);
+		return {
+			...record,
+			department: patch.department,
+			assigner: patch.assigner,
+			base: patch.base,
+			...(patch.parentPath ? { parentPath: patch.parentPath } : { parentPath: undefined }),
+			...(patch.parentTaskId ? { parentTaskId: patch.parentTaskId } : { parentTaskId: undefined }),
+		};
+	});
+}

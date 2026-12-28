@@ -102,6 +102,7 @@ export {
 	ignoredArtifacts,
 	inspectWorkingTreeDirtiness,
 	isDirty,
+	isCommitAncestorOf,
 	needsIsolation,
 	probeRepo,
 	probeWorktreeBranch,
@@ -118,7 +119,11 @@ export {
 	loadWorktreeById,
 	loadWorktrees,
 	loadWorktreesDetailed,
+	readWorktreeIndexRaw,
 	recordWorktreeLandings,
+	restoreWorktreeIndexRaw,
+	retargetWorktreeRecord,
+	type RetargetWorktreePatch,
 } from "./worktree/records.js";
 
 export {

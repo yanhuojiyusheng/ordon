@@ -483,6 +483,9 @@ export interface RuntimeHost {
 		department: string,
 		options?: { actor?: string },
 	): Promise<{ ok: boolean; message: string; department?: string }>;
+	transferToDepartment(
+		request: import("./roster/transfer.js").DepartmentTransferRequest,
+	): Promise<import("./roster/transfer.js").DepartmentTransferResult>;
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief, actorGeneration?: number): Promise<TalkResult>;
 	/** `actorGeneration` is the caller session generation: the ledger write re-checks it against the roster read inside the lock (same-name rehire). */
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;

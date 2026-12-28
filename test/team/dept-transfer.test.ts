@@ -1,0 +1,446 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { patchConfigFile } from "../../src/project/config.js";
+import { stewardPaths } from "../../src/project/paths.js";
+import { loadTeam } from "../../src/team/team.js";
+import { createDeptTool } from "../../src/tools/boss/dept.js";
+import { mutateWorkflowLedger, readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { inspectRuntimeStateForHost, reconcileRuntimeStateForHost } from "../../src/workflow/state-reconcile.js";
+import { freshTemplateRepo } from "../helpers/fixture.js";
+
+const tmpDirs: string[] = [];
+const runtimes: StewardRuntime[] = [];
+
+afterEach(async () => {
+	while (runtimes.length > 0) {
+		const rt = runtimes.pop()!;
+		try {
+			await rt.stopAndWait();
+		} catch {
+			// Ignore teardown errors.
+		}
+	}
+	while (tmpDirs.length > 0) {
+		const dir = tmpDirs.pop()!;
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Ignore cleanup errors.
+		}
+	}
+});
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+}
+
+function makeDummyCtx(dir: string) {
+	return {
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, select: async () => undefined },
+		sessionManager: { getBranch: () => [] },
+	} as unknown as Parameters<ReturnType<typeof createDeptTool>["execute"]>[4];
+}
+
+function textOf(res: { content: Array<{ type: string; text?: string }> }): string {
+	return res.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 5_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (pred()) return;
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	throw new Error(`Timed out waiting for ${label}`);
+}
+
+it("dept transfer previews cleanly and transfers members, running/awaiting workflows, and worktrees to a department manager with intact two-layer merge", async () => {
+	const dir = freshTemplateRepo("dept-transfer-e2e");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+
+	let releaseBo: (() => void) | undefined;
+	const boGate = new Promise<void>((resolve) => {
+		releaseBo = resolve;
+	});
+	rt.pool.runTask = async (member) => {
+		if (member === "an") {
+			const active = rt.assignedTasksOf("an").find((t) => t.state === "active");
+			if (active) {
+				const wt = rt.worktreeOf(active.workflowId!);
+				if (wt) writeFileSync(join(wt.path, "a.ts"), "export const a = 'from-an';\n", "utf8");
+				await rt.handleMemberRpc("an", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields: { summary: "Implemented a.ts" },
+					body: "Done a.ts",
+				});
+			}
+			return { status: "done", text: "done" };
+		}
+		if (member === "bo") {
+			await boGate;
+			const active = rt.assignedTasksOf("bo").find((t) => t.state === "active");
+			if (active) {
+				const wt = rt.worktreeOf(active.workflowId!);
+				if (wt) writeFileSync(join(wt.path, "b.ts"), "export const b = 'from-bo';\n", "utf8");
+				await rt.handleMemberRpc("bo", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields: { summary: "Implemented b.ts" },
+					body: "Done b.ts",
+				});
+			}
+			return { status: "done", text: "done" };
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const hired = await rt.hire([
+		{ name: "an", codename: "An", role: "worker", department: "" },
+		{ name: "bo", codename: "Bo", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wfA = await rt.createWf("boss", { target: "an", goal: "Build a.ts", writeScope: ["a.ts"] });
+	expect(wfA.ok && wfA.wfId, wfA.message).toBeTruthy();
+	const wfB = await rt.createWf("boss", { target: "bo", goal: "Build b.ts", writeScope: ["b.ts"] });
+	expect(wfB.ok && wfB.wfId, wfB.message).toBeTruthy();
+
+	await waitUntil(
+		() => readWorkflowLedgerStrict(paths).workflows[wfA.wfId!]?.status === "awaiting_settlement",
+		5_000,
+		"wfA awaiting_settlement",
+	);
+	await waitUntil(
+		() => rt.assignedTasksOf("bo").some((t) => t.state === "active" && t.workflowId === wfB.wfId),
+		5_000,
+		"bo active on wfB",
+	);
+
+	const origBaseCommitA = rt.worktreeOf(wfA.wfId!)!.baseCommit;
+	const origBaseCommitB = rt.worktreeOf(wfB.wfId!)!.baseCommit;
+	const deptTool = createDeptTool(() => rt);
+	const ctx = makeDummyCtx(dir);
+
+	// 1) Preview dry-run: accurate counts & zero mutations.
+	const prev = await deptTool.execute(
+		"tr-prev",
+		{
+			action: "transfer",
+			department: "runtime",
+			members: ["an", "bo"],
+			workflows: [wfA.wfId!, wfB.wfId!],
+			preview: true,
+		},
+		undefined,
+		undefined,
+		ctx,
+	);
+	expect(prev.isError, textOf(prev)).toBeFalsy();
+	const prevText = textOf(prev);
+	expect(prevText).toContain("Management transfer (preview");
+	expect(prevText).toContain("Members");
+	expect(prevText).toContain("Running workflows");
+	expect(prevText).toContain("Awaiting settlement");
+	expect(prevText).toContain("Attached worktrees");
+	expect(prevText).toContain("boss -> runtime manager (Mia/m1)");
+	expect(prevText).toContain("Unchanged");
+	expect(prevText).toContain("Conflicts\n  None");
+	expect(prevText).not.toContain("[Capacity]");
+	// Still untouched on disk:
+	expect(loadTeam(paths).members.an?.department).toBe("");
+	expect(readWorkflowLedgerStrict(paths).workflows[wfA.wfId!]?.owner).toBe("boss");
+	expect(rt.departmentWorktreeOf("runtime")).toBeUndefined();
+
+	// 2) Execute transfer: moves members, retargets worktrees to dept-runtime, transfers workflows & open step tasks.
+	const committed = await deptTool.execute(
+		"tr-exec",
+		{
+			action: "transfer",
+			department: "runtime",
+			members: ["an", "bo"],
+			workflows: [wfA.wfId!, wfB.wfId!],
+		},
+		undefined,
+		undefined,
+		ctx,
+	);
+	expect(committed.isError, textOf(committed)).toBeFalsy();
+	expect(textOf(committed)).toContain("Management transfer completed");
+	expect(textOf(committed)).toContain("[Capacity]");
+
+	const teamAfter = loadTeam(paths);
+	expect(teamAfter.members.an?.department).toBe("runtime");
+	expect(teamAfter.members.bo?.department).toBe("runtime");
+
+	const ledgerAfter = readWorkflowLedgerStrict(paths);
+	expect(ledgerAfter.workflows[wfA.wfId!]?.owner).toBe("m1");
+	expect(ledgerAfter.workflows[wfA.wfId!]?.ownerDepartment).toBe("runtime");
+	expect(ledgerAfter.workflows[wfB.wfId!]?.owner).toBe("m1");
+	expect(ledgerAfter.workflows[wfB.wfId!]?.ownerDepartment).toBe("runtime");
+
+	const deptWt = rt.departmentWorktreeOf("runtime");
+	expect(deptWt, "transfer lazily initializes dept-runtime worktree").toBeDefined();
+	const wtA = rt.worktreeOf(wfA.wfId!)!;
+	const wtB = rt.worktreeOf(wfB.wfId!)!;
+	expect(wtA.department).toBe("runtime");
+	expect(wtA.assigner).toBe("m1");
+	expect(wtA.parentTaskId).toBe(deptWt!.taskId);
+	expect(wtA.base).toBe(deptWt!.branch);
+	expect(wtA.baseCommit).toBe(origBaseCommitA);
+	expect(wtB.department).toBe("runtime");
+	expect(wtB.parentTaskId).toBe(deptWt!.taskId);
+	expect(wtB.baseCommit).toBe(origBaseCommitB);
+
+	const boStep = rt.assignedTasksOf("bo").find((t) => t.workflowId === wfB.wfId)!;
+	expect(boStep.assigner).toBe("m1");
+	expect(boStep.assignerDepartment).toBe("runtime");
+
+	// 3) Manager m1 can now settle & merge wfA directly into dept-runtime (two-layer boundary: root master stays clean!).
+	const mgrMergeA = await rt.handleMemberRpc("m1", {
+		kind: "finish_wf",
+		requestId: "fin-a",
+		generation: 1,
+		wfId: wfA.wfId!,
+		merge: true,
+	});
+	expect(mgrMergeA.ok, mgrMergeA.text).toBe(true);
+	expect(readFileSync(join(deptWt!.path, "a.ts"), "utf8")).toContain("from-an");
+	expect(() => readFileSync(join(dir, "a.ts"), "utf8")).toThrow();
+
+	// 4) Running worker bo finishes wfB without interruption -> m1 merges wfB into dept-runtime -> Boss merges dept-runtime into root.
+	releaseBo?.();
+	await waitUntil(
+		() => readWorkflowLedgerStrict(paths).workflows[wfB.wfId!]?.status === "awaiting_settlement",
+		5_000,
+		"wfB awaiting_settlement",
+	);
+	const mgrMergeB = await rt.handleMemberRpc("m1", {
+		kind: "finish_wf",
+		requestId: "fin-b",
+		generation: 1,
+		wfId: wfB.wfId!,
+		merge: true,
+	});
+	expect(mgrMergeB.ok, mgrMergeB.text).toBe(true);
+	expect(readFileSync(join(deptWt!.path, "b.ts"), "utf8")).toContain("from-bo");
+
+	const bossMergeDept = await rt.settleWorktree(deptWt!.taskId, "merge");
+	expect(bossMergeDept.ok, bossMergeDept.message).toBe(true);
+	expect(readFileSync(join(dir, "a.ts"), "utf8")).toContain("from-an");
+	expect(readFileSync(join(dir, "b.ts"), "utf8")).toContain("from-bo");
+});
+
+it("dept transfer fails closed on out-of-scope participants, diverged department baseline, and flags unselected member workflows", async () => {
+	const dir = freshTemplateRepo("dept-transfer-conflicts");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "an", codename: "An", role: "worker", department: "" },
+		{ name: "bo", codename: "Bo", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	// Create dept-runtime at initial commit C0 BEFORE advancing master to C1.
+	const initDept = rt.ensureDepartmentWorktree("runtime", { owner: "m1", assigner: "boss" });
+	expect(initDept.ok, initDept.message).toBe(true);
+	if (!initDept.ok) throw new Error(initDept.message);
+
+	// Advance master to C1 so dept-runtime lags behind C1.
+	writeFileSync(join(dir, "root-new.txt"), "root advance\n", "utf8");
+	gitIn(dir, "add", "root-new.txt");
+	gitIn(dir, "commit", "-m", "advance root");
+
+	const wf1 = await rt.createWf("boss", { target: "an", goal: "Work on C1", writeScope: ["x.ts"] });
+	expect(wf1.ok && wf1.wfId, wf1.message).toBeTruthy();
+	const wf2 = await rt.createWf("boss", { target: "an", goal: "Other boss workflow", writeScope: ["y.ts"] });
+	expect(wf2.ok && wf2.wfId, wf2.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(wf1.wfId!)), 5_000, "wf1 worktree created");
+
+	// 1) Missing participant `an` (not moved) + diverged dept-runtime baseline -> both conflicts reported!
+	const conflictRes = await rt.transferToDepartment({
+		department: "runtime",
+		workflows: [wf1.wfId!],
+		preview: true,
+	});
+	expect(conflictRes.ok).toBe(false);
+	expect(conflictRes.conflicts?.some((c) => c.includes('participant "an"'))).toBe(true);
+	expect(conflictRes.conflicts?.some((c) => c.includes("does not contain") && c.includes("worktree({ action: \"sync\""))).toBe(true);
+
+	// Commit with conflicts must be refused with zero mutations.
+	const refused = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["an"],
+		workflows: [wf1.wfId!],
+	});
+	expect(refused.ok).toBe(false);
+	expect(refused.message).toContain("Transfer refused");
+	expect(loadTeam(paths).members.an?.department).toBe("");
+	expect(readWorkflowLedgerStrict(paths).workflows[wf1.wfId!]?.owner).toBe("boss");
+
+	// 2) Sync dept-runtime up to master -> baseline conflict clears, and preview notes unselected wf2 staying with boss!
+	const synced = rt.syncWorktree(initDept.record.taskId);
+	expect(synced.ok, synced.message).toBe(true);
+
+	const cleanPreview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["an"],
+		workflows: [wf1.wfId!],
+		preview: true,
+	});
+	expect(cleanPreview.ok, cleanPreview.message).toBe(true);
+	expect(cleanPreview.message).toContain("Conflicts\n  None");
+	expect(cleanPreview.message).toContain(`Unselected workflows staying with boss`);
+	expect(cleanPreview.message).toContain(wf2.wfId!);
+
+	const okTransfer = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["an"],
+		workflows: [wf1.wfId!],
+	});
+	expect(okTransfer.ok, okTransfer.message).toBe(true);
+	expect(readWorkflowLedgerStrict(paths).workflows[wf1.wfId!]?.owner).toBe("m1");
+	expect(readWorkflowLedgerStrict(paths).workflows[wf2.wfId!]?.owner).toBe("boss");
+});
+
+it("parent manager can transfer live workflows down to a direct child sub-department manager via member_rpc", async () => {
+	const dir = freshTemplateRepo("dept-transfer-nested");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	patchConfigFile(paths.projectConfig, { maxDepartmentDepth: 2 });
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "m_eng", codename: "EngLead", role: "manager", department: "eng" },
+		{ name: "w_eng", codename: "Ada", role: "worker", department: "eng" },
+		{ name: "m_sub", codename: "SubLead", role: "manager", department: "sub", parentDepartment: "eng" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const subWf = await rt.createWf("m_eng", { target: "w_eng", goal: "Implement sub module", writeScope: ["sub.ts"] });
+	expect(subWf.ok && subWf.wfId, subWf.message).toBeTruthy();
+	await waitUntil(() => Boolean(rt.worktreeOf(subWf.wfId!)), 5_000, "subWf worktree created");
+
+	// Self-transfer must be refused.
+	const selfRefused = await rt.handleMemberRpc("m_eng", {
+		kind: "dept",
+		requestId: "tr-self",
+		generation: 1,
+		action: "transfer",
+		department: "eng",
+		workflows: [subWf.wfId!],
+	});
+	expect(selfRefused.ok).toBe(false);
+	expect(selfRefused.text).toContain("Cannot transfer from \"eng\" to itself");
+
+	// Valid downward transfer to direct child sub-department `sub`.
+	const nestedRes = await rt.handleMemberRpc("m_eng", {
+		kind: "dept",
+		requestId: "tr-sub",
+		generation: 1,
+		action: "transfer",
+		department: "sub",
+		members: ["w_eng"],
+		workflows: [subWf.wfId!],
+	});
+	expect(nestedRes.ok, nestedRes.text).toBe(true);
+	expect(loadTeam(paths).members.w_eng?.department).toBe("sub");
+	const wfAfter = readWorkflowLedgerStrict(paths).workflows[subWf.wfId!]!;
+	expect(wfAfter.owner).toBe("m_sub");
+	expect(wfAfter.ownerDepartment).toBe("sub");
+	const subDeptWt = rt.departmentWorktreeOf("sub");
+	expect(subDeptWt).toBeDefined();
+	expect(rt.worktreeOf(subWf.wfId!)?.parentTaskId).toBe(subDeptWt!.taskId);
+});
+
+it("doctor reconcile detects and idempotently repairs WORKFLOW_OWNERSHIP_DRIFT left by an interrupted transfer", async () => {
+	const dir = freshTemplateRepo("dept-transfer-reconcile");
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "an", codename: "An", role: "worker", department: "runtime" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+	const initDept = rt.ensureDepartmentWorktree("runtime", { owner: "m1", assigner: "boss" });
+	expect(initDept.ok, initDept.message).toBe(true);
+	if (!initDept.ok) throw new Error(initDept.message);
+
+	// Launch a Boss workflow with overrideManager so wt/<wfId> points to root and step task has assigner="boss".
+	const wf = await rt.createWf("boss", {
+		target: "an",
+		goal: "Patch x.ts",
+		writeScope: ["x.ts"],
+		overrideManager: true,
+	});
+	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
+	await waitUntil(
+		() => Boolean(rt.worktreeOf(wf.wfId!)) && rt.assignedTasksOf("an").some((t) => t.workflowId === wf.wfId),
+		5_000,
+		"wf worktree and step task ready",
+	);
+
+	// Simulate crash mid-transfer: workflows.json already updated to m1/runtime while worktree-index & tasks.json still point to boss/root!
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[wf.wfId!]!;
+		live.owner = "m1";
+		live.ownerDepartment = "runtime";
+		markDirty();
+	});
+
+	const host = (rt as unknown as { host: Parameters<typeof inspectRuntimeStateForHost>[0] }).host;
+	const before = inspectRuntimeStateForHost(host);
+	const driftFindings = before.findings.filter((f) => f.code === "WORKFLOW_OWNERSHIP_DRIFT");
+	expect(driftFindings.length).toBeGreaterThanOrEqual(2);
+	expect(driftFindings.every((f) => f.autoFixable)).toBe(true);
+
+	const fixed = await reconcileRuntimeStateForHost(
+		host,
+		(rt as unknown as { workflowEngineHooks(): Parameters<typeof reconcileRuntimeStateForHost>[1] }).workflowEngineHooks(),
+		{ apply: true },
+	);
+	expect(fixed.applied).toBe(true);
+	expect(fixed.after.findings.filter((f) => f.code === "WORKFLOW_OWNERSHIP_DRIFT")).toHaveLength(0);
+
+	const repairedWt = rt.worktreeOf(wf.wfId!)!;
+	expect(repairedWt.department).toBe("runtime");
+	expect(repairedWt.assigner).toBe("m1");
+	expect(repairedWt.parentTaskId).toBe(initDept.record.taskId);
+	expect(repairedWt.base).toBe(initDept.record.branch);
+
+	const repairedTask = rt.assignedTasksOf("an").find((t) => t.workflowId === wf.wfId)!;
+	expect(repairedTask.assigner).toBe("m1");
+	expect(repairedTask.assignerDepartment).toBe("runtime");
+});

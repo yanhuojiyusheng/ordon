@@ -141,6 +141,51 @@ export function createDeptTool(
 				};
 			}
 
+			if (params.action === "transfer") {
+				const targetDept = (params.department ?? params.name ?? "").trim();
+				const members = params.members?.map((m) => m.trim()).filter(Boolean) ?? [];
+				const workflows = params.workflows?.map((w) => w.trim()).filter(Boolean) ?? [];
+				if (!targetDept) {
+					return {
+						content: [{ type: "text", text: "dept transfer requires a target department name." }],
+						details: { ok: false, action: "transfer" },
+						isError: true,
+					};
+				}
+				if (members.length === 0 && workflows.length === 0) {
+					return {
+						content: [{ type: "text", text: "dept transfer requires at least one member in members or one workflow in workflows." }],
+						details: { ok: false, action: "transfer", department: targetDept },
+						isError: true,
+					};
+				}
+				const result = await runtime.transferToDepartment({
+					department: targetDept,
+					...(members.length > 0 ? { members } : {}),
+					...(workflows.length > 0 ? { workflows } : {}),
+					...(params.preview === true ? { preview: true } : {}),
+				});
+				const text =
+					result.ok && !result.preview
+						? appendCompactCapacityLine(result.message, runtime.formatCapacityLine?.("boss") ?? "")
+						: result.message;
+				return {
+					content: [{ type: "text", text }],
+					details: {
+						ok: result.ok,
+						action: "transfer",
+						...(result.preview ? { preview: true } : {}),
+						department: result.department ?? targetDept,
+						...(result.targetManager ? { targetManager: result.targetManager } : {}),
+						...(result.movedMembers ? { movedMembers: result.movedMembers } : {}),
+						...(result.transferredWorkflows ? { transferredWorkflows: result.transferredWorkflows } : {}),
+						...(result.retargetedWorktrees ? { retargetedWorktrees: result.retargetedWorktrees } : {}),
+						...(result.conflicts?.length ? { conflicts: result.conflicts } : {}),
+					},
+					isError: !result.ok && !result.preview,
+				};
+			}
+
 			if (params.action === "dissolve") {
 				const targetDept = (params.department ?? params.name ?? "").trim();
 				if (!targetDept) {

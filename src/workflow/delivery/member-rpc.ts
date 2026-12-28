@@ -1669,6 +1669,41 @@ async function executeMemberDept(
 		const text = result.ok ? appendCompactCapacityLine(raw, host.formatCapacityLine?.(actor.name) ?? "") : raw;
 		return { ok: result.ok, text, ...(result.moved ? { details: { moved: result.moved } } : {}) };
 	}
+	if (event.action === "transfer") {
+		const targetDept = (event.department ?? event.name ?? "").trim();
+		const members = Array.isArray(event.members) ? event.members.map((m) => String(m ?? "").trim()).filter(Boolean) : [];
+		const workflows = Array.isArray(event.workflows) ? event.workflows.map((w) => String(w ?? "").trim()).filter(Boolean) : [];
+		if (!targetDept || (members.length === 0 && workflows.length === 0)) {
+			return {
+				ok: false,
+				text: "dept transfer requires a direct child sub-department (department) and at least one member or workflow",
+			};
+		}
+		const result = await host.transferToDepartment({
+			department: targetDept,
+			...(members.length > 0 ? { members } : {}),
+			...(workflows.length > 0 ? { workflows } : {}),
+			...(event.preview === true ? { preview: true } : {}),
+			actor: actor.name,
+		});
+		const text =
+			result.ok && !result.preview
+				? appendCompactCapacityLine(result.message, host.formatCapacityLine?.(actor.name) ?? "")
+				: result.message;
+		return {
+			ok: result.ok || result.preview === true,
+			text,
+			details: {
+				department: result.department ?? targetDept,
+				...(result.preview ? { preview: true } : {}),
+				...(result.targetManager ? { targetManager: result.targetManager } : {}),
+				...(result.movedMembers ? { movedMembers: result.movedMembers } : {}),
+				...(result.transferredWorkflows ? { transferredWorkflows: result.transferredWorkflows } : {}),
+				...(result.retargetedWorktrees ? { retargetedWorktrees: result.retargetedWorktrees } : {}),
+				...(result.conflicts?.length ? { conflicts: result.conflicts } : {}),
+			},
+		};
+	}
 	if (event.action === "dissolve") {
 		const targetDept = (event.department ?? event.name ?? "").trim();
 		if (!targetDept) {

@@ -39,7 +39,7 @@ import { readTaskHistoryMap } from "./task-history.js";
 import { clearTaskRun } from "./task-journal.js";
 import { readTaskLedger } from "./task-store.js";
 import { claimOwnerAlive } from "./tasks/recovery.js";
-import { isDepartmentWorktree } from "./worktree.js";
+import { isCommitAncestorOf, isDepartmentWorktree, retargetWorktreeRecord } from "./worktree.js";
 
 export { closeOrphanedWorkflowStepTasksForHost, type CloseOrphanedWorkflowTasksResult };
 
@@ -54,6 +54,7 @@ export type StateReconcileFindingCode =
 	| "STALE_DELIVERED_AUTO_CLOSE_TASK"
 	| "ORPHAN_WORKTREE_CLAIM"
 	| "WORKTREE_MISSING_DIR"
+	| "WORKFLOW_OWNERSHIP_DRIFT"
 	| "ROOT_BLOCKED_BY_ORPHANS";
 
 export interface StateReconcileFinding {
@@ -305,6 +306,54 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 						'Manual action required: restore worktree or cancel with finish_wf({ outcome: "cancelled" })',
 					plannedChangeZh: '需手动处理：恢复工作树目录，或用 finish_wf({ outcome: "cancelled" }) 明确废弃',
 				});
+			} else if (wt && !isDepartmentWorktree(wt) && wf.owner !== "boss" && wf.ownerDepartment) {
+				const deptWt = host.worktrees.departmentWorktreeOf(wf.ownerDepartment);
+				if (
+					deptWt &&
+					existsSync(deptWt.path) &&
+					(wt.department !== wf.ownerDepartment ||
+						wt.parentTaskId !== deptWt.taskId ||
+						wt.base !== deptWt.branch)
+				) {
+					const ancOk =
+						!wt.baseCommit || isCommitAncestorOf(wt.root, wt.baseCommit, deptWt.branch) === "yes";
+					findings.push({
+						code: "WORKFLOW_OWNERSHIP_DRIFT",
+						severity: "warn",
+						autoFixable: ancOk,
+						subjectKind: "worktree",
+						subjectId: wt.taskId,
+						workflowId: wf.id,
+						summary: `Workflow ${wf.id} belongs to ${wf.owner} (${wf.ownerDepartment}) but worktree ${wt.taskId} still targets ${wt.parentTaskId ?? "root"} (${wt.base || "unknown"})`,
+						summaryZh: `工作流 ${wf.id} 已归属 ${wf.owner}（${wf.ownerDepartment}），但工作树 ${wt.taskId} 仍指向 ${wt.parentTaskId ?? "主仓"}（${wt.base || "未知"}）`,
+						plannedChange: ancOk
+							? `worktree-index: retarget ${wt.taskId} -> ${deptWt.taskId} (${deptWt.branch})`
+							: `Manual action required: sync ${deptWt.taskId} before retargeting ${wt.taskId}`,
+						plannedChangeZh: ancOk
+							? `worktree-index：将 ${wt.taskId} 合并目标对齐至 ${deptWt.taskId}（${deptWt.branch}）`
+							: `需先同步 ${deptWt.taskId} 后再对齐 ${wt.taskId} 归属`,
+					});
+				}
+			}
+		}
+
+		if (wf.owner !== "boss" && wf.ownerDepartment) {
+			for (const rec of liveTasks.values()) {
+				if (rec.workflowId !== wf.id || rec.target === wf.owner) continue;
+				if (rec.assigner !== wf.owner || rec.assignerDepartment !== wf.ownerDepartment) {
+					findings.push({
+						code: "WORKFLOW_OWNERSHIP_DRIFT",
+						severity: "warn",
+						autoFixable: true,
+						subjectKind: "task",
+						subjectId: rec.taskId,
+						workflowId: wf.id,
+						summary: `Step task ${rec.taskId} of ${wf.id} still lists assigner=${rec.assigner} (${rec.assignerDepartment || "root"}) instead of ${wf.owner} (${wf.ownerDepartment})`,
+						summaryZh: `工作流 ${wf.id} 的步骤任务 ${rec.taskId} 仍记录派发方为 ${rec.assigner}（${rec.assignerDepartment || "主仓"}），与当前归属 ${wf.owner}（${wf.ownerDepartment}）不一致`,
+						plannedChange: `tasks.json: rebind ${rec.taskId} assigner -> ${wf.owner} (${wf.ownerDepartment})`,
+						plannedChangeZh: `tasks.json：将 ${rec.taskId} 派发方重绑至 ${wf.owner}（${wf.ownerDepartment}）`,
+					});
+				}
 			}
 		}
 
@@ -529,6 +578,90 @@ export async function reconcileRuntimeStateForHost(
 			} finally {
 				host.markWorkflowEffectInFlight?.(wf.id, liveWf.owner, false);
 			}
+		}
+	}
+
+	// 3b. Repair any cross-ledger ownership drift left by an interrupted department transfer.
+	const teamForDrift = host.reload();
+	const stepRebinds: Array<{ taskId: string; wfId: string; owner: string; dept: string; label: string; gen: number }> = [];
+	for (const wf of Object.values(wfLedger.workflows)) {
+		if (wf.status === "completed" || wf.status === "cancelled") continue;
+		if (wf.owner === "boss" || !wf.ownerDepartment) continue;
+		if (wf.worktreeId) {
+			const wt = host.worktreeOf(wf.worktreeId);
+			const deptWt = host.worktrees.departmentWorktreeOf(wf.ownerDepartment);
+			if (
+				wt &&
+				!isDepartmentWorktree(wt) &&
+				existsSync(wt.path) &&
+				deptWt &&
+				existsSync(deptWt.path) &&
+				(wt.department !== wf.ownerDepartment ||
+					wt.parentTaskId !== deptWt.taskId ||
+					wt.base !== deptWt.branch) &&
+				(!wt.baseCommit || isCommitAncestorOf(wt.root, wt.baseCommit, deptWt.branch) === "yes")
+			) {
+				const updated = retargetWorktreeRecord(
+					wt,
+					{
+						department: wf.ownerDepartment,
+						assigner: wf.owner,
+						base: deptWt.branch,
+						parentPath: deptWt.path,
+						parentTaskId: deptWt.taskId,
+					},
+					{ teamName: host.paths.teamName },
+				);
+				if (updated) {
+					actions.push({
+						en: `Retargeted worktree ${wt.taskId} -> ${deptWt.taskId} (${deptWt.branch}) to match ${wf.id} ownership`,
+						zh: `已将工作树 ${wt.taskId} 合并目标对齐至 ${deptWt.taskId}（${deptWt.branch}），与 ${wf.id} 归属一致`,
+					});
+				}
+			}
+		}
+		const ownerMember = teamForDrift.members[wf.owner];
+		const ownerLabel = ownerMember?.codename ?? wf.owner;
+		const ownerGen = ownerMember?.generation ?? 1;
+		for (const rec of host.assignedTasks.values()) {
+			if (rec.workflowId !== wf.id || rec.target === wf.owner) continue;
+			if (rec.assigner !== wf.owner || rec.assignerDepartment !== wf.ownerDepartment) {
+				stepRebinds.push({
+					taskId: rec.taskId,
+					wfId: wf.id,
+					owner: wf.owner,
+					dept: wf.ownerDepartment,
+					label: ownerLabel,
+					gen: ownerGen,
+				});
+			}
+		}
+	}
+	if (stepRebinds.length > 0) {
+		const rebindByTask = new Map(stepRebinds.map((item) => [item.taskId, item]));
+		host.mutateAssignedTasks((tasks, markDirty) => {
+			for (const [tid, item] of rebindByTask) {
+				const rec = tasks.get(tid);
+				if (!rec) continue;
+				rec.assigner = item.owner;
+				rec.assignerLabel = item.label;
+				rec.assignerDepartment = item.dept;
+				rec.assignerGeneration = item.gen;
+				if (rec.run) rec.run.sender = item.label;
+				host.rebindPendingAssigner(tid, {
+					assigner: item.owner,
+					sender: item.label,
+					assignerDepartment: item.dept,
+					assignerGeneration: item.gen,
+				});
+				markDirty();
+			}
+		});
+		for (const item of stepRebinds) {
+			actions.push({
+				en: `Rebound step task ${item.taskId} (${item.wfId}) assigner -> ${item.owner} (${item.dept})`,
+				zh: `已将步骤任务 ${item.taskId}（${item.wfId}）派发方重绑至 ${item.owner}（${item.dept}）`,
+			});
 		}
 	}
 

@@ -23,6 +23,7 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 			const department = params.department?.trim();
 			const manager = params.manager?.trim();
 			const members = params.members?.map((m) => m.trim()).filter(Boolean);
+			const workflows = params.workflows?.map((w) => w.trim()).filter(Boolean);
 			if (action === "create" && (!(name || department) || !manager)) {
 				return refused(
 					"dept create requires a sub-department name and a seated manager (to hire a new sub-manager, use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }))",
@@ -30,6 +31,9 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 			}
 			if (action === "move" && (!(department || name) || !members?.length)) {
 				return refused("dept move requires the target department and the members list");
+			}
+			if (action === "transfer" && (!(department || name) || (!members?.length && !workflows?.length))) {
+				return refused("dept transfer requires a direct sub-department and at least one member or workflow");
 			}
 			if (action === "lead" && (!(department || name) || !manager)) {
 				return refused("dept lead requires a direct sub-department and the new manager");
@@ -49,6 +53,8 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 					...(department ? { department } : {}),
 					...(manager ? { manager } : {}),
 					...(members?.length ? { members } : {}),
+					...(workflows?.length ? { workflows } : {}),
+					...(params.preview === true ? { preview: true } : {}),
 					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
 				},
 				emit,

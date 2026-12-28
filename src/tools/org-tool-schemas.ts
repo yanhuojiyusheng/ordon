@@ -21,10 +21,10 @@ export type ToolScope = "boss" | "member";
 function makeDeptBaseFields(scope: ToolScope) {
 	const isBoss = scope === "boss";
 	return {
-		action: Type.Enum(["create", "move", "lead", "dissolve"], {
+		action: Type.Enum(["create", "move", "lead", "dissolve", "transfer"], {
 			description: isBoss
-				? "create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only (live leave is CLI-only /steward dept suspend)"
-				: "create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only (live leave is CLI-only /steward dept suspend)",
+				? "create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only, transfer=hand live workflows (+ optional members & worktrees) to a dept manager with preview:true (live leave is CLI-only /steward dept suspend)"
+				: "create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only, transfer=hand live workflows (+ optional members & worktrees) to a direct sub-dept manager with preview:true (live leave is CLI-only /steward dept suspend)",
 		}),
 		name: Type.Optional(
 			Type.String({
@@ -34,16 +34,27 @@ function makeDeptBaseFields(scope: ToolScope) {
 		department: Type.Optional(
 			Type.String({
 				description: isBoss
-					? 'move/lead/dissolve: target department ("" or "direct" moves back to boss)'
-					: "move/lead/dissolve: your department or direct sub-department",
+					? 'move/lead/dissolve/transfer: target department ("" or "direct" moves back to boss on move)'
+					: "move/lead/dissolve/transfer: your department or direct sub-department (transfer targets a direct sub-department with a sitting manager)",
 			}),
 		),
 		manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
 		members: Type.Optional(
 			Type.Array(Type.String(), {
 				description: isBoss
-					? "move/create: existing member names or codenames"
-					: "move/create: existing non-manager member names or codenames",
+					? "move/create/transfer: existing member names or codenames"
+					: "move/create/transfer: existing non-manager member names or codenames",
+			}),
+		),
+		workflows: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				description:
+					"transfer: live workflow IDs (wf-*) you directly own to hand over to the target department's manager (attached pipeline worktrees retarget to merge into dept-<name> without rewriting Git commits)",
+			}),
+		),
+		preview: Type.Optional(
+			Type.Boolean({
+				description: "transfer: read-only dry-run showing members, workflows, attached worktrees, baseline impact, and conflicts without modifying state",
 			}),
 		),
 		temporary: Type.Optional(
@@ -64,14 +75,14 @@ export function deptToolDocs(scope: ToolScope): { description: string; promptSni
 	if (scope === "boss") {
 		return {
 			description:
-				"[model-only] Organize seated members into departments by function (create/move/lead/dissolve; to hire a new manager/staff into a new department, use hire({ departments })). Rebinds roles without interrupting in-flight tasks.",
-			promptSnippet: "Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
+				"[model-only] Organize seated members into departments by function (create/move/lead/dissolve/transfer; to hire a new manager/staff into a new department, use hire({ departments })). Use transfer (with preview: true) to hand in-flight members, workflows, and worktrees to a department manager cleanly without interrupting active turns.",
+			promptSnippet: "Organize seated members into departments or transfer live workflows/members to a manager (create/move/lead/dissolve/transfer).",
 		};
 	}
 	return {
 		description:
-			"[model-only] Organize seated members into direct sub-departments (create/move/lead/dissolve; to hire a new sub-manager/staff, use hire({ departments })). Refreshes reporting chains automatically.",
-		promptSnippet: "Organize seated members into direct sub-departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
+			"[model-only] Organize seated members into direct sub-departments (create/move/lead/dissolve/transfer; to hire a new sub-manager/staff, use hire({ departments })). Use transfer (with preview: true) to hand in-flight members, workflows, and worktrees to a direct sub-manager.",
+		promptSnippet: "Organize seated members into direct sub-departments or transfer live workflows/members to a sub-manager (create/move/lead/dissolve/transfer).",
 	};
 }
 

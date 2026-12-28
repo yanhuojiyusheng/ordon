@@ -1014,16 +1014,18 @@ export type RackEvent =
 			department?: string;
 			wfId?: string;
 	  }
-	/** A manager adjusting its own department and direct sub-departments within its own authority (seated members only: create/move/lead/dissolve). */
+	/** A manager adjusting its own department and direct sub-departments within its own authority (seated members only: create/move/lead/dissolve/transfer). */
 	| {
 			kind: "dept";
 			requestId: string;
 			generation: number;
-			action: "create" | "move" | "lead" | "dissolve";
+			action: "create" | "move" | "lead" | "dissolve" | "transfer";
 			name?: string;
 			department?: string;
 			manager?: string;
 			members?: string[];
+			workflows?: string[];
+			preview?: boolean;
 			temporary?: boolean;
 	  }
 	/** A manager managing homogeneous worker/reviewer/explorer pools inside its own department (seated members only; use hire({ pools }) to hire into a pool). */

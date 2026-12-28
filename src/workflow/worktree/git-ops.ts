@@ -38,6 +38,23 @@ export function probeRef(root: string, ref: string): RefProbe {
 	return res.status === 1 ? "absent" : "unknown";
 }
 
+/**
+ * Three-state Git ancestry probe (`git merge-base --is-ancestor`).
+ * Exits 0 => `"yes"`, 1 => `"no"`, anything else (missing git/corrupt repo) => `"unknown"` (fail closed).
+ */
+export function isCommitAncestorOf(
+	root: string,
+	ancestorCommit: string,
+	descendantRef: string,
+): "yes" | "no" | "unknown" {
+	const anc = ancestorCommit.trim();
+	const desc = descendantRef.trim();
+	if (!anc || !desc) return "unknown";
+	const res = git(root, ["merge-base", "--is-ancestor", anc, desc]);
+	if (res.ok) return "yes";
+	return res.status === 1 ? "no" : "unknown";
+}
+
 /** Does an ancestor directory carry a `.git` entry (directory or linked-worktree file)? */
 function hasGitMarker(dir: string): boolean {
 	let current = resolve(dir);
