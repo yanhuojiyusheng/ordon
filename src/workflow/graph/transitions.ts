@@ -1870,7 +1870,7 @@ export function applyRunOutcomeInLock(
 	activation: number,
 	apply: (node: GraphNodeRecord, wf: GraphWorkflowRecord, now: number) => string | undefined,
 	fx: Effects,
-): { id: string; owner: string; ok: boolean; detail: string | undefined } | undefined {
+): { id: string; owner: string; ownerDepartment: string; ok: boolean; detail: string | undefined } | undefined {
 	const node = ownNodeEntry(wf, nodeId);
 	if (!node || wf.status !== "running" || node.state !== "running" || node.activations !== activation) {
 		return undefined;
@@ -1882,7 +1882,7 @@ export function applyRunOutcomeInLock(
 	node.updatedAt = ctx.now;
 	routeCompletion(ctx, wf, node, fx, failReason);
 	advanceInLock(ctx, wf, fx);
-	return { id: wf.id, owner: wf.owner, ok, detail };
+	return { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment, ok, detail };
 }
 
 export interface TaskDeliveredTransitionInput {

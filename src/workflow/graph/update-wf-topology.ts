@@ -32,7 +32,7 @@ import {
 } from "../graph-model.js";
 import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerStrict } from "../graph-store.js";
 import type { RuntimeHost } from "../runtime-types.js";
-import { computeActorReadScope } from "../wf-read-model.js";
+import { computeActorReadScope, resolveWorkflowEffectiveActor } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
 import {
 	buildPreviewPredictabilitySummary,
@@ -977,9 +977,10 @@ export async function applyInFlightGraphPatchForHost(
 	// Enforce run-node execution guards & worktree isolation red lines on newly added/modified nodes.
 	const touchedCompiledNodes: Record<string, GraphNodeRecord> = Object.create(null);
 	for (const id of touchedIds) touchedCompiledNodes[id] = compiled.nodes[id]!;
+	const effectiveRunOwner = wf.owner === "boss" ? "boss" : resolveWorkflowEffectiveActor(team, wf);
 	const runGuard = validateNonBossRunNodes(
 		host,
-		wf.owner,
+		effectiveRunOwner === "boss" ? wf.owner : effectiveRunOwner,
 		wf.ownerDepartment,
 		wf.id,
 		touchedCompiledNodes,

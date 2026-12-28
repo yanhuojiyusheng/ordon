@@ -15,6 +15,7 @@ export interface DeptLike {
 
 export interface MemberLike {
 	name?: string;
+	codename?: string;
 	role?: string;
 	department?: string;
 	pool?: string;

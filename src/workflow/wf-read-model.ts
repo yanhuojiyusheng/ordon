@@ -120,6 +120,26 @@ function bossBackedVacantDepts(team: TeamLike): Set<string> {
 }
 
 /**
+ * Resolve the single authoritative current effective owner for a workflow across Host and Rack:
+ * - Boss-owned workflows stay `"boss"`;
+ * - Department-owned workflows route to the department's sitting manager (post-replacement inheritance),
+ *   or to its Option A acting superior while vacant;
+ * - Falls back to `wf.owner` when still on the roster, otherwise `"boss"`.
+ */
+export function resolveWorkflowEffectiveActor(team: TeamLike, wf: WorkflowOwnerLike): string {
+	if (wf.owner === "boss") return "boss";
+	const ownerDept = (wf.ownerDepartment ?? "").trim();
+	if (ownerDept) {
+		const sitting = activeManagerOfDepartmentLike(team, ownerDept);
+		if (sitting) return sitting;
+		const acting = actingSuperiorOfDepartmentLike(team, ownerDept);
+		if (acting) return acting;
+	}
+	const members = team.members ?? {};
+	return wf.owner && Object.hasOwn(members, wf.owner) && members[wf.owner] ? wf.owner : "boss";
+}
+
+/**
  * Compute an actor's canonical workflow ownership & visibility scope from any `TeamLike` roster.
  *
  * Option A vacancy semantics:

@@ -21,7 +21,6 @@ import {
 } from "../../team/authz.js";
 import {
 	actingSuperiorOfDepartment,
-	activeManagerOfDepartment,
 	ancestorManagersOf,
 	departmentOf,
 	isSameOrDirectChildDepartment,
@@ -68,7 +67,7 @@ import { clipText, readRegularFileSync, redactCommandSecrets } from "../report.j
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import type { NotificationGuard } from "../wait-barrier.js";
-import { computeActorReadScope } from "../wf-read-model.js";
+import { computeActorReadScope, resolveWorkflowEffectiveActor } from "../wf-read-model.js";
 import {
 	describeWorkflowSettlementMechanics,
 	serializeArchivedWorkflowDefinition,
@@ -1599,10 +1598,11 @@ export function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkf
 		return { ok: true, wf };
 	}
 	const autoCheckpointBase = wf.includeDeptChanges ?? host.config.deptAutoCheckpoint;
+	const effectiveOwner = resolveWorkflowEffectiveActor(host.team, wf);
 	const ensured = host.ensureWorkflowWorktree(wf.id, {
-		owner: wf.owner,
+		owner: effectiveOwner,
 		ownerDepartment: wf.ownerDepartment,
-		assigner: wf.owner,
+		assigner: effectiveOwner,
 		...(wf.parentWorktreeId ? { parentWorktreeId: wf.parentWorktreeId } : {}),
 		autoCheckpointBase,
 	});
@@ -2014,20 +2014,7 @@ export function formatBlockedCard(
  * acting superior, then `"boss"` so a fired or demoted former owner never crashes `create-task` or
  * fails `authorize()`.
  */
-export function resolveWorkflowEffectiveActor(
-	team: Team,
-	wf: Pick<GraphWorkflowRecord, "owner" | "ownerDepartment">,
-): string {
-	if (wf.owner === "boss") return "boss";
-	const ownerDept = (wf.ownerDepartment ?? "").trim();
-	if (ownerDept) {
-		const sitting = activeManagerOfDepartment(team, ownerDept);
-		if (sitting) return sitting;
-		const acting = actingSuperiorOfDepartment(team, ownerDept);
-		if (acting) return acting;
-	}
-	return team.members[wf.owner] ? wf.owner : "boss";
-}
+export { resolveWorkflowEffectiveActor };
 
 export function resolveWorkflowNotificationRecipient(
 	host: RuntimeHost,

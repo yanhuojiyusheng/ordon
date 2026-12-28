@@ -689,21 +689,21 @@ function emitRunLaunchViz(
 
 function emitRunOutcomeViz(
 	host: RuntimeHost,
-	wf: Pick<GraphWorkflowRecord, "id" | "owner">,
+	wf: Pick<GraphWorkflowRecord, "id" | "owner" | "ownerDepartment">,
 	nodeId: string,
 	ok: boolean,
 	detail?: string,
 ): void {
 	const verdictTag = ok ? "PASS" : "FAIL";
-	const ownerLabel = wf.owner === "boss" ? "boss" : host.codenameOf(wf.owner);
-	const ownerDept = wf.owner !== "boss" ? host.team.members[wf.owner]?.department || undefined : undefined;
+	const { to, toLabel } = resolveWorkflowOwnerVizTarget(host, wf);
+	const ownerDept = to !== "boss" && !to.startsWith("dept:") ? host.team.members[to]?.department || undefined : (wf.ownerDepartment || undefined);
 	const cleanDetail = detail ? clipText(redactCommandSecrets(detail).replace(/\s+/g, " ").trim(), 80, "…") : "";
 	host.emitViz({
 		kind: "message",
 		from: "system",
 		fromLabel: "⚙ steward",
-		to: wf.owner,
-		toLabel: ownerLabel,
+		to,
+		toLabel,
 		messageKind: "receipt",
 		ok,
 		taskId: `${wf.id}:${nodeId}`,
@@ -825,12 +825,15 @@ export function launchRun(
 	// survives; a missing or unusable worktree fails closed instead of falling back to the main repository/department
 	// directory. Outside a git repository (when no worktree was ever allocated), fall back to the main directory just
 	// like `dispatchAgent`.
+	const effectiveRunOwner =
+		wf.owner === "boss" ? "boss" : resolveWorkflowEffectiveActor(host.team, wf);
+	const runPolicyActor = effectiveRunOwner === "boss" ? wf.owner : effectiveRunOwner;
 	const needsPipelineWorktree = !explicitSnapRec && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id);
 	let allowNonGitFallback = false;
 	if (needsPipelineWorktree) {
 		if (wf.owner !== "boss" && wf.worktreeId !== wf.id) {
 			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
-			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
+			const preBad = firstBlockedNonBossRunCommand(host, runPolicyActor, wf.id, prospectiveCwd, commands);
 			if (preBad) {
 				const reason = preBad.isCrossWorktree
 					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
@@ -867,7 +870,7 @@ export function launchRun(
 		return blockRun(reason);
 	}
 	if (wf.owner !== "boss") {
-		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
+		const bad = firstBlockedNonBossRunCommand(host, runPolicyActor, wf.id, target.cwd, commands);
 		if (bad) {
 			const reason = bad.isCrossWorktree
 				? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
@@ -879,7 +882,7 @@ export function launchRun(
 	emitRunLaunchViz(host, wf, node, commands, triggerSender);
 	const runStartDigest = explicitSnapPreTree ? `git:${explicitSnapPreTree}` : sampleWorkflowLiveDigest(host, wf);
 
-	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
+	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, runPolicyActor) : undefined;
 	const nonBossSandboxWrap =
 		wf.owner !== "boss" && host.config.readonlySandbox !== false
 			? target.isolated
@@ -888,7 +891,7 @@ export function launchRun(
 							? worktreeSandboxCommand(cmd, dir, {
 									projectRoot: host.cwd,
 									...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
-									cacheKey: wf.owner,
+									cacheKey: runPolicyActor,
 									teamName: host.paths.teamName,
 								})
 							: undefined
@@ -897,7 +900,7 @@ export function launchRun(
 							sandboxAvailable(dir)
 								? sandboxCommand(cmd, dir, {
 										projectRoot: host.cwd,
-										cacheKey: wf.owner,
+										cacheKey: runPolicyActor,
 										teamName: host.paths.teamName,
 									})
 								: undefined
