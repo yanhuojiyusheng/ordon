@@ -4606,4 +4606,196 @@ describe("blocked round-ceiling unlock guards", () => {
 		expect(wf().edgeStates[s1Edge.id]?.extraMax).toBeUndefined();
 		expect(h.runPrompts.length).toBe(promptsBefore);
 	});
+
+	it("update_wf evolves an awaiting_settlement 1-node shortcut into a multi-node gate + independent inspect + fail-back loop while preserving completed work and wt/<wfId>", async () => {
+		const h = makeHarness("steward-graph-evolve-settlement-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "e1", codename: "Eve", role: "explorer" },
+		]);
+
+		// 1) Start with a plain 1-node shortcut workflow (`step`) and let w1 finish into `awaiting_settlement`.
+		const created = await h.rt.createWf("boss", {
+			target: "w1",
+			goal: "Fix a.ts",
+			writeScope: ["a.ts"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.step!.taskId!, "initial fix", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 1;\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 5_000, "1-node workflow enters awaiting_settlement");
+		expect(wf().nodes.step!.activations).toBe(1);
+		expect(wf().enteredSettlementAt).toBeDefined();
+
+		// 2) Unknown node hint when caller guesses a different node id on a 1-node shortcut.
+		const wrongNode = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { check: { run: "test -f a.ts" } },
+			addEdges: ["fix -> check"],
+		});
+		expect(wrongNode.ok).toBe(false);
+		expect(wrongNode.message).toContain(`existing nodes on ${wfId}: step`);
+
+		// 3) Fail-closed viability guard: adding an unreachable (fail) edge off a `done` node must refuse without reopening.
+		const deadEdge = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { check: { run: "test -f a.ts" } },
+			addEdges: ["step -> check (fail)"],
+		});
+		expect(deadEdge.ok).toBe(false);
+		expect(deadEdge.message).toContain("would not activate any new step");
+		expect(wf().status).toBe("awaiting_settlement");
+
+		// 4) Preview dry-run shows reopen + preserved completed node + output supersession with zero side effects.
+		const preview = await h.rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: {
+				check: { run: "grep -q 'export const a' a.ts" },
+				inspect: { target: "e1", independent: true, goal: "Independently verify a.ts" },
+			},
+			addEdges: [
+				"step -> check",
+				"check -> inspect (pass)",
+				"inspect -> step (fail, max=2)",
+			],
+		});
+		expect(preview.ok, preview.message).toBe(true);
+		expect(preview.message).toContain(`[PREVIEW] Reopen ${wfId} (awaiting_settlement -> running`);
+		expect(preview.message).toContain("Preserved (not re-run): step (done");
+		expect(preview.message).toContain("Starting now: check");
+		expect(preview.message).toContain("Prior settlement readiness cleared");
+		expect(preview.message).toContain("Outputs superseded: step -> inspect");
+		expect(wf().status).toBe("awaiting_settlement");
+
+		// 5) Commit evolution: reopens awaiting_settlement -> running, preserves `step` (activations stays 1),
+		//    runs `check` immediately on existing wt/<wfId>, then dispatches independent `inspect`.
+		const evolved = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				check: { run: "grep -q 'export const a' a.ts" },
+				inspect: { target: "e1", independent: true, goal: "Independently verify a.ts" },
+			},
+			addEdges: [
+				"step -> check",
+				"check -> inspect (pass)",
+				"inspect -> step (fail, max=2)",
+			],
+		});
+		expect(evolved.ok, evolved.message).toBe(true);
+		expect(evolved.message).toContain(`Reopened ${wfId} from awaiting_settlement -> running`);
+		expect(evolved.message).toContain("Preserved (not re-run): step (done");
+		expect(evolved.message).toContain("Outputs superseded: step -> inspect");
+		expect(wf().isSingleShortcut).toBeFalsy();
+		expect(wf().enteredSettlementAt).toBeUndefined();
+		expect(wf().nodes.step!.activations).toBe(1);
+
+		await h.waitForMemberRunning("e1");
+		expect(wf().nodes.check!.state).toBe("passed");
+		expect(wf().nodes.step!.activations).toBe(1);
+
+		// 6) `inspect` fails -> fail-back loop re-enters `step` (w1) on the exact same wt/<wfId>!
+		expect(h.deliverAs("e1", wf().nodes.inspect!.taskId!, "a must be 2", { verdict: "fail" }).ok).toBe(true);
+		await h.waitForMemberRunning("w1");
+		expect(wf().nodes.step!.activations).toBe(2);
+		expect(
+			h.deliverAs("w1", wf().nodes.step!.taskId!, "updated a to 2", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n", "utf8"),
+			}).ok,
+		).toBe(true);
+
+		// Re-runs `check` and `inspect`, then passes cleanly back into `awaiting_settlement`.
+		await h.waitForMemberRunning("e1");
+		expect(wf().nodes.check!.state).toBe("passed");
+		expect(h.deliverAs("e1", wf().nodes.inspect!.taskId!, "verified a = 2", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 5_000, "evolved workflow settles after inspect pass");
+
+		// Final merge lands w1's round-2 fix cleanly onto root.
+		const merged = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(merged.ok, merged.message).toBe(true);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toContain("export const a = 2;");
+	});
+
+	it("update_wf reports verification staleness when appending a write node to a verified awaiting_settlement workflow and reports detached completed nodes on rewiring", async () => {
+		const h = makeHarness("steward-graph-evolve-invalidation-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bo", role: "worker" },
+		]);
+
+		// 1) Start fix -> check, let both finish into awaiting_settlement.
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Write a.ts", writeScope: ["a.ts"] },
+				check: { run: "test -f a.ts" },
+			},
+			edges: "fix -> check",
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		await h.waitForMemberRunning("w1");
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", wf().nodes.fix!.taskId!, "wrote a.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 1;\n", "utf8"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 5_000, "fix -> check enters awaiting_settlement");
+		expect(wf().nodes.check!.state).toBe("passed");
+
+		// 2) Appending a write node `polish` after `check` preserves `fix` and `check` AND explicitly warns
+		//    that `check` will become stale once `polish` mutates the worktree.
+		const appended = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: {
+				polish: { target: "w2", goal: "Polish a.ts", writeScope: ["a.ts"] },
+			},
+			addEdges: ["check -> polish (pass)"],
+		});
+		expect(appended.ok, appended.message).toBe(true);
+		expect(appended.message).toContain("Preserved (not re-run): fix (done");
+		expect(appended.message).toContain("check (passed");
+		expect(appended.message).toContain("Starting now: polish");
+		expect(appended.message).toContain("Prior verifications will become stale once write node(s) (polish) run: check (passed");
+		await h.waitForMemberRunning("w2");
+		expect(wf().nodes.fix!.activations).toBe(1);
+		expect(wf().nodes.check!.activations).toBe(1);
+
+		// 3) While `polish` is running, adding a second branch and changing output to `fix` detaches `check`
+		//    if we rewire (here test removing a completed edge + explicit output shift on a running workflow).
+		const rewired = await h.rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: {
+				recheck: { run: "test -f a.ts" },
+			},
+			removeEdges: ["fix -> check"],
+			addEdges: ["fix -> recheck", "recheck -> polish"],
+			output: ["polish"],
+		});
+		// Cannot add forward edge to running `polish` -> verify refusal cleanly; instead test detaching `check` via output: ["recheck"].
+		expect(rewired.ok).toBe(false);
+
+		const detachPreview = await h.rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: {
+				recheck: { run: "test -f a.ts" },
+			},
+			addEdges: ["polish -> recheck"],
+			output: ["recheck"],
+		});
+		expect(detachPreview.ok, detachPreview.message).toBe(true);
+		expect(detachPreview.message).toContain("Outputs superseded: polish -> recheck");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

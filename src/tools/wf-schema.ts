@@ -403,31 +403,31 @@ const commonUpdateWfProps = {
 	nodes: Type.Optional(
 		Type.Record(Type.String(), Type.Union([wfNodeInputSchema, Type.Null()]), {
 			description:
-				"[in-flight graph edit, single wfId only] Merge future topology nodes on a running workflow: new key adds a waiting node; existing waiting node partial-patches/replaces it; null deletes a waiting node. Completed/running nodes are immutable.",
+				'[graph edit, single wfId only] Merge/append topology nodes on a running or awaiting_settlement workflow (1-node shortcuts use node id "step"): new key adds a waiting node continuing from existing outputs/worktree; existing waiting node partial-patches/replaces it; null deletes a waiting node. Completed/running nodes stay intact without re-running.',
 		}),
 	),
 	edges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				"[in-flight graph edit, single wfId only] Full revised edge list (same DSL as create_wf; mutually exclusive with addEdges/removeEdges; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
+				"[graph edit, single wfId only] Full revised edge list (same DSL as create_wf; mutually exclusive with addEdges/removeEdges; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
 		}),
 	),
 	addEdges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				"[in-flight graph edit, single wfId only] Incrementally add edge(s) (supports set-arrow DSL like \"draft -> {revA, revB}\"; mutually exclusive with full edges replacement).",
+				'[graph edit, single wfId only] Incrementally add edge(s) on a running or awaiting_settlement workflow (e.g. ["step -> check", "check -> inspect (pass)", "inspect -> step (fail, max=2)"]; mutually exclusive with full edges replacement).',
 		}),
 	),
 	removeEdges: Type.Optional(
 		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				'[in-flight graph edit, single wfId only] Incrementally remove existing edge(s) matching "from -> to" or "{a, b} -> c [(when)]" (mutually exclusive with full edges replacement).',
+				'[graph edit, single wfId only] Incrementally remove existing edge(s) matching "from -> to" or "{a, b} -> c [(when)]" (mutually exclusive with full edges replacement).',
 		}),
 	),
 	output: Type.Optional(outputSchema),
 	preview: Type.Optional(
 		Type.Boolean({
-			description: "[in-flight graph edit] Dry-run validate and preview the revised graph without mutating state or dispatching tasks",
+			description: "[graph edit] Dry-run validate and preview the revised graph (including preserved nodes and invalidated/superseded outputs or verifications) without mutating state or dispatching tasks",
 		}),
 	),
 };
@@ -439,7 +439,7 @@ const updateWfTargetSchema = (description: string) =>
 
 export const bossUpdateWfParametersSchema = Type.Object({
 	wfId: updateWfTargetSchema(
-		'Running or loop-blocked wfId (or Boss root wfId), or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+		'Running, awaiting_settlement (for graph extension via nodes/addEdges), or loop-blocked wfId (or Boss root wfId), or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
 	),
 	...commonUpdateWfProps,
 	overrideManager: Type.Optional(
@@ -449,7 +449,7 @@ export const bossUpdateWfParametersSchema = Type.Object({
 
 export const memberUpdateWfParametersSchema = Type.Object({
 	wfId: updateWfTargetSchema(
-		'Running or loop-blocked wfId you own, or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+		'Running, awaiting_settlement (for graph extension via nodes/addEdges), or loop-blocked wfId you own, or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
 	),
 	...commonUpdateWfProps,
 });
@@ -677,13 +677,13 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 	return scope === "boss"
 		? {
 				description:
-					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), edit future graph topology (nodes/edges/output/preview), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), edit future topology, or extend loop cycles.",
+					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), evolve/append graph topology on running or awaiting_settlement workflows via nodes/addEdges/removeEdges/edges/output/preview (preserving completed nodes, verifications, and wt/<wfId> without rewriting the whole graph; 1-node shortcuts use node id "step"), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles.",
 			}
 		: {
 				description:
-					'[model-only] Amend running workflow node(s) you own in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), edit future graph topology (nodes/edges/output/preview), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s), rebind a node target (handoff/next_attempt/now), edit future topology, or extend loop cycles you own.",
+					'[model-only] Amend running workflow node(s) you own in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), evolve/append graph topology on running or awaiting_settlement workflows via nodes/addEdges/removeEdges/edges/output/preview (preserving completed nodes, verifications, and wt/<wfId> without rewriting the whole graph; 1-node shortcuts use node id "step"), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
+				promptSnippet: "Amend running node(s), rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles you own.",
 			};
 }
 

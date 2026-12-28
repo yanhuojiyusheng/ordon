@@ -8,8 +8,11 @@ import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
 	effectiveEdgeProgress,
+	evaluateNodeContentFreshness,
+	formatContentRev,
 	isVerdictNode,
 	isWriteNode,
+	latestWorkflowContentRevision,
 	MAX_TOPOLOGY_HISTORY,
 	MAX_TOTAL_LOOP_RUNS,
 	nodeRequiresExplicitVerdict,
@@ -36,8 +39,10 @@ import {
 	buildTaskHistoryMap,
 	buildWfHistoryMap,
 	canonicalizeNodes,
+	clearAutoReleasePendingForWorkflow,
 	cloneLiveWorkflowDefinitionNodes,
 	createTransitionCtx,
+	evictStaleWorkflowNotifications,
 	externalWfResolver,
 	mergePartialWorkflowNodes,
 	renderGraph,
@@ -69,6 +74,19 @@ function formatGraphEdgeLabel(
 	return mods.length > 0 ? `${src} -> ${edge.to} (${mods.join(", ")})` : `${src} -> ${edge.to}`;
 }
 
+export interface TopologyImpactReport {
+	reopenedFromSettlement: boolean;
+	reusedCompleted: string[];
+	startingNow: string[];
+	addedWriters: string[];
+	willStaleOnWrite: string[];
+	alreadyStale: string[];
+	alreadyStaleLatestRev?: string;
+	outputsChanged?: { from: string[]; to: string[] };
+	detachedCompleted: string[];
+	removedEdgesFromCompleted: string[];
+}
+
 export interface InFlightGraphTransitionPlan {
 	mergedNodes: Record<string, GraphNodeRecord>;
 	nextEdgeStates: Record<string, GraphEdgeState>;
@@ -78,6 +96,109 @@ export interface InFlightGraphTransitionPlan {
 	addedEdges: string[];
 	removedEdges: string[];
 	hasStructuralDiff: boolean;
+	impact: TopologyImpactReport;
+}
+
+function isCompletedOutcomeState(state: GraphNodeRecord["state"]): boolean {
+	return state === "done" || state === "passed" || state === "failed";
+}
+
+function formatCompletedNodeTag(node: GraphNodeRecord): string {
+	const rev = formatContentRev(node.artifactRev);
+	return `${node.id} (${node.state}${rev ? ` @${rev}` : ""})`;
+}
+
+function collectBackwardAncestors(
+	targets: readonly string[],
+	edges: readonly Pick<GraphEdge, "from" | "to" | "back">[],
+): Set<string> {
+	const revAdj = new Map<string, string[]>();
+	for (const e of edges) {
+		if (e.back || e.from === e.to) continue;
+		const list = revAdj.get(e.to);
+		if (list) list.push(e.from);
+		else revAdj.set(e.to, [e.from]);
+	}
+	const seen = new Set<string>(targets);
+	const stack = [...targets];
+	while (stack.length > 0) {
+		const cur = stack.pop()!;
+		for (const prev of revAdj.get(cur) ?? []) {
+			if (seen.has(prev)) continue;
+			seen.add(prev);
+			stack.push(prev);
+		}
+	}
+	return seen;
+}
+
+function evaluateWaitingNodeReadiness(
+	node: GraphNodeRecord,
+	incomingForward: readonly GraphEdge[],
+	nextEdgeStates: Readonly<Record<string, GraphEdgeState>>,
+): "ready" | "pending" | "dead" {
+	if (incomingForward.length === 0) return "ready";
+	let fired = 0;
+	let skipped = 0;
+	let pending = 0;
+	for (const e of incomingForward) {
+		const tok = Object.hasOwn(nextEdgeStates, e.id) ? nextEdgeStates[e.id]!.token : "none";
+		if (tok === "fired") fired += 1;
+		else if (tok === "skipped") skipped += 1;
+		else pending += 1;
+	}
+	if (node.join === "any") {
+		if (fired >= 1) return "ready";
+		return pending > 0 ? "pending" : "dead";
+	}
+	if (typeof node.join === "number") {
+		if (fired >= node.join) return "ready";
+		return fired + pending >= node.join ? "pending" : "dead";
+	}
+	if (node.join === "all") {
+		if (skipped > 0) return "dead";
+		return pending === 0 ? "ready" : "pending";
+	}
+	// Default join semantics: waits until all incoming forward edges resolve, then activates if >= 1 fired.
+	if (pending > 0) return "pending";
+	return fired >= 1 ? "ready" : "dead";
+}
+
+function formatTopologyImpactLines(impact: TopologyImpactReport): string[] {
+	const lines: string[] = [];
+	if (impact.reusedCompleted.length > 0) {
+		lines.push(`  Preserved (not re-run): ${impact.reusedCompleted.join(", ")}`);
+	}
+	if (impact.startingNow.length > 0) {
+		lines.push(`  Starting now: ${impact.startingNow.join(", ")}`);
+	}
+	const invalidations: string[] = [];
+	if (impact.reopenedFromSettlement) {
+		invalidations.push("Prior settlement readiness cleared (reopened awaiting_settlement -> running)");
+	}
+	if (impact.outputsChanged) {
+		invalidations.push(`Outputs superseded: ${impact.outputsChanged.from.join(", ")} -> ${impact.outputsChanged.to.join(", ")}`);
+	}
+	if (impact.detachedCompleted.length > 0) {
+		invalidations.push(`Detached from workflow outputs: ${impact.detachedCompleted.join(", ")}`);
+	}
+	if (impact.removedEdgesFromCompleted.length > 0) {
+		invalidations.push(`Removed edge(s) from completed nodes: ${impact.removedEdgesFromCompleted.join("; ")}`);
+	}
+	if (impact.willStaleOnWrite.length > 0 && impact.addedWriters.length > 0) {
+		invalidations.push(
+			`Prior verifications will become stale once write node(s) (${impact.addedWriters.join(", ")}) run: ${impact.willStaleOnWrite.join(", ")}`,
+		);
+	}
+	if (impact.alreadyStale.length > 0) {
+		const revTag = impact.alreadyStaleLatestRev ? ` (${impact.alreadyStaleLatestRev})` : "";
+		invalidations.push(`Already stale vs latest content${revTag}: ${impact.alreadyStale.join(", ")}`);
+	}
+	if (invalidations.length > 0) {
+		lines.push("  Invalidated / superseded:");
+		for (const item of invalidations) lines.push(`    - ${item}`);
+	}
+	return lines;
 }
 
 export function planInFlightGraphTransition(
@@ -274,9 +395,15 @@ export function planInFlightGraphTransition(
 	}
 
 	const removedEdges: string[] = [];
+	const removedEdgesFromCompleted: string[] = [];
 	for (const [key, { edge, state }] of oldEdgeByKey) {
 		if (!newEdgeByKey.has(key)) {
-			removedEdges.push(formatGraphEdgeLabel(edge));
+			const label = formatGraphEdgeLabel(edge);
+			removedEdges.push(label);
+			const srcNode = ownNode(liveWf, edge.from);
+			if (srcNode && isCompletedOutcomeState(srcNode.state)) {
+				removedEdgesFromCompleted.push(label);
+			}
 			if (!edge.loopGroup && (edge.back || edge.max !== undefined) && state.runs > 0) {
 				removedLoopRuns += state.runs;
 			}
@@ -430,6 +557,103 @@ export function planInFlightGraphTransition(
 		edgeMetaChanged ||
 		outputChanged;
 
+	// 6) Compute objective topology impact (preserved completed nodes, immediate activations, invalidations/supersessions)
+	// and guard `awaiting_settlement` reopening so an edit that activates zero viable work fails closed cleanly.
+	const incomingForwardByNode = new Map<string, GraphEdge[]>();
+	for (const e of compiled.edges) {
+		if (e.back || e.from === e.to) continue;
+		const list = incomingForwardByNode.get(e.to);
+		if (list) list.push(e);
+		else incomingForwardByNode.set(e.to, [e]);
+	}
+
+	const startingNow: string[] = [];
+	const viableWaiting = new Set<string>();
+	for (const id of compiled.nodeOrder) {
+		const n = mergedNodes[id];
+		if (!n || n.state !== "waiting") continue;
+		const inc = incomingForwardByNode.get(id) ?? [];
+		const readiness = evaluateWaitingNodeReadiness(n, inc, nextEdgeStates);
+		if (readiness === "ready") {
+			startingNow.push(id);
+			viableWaiting.add(id);
+		} else if (readiness === "pending") {
+			const hasExternalPending = inc.some((e) => {
+				const st = Object.hasOwn(nextEdgeStates, e.id) ? nextEdgeStates[e.id] : undefined;
+				return st?.token === "none" && !Object.hasOwn(mergedNodes, e.from);
+			});
+			if (hasExternalPending) viableWaiting.add(id);
+		}
+	}
+	if (liveWf.status === "awaiting_settlement" && hasStructuralDiff) {
+		// Propagate reachability through newly added waiting nodes so multi-hop chains from a ready/external node count as viable.
+		let grew = true;
+		while (grew) {
+			grew = false;
+			for (const id of compiled.nodeOrder) {
+				if (viableWaiting.has(id)) continue;
+				const n = mergedNodes[id];
+				if (!n || n.state !== "waiting") continue;
+				const inc = incomingForwardByNode.get(id) ?? [];
+				if (evaluateWaitingNodeReadiness(n, inc, nextEdgeStates) === "dead") continue;
+				if (inc.some((e) => viableWaiting.has(e.from))) {
+					viableWaiting.add(id);
+					grew = true;
+				}
+			}
+		}
+		if (viableWaiting.size === 0) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Refused: topology edit on awaiting_settlement workflow "${liveWf.id}" would not activate any new step (no added waiting node is reachable from completed outcomes or live external dependencies). Check edge conditions (e.g. use "node -> next" instead of "(fail)" on a done node), or settle via finish_wf.`,
+			};
+		}
+	}
+
+	const reusedCompletedNodes: GraphNodeRecord[] = [];
+	for (const id of liveWf.nodeOrder) {
+		if (touchedSet.has(id) || !Object.hasOwn(mergedNodes, id)) continue;
+		const n = mergedNodes[id]!;
+		if (isCompletedOutcomeState(n.state)) reusedCompletedNodes.push(n);
+	}
+	const addedWriters = touched.addedNodes.filter((id) => {
+		const n = compiled.nodes[id];
+		return Boolean(n && isWriteNode(n));
+	});
+	const latestContent = latestWorkflowContentRevision(liveWf);
+	const latestDigest = latestContent?.digest;
+	const latestRevLabel = formatContentRev(latestContent?.rev);
+	const willStaleOnWrite: string[] = [];
+	const alreadyStale: string[] = [];
+	for (const n of reusedCompletedNodes) {
+		if (n.kind !== "run" && n.readOnly !== true) continue;
+		const freshness = latestDigest ? evaluateNodeContentFreshness(liveWf, n, latestDigest) : "unknown";
+		if (freshness === "stale") {
+			alreadyStale.push(formatCompletedNodeTag(n));
+		} else if (addedWriters.length > 0) {
+			willStaleOnWrite.push(formatCompletedNodeTag(n));
+		}
+	}
+	const oldOutputAncestors = collectBackwardAncestors(liveWf.outputNodes, liveWf.edges);
+	const newOutputAncestors = collectBackwardAncestors(compiled.outputNodes, compiled.edges);
+	const detachedCompleted = reusedCompletedNodes
+		.filter((n) => oldOutputAncestors.has(n.id) && !newOutputAncestors.has(n.id))
+		.map(formatCompletedNodeTag);
+
+	const impact: TopologyImpactReport = {
+		reopenedFromSettlement: liveWf.status === "awaiting_settlement",
+		reusedCompleted: reusedCompletedNodes.map(formatCompletedNodeTag),
+		startingNow,
+		addedWriters,
+		willStaleOnWrite,
+		alreadyStale,
+		...(latestRevLabel ? { alreadyStaleLatestRev: latestRevLabel } : {}),
+		...(outputChanged ? { outputsChanged: { from: [...liveWf.outputNodes], to: [...compiled.outputNodes] } } : {}),
+		detachedCompleted,
+		removedEdgesFromCompleted,
+	};
+
 	return {
 		ok: true,
 		plan: {
@@ -441,6 +665,7 @@ export function planInFlightGraphTransition(
 			addedEdges,
 			removedEdges,
 			hasStructuralDiff,
+			impact,
 		},
 	};
 }
@@ -546,12 +771,12 @@ export async function applyInFlightGraphPatchForHost(
 	if (!actorReadScope.canOwnWorkflow(wf)) {
 		return { ok: false, status: "blocked", message: `Refused: workflow "${cleanId}" belongs to ${wf.owner}.` };
 	}
-	if (wf.status !== "running") {
+	if (wf.status !== "running" && wf.status !== "awaiting_settlement") {
 		return {
 			ok: false,
 			status: "blocked",
 			wfId: cleanId,
-			message: `Refused: workflow "${cleanId}" is "${wf.status}" (not running). To reshape a returned/blocked workflow for round #${wf.round + 1}, call create_wf({ wfId: "${cleanId}", ... }).`,
+			message: `Refused: workflow "${cleanId}" is "${wf.status}" (graph edits apply to running or awaiting_settlement workflows). To resume a loop-blocked workflow use update_wf({ wfId: "${cleanId}", extendCycles }), or to start round #${wf.round + 1} call create_wf({ wfId: "${cleanId}", ... }).`,
 		};
 	}
 
@@ -740,7 +965,12 @@ export async function applyInFlightGraphPatchForHost(
 		}
 		compiled = components[0]!;
 	} catch (error) {
-		return { ok: false, status: "error", wfId: cleanId, message: `Refused: ${(error as Error).message}` };
+		const rawMsg = (error as Error).message;
+		const hint =
+			/unknown (?:node|source|target)/i.test(rawMsg) && wf.nodeOrder.length > 0
+				? ` (existing nodes on ${cleanId}: ${wf.nodeOrder.join(", ")})`
+				: "";
+		return { ok: false, status: "error", wfId: cleanId, message: `Refused: ${rawMsg}${hint}` };
 	}
 
 	// Enforce run-node execution guards & worktree isolation red lines on newly added/modified nodes.
@@ -840,11 +1070,15 @@ export async function applyInFlightGraphPatchForHost(
 			`  Loop budgets: ${pred.loopBudgets}`,
 			`  Failure destinations: ${pred.failureDestinations}`,
 			`  Outputs: ${previewWf.outputNodes.join(", ")} [${compiled.outputInferred ? "inferred" : "explicit"}]`,
+			...formatTopologyImpactLines(prePlan.plan.impact),
 		];
+		const previewTag = prePlan.plan.impact.reopenedFromSettlement
+			? `[PREVIEW] Reopen ${cleanId} (awaiting_settlement -> running, topology v${nextVersion}: ${diffSummary}) · Side effects: none`
+			: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none`;
 		return {
 			ok: true,
 			wfId: cleanId,
-			message: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none\n${summaryLines.join("\n")}\n${renderGraph(host, previewWf)}`,
+			message: `${previewTag}\n${summaryLines.join("\n")}\n${renderGraph(host, previewWf)}`,
 		};
 	}
 
@@ -862,7 +1096,7 @@ export async function applyInFlightGraphPatchForHost(
 			}
 		}
 		const liveWf = ownWorkflow(ledger, cleanId);
-		if (!liveWf || liveWf.status !== "running") {
+		if (!liveWf || (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement")) {
 			return {
 				ok: false as const,
 				status: "blocked" as const,
@@ -872,6 +1106,11 @@ export async function applyInFlightGraphPatchForHost(
 		const livePlan = planInFlightGraphTransition(liveWf, compiled, touchedInfo);
 		if (!livePlan.ok) return livePlan;
 
+		const reopened = liveWf.status === "awaiting_settlement";
+		if (reopened) {
+			liveWf.status = "running";
+			delete liveWf.enteredSettlementAt;
+		}
 		const ver = (liveWf.topologyVersion ?? 1) + 1;
 		liveWf.nodes = livePlan.plan.mergedNodes;
 		liveWf.nodeOrder = [...compiled.nodeOrder];
@@ -895,6 +1134,7 @@ export async function applyInFlightGraphPatchForHost(
 		liveWf.edgeSeq = Math.max(liveWf.edgeSeq, compiled.edges.length);
 		liveWf.isSingleShortcut = false;
 		liveWf.topologyVersion = ver;
+		liveWf.activitySeq += 1;
 		const revEntry: GraphTopologyRevision = {
 			version: ver,
 			at: now,
@@ -916,6 +1156,9 @@ export async function applyInFlightGraphPatchForHost(
 		return {
 			ok: true as const,
 			version: ver,
+			reopened,
+			impact: livePlan.plan.impact,
+			snapshot: structuredClone(liveWf),
 			summary: summarizeTopologyDiff({
 				...touchedInfo,
 				addedEdges: livePlan.plan.addedEdges,
@@ -928,20 +1171,28 @@ export async function applyInFlightGraphPatchForHost(
 		return { ok: false, status: casResult.status, wfId: cleanId, message: casResult.message };
 	}
 
+	if (casResult.reopened) {
+		clearAutoReleasePendingForWorkflow(host, casResult.snapshot);
+		evictStaleWorkflowNotifications(host, casResult.snapshot);
+	}
+
 	const fxOut = await executeEffects(host, hooks, cleanId, fx, {
 		inline: true,
 		actor,
 		...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 	});
 	const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
-	const header = `Patched ${cleanId} topology (v${casResult.version}: ${casResult.summary}):`;
+	const header = casResult.reopened
+		? `Reopened ${cleanId} from awaiting_settlement -> running (topology v${casResult.version}: ${casResult.summary}):`
+		: `Patched ${cleanId} topology (v${casResult.version}: ${casResult.summary}):`;
+	const impactLines = formatTopologyImpactLines(casResult.impact);
 	const body = afterSnap ? renderGraph(host, afterSnap) : "";
 	return {
 		ok: true,
 		wfId: cleanId,
 		...(fxOut.warnings.length ? { warnings: fxOut.warnings } : {}),
 		...(fxOut.parallelNotes.length ? { parallelNotes: fxOut.parallelNotes } : {}),
-		message: [header, body, ...fxOut.notes].filter(Boolean).join("\n"),
+		message: [header, ...impactLines, body, ...fxOut.notes].filter(Boolean).join("\n"),
 	};
 }
 
