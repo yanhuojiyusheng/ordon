@@ -469,6 +469,7 @@ export interface StewardCommandDeps {
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
 		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" }): string;
+		inspectEnvironment?(probes?: import("../workflow/env-doctor.js").EnvDoctorProbes): import("../workflow/env-doctor.js").EnvDoctorReport;
 		inspectState?(): import("../workflow/state-reconcile.js").StateReconcileReport;
 		reconcileState?(options?: { apply?: boolean }): Promise<import("../workflow/state-reconcile.js").StateReconcileResult>;
 		getMemberProfilesText?(options?: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean }): string;

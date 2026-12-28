@@ -3,13 +3,19 @@
  * startup consistency checks, and `/steward doctor` / `/steward reconcile` CLI preview/apply tests.
  */
 
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { handleDoctorCommand } from "../../src/extension/commands.ts";
 import type { StewardCommandDeps } from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import {
+	compareSemver,
+	formatEnvironmentReadinessReport,
+	inspectEnvironmentReadiness,
+} from "../../src/workflow/env-doctor.ts";
 import {
 	archiveWorkflowRecord,
 	mutateWorkflowLedger,
@@ -446,5 +452,154 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		// Profiles query does not require workflows.json and keeps working.
 		const profRes = await bossGetWf.execute("tc-corrupt-prof", { section: "profiles" }, undefined, undefined, {} as never);
 		expect(profRes.isError).toBeFalsy();
+	});
+
+	it("inspectEnvironmentReadiness reports ready / warnings / blocking issues read-only without mutating disk", () => {
+		expect(compareSemver("v24.0.0", "22.19.0")).toBe(1);
+		expect(compareSemver("v22.19.0", "22.19.0")).toBe(0);
+		expect(compareSemver("v22.18.9", "22.19.0")).toBe(-1);
+
+		// Brand-new project with no `.pi/steward/` directory: doctor MUST NOT create any files or dirs.
+		const dir = initRepo("env-doctor-clean");
+		const paths = stewardPaths(dir);
+		expect(existsSync(paths.root)).toBe(false);
+
+		const clean = inspectEnvironmentReadiness(paths, {
+			nodeVersion: "v24.2.0",
+			isSourceEntry: () => true,
+			typescriptSupported: () => true,
+			probeGit: () => ({
+				available: true,
+				version: "2.45.0",
+				insideRepo: true,
+				hasHead: true,
+				branch: "main",
+				detachedHead: false,
+				worktreeOk: true,
+				worktreeCount: 1,
+			}),
+			inspectVersion: () => ({
+				packageVersion: "0.8.12",
+				loadedFrom: "src",
+				drifted: false,
+				summary: "abc12345 (v0.8.12, src)",
+			}),
+			sandboxAvailable: () => true,
+			globalConfigFile: "",
+		});
+		expect(clean.status).toBe("ready");
+		expect(clean.counts).toEqual({ ok: 9, warn: 0, error: 0 });
+		expect(existsSync(paths.root)).toBe(false);
+
+		const cleanEn = formatEnvironmentReadinessReport(clean, "en");
+		expect(cleanEn).toContain("Steward Environment");
+		expect(cleanEn).toContain("✓ Node.js v24.2.0");
+		expect(cleanEn).toContain("✓ TypeScript runtime");
+		expect(cleanEn).toContain("✓ Git repository (main)");
+		expect(cleanEn).toContain("✓ Worktree support");
+		expect(cleanEn).toContain("✓ Worker model configured");
+		expect(cleanEn).toContain("✓ Explorer model configured");
+		expect(cleanEn).toContain("Ready to start");
+
+		// Warning state: sandbox falls back to allowlist + runtime drift + explicit role models.
+		mkdirSync(join(dir, ".pi", "steward"), { recursive: true });
+		writeFileSync(
+			paths.projectConfig,
+			JSON.stringify({
+				roleModels: { worker: "anthropic/claude-sonnet-4", explorer: "openai/gpt-5-mini:low" },
+			}),
+			"utf8",
+		);
+		const warned = inspectEnvironmentReadiness(paths, {
+			nodeVersion: "v24.2.0",
+			platform: "linux",
+			isSourceEntry: () => true,
+			typescriptSupported: () => true,
+			probeGit: () => ({
+				available: true,
+				insideRepo: true,
+				hasHead: true,
+				branch: "main",
+				detachedHead: false,
+				worktreeOk: true,
+			}),
+			inspectVersion: () => ({
+				packageVersion: "0.8.12",
+				loadedFrom: "src",
+				loadedCommit: "11111111aaaa",
+				sourceHead: "22222222bbbb",
+				drifted: true,
+				driftState: "ahead",
+				aheadCommits: 3,
+				summary: "11111111 -> 22222222",
+			}),
+			sandboxAvailable: () => false,
+			globalConfigFile: "",
+		});
+		expect(warned.status).toBe("ready_with_warnings");
+		expect(warned.counts.warn).toBe(2);
+		expect(warned.counts.error).toBe(0);
+		const warnedEn = formatEnvironmentReadinessReport(warned, "en");
+		expect(warnedEn).toContain("Worker model configured (anthropic/claude-sonnet-4)");
+		expect(warnedEn).toContain("Explorer model configured (openai/gpt-5-mini:low)");
+		expect(warnedEn).toContain("⚠ Read-only execution falls back to allowlist");
+		expect(warnedEn).toContain("⚠ Runtime version drift");
+		const warnedZh = formatEnvironmentReadinessReport(warned, "zh");
+		expect(warnedZh).toContain("Steward");
+		expect(warnedZh).toContain("bwrap");
+		expect(warnedZh).not.toBe(warnedEn);
+		expect(warnedZh).toMatch(/[\u4e00-\u9fff]/);
+
+		// Blocking state: old Node + Amaro disabled with no dist + corrupt project config.
+		writeFileSync(paths.projectConfig, "{ invalid json", "utf8");
+		const blocked = inspectEnvironmentReadiness(paths, {
+			nodeVersion: "v20.11.0",
+			isSourceEntry: () => true,
+			typescriptSupported: () => false,
+			distEntry: () => undefined,
+			probeGit: () => ({
+				available: true,
+				insideRepo: false,
+				hasHead: false,
+				detachedHead: false,
+				worktreeOk: false,
+			}),
+			inspectVersion: () => ({ packageVersion: "0.8.12", loadedFrom: "src", drifted: false, summary: "v0.8.12" }),
+			sandboxAvailable: () => true,
+			globalConfigFile: "",
+		});
+		expect(blocked.status).toBe("blocked");
+		expect(blocked.counts.error).toBe(3);
+		expect(formatEnvironmentReadinessReport(blocked, "en")).toContain("Not ready (3 blocking issues)");
+	});
+
+	it("/steward doctor --env runs read-only env check, default doctor combines env + state, and --env --fix is refused", async () => {
+		const { dir, rt } = makeRuntime("doctor-env-cli");
+		const notifications: Array<{ text: string; level: string }> = [];
+		const deps = {
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text: string, level = "info") => notifications.push({ text, level }),
+				},
+			},
+			runtime: rt,
+			ui: { refresh: () => {} },
+		} as unknown as StewardCommandDeps;
+
+		await handleDoctorCommand(["--env"], deps);
+		expect(notifications).toHaveLength(1);
+		expect(notifications[0]!.text).toContain("Steward Environment");
+		expect(notifications[0]!.text).not.toContain("Steward state doctor");
+
+		await handleDoctorCommand([], deps);
+		expect(notifications).toHaveLength(2);
+		expect(notifications[1]!.text).toContain("Steward Environment");
+		expect(notifications[1]!.text).toContain("Steward state doctor");
+
+		await handleDoctorCommand(["--env", "--fix"], deps);
+		expect(notifications).toHaveLength(3);
+		expect(notifications[2]!.level).toBe("warning");
+		expect(notifications[2]!.text).toContain("strictly read-only");
 	});
 });

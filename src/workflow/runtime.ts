@@ -59,6 +59,11 @@ import {
 } from "./graph-engine.js";
 import { getWfTextForHost } from "./graph-query.js";
 import {
+	inspectEnvironmentReadiness,
+	type EnvDoctorProbes,
+	type EnvDoctorReport,
+} from "./env-doctor.js";
+import {
 	inspectRuntimeStateForHost,
 	reconcileRuntimeStateForHost,
 	type StateReconcileReport,
@@ -2796,6 +2801,11 @@ export class StewardRuntime {
 
 	getWfText(actor = "boss", params: BossGetWfParams | MemberGetWfParams = {}): string {
 		return getWfTextForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	/** Read-only local environment readiness check (Node, TS runtime, Git/worktree, config, runtime drift, role models, sandbox). */
+	inspectEnvironment(probes?: EnvDoctorProbes): EnvDoctorReport {
+		return inspectEnvironmentReadiness(this.paths, probes);
 	}
 
 	/** Read-only cross-ledger consistency inspection (`tasks.json` / `workflows.json` / history / worktrees). */

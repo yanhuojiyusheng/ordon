@@ -642,26 +642,28 @@ const HELP_ENTRIES = {
 	doctor: {
 		group: "insights",
 		summary: h(
-			"Inspect cross-ledger state consistency and preview/apply safe idempotent repairs",
-			"检查跨账本状态一致性，并支持预览与安全幂等修复",
+			"Check local environment readiness and cross-ledger state consistency (preview/apply safe repairs)",
+			"检查本地环境就绪状态与跨账本状态一致性（支持预览与安全幂等修复）",
 		),
 		usage: [
 			h("/steward doctor [--preview]", "/steward doctor [--preview]"),
+			h("/steward doctor --env", "/steward doctor --env"),
 			h("/steward doctor --fix", "/steward doctor --fix"),
 			h("/steward reconcile [--apply]", "/steward reconcile [--apply]"),
 		],
 		details: [
 			h(
-				"Read-only by default (preview mode): checks `tasks.json`, `workflows.json`, `workflow-history.jsonl`, `task-history.jsonl`, and worktrees for orphaned archived-workflow step tasks, superseded steps, terminal-unarchived or quiescent-running workflows, ghost nodes, dead `worktreeClaim` locks, and missing worktree directories, listing exact planned state changes without modifying disk.",
-				"默认只读预览：检查 `tasks.json`、`workflows.json`、`workflow-history.jsonl`、`task-history.jsonl` 与工作树中的孤立残留步骤任务、已被覆盖步骤、未归档终态或静默卡死工作流、幽灵运行节点、失效 `worktreeClaim` 与缺失工作树目录，展示精确预计变更且不修改磁盘。",
+				"Read-only by default (preview mode): checks local environment readiness (Node.js >= 22.19.0, TypeScript strip-types/dist runtime, Git repository & worktree support, team configuration, runtime version drift, worker/explorer model config, and read-only bwrap sandbox — zero API calls, zero file writes) plus cross-ledger state consistency across `tasks.json`, `workflows.json`, history logs, and worktrees.",
+				"默认只读预览：检查本地运行环境就绪状态（Node.js >= 22.19.0、TypeScript 运行时、Git 仓库与 Worktree 支持、团队配置、运行时版本漂移、Worker/Explorer 模型配置及只读 bwrap 沙箱，零模型调用、零写盘），同时预览 `tasks.json`、`workflows.json`、历史日志与工作树的跨账本一致性修复计划。",
 			),
 			h(
-				"Pass `--fix` (or `/steward reconcile --apply`) to apply safe deterministic repairs idempotently; manual items such as missing worktree directories are reported without destructive deletion.",
-				"传入 `--fix`（或 `/steward reconcile --apply`）按预览幂等执行安全修复；涉及缺失工作树目录等不可自动删枝项仅作提示，绝不静默丢弃改动。",
+				"Pass `--env` to run only the local environment readiness check; pass `--fix` (or `/steward reconcile --apply`) to apply safe deterministic state repairs idempotently (doctor never auto-modifies environment or user config).",
+				"传入 `--env` 仅执行本地环境就绪检查；传入 `--fix`（或 `/steward reconcile --apply`）按预览幂等执行安全状态修复（绝不自动修改运行环境或用户配置）。",
 			),
 		],
 		examples: [
 			h("/steward doctor", "/steward doctor"),
+			h("/steward doctor --env", "/steward doctor --env"),
 			h("/steward doctor --fix", "/steward doctor --fix"),
 			h("/steward reconcile --apply", "/steward reconcile --apply"),
 		],

@@ -64,6 +64,11 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
 	ctx.ui.notify(sanitizeNotifyText(text), level);
 }
 import type { StewardRuntime } from "../workflow/runtime.js";
+import {
+	formatEnvironmentReadinessReport,
+	inspectEnvironmentReadiness,
+	type EnvDoctorReport,
+} from "../workflow/env-doctor.js";
 import { formatStateReconcileReport } from "../workflow/state-reconcile.js";
 import { workflowWorktreeOwnershipBlockReason } from "../workflow/graph-store.js";
 import { readTasks } from "../workflow/task-journal.js";
@@ -2588,20 +2593,24 @@ export function handleSwitchCommand(restText: string, deps: StewardCommandDeps):
 }
 
 /**
- * `/steward doctor [--fix]` and `/steward reconcile [--apply]`:
- * - Default (no flags or `--preview` / `--dry-run`): read-only consistency inspection & exact preview of planned state changes.
- * - `--fix` / `--apply` (or `fix` / `apply`): idempotently execute safe deterministic repairs and print before -> after summary.
+ * `/steward doctor [--env | --preview | --fix]` and `/steward reconcile [--apply]`:
+ * - `--env` / `env`: read-only local environment readiness check only (Node, TS runtime, Git/worktree, config, runtime version, role models, sandbox).
+ * - Default (no flags or `--preview` / `--dry-run`): read-only environment readiness check + cross-ledger consistency preview (zero disk writes).
+ * - `--fix` / `--apply` (or `fix` / `apply`): idempotently execute safe deterministic state repairs (never auto-modifies environment or user config).
  */
 export async function handleDoctorCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { ctx, runtime } = deps;
 	const lang = langOf(deps);
 	let apply = false;
+	let envOnly = false;
 	const extra: string[] = [];
 	for (const raw of rest) {
 		const token = raw.trim().toLowerCase();
 		if (!token) continue;
 		if (token === "--fix" || token === "fix" || token === "--apply" || token === "apply") {
 			apply = true;
+		} else if (token === "--env" || token === "env") {
+			envOnly = true;
 		} else if (token === "--preview" || token === "preview" || token === "--dry-run" || token === "dry-run") {
 			// Explicit preview flag (default).
 		} else {
@@ -2613,13 +2622,56 @@ export async function handleDoctorCommand(rest: string[], deps: StewardCommandDe
 			ctx,
 			tr(
 				lang,
-				`Unknown option(s) for /steward doctor: ${extra.join(", ")}. Usage: /steward doctor [--preview | --fix] (or /steward reconcile [--apply])`,
-				`/steward doctor 未知参数：${extra.join("、")}。用法：/steward doctor [--preview | --fix]（或 /steward reconcile [--apply]）`,
+				`Unknown option(s) for /steward doctor: ${extra.join(", ")}. Usage: /steward doctor [--env | --preview | --fix] (or /steward reconcile [--apply])`,
+				`/steward doctor 未知参数：${extra.join("、")}。用法：/steward doctor [--env | --preview | --fix]（或 /steward reconcile [--apply]）`,
 			),
 			"warning",
 		);
 		return;
 	}
+	if (envOnly && apply) {
+		notify(
+			ctx,
+			tr(
+				lang,
+				"`--env` is strictly read-only and cannot be combined with `--fix`/`--apply` (doctor never auto-modifies environment or config).",
+				"`--env` 为纯只读环境检查，不可与 `--fix`/`--apply` 同时使用（doctor 绝不自动修改运行环境或用户配置）。",
+			),
+			"warning",
+		);
+		return;
+	}
+
+	const runEnvCheck = (): EnvDoctorReport | undefined => {
+		if (typeof runtime.inspectEnvironment === "function") {
+			return runtime.inspectEnvironment();
+		}
+		if (ctx.cwd) {
+			return inspectEnvironmentReadiness(stewardPaths(ctx.cwd));
+		}
+		return undefined;
+	};
+
+	if (envOnly) {
+		const envReport = runEnvCheck();
+		if (!envReport) {
+			notify(
+				ctx,
+				tr(
+					lang,
+					"Environment readiness check is unavailable on the current runtime.",
+					"当前运行时不支持环境就绪检查。",
+				),
+				"warning",
+			);
+			return;
+		}
+		const text = formatEnvironmentReadinessReport(envReport, lang);
+		const level = envReport.status === "blocked" ? "error" : envReport.status === "ready_with_warnings" ? "warning" : "info";
+		notify(ctx, text, level);
+		return;
+	}
+
 	if (typeof runtime.reconcileState !== "function") {
 		notify(
 			ctx,
@@ -2632,12 +2684,14 @@ export async function handleDoctorCommand(rest: string[], deps: StewardCommandDe
 		);
 		return;
 	}
+	const envReport = !apply ? runEnvCheck() : undefined;
 	const result = await runtime.reconcileState({ apply });
 	if (result.appliedCount > 0) {
 		deps.onExternalStateChange?.();
 	}
-	const text = formatStateReconcileReport(result, lang);
-	const level =
+	const stateText = formatStateReconcileReport(result, lang);
+	const text = envReport ? `${formatEnvironmentReadinessReport(envReport, lang)}\n\n${stateText}` : stateText;
+	const stateLevel =
 		result.after.counts.total > 0
 			? result.after.counts.manual > 0 && result.applied
 				? "warning"
@@ -2645,5 +2699,11 @@ export async function handleDoctorCommand(rest: string[], deps: StewardCommandDe
 					? "warning"
 					: "info"
 			: "info";
+	const level =
+		envReport?.status === "blocked"
+			? "error"
+			: stateLevel === "warning" || envReport?.status === "ready_with_warnings"
+				? "warning"
+				: "info";
 	notify(ctx, text, level);
 }
