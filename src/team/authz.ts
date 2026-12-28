@@ -19,14 +19,13 @@
 
 import type { Member, Role, Team, ThinkingLevel } from "./types.js";
 import { TeamError } from "./team.js";
+import { findBossDirectGateBlockerLike, findBossPoolGateBlockerLike } from "./target-policy.js";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	actingSuperiorOfDepartment,
 	actingSuperiorOfMember,
 	alignDepartments,
-	ancestorManagersOf,
 	checkDepartments,
-	departmentAncestors,
 	departmentBy,
 	departmentOf,
 	isDescendantDepartment,
@@ -437,19 +436,10 @@ export function checkBossDirectCommandGate(
 	if (!target || target.role === "boss") return undefined;
 	const deptName = departmentOf(target);
 	if (!deptName) return undefined;
-	const dept = departmentBy(team, deptName);
-	if (!dept) return undefined;
-	const isDeptHead = target.role === "manager" && dept.manager === target.name;
-	if (isDeptHead && !parentOf(team, dept.name)) return undefined;
-	if (actingSuperiorOfMember(team, target) === "boss") return undefined;
-
-	const ancestors = ancestorManagersOf(team, target);
-	// `ancestorManagersOf` lists departments near-first (own department, then its parents), so the nearest on-duty
-	// manager is the first entry whose seat is filled. Reversing this chain would name the farthest ancestor instead
-	// of the target's direct superior, e.g. reporting boss→d1(m1)→d2(m2)→member as m1 rather than m2.
-	const responsible = ancestors.find((item) => Boolean(item.manager));
-	if (!responsible?.manager) return undefined;
-	const lead = responsible.manager;
+	const blocker = findBossDirectGateBlockerLike(team, target.name);
+	if (!blocker) return undefined;
+	const lead = team.members[blocker.manager];
+	const leadLabel = lead ? `${lead.codename}(${lead.name})` : blocker.manager;
 	const isAssign = action === "create_wf" || action === "create_task";
 	const actionLabel =
 		isAssign
@@ -459,11 +449,11 @@ export function checkBossDirectCommandGate(
 				: "amend the contract of a workflow owned by";
 	const actionHint =
 		isAssign
-			? `assign the workflow to the manager ${lead.codename}(${lead.name}) of "${responsible.department}" and let them coordinate the breakdown`
+			? `assign the workflow to the manager ${leadLabel} of "${blocker.department}" and let them coordinate the breakdown`
 			: action === "talk"
-				? `contact the manager ${lead.codename}(${lead.name}) of "${responsible.department}" directly (check progress with get_wf(); no need to wake subordinates)`
-				: `coordinate with the manager ${lead.codename}(${lead.name}) of "${responsible.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
-	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
+				? `contact the manager ${leadLabel} of "${blocker.department}" directly (check progress with get_wf(); no need to wake subordinates)`
+				: `coordinate with the manager ${leadLabel} of "${blocker.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
+	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${deptName}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
 }
 
 /**
@@ -480,25 +470,16 @@ export function checkBossDirectPoolGate(
 	if (overrideManager === true) return undefined;
 	const deptName = pool.department.trim();
 	if (!deptName) return undefined;
-	const dept = departmentBy(team, deptName);
-	if (!dept) return undefined;
-	const chainDepts = [dept, ...departmentAncestors(team, dept.name)];
-	let responsible: { department: string; manager: Member } | undefined;
-	for (const d of chainDepts) {
-		const lead = d.manager ? team.members[d.manager] : undefined;
-		if (lead && lead.role === "manager" && departmentOf(lead) === d.name) {
-			responsible = { department: d.name, manager: lead };
-			break;
-		}
-	}
-	if (!responsible) return undefined;
-	const lead = responsible.manager;
+	const blocker = findBossPoolGateBlockerLike(team, pool);
+	if (!blocker) return undefined;
+	const lead = team.members[blocker.manager];
+	const leadLabel = lead ? `${lead.codename}(${lead.name})` : blocker.manager;
 	const isAssign = action === "create_wf" || action === "create_task";
 	const actionLabel = isAssign ? "assign work" : "amend the contract of a workflow owned by";
 	const actionHint = isAssign
-		? `assign the workflow to the manager ${lead.codename}(${lead.name}) of "${responsible.department}" and let them coordinate the breakdown`
-		: `coordinate with the manager ${lead.codename}(${lead.name}) of "${responsible.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
-	return `Refused to skip levels (${actionLabel}): pool "${pool.name}" belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
+		? `assign the workflow to the manager ${leadLabel} of "${blocker.department}" and let them coordinate the breakdown`
+		: `coordinate with the manager ${leadLabel} of "${blocker.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
+	return `Refused to skip levels (${actionLabel}): pool "${pool.name}" belongs to "${deptName}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
 }
 
 /** Fix the department of a hire request (default = the initiator's department). */

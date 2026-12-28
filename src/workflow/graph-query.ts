@@ -8,9 +8,9 @@
 
 import { existsSync } from "node:fs";
 import { formatRuntimeDriftNotice, inspectRuntimeVersion } from "../project/runtime-version.js";
-import { childDepartments, departmentBy, isDescendantDepartment } from "../team/department.js";
-import { poolBy, poolsInScope, stripPoolPrefix } from "../team/pool.js";
-import type { Member, Team } from "../team/types.js";
+import { childDepartments, isDescendantDepartment } from "../team/department.js";
+import { poolsInScope } from "../team/pool.js";
+import type { Member } from "../team/types.js";
 import type { BossGetWfParams, GetWfDetailLevel, MemberGetWfParams } from "../tools/wf-schema.js";
 import { computeIntegrationDrift, computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { createSettlementDriftBatchCache, type SettlementDriftBatchCache } from "./integration-drift.js";
@@ -29,7 +29,6 @@ import {
 import {
 	nodeIsNonReadOnlyManager,
 	resolveDepartmentWorktreeIdForWorkflow,
-	resolveTargetInScope,
 	resolveWorkflowRunTarget,
 } from "./graph/context.js";
 import {
@@ -119,7 +118,6 @@ import {
 	type GetWfJsonPool,
 	type GetWfJsonSnapshot,
 	type GetWfJsonTask,
-	type GetWfJsonTemplateRebindIssue,
 	type GetWfJsonVerificationRun,
 	type GetWfJsonWorkflow,
 } from "./wf-snapshot.js";
@@ -132,44 +130,6 @@ import {
 	summarizeDeliverWorktreeDiff,
 	type WorktreeRecord,
 } from "./worktree.js";
-
-/**
- * Real host-side template target validator delegating directly to `resolveTargetInScope`
- * (the exact same dispatch & direct-command-gate path used by `create_wf`), so `targets: ok`
- * in `get_wf({ section: "templates" })` guarantees dispatchability under the current roster.
- */
-function makeHostTemplateTargetValidator(
-	team: Team,
-	actor: string,
-	ownerDept: string,
-): (rawTarget: string) => { ok: true } | { ok: false; reason: GetWfJsonTemplateRebindIssue["reason"] } {
-	return (rawTarget: string) => {
-		const trimmed = rawTarget.trim();
-		const prefix = stripPoolPrefix(trimmed);
-		const anyPool = poolBy(team, trimmed);
-		if (prefix.explicitPrefix && (!anyPool || anyPool.members.length === 0)) {
-			return { ok: false, reason: "pool_missing" };
-		}
-		if (anyPool && anyPool.members.length === 0) {
-			return { ok: false, reason: "pool_missing" };
-		}
-		const resolved = resolveTargetInScope(team, actor, ownerDept, trimmed, false);
-		if (resolved.ok) return { ok: true };
-		const msg = resolved.message;
-		if (/vacant|no sitting manager|does not have a manager/i.test(msg)) {
-			return { ok: false, reason: "dept_vacant" };
-		}
-		if (/overrideManager|direct command|skipping levels|skip levels|sitting manager|incumbent manager|managed by/i.test(msg)) {
-			return { ok: false, reason: "direct_chain_gated" };
-		}
-		if (/not found/i.test(msg)) {
-			if (prefix.explicitPrefix) return { ok: false, reason: "pool_missing" };
-			if (/^dept:/i.test(trimmed) || departmentBy(team, trimmed)) return { ok: false, reason: "dept_vacant" };
-			return { ok: false, reason: "member_missing" };
-		}
-		return { ok: false, reason: "out_of_scope" };
-	};
-}
 
 function buildHostCapabilities(host: RuntimeHost, actor: string, team: ReturnType<RuntimeHost["reload"]>): GetWfJsonCapabilities {
 	const isBoss = actor === "boss";
@@ -1195,7 +1155,6 @@ function getWfJsonForHost(
 			actorRole: actor === "boss" ? "boss" : (team.members[actor]?.role ?? "worker"),
 			actorDepartment: actorScope.ownerDept,
 			detail,
-			validateTarget: makeHostTemplateTargetValidator(team, actor, actorScope.ownerDept),
 		});
 		return formatTemplatesJsonEnvelope({
 			scope,
@@ -1640,7 +1599,6 @@ export function getWfTextForHost(
 			actorRole: actor === "boss" ? "boss" : (team.members[actor]?.role ?? "worker"),
 			actorDepartment: actorScope.ownerDept,
 			detail,
-			validateTarget: makeHostTemplateTargetValidator(team, actor, actorScope.ownerDept),
 		});
 		return applyTextMaxCharsBudget(formatWorkflowTemplatesText(templates, detail), maxChars);
 	}

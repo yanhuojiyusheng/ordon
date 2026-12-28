@@ -1258,3 +1258,101 @@ it('get_wf({ section: "templates" }) distinguishes loop budgets (max=1 vs max=5)
 	expect(json.templates?.find((t) => t.wfId === "wf-max5-ff")?.flow).toContain("max=5,failFast");
 	expect(json.templates?.find((t) => t.wfId === "wf-max5-drain")?.flow).toContain("max=5,drain");
 });
+
+it("shared target-policy SSOT agrees identically across Host and Rack for nested sub-dept gates, vacant backstops, and pools", async () => {
+	const dir = freshGitRepo("target-policy-ssot");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m_eng", codename: "EngLead", role: "manager", department: "eng" },
+		{ name: "m_sub", codename: "SubLead", role: "manager", department: "sub", parentDepartment: "eng" },
+		{ name: "w_sub", codename: "SubW", role: "worker", department: "sub" },
+	]);
+	// Ensure nested parent link is persisted on the team fixture.
+	const subDept = team.departments.find((d) => d.name === "sub");
+	if (subDept) subDept.parent = "eng";
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+	trackRuntime(rt);
+
+	// Workflow historically owned by `m_eng` before `w_sub` moved under sitting sub-manager `m_sub`:
+	// visible to `m_eng`, yet `m_eng` is now direct-chain gated from skipping `m_sub`!
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-eng-legacy-sub",
+		owner: "m_eng",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["w_sub"],
+		status: "completed",
+		nodeCount: 2,
+		edgeCount: 1,
+		createdAt: Date.now() - 6_000,
+		finishedAt: Date.now() - 2_000,
+		nodeSummary: [
+			{ id: "work", kind: "agent", state: "done", activations: 1, assignedMember: "w_sub" },
+			{ id: "gate", kind: "run", state: "passed", activations: 1, verdict: "pass" },
+		],
+		topology: {
+			entryNodes: ["work"],
+			outputNodes: ["gate"],
+			nodes: {
+				work: { target: "w_sub", goal: "Sub task" },
+				gate: { run: ["echo ok"] },
+			},
+			edges: [{ from: "work", to: "gate", when: "always", back: false }],
+		},
+	});
+	// Sub-department workflow owned by `m_sub` on `w_sub`: `m_sub` has direct authority (`targets: ok`),
+	// while Boss sees `w_sub` as `direct_chain_gated`.
+	appendWorkflowHistory(paths, {
+		version: 3,
+		id: "wf-sub-step",
+		owner: "m_sub",
+		ownerDepartment: "sub",
+		round: 1,
+		reworkCount: 0,
+		contributors: ["w_sub"],
+		status: "completed",
+		nodeCount: 2,
+		edgeCount: 1,
+		createdAt: Date.now() - 5_000,
+		finishedAt: Date.now() - 1_000,
+		nodeSummary: [
+			{ id: "work", kind: "agent", state: "done", activations: 1, assignedMember: "w_sub" },
+			{ id: "gate", kind: "run", state: "passed", activations: 1, verdict: "pass" },
+		],
+		topology: {
+			entryNodes: ["work"],
+			outputNodes: ["gate"],
+			nodes: {
+				work: { target: "w_sub", goal: "Sub task" },
+				gate: { run: ["echo ok"] },
+			},
+			edges: [{ from: "work", to: "gate", when: "always", back: false }],
+		},
+	});
+
+	// Host and Rack views for `m_eng` agree identically: `w_sub` is `direct_chain_gated` behind `m_sub`.
+	const hostEng = JSON.parse(rt.getWfText("m_eng", { section: "templates", format: "json" })) as GetWfJsonSnapshot;
+	const rackEng = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m_eng", "manager", undefined, undefined, "templates", undefined, undefined, "json"),
+	) as GetWfJsonSnapshot;
+	expect(hostEng.templates).toEqual(rackEng.templates);
+	expect(hostEng.templates?.map((t) => t.wfId)).toEqual(["wf-eng-legacy-sub"]);
+	expect(hostEng.templates?.[0]?.rebindNeeded).toEqual([
+		{ nodeId: "work", target: "w_sub", reason: "direct_chain_gated" },
+	]);
+
+	// And `m_sub` (sitting manager of `sub`) sees `targets: ok` identically on Host and Rack.
+	const hostSub = JSON.parse(rt.getWfText("m_sub", { section: "templates", format: "json" })) as GetWfJsonSnapshot;
+	const rackSub = JSON.parse(
+		readMemberTasksFromDisk(paths.root, "m_sub", "manager", undefined, undefined, "templates", undefined, undefined, "json"),
+	) as GetWfJsonSnapshot;
+	expect(hostSub.templates).toEqual(rackSub.templates);
+	expect(hostSub.templates?.map((t) => t.wfId)).toEqual(["wf-sub-step"]);
+	expect(hostSub.templates?.[0]?.rebindNeeded).toBeUndefined();
+});

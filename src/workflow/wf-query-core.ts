@@ -8,6 +8,8 @@
  * text rendering, definition lookup, and incremental change-diff logic run through this single core.
  */
 
+import { evaluateDispatchTargetPolicy } from "../team/target-policy.ts";
+import type { TeamLike } from "../team/dept-tree.ts";
 import {
 	GET_WF_MAX_MAX_CHARS,
 	GET_WF_MIN_MAX_CHARS,
@@ -1907,15 +1909,7 @@ export function formatCapabilitiesJsonEnvelope(input: {
 // Reusable workflow templates / topologies discovery (`section: "templates"`)
 // ---------------------------------------------------------------------------
 
-export interface TemplateRosterView {
-	members?: Record<string, { name?: string; role?: string; department?: string }>;
-	departments?:
-		| readonly { name?: string; manager?: string; parent?: string }[]
-		| Record<string, { name?: string; manager?: string; parent?: string }>;
-	pools?:
-		| readonly { name?: string; role?: string; department?: string; members?: readonly string[] }[]
-		| Record<string, { name?: string; role?: string; department?: string; members?: readonly string[] }>;
-}
+export type TemplateRosterView = TeamLike;
 
 export interface BuildWorkflowTemplatesInput {
 	liveWorkflows: readonly GraphWorkflowRecord[];
@@ -1925,8 +1919,6 @@ export interface BuildWorkflowTemplatesInput {
 	actorRole: string;
 	actorDepartment: string;
 	detail?: GetWfDetailLevel;
-	/** Optional host-side target validator reusing the live `resolveTargetInScope` dispatch gate directly. */
-	validateTarget?: (rawTarget: string) => { ok: true } | { ok: false; reason: GetWfJsonTemplateRebindIssue["reason"] };
 }
 
 interface RawTemplateNode {
@@ -1968,216 +1960,35 @@ interface RawTemplateCandidate {
 	missingGoals: string[];
 }
 
-function toNamedMap<T extends { name?: string }>(
-	input: readonly T[] | Record<string, T> | undefined,
-): Record<string, T> {
-	const out: Record<string, T> = Object.create(null);
-	if (!input) return out;
-	if (Array.isArray(input)) {
-		for (const item of input) {
-			const name = item?.name?.trim();
-			if (name) out[name] = item;
-		}
-		return out;
-	}
-	for (const [key, item] of Object.entries(input)) {
-		if (!Object.hasOwn(input, key) || !item) continue;
-		const name = item.name?.trim() || key.trim();
-		if (name) out[name] = item;
-	}
-	return out;
-}
-
-function isDepartmentInActorScope(
-	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
-	targetDept: string,
-	actorDept: string,
-): boolean {
-	const cleanTarget = targetDept.trim();
-	const cleanActor = actorDept.trim();
-	if (!cleanActor) return true;
-	if (!cleanTarget) return false;
-	let cur: string | undefined = cleanTarget;
-	const seen = new Set<string>();
-	while (cur && !seen.has(cur)) {
-		if (cur === cleanActor) return true;
-		seen.add(cur);
-		cur = Object.hasOwn(departments, cur) ? departments[cur]?.parent?.trim() : undefined;
-	}
-	return false;
-}
-
-function activeManagerOfRosterDept(
-	members: Record<string, { name?: string; role?: string; department?: string }>,
-	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
-	deptName: string,
-): string | undefined {
-	const d = Object.hasOwn(departments, deptName) ? departments[deptName] : undefined;
-	const mgr = d?.manager?.trim();
-	if (!mgr || !Object.hasOwn(members, mgr)) return undefined;
-	return mgr;
-}
-
-function actingSuperiorOfRosterDept(
-	members: Record<string, { name?: string; role?: string; department?: string }>,
-	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
-	deptName: string,
-): string {
-	let cur = Object.hasOwn(departments, deptName) ? departments[deptName]?.parent?.trim() : undefined;
-	const seen = new Set<string>([deptName]);
-	while (cur && !seen.has(cur)) {
-		seen.add(cur);
-		const mgr = activeManagerOfRosterDept(members, departments, cur);
-		if (mgr) return mgr;
-		cur = Object.hasOwn(departments, cur) ? departments[cur]?.parent?.trim() : undefined;
-	}
-	return "boss";
-}
-
-function bossDirectGateBlocked(
-	members: Record<string, { name?: string; role?: string; department?: string }>,
-	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
-	memberName: string,
-): boolean {
-	const mem = members[memberName];
-	const deptName = (mem?.department ?? "").trim();
-	if (!deptName || !Object.hasOwn(departments, deptName)) return false;
-	const sitting = activeManagerOfRosterDept(members, departments, deptName);
-	if (sitting && sitting !== memberName) return true;
-	// If the target IS the sitting manager of a nested sub-department whose ancestor has an active manager,
-	// Boss is also direct-chain gated from skipping the parent manager.
-	if (sitting === memberName) {
-		const parent = departments[deptName]?.parent?.trim();
-		if (parent && actingSuperiorOfRosterDept(members, departments, deptName) !== "boss") return true;
-	} else {
-		// Target is a regular member of a vacant department: gated if a parent department has a sitting manager.
-		if (actingSuperiorOfRosterDept(members, departments, deptName) !== "boss") return true;
-	}
-	return false;
-}
-
-function canManagerDispatchToMember(
-	members: Record<string, { name?: string; role?: string; department?: string }>,
-	departments: Record<string, { name?: string; manager?: string; parent?: string }>,
-	callerName: string,
-	callerDept: string,
-	targetName: string,
-): { ok: true } | { ok: false; reason: "direct_chain_gated" | "out_of_scope" } {
-	if (targetName === callerName) return { ok: false, reason: "out_of_scope" };
-	const callerIsSitting = Boolean(callerDept && activeManagerOfRosterDept(members, departments, callerDept) === callerName);
-	if (!callerIsSitting) return { ok: false, reason: "out_of_scope" };
-
-	const target = members[targetName];
-	if (!target || target.role === "boss") return { ok: false, reason: "out_of_scope" };
-	const targetDept = (target.department ?? "").trim();
-	const targetSitting = targetDept ? activeManagerOfRosterDept(members, departments, targetDept) : undefined;
-	const targetIsMgr = Boolean(targetDept && targetSitting === targetName);
-
-	// Direct report in own department, or sitting manager of a direct child sub-department.
-	if (targetDept === callerDept && !targetIsMgr) return { ok: true };
-	if (targetIsMgr && Object.hasOwn(departments, targetDept) && departments[targetDept]?.parent?.trim() === callerDept) {
-		return { ok: true };
-	}
-	// Fractal peer: sibling manager or direct staff sharing the same parent group.
-	const callerParent = Object.hasOwn(departments, callerDept) ? departments[callerDept]?.parent?.trim() || undefined : undefined;
-	const targetParent = targetIsMgr
-		? (Object.hasOwn(departments, targetDept) ? departments[targetDept]?.parent?.trim() || undefined : undefined)
-		: (targetDept || undefined);
-	if (callerParent === targetParent) return { ok: true };
-	// Acting superior for a vacant descendant department.
-	if (targetDept && !targetSitting && actingSuperiorOfRosterDept(members, departments, targetDept) === callerName) {
-		return { ok: true };
-	}
-	// Distinguish skip-level into own descendant department with sitting manager vs cross-branch out_of_scope.
-	if (targetDept && isDepartmentInActorScope(departments, targetDept, callerDept)) {
-		return { ok: false, reason: "direct_chain_gated" };
-	}
-	return { ok: false, reason: "out_of_scope" };
-}
-
 function evaluateTemplateTargets(
 	nodes: readonly RawTemplateNode[],
 	team: TemplateRosterView,
 	actor: string,
 	actorDepartment: string,
-	validateTarget?: BuildWorkflowTemplatesInput["validateTarget"],
 ): GetWfJsonTemplateRebindIssue[] {
-	const isBoss = actor === "boss";
-	const members = team.members ?? {};
-	const departments = toNamedMap(team.departments);
-	const pools = toNamedMap(team.pools);
-	const cleanActorDept = actorDepartment.trim();
 	const issues: GetWfJsonTemplateRebindIssue[] = [];
-
 	for (const node of nodes) {
 		if (node.kind !== "agent") continue;
 		const rawTarget = node.target?.trim();
 		if (!rawTarget) continue;
-
-		if (validateTarget) {
-			const res = validateTarget(rawTarget);
-			if (!res.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: res.reason });
-			continue;
-		}
-
-		// Strip-types-safe mirror of `resolveTargetInScope` + `authorize(create_task)` + `checkBossDirectCommandGate`.
-		const explicitPool = /^pool:/i.test(rawTarget);
-		const poolKey = explicitPool ? rawTarget.slice(5).trim() : rawTarget;
-		const explicitDept = /^dept:/i.test(rawTarget);
-		const deptKey = explicitDept ? rawTarget.slice(5).trim() : rawTarget;
-
-		if (explicitPool || Object.hasOwn(pools, poolKey)) {
-			const pool = poolKey && Object.hasOwn(pools, poolKey) ? pools[poolKey] : undefined;
-			if (!pool || !Array.isArray(pool.members) || pool.members.length === 0) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "pool_missing" });
-				continue;
-			}
-			const poolDept = (pool.department ?? "").trim();
-			if (poolDept !== cleanActorDept) {
-				const reason: GetWfJsonTemplateRebindIssue["reason"] =
-					isBoss && poolDept && activeManagerOfRosterDept(members, departments, poolDept)
+		const verdict = evaluateDispatchTargetPolicy(team, {
+			actor,
+			ownerDepartment: actorDepartment,
+			rawTarget,
+			overrideManager: false,
+		});
+		if (verdict.ok) continue;
+		const reason: GetWfJsonTemplateRebindIssue["reason"] =
+			verdict.code === "pool_missing"
+				? "pool_missing"
+				: verdict.code === "dept_vacant"
+					? "dept_vacant"
+					: verdict.code === "direct_chain_gated"
 						? "direct_chain_gated"
-						: "out_of_scope";
-				issues.push({ nodeId: node.id, target: rawTarget, reason });
-			}
-			continue;
-		}
-
-		if (explicitDept || Object.hasOwn(departments, deptKey)) {
-			const dept = deptKey && Object.hasOwn(departments, deptKey) ? departments[deptKey] : undefined;
-			if (!dept) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
-				continue;
-			}
-			const mgr = activeManagerOfRosterDept(members, departments, deptKey);
-			if (!mgr) {
-				issues.push({ nodeId: node.id, target: rawTarget, reason: "dept_vacant" });
-				continue;
-			}
-			if (isBoss) {
-				if (bossDirectGateBlocked(members, departments, mgr)) {
-					issues.push({ nodeId: node.id, target: rawTarget, reason: "direct_chain_gated" });
-				}
-			} else {
-				const check = canManagerDispatchToMember(members, departments, actor, cleanActorDept, mgr);
-				if (!check.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: check.reason });
-			}
-			continue;
-		}
-
-		if (Object.hasOwn(members, rawTarget)) {
-			if (isBoss) {
-				if (bossDirectGateBlocked(members, departments, rawTarget)) {
-					issues.push({ nodeId: node.id, target: rawTarget, reason: "direct_chain_gated" });
-				}
-			} else {
-				const check = canManagerDispatchToMember(members, departments, actor, cleanActorDept, rawTarget);
-				if (!check.ok) issues.push({ nodeId: node.id, target: rawTarget, reason: check.reason });
-			}
-			continue;
-		}
-
-		issues.push({ nodeId: node.id, target: rawTarget, reason: "member_missing" });
+						: verdict.code === "member_missing"
+							? "member_missing"
+							: "out_of_scope";
+		issues.push({ nodeId: node.id, target: rawTarget, reason });
 	}
 	return issues;
 }
@@ -2487,7 +2298,6 @@ export function buildWorkflowTemplatesList(input: BuildWorkflowTemplatesInput): 
 			input.team,
 			input.actor,
 			input.actorDepartment,
-			input.validateTarget,
 		);
 
 		return {
