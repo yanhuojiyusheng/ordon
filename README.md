@@ -1,7 +1,7 @@
 # ordon — Bring Order to Multi-Agent Collaboration
 
 [![CI](https://github.com/yanhuojiyusheng/ordon/actions/workflows/ci.yml/badge.svg)](https://github.com/yanhuojiyusheng/ordon/actions/workflows/ci.yml)
-[![npm version](https://img.shields.io/npm/v/ordon)](https://www.npmjs.com/package/ordon)
+[![npm version](https://img.shields.io/npm/v/ordon-core)](https://www.npmjs.com/package/ordon-core)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -16,7 +16,7 @@ Status: **v0.8.12** — hierarchical teams (boss → manager → worker/reviewer
 ## Install
 
 ```bash
-pi install npm:ordon      # from npm
+pi install npm:ordon-core # from npm
 pi install ./ordon        # or local checkout: pi -e ./ordon
 ```
 

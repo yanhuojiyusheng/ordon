@@ -1,7 +1,7 @@
 # ordon — 为多智能体协作建立秩序
 
 [![CI](https://github.com/yanhuojiyusheng/ordon/actions/workflows/ci.yml/badge.svg)](https://github.com/yanhuojiyusheng/ordon/actions/workflows/ci.yml)
-[![npm version](https://img.shields.io/npm/v/ordon)](https://www.npmjs.com/package/ordon)
+[![npm version](https://img.shields.io/npm/v/ordon-core)](https://www.npmjs.com/package/ordon-core)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
@@ -16,7 +16,7 @@ Status: **v0.8.12** — 层级化团队（boss → 部长 → worker/reviewer/ex
 ## Install
 
 ```bash
-pi install npm:ordon      # 从 npm 安装
+pi install npm:ordon-core # 从 npm 安装
 pi install ./ordon        # 或本地源码：pi -e ./ordon
 ```
 
