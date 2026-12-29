@@ -19,17 +19,18 @@ import { computeActorReadScope } from "../wf-read-model.js";
 import {
 	canonicalDir,
 	headTreeOf,
-	ignoredArtifacts,
 	inspectWorkingTreeDirtiness,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
-	shouldKeepWorktree,
 	type WorktreeMergeStrategy,
-	worktreeChangeState,
 } from "../worktree.js";
 import { buildStaleSettlementAuditNote, resolveActorScope, staleWorkflowActor } from "./context.js";
 import { archiveWorkflow, finishArchivedWorkflowCloseout } from "./effects.js";
-import { buildFinishMergeCommitMessage, resolveFinishMergePlan } from "./finish-merge-plan.js";
+import {
+	buildFinishMergeCommitMessage,
+	inspectNonMergeWorktreeBlocker,
+	resolveFinishMergePlan,
+} from "./finish-merge-plan.js";
 import { previewFinishWfForHost } from "./finish-preview.js";
 import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import {
@@ -598,39 +599,15 @@ export async function finishWfForHost(
 					list.push(entry.wfId);
 					landedByTarget.set(landedTarget, list);
 				} else {
-					const changeState = worktreeChangeState(wt);
-					if (changeState === "dirty") {
+					// Shared with the read-only preview so it never reports READY for a scene this settlement must refuse.
+					const blocker = inspectNonMergeWorktreeBlocker(entry.wfId, wt);
+					if (blocker) {
 						results.push({
 							wfId: entry.wfId,
 							ok: false,
 							outcome: entryOutcome,
-							message: `Refused: workflow "${entry.wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
-						});
-						continue;
-					}
-					if (changeState === "unknown") {
-						results.push({
-							wfId: entry.wfId,
-							ok: false,
-							outcome: entryOutcome,
-							message: `Refused: cannot verify whether workflow "${entry.wfId}" has unmerged changes in worktree ${wt.branch} (git status/HEAD probe failed); the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
-						});
-						continue;
-					}
-					// Ignored deliverables are invisible to `git status --porcelain` and never enter a commit: dropping
-					// the worktree here would silently delete them. Keep the scene and direct the operator to merge/cancel.
-					const ignored = ignoredArtifacts(wt.path);
-					if (shouldKeepWorktree(ignored)) {
-						const listed = ignored.ok
-							? ignored.files.length > 0
-								? ` (${ignored.files.slice(0, 5).join(", ")}${ignored.more > 0 ? ` +${ignored.more} more` : ""})`
-								: ""
-							: " (ignored deliverables could not be verified)";
-						results.push({
-							wfId: entry.wfId,
-							ok: false,
-							outcome: entryOutcome,
-							message: `Refused: workflow "${entry.wfId}" has ignored deliverables that never entered a commit${listed} in worktree ${wt.branch}; the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+							message: `Refused: ${blocker.en}`,
+							messageZh: `拒绝：${blocker.zh}`,
 						});
 						continue;
 					}

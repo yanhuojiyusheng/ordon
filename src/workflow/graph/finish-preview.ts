@@ -5,6 +5,24 @@
  * main branches (`dept-*`), nested departments, verified integration snapshots (`snap-*`), and
  * non-worktree / Boss root workflows. Strictly read-only and domain-agnostic: omits verification
  * or evaluator rows that do not exist for the workflow rather than prescribing domain rituals.
+ *
+ * Parity with real settlement: merge-only department blockers (dirty standing dept worktree,
+ * sibling units, upstream blockers) apply ONLY when `merge: true`; a plain settle leaves the
+ * standing dept worktree untouched. For a non-merge settle of an isolated pipeline worktree, the
+ * preview reuses `inspectNonMergeWorktreeBlocker` from `finish-merge-plan.ts` so dirty / unknown /
+ * ignored-deliverable scenes that the real drop refuses are never reported READY. For `merge: true`
+ * it likewise blocks when ignored deliverables will keep the worktree and leave the workflow
+ * awaiting_settlement. A deterministic squash no-op (merged project tree matches the baseline while
+ * the branch still carries unique commits or a dirty snapshot committed before merging) also keeps
+ * the worktree in real settlement, so the preview blocks it as well. Merge previews reuse the real
+ * target-checkout preconditions (missing directory, pending Git operation, wrong branch, dirty
+ * project files), the source-worktree pending/branch checks, and the Ordon-state commit guard for
+ * branches whose real merge counts whole-branch history; a tracked-but-missing worktree record stays READY with an explicit no-re-merge recovery
+ * note because real settlement archives it on retry. Batch previews evaluate every item independently
+ * against current state (never simulating earlier items' merges) and say so explicitly. Preview is a
+ * point-in-time dry run: it cannot predict cross-session dynamic refusals (ownership changes,
+ * concurrent Git writes, cleanup or archive failures once work begins), and the cancel preview states
+ * that limitation.
  */
 
 import { existsSync } from "node:fs";
@@ -23,9 +41,17 @@ import { readTaskVerification } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import {
 	PROJECT_PATHS,
+	checkMergeTargetBranch,
+	git,
+	pendingGitState,
+	type BilingualMessage,
 	type WorktreeMergeStrategy,
+	type WorktreeRecord,
 } from "../worktree.js";
+import { resolveWorktreeBranchIdentity } from "../worktree/git-ops.js";
+import { STATE_PATHSPECS } from "../worktree/types.js";
 import {
+	inspectIntegrationCheckoutPrecondition,
 	simulateCommitSequence,
 	type IntegrationCheckVerdict,
 } from "../worktree-integration-preview.js";
@@ -35,7 +61,13 @@ import {
 	type DeliverWorktreeDiffCategoryStat,
 	type DeliverWorktreeDiffStat,
 } from "../worktree-show.js";
-import { resolveFinishMergePlan, type FinishMergePlan } from "./finish-merge-plan.js";
+import {
+	inspectNonMergeWorktreeBlocker,
+	inspectWorktreeIgnoredDeliverables,
+	resolveFinishMergePlan,
+	type FinishMergePlan,
+} from "./finish-merge-plan.js";
+import { terminalArchiveBlockedBy } from "./reconcile.js";
 import type { FinishWfItemResult, FinishWfResult } from "./types.js";
 
 export interface FinishPreviewEntry {
@@ -380,19 +412,127 @@ function padZh(label: string): string {
 	return `${label}${" ".repeat(Math.max(2, 14 - colWidth))}`;
 }
 
+/** Mirror the real merge target-checkout preconditions in the order `mergeWorktree`/linear merge apply them. */
+function previewMergeTargetBlocker(
+	targetDir: string,
+	expectedBase: string,
+	isNestedTarget: boolean,
+): BilingualMessage | undefined {
+	const targetLabel = isNestedTarget ? "the parent department worktree" : "the main directory";
+	const targetLabelZh = isNestedTarget ? "上级部门工作树" : "主目录";
+	if (!existsSync(targetDir)) {
+		return {
+			en: `${targetLabel} does not exist (${targetDir}); cannot merge back into ${expectedBase}.`,
+			zh: `${targetLabelZh}不存在（${targetDir}），无法合并回 ${expectedBase}。`,
+		};
+	}
+	const precondition = inspectIntegrationCheckoutPrecondition(targetDir);
+	if (precondition.pendingGitKind) {
+		return {
+			en: `${targetLabel} has an unfinished Git operation (${precondition.pendingGitKind}); merge refused. Finish or abort it before merging.`,
+			zh: `${targetLabelZh}存在未完成的 Git 操作（${precondition.pendingGitKind}），已拒绝合并；请先完成或中止该操作后再合并。`,
+		};
+	}
+	const branchRefusal = checkMergeTargetBranch(targetDir, expectedBase, isNestedTarget);
+	if (branchRefusal) return branchRefusal;
+	if (precondition.unreadable) {
+		return {
+			en: `cannot read the working tree status of ${targetLabel}; merge aborted to avoid destroying uncommitted changes.`,
+			zh: `读不到${targetLabelZh}工作区状态，为避免破坏未提交改动已中止合并。`,
+		};
+	}
+	const total = precondition.uncommittedFiles ?? 0;
+	if (total > 0) {
+		return {
+			en: `${targetLabel} has uncommitted changes (${total} files); merge refused to avoid destroying the worktree or polluting change attribution. Commit, stash or clean up in ${targetLabel} first, then retry.`,
+			zh: `${targetLabelZh}存在未提交的改动（共 ${total} 个文件），为避免破坏工作区或污染改动归因，已拒绝合并。请先在${targetLabelZh}提交、暂存或清理后再重试。`,
+		};
+	}
+	return undefined;
+}
+
+/** Mirror the real merge source-worktree preconditions before the state-history guard. */
+function previewSourceWorktreeBlocker(
+	worktree: WorktreeRecord,
+	wfId: string,
+): BilingualMessage | undefined {
+	const pending = pendingGitState(worktree.path);
+	if (pending) {
+		return {
+			en: `the isolation directory has an unfinished Git operation (${pending.kind}); workflow "${wfId}" merge would be refused and the worktree kept.`,
+			zh: `隔离目录存在未完成的 Git 操作（${pending.kind}）；工作流 "${wfId}" 实际合入会被拒绝并保留工作树。`,
+		};
+	}
+	const identity = resolveWorktreeBranchIdentity(worktree);
+	if (!identity.ok) {
+		return {
+			en: `the isolation directory branch is not mergeable; workflow "${wfId}" merge would be refused and the worktree kept: ${identity.reason}`,
+			zh: `隔离目录当前分支不可合入；工作流 "${wfId}" 实际合入会被拒绝并保留工作树：${identity.reasonZh}`,
+		};
+	}
+	return undefined;
+}
+
+/** Mirror the real merge's Ordon-state history guard for whole-branch (pipeline / department no-ff) merges. */
+function previewStateCommitBlocker(
+	root: string,
+	range: string,
+	wfId: string,
+	kind: "worktree" | "department",
+): BilingualMessage | undefined {
+	const history = git(root, ["log", "--full-history", "-m", "-1", "--format=%H", range, "--", ...STATE_PATHSPECS]);
+	if (!history.ok) {
+		const detail = history.stderr.trim() || "git log failed";
+		return kind === "worktree"
+			? {
+					en: `cannot read the worktree commit history (${detail}); workflow "${wfId}" merge would refuse and keep the worktree.`,
+					zh: `读不到 worktree 提交历史（${detail}）；工作流 "${wfId}" 实际合入会拒绝并保留工作树。`,
+				}
+			: {
+					en: `cannot read the department commit history (${detail}); workflow "${wfId}" merge would refuse and keep the scene.`,
+					zh: `读不到部门提交历史（${detail}）；工作流 "${wfId}" 实际合入会拒绝并保留现场。`,
+				};
+	}
+	if (!history.stdout.trim()) return undefined;
+	return kind === "worktree"
+		? {
+				en: `the branch contains commits that touch Ordon state; workflow "${wfId}" merge would be refused and the worktree kept. Handle those commits before merging.`,
+				zh: `分支含有 Ordon 状态的提交；工作流 "${wfId}" 实际合入会被拒绝并保留工作树。请处理这些提交后再合并。`,
+			}
+		: {
+				en: `the selected department commits touch Ordon state; workflow "${wfId}" merge would be refused. Handle those commits before merging.`,
+				zh: `待合入的部门提交含有 Ordon 状态文件；工作流 "${wfId}" 实际合入会被拒绝。请先处理这些提交后再合并。`,
+			};
+}
+
 function previewSingleWorkflow(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	entry: FinishPreviewEntry,
 ): FinishWfItemResult {
+	if (wf.status === "completed" || wf.status === "cancelled") {
+		const blockedBy = terminalArchiveBlockedBy(host, wf);
+		return {
+			wfId: wf.id,
+			ok: !blockedBy,
+			outcome: entry.outcome,
+			message: blockedBy
+				? `[FINISH PREVIEW] Settle workflow ${wf.id}\n${padEn("Readiness")}BLOCKED — terminal row cannot be archived yet: ${blockedBy}.`
+				: `[FINISH PREVIEW] Settle workflow ${wf.id}\n${padEn("Status")}READY — already ${wf.status}; will archive (dry-run; no state modified)`,
+			messageZh: blockedBy
+				? `[合入预览] 结算工作流 ${wf.id}\n${padZh("建议操作")}暂不可归档 — ${blockedBy}。`
+				: `[合入预览] 结算工作流 ${wf.id}\n${padZh("建议操作")}已处于 ${wf.status}，将补写归档（预览模式，未修改任何状态）`,
+		};
+	}
+
 	if (entry.outcome === "cancelled") {
 		const wtNote = wf.worktreeId ? ` (drops worktree ${wf.worktreeId})` : "";
 		return {
 			wfId: wf.id,
 			ok: true,
 			outcome: "cancelled",
-			message: `[FINISH PREVIEW] Cancel ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${wtNote}\n${padEn("Status")}READY to cancel (dry-run; no state modified)`,
-			messageZh: `[合入预览] 即将取消 ${wf.id}${wf.name ? ` · ${wf.name}` : ""}\n${padZh("建议操作")}确认取消（预览模式，未修改任何状态）`,
+			message: `[FINISH PREVIEW] Cancel ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${wtNote}\n${padEn("Status")}READY to cancel (dry-run; no state modified)\n${padEn("Limit")}Preview only checks current state; cancellation may still be refused by cross-session task ownership, child workflow, or worktree cleanup conditions.`,
+			messageZh: `[合入预览] 即将取消 ${wf.id}${wf.name ? ` · ${wf.name}` : ""}\n${padZh("建议操作")}确认取消（预览模式，未修改任何状态）\n${padZh("限制")}预览仅检查当前状态；实际取消仍可能因跨会话任务归属、子工作流或工作树清理条件被拒绝。`,
 		};
 	}
 
@@ -400,16 +540,112 @@ function previewSingleWorkflow(
 	const plan = resolveFinishMergePlan(host, wf, {
 		...(entry.strategy ? { strategy: entry.strategy } : {}),
 	});
+	// A missing worktree record while `worktreeId` is still set is the crash-recovery window after a
+	// successful merge/drop; real settlement archives it on retry without merging again.
+	const missingRecordRecovery =
+		wantMerge && plan.kind === "none" && Boolean(wf.worktreeId) && !host.worktreeOf(wf.worktreeId!);
+	let recoveryNoteEn = "";
+	let recoveryNoteZh = "";
 
-	const blockedEn = [...plan.blockedReasons];
-	const blockedZh = [...plan.blockedReasonsZh];
+	const blockedEn: string[] = [];
+	const blockedZh: string[] = [];
 	if (wf.status === "running") {
-		blockedEn.unshift(`Workflow "${wf.id}" is still running; wait for it to return before settling.`);
-		blockedZh.unshift(`工作流 "${wf.id}" 仍在运行中，需等待返回后再结算。`);
+		blockedEn.push(`Workflow "${wf.id}" is still running; wait for it to return before settling.`);
+		blockedZh.push(`工作流 "${wf.id}" 仍在运行中，需等待返回后再结算。`);
 	}
-	if (wantMerge && plan.kind === "none") {
-		blockedEn.push(`Workflow "${wf.id}" has no isolated pipeline worktree or standing department worktree to merge.`);
-		blockedZh.push(`工作流 "${wf.id}" 没有可合入的隔离工作树或部门主分支。`);
+	if (wantMerge) {
+		blockedEn.push(...plan.blockedReasons);
+		blockedZh.push(...plan.blockedReasonsZh);
+		if (plan.kind === "none") {
+			if (missingRecordRecovery) {
+				recoveryNoteEn = `Worktree record "${wf.worktreeId}" is no longer tracked (recovery after merge/drop); this merge: true retry only archives the workflow and will not merge again. Any branch commits already handled stay untouched.`;
+				recoveryNoteZh = `工作树记录 "${wf.worktreeId}" 已不存在（合入/丢弃后的恢复窗口）；本次 merge: true 重试只会归档工作流，不会再次合入。已处理的任何分支提交保持原状。`;
+			} else {
+				blockedEn.push(`Workflow "${wf.id}" has no isolated pipeline worktree or standing department worktree to merge.`);
+				blockedZh.push(`工作流 "${wf.id}" 没有可合入的隔离工作树或部门主分支。`);
+			}
+		}
+		// A pipeline merge can land yet keep the worktree when ignored deliverables never entered the commit;
+		// finish_wf then reports a kept scene and stays awaiting_settlement, so the preview must block too.
+		if (plan.kind === "worktree" && plan.worktree && existsSync(plan.worktree.path)) {
+			const ignored = inspectWorktreeIgnoredDeliverables(plan.worktree);
+			if (ignored) {
+				blockedEn.push(
+					`workflow "${wf.id}" has ignored deliverables that never entered a commit${ignored.listedEn} in worktree ${plan.worktree.branch}; a merge landing the tracked changes will still keep the worktree (the workflow stays awaiting_settlement). Move the files out and retry, or settle with outcome: "cancelled" to discard.`,
+				);
+				blockedZh.push(
+					`工作流 "${wf.id}" 在工作树 ${plan.worktree.branch} 中有被忽略、从未进入提交的交付文件${ignored.listedZh}；合入已跟踪改动后仍会保留工作树（工作流保持 awaiting_settlement）。请先移走这些文件后重试，或传 outcome: "cancelled" 丢弃。`,
+				);
+			}
+		}
+		if (plan.kind === "worktree" && plan.worktree && existsSync(plan.worktree.path) && plan.targetDir) {
+			const targetBlocker = previewMergeTargetBlocker(
+				plan.targetDir,
+				plan.baseBranch ?? plan.worktree.base,
+				plan.isNested,
+			);
+			if (targetBlocker) {
+				blockedEn.push(targetBlocker.en);
+				blockedZh.push(targetBlocker.zh);
+			}
+			const sourceBlocker = previewSourceWorktreeBlocker(plan.worktree, wf.id);
+			if (sourceBlocker) {
+				blockedEn.push(sourceBlocker.en);
+				blockedZh.push(sourceBlocker.zh);
+			}
+			if (!sourceBlocker && plan.worktree.base && plan.worktree.branch) {
+				const stateBlocker = previewStateCommitBlocker(
+					plan.worktree.path,
+					`refs/heads/${plan.worktree.base}..HEAD`,
+					wf.id,
+					"worktree",
+				);
+				if (stateBlocker) {
+					blockedEn.push(stateBlocker.en);
+					blockedZh.push(stateBlocker.zh);
+				}
+			}
+		}
+		if (plan.kind === "department" && plan.targetDir && (plan.ownedUnits?.length ?? 0) > 0 && plan.deptWorktree) {
+			const targetBlocker = previewMergeTargetBlocker(
+				plan.targetDir,
+				plan.deptWorktree.base,
+				plan.isNested,
+			);
+			if (targetBlocker) {
+				blockedEn.push(targetBlocker.en);
+				blockedZh.push(targetBlocker.zh);
+			}
+			// Department squash/linear replay only selected units and never inspect the whole branch;
+			// no-ff keeps the worktree and merges the whole branch, so the state-history guard applies there.
+			if (plan.strategy === "no-ff" && plan.deptWorktree.base && plan.deptWorktree.branch) {
+				const stateBlocker = previewStateCommitBlocker(
+					plan.deptWorktree.root,
+					`refs/heads/${plan.deptWorktree.base}..refs/heads/${plan.deptWorktree.branch}`,
+					wf.id,
+					"department",
+				);
+				if (stateBlocker) {
+					blockedEn.push(stateBlocker.en);
+					blockedZh.push(stateBlocker.zh);
+				}
+			}
+		}
+	} else if (plan.kind === "worktree" && plan.worktree) {
+		// Non-merge settlement drops the isolated pipeline worktree; share the real settlement's
+		// fail-closed checks (missing directory, dirty/unknown Git state, ignored deliverables).
+		// Standing department worktrees are left untouched by a plain settle, so its merge-only
+		// blockers (dirty dept worktree, sibling units, snapshots) intentionally do not apply here.
+		if (!existsSync(plan.worktree.path)) {
+			blockedEn.push(...plan.blockedReasons);
+			blockedZh.push(...plan.blockedReasonsZh);
+		} else {
+			const blocker = inspectNonMergeWorktreeBlocker(wf.id, plan.worktree);
+			if (blocker) {
+				blockedEn.push(blocker.en);
+				blockedZh.push(blocker.zh);
+			}
+		}
 	}
 
 	let diffStat: DeliverWorktreeDiffStat | undefined;
@@ -418,6 +654,8 @@ function previewSingleWorkflow(
 	let conflictVerdict: IntegrationCheckVerdict | "n/a" = "n/a";
 	let conflictFiles: string[] = [];
 	let conflictError: string | undefined;
+	let squashNoOpAhead: number | undefined;
+	let squashNoOpDirty = false;
 
 	if (plan.kind === "department" && plan.report?.ok && plan.targetDir && plan.report.baseHead && plan.report.deptHead) {
 		const mergeBase = gitTrim(plan.targetDir, ["merge-base", plan.report.baseHead, plan.report.deptHead]);
@@ -462,9 +700,11 @@ function previewSingleWorkflow(
 	} else if (plan.kind === "worktree" && plan.worktree && existsSync(plan.worktree.path)) {
 		diffStat = summarizeDeliverWorktreeDiff(plan.worktree)?.stat;
 		if (wantMerge) {
+			let baseHead: string | undefined;
+			let wtHead: string | undefined;
 			if (plan.targetDir && plan.worktree.branch) {
-				const baseHead = gitTrim(plan.targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
-				const wtHead = gitTrim(plan.worktree.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
+				baseHead = gitTrim(plan.targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+				wtHead = gitTrim(plan.worktree.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
 				if (baseHead && wtHead) {
 					const mb = gitTrim(plan.targetDir, ["merge-base", baseHead, wtHead]);
 					if (mb) {
@@ -487,6 +727,33 @@ function previewSingleWorkflow(
 				conflictVerdict = integ.verdict;
 				conflictError = integ.error;
 			}
+			// Deterministic squash no-op: when the simulated merge adds no project-file difference to the
+			// baseline, the real `git merge --squash` makes no commit (`newCommit: false`), yet the branch
+			// history (or a dirty worktree auto-committed before merging) still leaves unique commits
+			// unmerged, so settlement keeps the worktree and leaves the workflow awaiting_settlement.
+			if (plan.strategy === "squash" && conflictVerdict === "clean" && integ.finalTreeSha && plan.targetDir && baseHead) {
+				const projectDiff = runGit(plan.targetDir, [
+					"diff",
+					"--quiet",
+					"--no-ext-diff",
+					"--no-textconv",
+					baseHead,
+					integ.finalTreeSha,
+					"--",
+					...PROJECT_PATHS,
+				]);
+				if (projectDiff.status === 0) {
+					const aheadStr = wtHead
+						? gitTrim(plan.targetDir, ["rev-list", "--count", `${baseHead}..${wtHead}`])
+						: undefined;
+					const aheadNum = aheadStr ? Number.parseInt(aheadStr, 10) : Number.NaN;
+					const dirty = first?.dirty === true;
+					if ((Number.isFinite(aheadNum) && aheadNum > 0) || dirty) {
+						squashNoOpAhead = Number.isFinite(aheadNum) ? aheadNum : undefined;
+						squashNoOpDirty = dirty;
+					}
+				}
+			}
 		}
 	}
 
@@ -497,6 +764,30 @@ function previewSingleWorkflow(
 	} else if (wantMerge && conflictVerdict === "unknown") {
 		blockedEn.push(`Merge simulation could not complete (${conflictError ?? "unknown git error"}).`);
 		blockedZh.push(`合并模拟未完成（${conflictError ?? "未知 Git 错误"}）。`);
+	} else if (wantMerge && plan.kind === "worktree" && (squashNoOpAhead !== undefined || squashNoOpDirty)) {
+		const baseLabel = plan.baseBranch ?? "base";
+		const reasonEn = [
+			squashNoOpAhead && squashNoOpAhead > 0
+				? `the branch still has ${squashNoOpAhead} commit(s) not in ${baseLabel}`
+				: undefined,
+			squashNoOpDirty ? "the dirty worktree would be auto-committed before merging" : undefined,
+		]
+			.filter(Boolean)
+			.join(" and ");
+		const reasonZh = [
+			squashNoOpAhead && squashNoOpAhead > 0
+				? `该分支仍有 ${squashNoOpAhead} 个提交不在 ${baseLabel} 中`
+				: undefined,
+			squashNoOpDirty ? "工作树存在未提交改动，合入前会自动提交" : undefined,
+		]
+			.filter(Boolean)
+			.join("，且");
+		blockedEn.push(
+			`workflow "${wf.id}" would produce no project-file diff from a squash merge, but ${reasonEn}; the real merge keeps the worktree and branch (workflow stays awaiting_settlement). Use strategy: "no-ff" to preserve that history, or settle with outcome: "cancelled" to discard.`,
+		);
+		blockedZh.push(
+			`工作流 "${wf.id}" 使用 squash 合入不会产生项目文件差异，但${reasonZh}；实际合入会保留工作树与分支（工作流保持 awaiting_settlement）。请改用 strategy: "no-ff" 保留该历史，或传 outcome: "cancelled" 丢弃。`,
+		);
 	}
 
 	const evalRows = collectEvalRows(host, wf, plan);
@@ -518,6 +809,11 @@ function previewSingleWorkflow(
 
 	const enLines: string[] = [`[FINISH PREVIEW] ${headerTargetEn}`, ""];
 	const zhLines: string[] = [headerTargetZh, ""];
+
+	if (recoveryNoteEn) {
+		enLines.push(`${padEn("Recovery")}${recoveryNoteEn}`);
+		zhLines.push(`${padZh("恢复说明")}${recoveryNoteZh}`);
+	}
 
 	if (wantMerge && plan.kind !== "none") {
 		const baseLabel = plan.baseBranch ?? "base";
@@ -633,8 +929,18 @@ function previewSingleWorkflow(
 	enLines.push("");
 	zhLines.push("");
 	if (ready) {
-		enLines.push(`${padEn("Readiness")}READY — ${wantMerge ? "accept and merge" : "settle"} (dry-run; no state modified)`);
-		zhLines.push(`${padZh("建议操作")}${wantMerge ? "接受并合入" : "直接结算"}（预览模式，未修改任何状态）`);
+		const readyEn = missingRecordRecovery
+			? "archive only (worktree record gone; no merge will run)"
+			: wantMerge
+				? "accept and merge"
+				: "settle";
+		const readyZh = missingRecordRecovery
+			? "归档（工作树记录已不存在，不会再次合入）"
+			: wantMerge
+				? "接受并合入"
+				: "直接结算";
+		enLines.push(`${padEn("Readiness")}READY — ${readyEn} (dry-run; no state modified)`);
+		zhLines.push(`${padZh("建议操作")}${readyZh}（预览模式，未修改任何状态）`);
 	} else {
 		enLines.push(`${padEn("Readiness")}BLOCKED — ${blockedEn.join(" ")}`);
 		zhLines.push(`${padZh("建议操作")}暂不可合入 — ${blockedZh.join(" ")}`);
@@ -707,10 +1013,18 @@ export function previewFinishWfForHost(
 		});
 	}
 
+	const batchNoteEn =
+		entries.length > 1
+			? "Note: batch preview evaluates each item independently against the current state; it does not simulate earlier items' merges or state changes. When executing the batch, order prerequisite items before dependents."
+			: "";
+	const batchNoteZh =
+		entries.length > 1
+			? "说明：批量预览基于当前状态逐项独立判断，不模拟前序条目的合入或状态变更；实际执行批量时请先处理前置工作流，再处理依赖它的工作流。"
+			: "";
 	const succeeded = results.filter((r) => r.ok).length;
 	const failed = results.length - succeeded;
-	const message = results.map((r) => r.message).join("\n\n---\n\n");
-	const zhParts = results.map((r) => r.messageZh ?? r.message);
+	const message = [...results.map((r) => r.message), ...(batchNoteEn ? [batchNoteEn] : [])].join("\n\n---\n\n");
+	const zhParts = [...results.map((r) => r.messageZh ?? r.message), ...(batchNoteZh ? [batchNoteZh] : [])];
 	const messageZh = zhParts.join("\n\n---\n\n");
 	return {
 		ok: failed === 0,

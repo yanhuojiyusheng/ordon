@@ -13,6 +13,10 @@
  * departments, no unaccepted upstream unit dependencies, no ambiguous unattributed commits when
  * other workflows coexist, and no `--no-ff` when other units exist on the branch), discovers any
  * matching verified integration snapshot (`snap-*`), and reports downstream dependent units.
+ *
+ * Also exports `inspectNonMergeWorktreeBlocker`, the shared fail-closed precondition check for
+ * settling an isolated pipeline worktree without `merge: true` (used by both the real settlement
+ * and the read-only preview so they never disagree about dirty/unknown/ignored scenes).
  */
 
 import { existsSync } from "node:fs";
@@ -38,11 +42,14 @@ import {
 import {
 	canonicalDir,
 	dirtyProjectFiles,
+	ignoredArtifacts,
 	inspectSnapshotDrift,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
 	pendingGitState,
 	resolveMergeTarget,
+	shouldKeepWorktree,
+	worktreeChangeState,
 	type SnapshotMergeVerification,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
@@ -386,7 +393,11 @@ export function resolveFinishMergePlan(
 	}
 
 	// 2) Standing department main branch (`dept-*`, including nested departments).
-	const deptTarget = resolveDepartmentTargetForWorkflow(host, wf);
+	// Real finish_wf only attempts a department merge when no pipeline `worktreeId` is recorded; when the id is set
+	// but its record vanished (the crash-recovery window), settlement archives without merging. Keep the shared planner
+	// on kind "none" in that case instead of falling back to a manager node's dirty standing department.
+	const deptTarget =
+		wf.worktreeId && !wt ? undefined : resolveDepartmentTargetForWorkflow(host, wf);
 	if (!deptTarget) {
 		return {
 			kind: "none",
@@ -632,10 +643,10 @@ export function resolveFinishMergePlan(
 	if (upstreamBlockers.length > 0) {
 		const desc = upstreamBlockers.map((b) => `${b.unitId} requires ${b.requires.join(", ")}`).join("; ");
 		blockedReasons.push(
-			`Workflow ${wf.id} depends on unaccepted delivery unit(s) on ${deptWorktree.taskId}: ${desc}. Accept those prerequisite workflow(s) first or merge together via batch finish_wf({ items: [...], merge: true }).`,
+			`Workflow ${wf.id} depends on unaccepted delivery unit(s) on ${deptWorktree.taskId}: ${desc}. Accept those prerequisite workflow(s) first, or merge them together via batch finish_wf({ items: [...], merge: true }) with prerequisite items ordered before dependent items (batch entries are processed sequentially, one by one against live state).`,
 		);
 		blockedReasonsZh.push(
-			`工作流 ${wf.id} 依赖 ${deptWorktree.taskId} 上尚未验收的交付单元：${desc}。请先验收前置工作流，或通过批量 finish_wf({ items: [...], merge: true }) 合并。`,
+			`工作流 ${wf.id} 依赖 ${deptWorktree.taskId} 上尚未验收的交付单元：${desc}。请先验收前置工作流，或通过批量 finish_wf({ items: [...], merge: true }) 一起合并：先处理前置工作流，再处理依赖它的工作流（批量按条目逐项顺序处理，每项基于当时最新状态判断）。`,
 		);
 	}
 
@@ -721,6 +732,84 @@ export function resolveFinishMergePlan(
 		blockedReasons,
 		blockedReasonsZh,
 		warnings,
+	};
+}
+
+export interface NonMergeWorktreeBlocker {
+	kind: "dirty" | "unknown" | "ignored-deliverables";
+	/** Refusal sentence shared by the real settlement and its read-only preview (the real path prefixes "Refused: "). */
+	en: string;
+	zh: string;
+}
+
+/**
+ * Shared fail-closed precondition check for settling an isolated pipeline worktree WITHOUT `merge: true`
+ * (which drops the worktree and branch). Both `finish_wf` and its read-only preview call this so a preview
+ * never reports READY for a scene the real settlement must refuse: dirty changes, an unknown Git probe, or
+ * ignored deliverables that never entered a commit.
+ */
+export function inspectNonMergeWorktreeBlocker(
+	wfId: string,
+	wt: WorktreeRecord,
+): NonMergeWorktreeBlocker | undefined {
+	const changeState = worktreeChangeState(wt);
+	if (changeState === "dirty") {
+		return {
+			kind: "dirty",
+			en: `workflow "${wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+			zh: `工作流 "${wfId}" 在分支 ${wt.branch} 上仍有未合入的改动。请传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
+		};
+	}
+	if (changeState === "unknown") {
+		return {
+			kind: "unknown",
+			en: `cannot verify whether workflow "${wfId}" has unmerged changes in worktree ${wt.branch} (git status/HEAD probe failed); the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+			zh: `无法确认工作流 "${wfId}" 在工作树 ${wt.branch} 是否仍有未合入的改动（git status/HEAD 探测失败）；工作树与分支已保留。请传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
+		};
+	}
+	// Ignored deliverables are invisible to `git status --porcelain` and never enter a commit: dropping
+	// the worktree here would silently delete them. Keep the scene and direct the operator to merge/cancel.
+	return inspectMergeWorktreeIgnoreBlocker(wfId, wt);
+}
+
+export interface IgnoredDeliverablesListing {
+	listedEn: string;
+	listedZh: string;
+}
+
+/** Shared formatted listing of ignored deliverables under an isolated pipeline worktree, if any. */
+export function inspectWorktreeIgnoredDeliverables(wt: WorktreeRecord): IgnoredDeliverablesListing | undefined {
+	const ignored = ignoredArtifacts(wt.path);
+	if (!shouldKeepWorktree(ignored)) return undefined;
+	const shown = ignored.files.slice(0, 5);
+	const listedEn = ignored.ok
+		? shown.length > 0
+			? ` (${shown.join(", ")}${ignored.more > 0 ? ` +${ignored.more} more` : ""})`
+			: ""
+		: " (ignored deliverables could not be verified)";
+	const listedZh = ignored.ok
+		? shown.length > 0
+			? `（${shown.join("、")}${ignored.more > 0 ? ` 等 ${shown.length + ignored.more} 个` : ""}）`
+			: ""
+		: "（无法确认被忽略的交付文件）";
+	return { listedEn, listedZh };
+}
+
+/**
+ * Shared detection of ignored deliverables for an isolated pipeline worktree. On `merge: true` a merge
+ * can still land yet keep the worktree for these files (finish_wf then refuses to archive as completed);
+ * on a plain settle a drop would delete them. Both paths and the read-only preview share this check.
+ */
+export function inspectMergeWorktreeIgnoreBlocker(
+	wfId: string,
+	wt: WorktreeRecord,
+): NonMergeWorktreeBlocker | undefined {
+	const listing = inspectWorktreeIgnoredDeliverables(wt);
+	if (!listing) return undefined;
+	return {
+		kind: "ignored-deliverables",
+		en: `workflow "${wfId}" has ignored deliverables that never entered a commit${listing.listedEn} in worktree ${wt.branch}; the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+		zh: `工作流 "${wfId}" 在工作树 ${wt.branch} 中有被忽略、从未进入提交的交付文件${listing.listedZh}；工作树与分支已保留。请传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
 	};
 }
 
