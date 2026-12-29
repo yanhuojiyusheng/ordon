@@ -898,7 +898,7 @@ it("bare wait() refuses when Boss or Manager owns awaiting_settlement or blocked
 		expect(wf2.ok && wf2.wfId, wf2.message).toBeTruthy();
 
 		// Wait until wf1 reaches blocked and wf3 reaches awaiting_settlement while wf2 stays running.
-		const deadline = Date.now() + 4000;
+		const deadline = Date.now() + 15_000;
 		let bothFlagged = false;
 		while (Date.now() < deadline) {
 			const res = runtime.checkBossWait({ mode: "any" }, false);

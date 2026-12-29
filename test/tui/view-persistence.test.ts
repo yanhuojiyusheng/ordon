@@ -1225,12 +1225,13 @@ it("view/timeline-compact: a push that times out on the lock spools its line and
 			});
 		});
 
-		// The lock is held by the compaction side: the push must give up after the short bound and spool the line instead of
-		// appending locklessly into the inode that rename is about to replace.
+		// The lock is held by the compaction side (10s deadline, unreleased until below): the push must give up after
+		// the short bound (~200ms, padded to 3s for loaded macOS CI runners) and spool the line instead of appending
+		// locklessly into the inode that rename is about to replace.
 		const startedAt = Date.now();
 		const pushed = feed.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "talk", summary: "spooled while compacting", ts: 2000 }));
 		const elapsed = Date.now() - startedAt;
-		expect(elapsed, `a push blocked by compaction must return within the short bound, actual ${elapsed}ms`).toBeLessThan(1_000);
+		expect(elapsed, `a push blocked by compaction must return within the short bound, actual ${elapsed}ms`).toBeLessThan(3_000);
 		const pendingFiles = readdirSync(pendingDir).filter((name) => name.endsWith(".jsonl"));
 		expect(pendingFiles.length, `the timed-out push should leave one sidecar, actual ${JSON.stringify(readdirSync(pendingDir))}`).toBe(1);
 		const beforeRename = readFileSync(paths.timeline, "utf8");

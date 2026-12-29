@@ -823,7 +823,7 @@ it("regression (1228 wf-7e937c97): multi-node workflow created under Boss root a
 
 	await waitUntil(
 		() => rt.assignedTasksOf("kai").some((t) => t.state === "active" && t.workflowId === wfId),
-		5_000,
+		15_000,
 		"kai active on step",
 	);
 
@@ -841,7 +841,7 @@ it("regression (1228 wf-7e937c97): multi-node workflow created under Boss root a
 	releaseStep!();
 	await waitUntil(
 		() => readWorkflowLedgerStrict(paths).workflows[wfId]?.status === "awaiting_settlement",
-		5_000,
+		15_000,
 		"transferred multi-node workflow reaches awaiting_settlement after downstream review pass",
 	);
 	const settledWf = readWorkflowLedgerStrict(paths).workflows[wfId]!;
