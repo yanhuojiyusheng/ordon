@@ -1304,7 +1304,7 @@ function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean 
 
 /**
  * Auto-dissolve standalone temporary pools once all their tasks are settled, zero waiting tasks remain,
- * and no pool member holds an unmerged worktree or running background command.
+ * and no pool member holds an unmerged worktree or active background command.
  *
  * Pools inside a temporary department stay warm across waves and dissolve atomically with their temporary
  * department when its mission finishes. Standalone temporary pools dissolve their pool record and archive/fire
@@ -1455,7 +1455,7 @@ export async function sweepTemporaryPoolsForHost(
 						throw new Error(`temporary pool "${currentPool.name}" member holds an unmerged worktree; auto-dissolve skipped`);
 					}
 					if (liveMembers.some((m) => host.runningBgTasksOf(m).length > 0)) {
-						throw new Error(`temporary pool "${currentPool.name}" member has running bg_task(s); auto-dissolve skipped`);
+						throw new Error(`temporary pool "${currentPool.name}" member has active bg_task(s); auto-dissolve skipped`);
 					}
 					dissolvePoolRecord(disk, livePool.name);
 					alignPools(disk);

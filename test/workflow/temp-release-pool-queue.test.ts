@@ -474,3 +474,84 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		await new Promise((r) => setTimeout(r, 40));
 	});
 });
+
+describe("Temporary auto-release reports queued bg_tasks as active", () => {
+	it("defers standalone temporary member release with active bg_task wording while its bg_task is queued", async () => {
+		const dir = freshGitRepo("member-queued-bg-wording");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([{ name: "q_temp", codename: "QTemp", role: "worker", temporary: true }]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		// Hold the only GateQueue slot so the member's bg_task stays queued (not running).
+		rt.gateQueue.updateConfig({ maxConcurrency: 1 });
+		const hold = rt.gateQueue.tryAcquireImmediate("test:hold");
+		expect(hold).toBeDefined();
+		try {
+			const gates = installGatedRunner(rt, new Set(["q_temp"]));
+			const task = await rt.createTask("q_temp", "Quick check", "boss", undefined, { readOnly: true });
+			await waitFor(() => gates.has(`q_temp:${task.taskId}`));
+
+			const gen = loadTeam(rt.paths).members.q_temp?.generation ?? 1;
+			const bg = rt.runBgTask("q_temp", { action: "start", command: "echo queued-bg", label: "queued-bg" }, gen);
+			expect(bg.ok, bg.text).toBe(true);
+			expect(bg.task?.status).toBe("queued");
+
+			gates.get(`q_temp:${task.taskId}`)?.();
+			await rt.settlePending(5_000);
+			const fin = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+			expect(fin.ok, fin.message).toBe(true);
+			expect(fin.message).toContain("still has active bg_task(s); auto-release deferred until they finish.");
+			expect(fin.message).not.toContain("running bg_task");
+			expect(loadTeam(rt.paths).members.q_temp).toBeDefined();
+
+			// Releasing the gate lets the queued bg_task finish, which retries and completes the deferred release.
+			hold?.release();
+			await waitFor(() => rt.bgTasks.allTasks().some((t) => t.id === bg.task?.id && t.status === "passed"));
+			await waitFor(() => loadTeam(rt.paths).members.q_temp === undefined);
+		} finally {
+			hold?.release();
+		}
+	});
+
+	it("defers temporary department dissolution with active bg_task wording while a member's bg_task is queued", async () => {
+		const dir = freshGitRepo("dept-queued-bg-wording");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "dq_mgr", codename: "DqMgr", role: "manager", department: "dq-squad", temporary: true, departmentTemporary: true },
+			{ name: "dq_staff", codename: "DqStaff", role: "worker", department: "dq-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		rt.gateQueue.updateConfig({ maxConcurrency: 1 });
+		const hold = rt.gateQueue.tryAcquireImmediate("test:hold");
+		expect(hold).toBeDefined();
+		try {
+			const gates = installGatedRunner(rt, new Set(["dq_mgr"]));
+			const mgrTask = await rt.createTask("dq_mgr", "Coordinate", "boss", undefined, { readOnly: true });
+			await waitFor(() => gates.has(`dq_mgr:${mgrTask.taskId}`));
+
+			const gen = loadTeam(rt.paths).members.dq_mgr?.generation ?? 1;
+			const bg = rt.runBgTask("dq_mgr", { action: "start", command: "echo queued-bg", label: "queued-bg" }, gen);
+			expect(bg.ok, bg.text).toBe(true);
+			expect(bg.task?.status).toBe("queued");
+
+			gates.get(`dq_mgr:${mgrTask.taskId}`)?.();
+			await rt.settlePending(5_000);
+			const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+			expect(fin.ok, fin.message).toBe(true);
+			expect(fin.message).toContain(
+				'Temporary department "dq-squad" still has active bg_task(s) (DqMgr(dq_mgr)); auto-dissolve deferred until they finish.',
+			);
+			expect(fin.message).not.toContain("running bg_task");
+			expect(departmentBy(loadTeam(rt.paths), "dq-squad")).toBeDefined();
+
+			hold?.release();
+			await waitFor(() => rt.bgTasks.allTasks().some((t) => t.id === bg.task?.id && t.status === "passed"));
+			await waitFor(() => departmentBy(loadTeam(rt.paths), "dq-squad") === undefined);
+			expect(loadTeam(rt.paths).members.dq_mgr).toBeUndefined();
+			expect(loadTeam(rt.paths).members.dq_staff).toBeUndefined();
+		} finally {
+			hold?.release();
+		}
+	});
+});

@@ -455,7 +455,7 @@ function openWorkflowsForTargets(
 
 /**
  * Automatically release a standalone temporary member (`member.temporary === true` and not inside a temporary department)
- * once all of their assigned tasks are settled and no unmerged worktrees or running `bg_task`s remain.
+ * once all of their assigned tasks are settled and no unmerged worktrees or active `bg_task`s remain.
  * Preserves deliverables, archives, task history, metrics, and session logs without adding 30-min recall clutter.
  */
 export async function autoReleaseTemporaryMemberForHost(
@@ -514,7 +514,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary member ${member.codename}(${name}) still has running bg_task(s); auto-release deferred until they finish.`,
+				note: `[temp hold] Temporary member ${member.codename}(${name}) still has active bg_task(s); auto-release deferred until they finish.`,
 			};
 		}
 
@@ -639,7 +639,7 @@ export async function autoReleaseTemporaryMemberForHost(
 
 /**
  * Automatically dissolve a temporary department (and any nested temporary sub-departments) once its manager's tasks are settled
- * and no open subordinate tasks, running `bg_task`s, or unmerged worktrees remain.
+ * and no open subordinate tasks, active `bg_task`s, or unmerged worktrees remain.
  * Preserves deliverables, archives, task history, metrics, and session logs without adding 30-min recall clutter.
  */
 export async function autoDissolveTemporaryDepartmentForHost(
@@ -753,7 +753,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary department "${deptName}" still has running bg_task(s) (${owners}); auto-dissolve deferred until they finish.`,
+				note: `[temp hold] Temporary department "${deptName}" still has active bg_task(s) (${owners}); auto-dissolve deferred until they finish.`,
 			};
 		}
 
