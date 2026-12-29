@@ -103,28 +103,42 @@ describe("GitHub Actions workflow contracts", () => {
 
 	it("enforces ci.yml security boundaries, aggregate gate coverage, and shared release verification", () => {
 		const ci = readFileSync(join(workflowsDir, "ci.yml"), "utf8");
+		const macos = readFileSync(join(workflowsDir, "macos.yml"), "utf8");
 		const publish = readFileSync(join(workflowsDir, "publish.yml"), "utf8");
 		const osv = readFileSync(join(workflowsDir, "osv-scanner.yml"), "utf8");
 
-		// PR-executing CI must stay read-only and never inherit secrets (strip comment lines before checking).
-		const ciCode = ci
-			.split(/\r?\n/)
-			.filter((line) => !/^\s*#/.test(line))
-			.join("\n");
-		expect(ciCode).not.toContain("secrets: inherit");
-		expect(ciCode).not.toMatch(/:\s*write\b/);
-		expect(ci).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
+		// PR-executing CI workflows must stay read-only and never inherit secrets (strip comment lines before checking).
+		for (const [label, body] of [
+			["ci.yml", ci],
+			["macos.yml", macos],
+		] as const) {
+			const codeOnly = body
+				.split(/\r?\n/)
+				.filter((line) => !/^\s*#/.test(line))
+				.join("\n");
+			expect(codeOnly, `${label} must not inherit secrets`).not.toContain("secrets: inherit");
+			expect(codeOnly, `${label} must keep read-only permissions`).not.toMatch(/:\s*write\b/);
+			expect(body, `${label} must cancel superseded PR runs`).toContain(
+				"cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+			);
+		}
 
-		// Single aggregate gate must cover every sibling job in ci.yml.
+		// Single aggregate gate must cover every sibling job in ci.yml (macOS runs independently in macos.yml).
 		const jobIds = parseTopLevelJobIds(ci);
 		expect(jobIds).toContain("all-checks-pass");
 		const requiredSiblings = jobIds.filter((id) => id !== "all-checks-pass");
-		expect(requiredSiblings).toEqual(["static-and-build", "unit", "macos-os"]);
+		expect(requiredSiblings).toEqual(["static-and-build", "unit"]);
 		const gateBlock = ci.slice(ci.indexOf("  all-checks-pass:"));
 		expect(gateBlock).toContain("if: always()");
 		for (const sibling of requiredSiblings) {
 			expect(gateBlock, `all-checks-pass must depend on ${sibling}`).toContain(sibling);
 		}
+
+		// Dedicated macOS portability workflow runs pnpm test:macos-os with retry on install.
+		expect(parseTopLevelJobIds(macos)).toEqual(["macos-os"]);
+		expect(macos).toContain("runs-on: macos-latest");
+		expect(macos).toContain("pnpm test:macos-os");
+		expect(macos).toContain("./.github/actions/retry");
 
 		// Both ci.yml and publish.yml delegate dist/rack + tarball verification to the single shared script.
 		for (const [label, body] of [

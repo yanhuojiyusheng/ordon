@@ -1,0 +1,50 @@
+name: macOS Portability
+
+# Dedicated macOS/POSIX portability workflow (symlinks, locks, worktrees, process trees, rack).
+# Kept separate from Linux `ci.yml` so hosted `macos-latest` runner provisioning delays or
+# transient abandonment never block the primary `All required checks pass (v1)` gate.
+#
+# SECURITY: this workflow executes PR-controlled code. Never pass `secrets: inherit` or write tokens here.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-os:
+    name: OS portability tests (macos-latest, node 24)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 10.34.9
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile
+
+      - name: Drop stale Vitest run history
+        run: rm -rf node_modules/.vite/vitest
+
+      - name: Run targeted macOS/POSIX portability suite
+        run: pnpm test:macos-os

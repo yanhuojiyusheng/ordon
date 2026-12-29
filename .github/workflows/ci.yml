@@ -4,9 +4,10 @@ name: CI
 # - `static-and-build`: bare-checkout hygiene + typecheck + lint + docs + strip-types + build + pack + offline probes
 #   in ONE job (`!cancelled()` per step so one failure never masks another).
 # - `unit`: Linux full Vitest suite across Node 22 & 24, sharded 2 ways with `fail-fast: false`.
-# - `macos-os`: targeted macOS/POSIX portability surface (symlinks, locks, worktrees, process trees, rack).
 # - `all-checks-pass`: single required check for branch protection; bump the `(vN)` suffix whenever a new
 #   required job is added so stale greens on open PRs cannot bypass it.
+# (macOS/POSIX portability tests run independently in `.github/workflows/macos.yml` so hosted macOS runner
+#  provisioning delays never block the primary CI gate.)
 #
 # SECURITY: this workflow executes PR-controlled code. Never pass `secrets: inherit` or write tokens here.
 
@@ -127,38 +128,9 @@ jobs:
       - name: Run Vitest shard ${{ matrix.shard }}/2
         run: pnpm exec vitest run --configLoader native --shard=${{ matrix.shard }}/2
 
-  macos-os:
-    name: OS portability tests (macos-latest, node 24)
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
-        with:
-          version: 10.34.9
-
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: '24'
-          cache: pnpm
-
-      - name: Install dependencies
-        uses: ./.github/actions/retry
-        with:
-          command: pnpm install --frozen-lockfile
-
-      - name: Drop stale Vitest run history
-        run: rm -rf node_modules/.vite/vitest
-
-      - name: Run targeted macOS/POSIX portability suite
-        run: pnpm test:macos-os
-
   all-checks-pass:
     name: All required checks pass (v1)
-    needs: [static-and-build, unit, macos-os]
+    needs: [static-and-build, unit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
