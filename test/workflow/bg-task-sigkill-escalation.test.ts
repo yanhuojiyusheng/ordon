@@ -132,9 +132,12 @@ it("bg_task cancel drops the SIGKILL escalation once the process group exits on 
 	const pidFile = join(dir, "leader.pid");
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	try {
+		// Use `exec node` so the single leader process writes its PID only after it is already running (avoiding
+		// the macOS `/bin/sh` + `sleep` fork/stdio-pipe race when `setTimeout` is faked) and exits cleanly on SIGTERM.
+		const command = `exec ${JSON.stringify(process.execPath)} -e 'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, 20000)' ${JSON.stringify(pidFile)}`;
 		const res = manager.start({
 			owner: "boss",
-			command: `echo $$ > ${JSON.stringify(pidFile)}; sleep 20`,
+			command,
 			dir,
 			dirLabel: ".",
 		});
