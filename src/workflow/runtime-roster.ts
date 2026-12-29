@@ -545,6 +545,7 @@ export class RosterController {
 		}>,
 		actor = "boss",
 		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean }>,
+		replenishedPoolNames?: ReadonlySet<string>,
 	): { ok: true } | { ok: false; message: string } {
 		const disk = this.host.reload();
 		const maxDepth = this.host.config.maxDepartmentDepth;
@@ -669,8 +670,12 @@ export class RosterController {
 			const member = disk.members[memberName];
 			if (member && departmentOf(member) !== targetDept) removedMembers.add(memberName);
 		}
+		const poolGuardTeam: Pick<Team, "pools"> =
+			replenishedPoolNames && replenishedPoolNames.size > 0
+				? { pools: (disk.pools ?? []).filter((pool) => !replenishedPoolNames.has(pool.name)) }
+				: disk;
 		try {
-			assertPoolLastMemberGuard(disk, removedMembers, () => readTaskLedger(this.host.paths));
+			assertPoolLastMemberGuard(poolGuardTeam, removedMembers, () => readTaskLedger(this.host.paths));
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
 		}
@@ -714,6 +719,8 @@ export class RosterController {
 		};
 		const plannedPools: PlannedPoolSpec[] = [];
 		const pooledHiredNames = new Set<string>();
+		const replenishedPoolNames = new Set<string>();
+		let persistPoolsBeforeMoves = false;
 
 		if (poolAttachments.length > 0) {
 			const disk = this.host.reload();
@@ -728,10 +735,13 @@ export class RosterController {
 						departmentAncestors(disk, deptObj.name).some((anc) => anc.temporary === true)),
 			);
 			const movedExistingSet = new Set<string>();
+			const movedOut = new Set<string>();
 			for (const mv of cleanedMoves) {
 				for (const raw of mv.members) {
 					const found = locate(disk, raw);
-					if (found) movedExistingSet.add(found.name);
+					if (!found) continue;
+					movedExistingSet.add(found.name);
+					if (departmentOf(found) !== mv.department) movedOut.add(found.name);
 				}
 			}
 			const batchHireIdentities = new Set<string>();
@@ -915,6 +925,17 @@ export class RosterController {
 				}
 				plannedPools.push({ name: poolName, role, temporary, isNew, hiredMembers, existingMembers: resolvedExisting });
 			}
+
+			for (const spec of plannedPools) {
+				if (spec.isNew) continue;
+				const existingPool = disk.pools?.find((pool) => pool.name === spec.name);
+				if (!existingPool || existingPool.members.length === 0) continue;
+				if (!existingPool.members.every((name) => movedOut.has(name))) continue;
+				const additions = [...spec.existingMembers, ...spec.hiredMembers];
+				if (additions.some((name) => !existingPool.members.includes(name) && !movedOut.has(name))) {
+					replenishedPoolNames.add(spec.name);
+				}
+			}
 		}
 
 		if (cleanedMoves.length > 0) {
@@ -939,10 +960,11 @@ export class RosterController {
 				const implicitTemporary = temporaryManagers.has(d) && explicit !== false;
 				planned.set(d, { ...entry, temporary: explicit === true || implicitTemporary });
 			}
-			const preflight = this.validateExistingDepartmentMoves(cleanedMoves, actor, planned);
+			const preflight = this.validateExistingDepartmentMoves(cleanedMoves, actor, planned, replenishedPoolNames);
 			if (!preflight.ok) {
 				return { ok: false, status: "error", members: [], message: preflight.message };
 			}
+			persistPoolsBeforeMoves = replenishedPoolNames.size > 0;
 		}
 
 		// When pools are attached in this batch, defer the direct-span check until after `alignPools` commits `m.pool`
@@ -968,22 +990,27 @@ export class RosterController {
 
 		const extraMessages: string[] = [];
 		const appliedMoves: string[] = [];
-		for (const mv of cleanedMoves) {
-			const moveRes = await this.moveMembers(mv.department, mv.members, { actor });
-			if (!moveRes.ok) {
-				const appliedNote = appliedMoves.length > 0 ? ` Moves already applied: ${appliedMoves.join("; ")}.` : "";
-				return {
-					...hireRes,
-					ok: false,
-					status: "error",
-					message: `${hireRes.message}\nERROR: Failed to move existing members into "${mv.department}": ${moveRes.message}${appliedNote}`,
-				};
+		const poolMessages: string[] = [];
+		const phases: Array<"pools" | "moves"> =
+			plannedPools.length === 0 ? ["moves"] : persistPoolsBeforeMoves ? ["pools", "moves"] : ["moves", "pools"];
+		for (const phase of phases) {
+			if (phase === "moves") {
+				for (const mv of cleanedMoves) {
+					const moveRes = await this.moveMembers(mv.department, mv.members, { actor });
+					if (!moveRes.ok) {
+						const appliedNote = appliedMoves.length > 0 ? ` Moves already applied: ${appliedMoves.join("; ")}.` : "";
+						return {
+							...hireRes,
+							ok: false,
+							status: "error",
+							message: `${hireRes.message}\nERROR: Failed to move existing members into "${mv.department}": ${moveRes.message}${appliedNote}`,
+						};
+					}
+					extraMessages.push(moveRes.message);
+					appliedMoves.push(`${mv.department}: ${mv.members.join(", ")}`);
+				}
+				continue;
 			}
-			extraMessages.push(moveRes.message);
-			appliedMoves.push(`${mv.department}: ${mv.members.join(", ")}`);
-		}
-
-		if (plannedPools.length > 0) {
 			const hiredLookup = new Map(hireRes.members.map((m) => [m.name.toLowerCase(), m.name]));
 			let persistErr: string | undefined;
 			const createdOrUpdated: Array<{ name: string; isNew: boolean; role: PoolRole; temporary: boolean; members: string[] }> = [];
@@ -1074,16 +1101,17 @@ export class RosterController {
 				const list = entry.members.map((m) => `${this.host.codenameOf(m)}(${m})`).join(", ");
 				if (entry.isNew) {
 					const lifecycleLabel = entry.temporary ? "temporary" : "standing";
-					extraMessages.push(
+					poolMessages.push(
 						`Created ${entry.temporary ? "temporary " : ""}${entry.role} pool "${entry.name}" (lifecycle: ${lifecycleLabel} · context: ${poolContextPolicyLabel(entry.role)} · ${entry.members.length} member(s): ${list}). Dispatch tasks directly with target: "${entry.name}".`,
 					);
 				} else {
 					const drained = this.host.drainPoolQueue(entry.name);
 					const drainNote = drained.claimed.length > 0 ? ` Auto-claimed ${drained.claimed.length} queued task(s).` : "";
-					extraMessages.push(`Added ${entry.members.length} member(s) to pool "${entry.name}" (${list}).${drainNote}`);
+					poolMessages.push(`Added ${entry.members.length} member(s) to pool "${entry.name}" (${list}).${drainNote}`);
 				}
 			}
 		}
+		extraMessages.push(...poolMessages);
 
 		const extra = extraMessages.join("\n");
 		let finalMessage = extra ? `${hireRes.message}\n${extra}` : hireRes.message;

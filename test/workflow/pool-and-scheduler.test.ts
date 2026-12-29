@@ -867,6 +867,83 @@ it("hire({ departments }) mixed batch refuses emptying a pool in preflight witho
 	for (const resolve of gates.values()) resolve();
 });
 
+it("hire({ departments, pools }) replenishing a queued pool allows moving its last member in the same batch", async () => {
+	const dir = initGitRepo("ordon-pool-hire-replenish-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m2", codename: "M2", role: "manager", department: "" },
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+	]);
+	createDepartment(team, paths, { name: "other", manager: "m2" });
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	const poolCreate = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "solo",
+		role: "worker",
+		members: ["w1"],
+	});
+	expect(poolCreate.ok, poolCreate.message).toBe(true);
+	const busy = await rt.createTask("solo", "Busy", "boss");
+	expect(await waitUntil(() => gates.has(`${busy.target}:${busy.taskId}`))).toBe(true);
+	const queued = await rt.createTask("solo", "Queued", "boss");
+	expect(queued.waitingPool).toBe(true);
+
+	const hireTool = createHireTool(() => rt);
+	const noReplenish = await hireTool.execute(
+		"h-no-replenish",
+		{
+			departments: [{ name: "other", existingMembers: ["w1"] }],
+			pools: [{ name: "unrelated", role: "worker", members: [{ name: "w0", codename: "W0" }] }],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(noReplenish.isError).toBe(true);
+	expect(JSON.stringify(noReplenish.content)).toContain("queued unclaimed task");
+	const before = loadTeam(paths);
+	expect(before.members.w0).toBeUndefined();
+	expect(before.members.w1?.department).toBe("");
+	expect(poolBy(before, "solo")?.members).toEqual(["w1"]);
+	expect(poolBy(before, "unrelated")).toBeUndefined();
+
+	const replenished = await hireTool.execute(
+		"h-replenish",
+		{
+			departments: [{ name: "other", existingMembers: ["w1"] }],
+			pools: [{ name: "solo", role: "worker", members: [{ name: "w2", codename: "W2" }] }],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(replenished.isError, JSON.stringify(replenished.content)).not.toBe(true);
+	const after = loadTeam(paths);
+	expect(after.members.w1?.department).toBe("other");
+	expect(after.members.w2?.department).toBe("");
+	expect(poolBy(after, "solo")?.members).toEqual(["w2"]);
+	const queuedAfter = readTaskLedger(paths).get(queued.taskId);
+	expect(queuedAfter?.waitingPool).toBeUndefined();
+	expect(queuedAfter?.target).toBe("w2");
+	for (const resolve of gates.values()) resolve();
+});
+
 it("pool dissolve and temporary sweep re-check waitingPool tasks inside the state lock", async () => {
 	const waitingRecord = (taskId: string, pool: string): UnifiedTaskRecord => ({
 		taskId,
