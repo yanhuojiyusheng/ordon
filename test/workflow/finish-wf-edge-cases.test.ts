@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.ts";
 import { ordonPaths } from "../../src/project/paths.ts";
-import { appointManager } from "../../src/team/department.ts";
+import { appointManager, createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, saveTeamNow } from "../../src/team/team.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
+import { recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { freshProject, freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals, stubPool } from "./_ledger-fixture.ts";
 
@@ -785,5 +786,401 @@ describe("workflow-finish-merge-kept-scene", () => {
 			expect(h.rt.worktreeOf(wfId)).toBeUndefined();
 			expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toContain("export const a = 3;");
 		});
+	});
+});
+
+describe("finish-wf-department-one-shot-merge", () => {
+	function runGit(cwd: string, args: string[]): string {
+		return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+	}
+
+	function seedDeptWorkflow(
+		paths: Parameters<typeof mutateWorkflowLedger>[0],
+		opts: {
+			wfId: string;
+			name?: string;
+			owner?: string;
+			ownerDepartment?: string;
+			parentWfId?: string;
+			manager: string;
+			deptWorktreeId: string;
+			deptPath: string;
+			deptBranch: string;
+			taskId?: string;
+			status?: "awaiting_settlement" | "running";
+		},
+	): void {
+		const now = Date.now();
+		const taskId = opts.taskId ?? `${opts.wfId}-mgr`;
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows[opts.wfId] = {
+				version: 3,
+				id: opts.wfId,
+				...(opts.name ? { name: opts.name } : {}),
+				owner: opts.owner ?? "boss",
+				ownerDepartment: opts.ownerDepartment ?? "root",
+				...(opts.parentWfId ? { parentWfId: opts.parentWfId } : {}),
+				round: 1,
+				reworkCount: 0,
+				contributors: [opts.manager],
+				workspace: {
+					kind: "department",
+					worktreeId: opts.deptWorktreeId,
+					path: opts.deptPath,
+					branch: opts.deptBranch,
+				},
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				status: opts.status ?? "awaiting_settlement",
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						state: "done",
+						pipe: "summary",
+						target: opts.manager,
+						assignedMember: opts.manager,
+						taskId,
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+				nodeOrder: ["step"],
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now,
+				roundStartedAt: now,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+	}
+
+	function setupDeptRepo(prefix: string, extraFiles?: Record<string, string>) {
+		const dir = freshTemplateRepo(prefix, {
+			branch: "master",
+			files: { "editor.ts": "export const line0 = 0;\n", ...(extraFiles ?? {}) },
+			userName: "Test",
+			userEmail: "test@example.com",
+			commitMessage: "init",
+		});
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "mweb", codename: "WebLead", role: "manager", department: "web" },
+			{ name: "wweb", codename: "WebDev", role: "worker", department: "web" },
+		]);
+		saveTeam(paths, team);
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: `sess-${prefix}`, deliverToBoss: () => {} });
+		trackRuntime(rt);
+		stubPool(rt);
+		const deptRes = rt.ensureDepartmentWorktree("web", { owner: "mweb" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+		return { dir, paths, rt, deptWt: deptWt! };
+	}
+
+	it("merges only the target department workflow (squash + custom message), excludes sibling deliveries, and keeps dept worktree open", async () => {
+		const { dir, paths, rt, deptWt } = setupDeptRepo("dept-one-shot-isolated");
+		const baseBefore = runGit(dir, ["rev-parse", "HEAD"]);
+
+		// Two independent Boss -> web manager workflows coexist on dept-web.
+		seedDeptWorkflow(paths, {
+			wfId: "wf-a00001",
+			name: "Fix editor cursor",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+		seedDeptWorkflow(paths, {
+			wfId: "wf-b00002",
+			name: "Add sidebar panel",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+
+		// Record child workflow lineage for wf-a00001 (2 commits on dept-web) and wf-b00002 (1 commit on dept-web).
+		writeFileSync(join(deptWt.path, "cursor.ts"), "export const cursor = 1;\n", "utf8");
+		runGit(deptWt.path, ["add", "cursor.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "fix(editor): cursor core\n\nOrdon-Unit: wf-a00001"]);
+
+		writeFileSync(join(deptWt.path, "sidebar.ts"), "export const sidebar = true;\n", "utf8");
+		runGit(deptWt.path, ["add", "sidebar.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "feat(sidebar): panel\n\nOrdon-Unit: wf-b00002"]);
+
+		writeFileSync(join(deptWt.path, "cursor.ts"), "export const cursor = 2;\n", "utf8");
+		runGit(deptWt.path, ["add", "cursor.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "fix(editor): cursor polish\n\nOrdon-Unit: wf-a00001"]);
+
+		// strategy: "no-ff" must fail closed while sibling wf-b00002 is unaccepted.
+		const noFfRefused = await rt.finishWf("boss", {
+			wfId: "wf-a00001",
+			outcome: "done",
+			merge: true,
+			strategy: "no-ff",
+		});
+		expect(noFfRefused.ok).toBe(false);
+		expect(noFfRefused.message).toContain("no-ff");
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(baseBefore);
+
+		// One-shot squash merge of wf-a00001 only.
+		const resA = await rt.finishWf("boss", {
+			wfId: "wf-a00001",
+			outcome: "done",
+			merge: true,
+			strategy: "squash",
+			message: "fix(editor): stabilize cursor movement",
+		});
+		expect(resA.ok, resA.message).toBe(true);
+		expect(resA.results[0]?.merged).toBe(true);
+		expect(runGit(dir, ["rev-list", "--count", `${baseBefore}..HEAD`])).toBe("1");
+		expect(runGit(dir, ["log", "-1", "--format=%s"])).toBe("fix(editor): stabilize cursor movement");
+		expect(readFileSync(join(dir, "cursor.ts"), "utf8")).toContain("export const cursor = 2;");
+		expect(existsSync(join(dir, "sidebar.ts")), "unaccepted sibling wf-b00002 MUST NOT land").toBe(false);
+		// Standing dept worktree stays open!
+		expect(rt.worktreeOf(deptWt.taskId)).toBeDefined();
+		expect(existsSync(deptWt.path)).toBe(true);
+		// wf-a00001 archived with mergedAt; wf-b00002 stays awaiting_settlement.
+		const histA = readWorkflowHistory(paths).find((h) => h.id === "wf-a00001");
+		expect(histA?.status).toBe("completed");
+		expect(histA?.mergedAt).toBeTypeOf("number");
+		expect(readWorkflowLedger(paths).workflows["wf-b00002"]?.status).toBe("awaiting_settlement");
+
+		// Now accept and merge wf-b00002 cleanly; dept worktree still stays open per policy!
+		const resB = await rt.finishWf("boss", {
+			wfId: "wf-b00002",
+			outcome: "done",
+			merge: true,
+			strategy: "squash",
+			message: "feat(sidebar): add panel",
+		});
+		expect(resB.ok, resB.message).toBe(true);
+		expect(existsSync(join(dir, "sidebar.ts"))).toBe(true);
+		expect(rt.worktreeOf(deptWt.taskId)).toBeDefined();
+	});
+
+	it("fails closed when the department worktree is dirty or has ambiguous unattributed commits", async () => {
+		const { dir, paths, rt, deptWt } = setupDeptRepo("dept-one-shot-failclosed");
+		const baseBefore = runGit(dir, ["rev-parse", "HEAD"]);
+
+		seedDeptWorkflow(paths, {
+			wfId: "wf-dirty1",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+		seedDeptWorkflow(paths, {
+			wfId: "wf-other1",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+
+		writeFileSync(join(deptWt.path, "owned.ts"), "export const x = 1;\n", "utf8");
+		runGit(deptWt.path, ["add", "owned.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "feat: owned\n\nOrdon-Unit: wf-dirty1"]);
+
+		// 1) Dirty file in dept worktree -> refused, master untouched, workflow still awaiting_settlement.
+		writeFileSync(join(deptWt.path, "wip.ts"), "export const wip = true;\n", "utf8");
+		const dirtyRes = await rt.finishWf("boss", { wfId: "wf-dirty1", outcome: "done", merge: true });
+		expect(dirtyRes.ok).toBe(false);
+		expect(dirtyRes.message).toContain("uncommitted changes");
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(baseBefore);
+		expect(readWorkflowLedger(paths).workflows["wf-dirty1"]?.status).toBe("awaiting_settlement");
+		rmSync(join(deptWt.path, "wip.ts"));
+
+		// 2) Unattributed manual commit while wf-other1 is open -> fail closed.
+		writeFileSync(join(deptWt.path, "mystery.ts"), "export const m = 1;\n", "utf8");
+		runGit(deptWt.path, ["add", "mystery.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "manual tweak without trailer"]);
+		const ambigRes = await rt.finishWf("boss", { wfId: "wf-dirty1", outcome: "done", merge: true });
+		expect(ambigRes.ok).toBe(false);
+		expect(ambigRes.message).toContain("unattributed commit");
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(baseBefore);
+	});
+
+	it("blocks merging a unit that depends on an unaccepted sibling unit and reports downstream dependents when the prerequisite merges", async () => {
+		const { dir, paths, rt, deptWt } = setupDeptRepo("dept-one-shot-deps");
+
+		seedDeptWorkflow(paths, {
+			wfId: "wf-base01",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+		seedDeptWorkflow(paths, {
+			wfId: "wf-dep002",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+
+		// wf-base01 creates shared.ts; wf-dep002 edits shared.ts (patch dependency!).
+		writeFileSync(join(deptWt.path, "shared.ts"), "export const a = 1;\nexport const b = 2;\n", "utf8");
+		runGit(deptWt.path, ["add", "shared.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "feat: base\n\nOrdon-Unit: wf-base01"]);
+
+		writeFileSync(join(deptWt.path, "shared.ts"), "export const a = 1;\nexport const b = 20;\nexport const c = 3;\n", "utf8");
+		runGit(deptWt.path, ["add", "shared.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "feat: dependent\n\nOrdon-Unit: wf-dep002"]);
+
+		// Merging wf-dep002 alone MUST fail closed because wf-base01 is unaccepted.
+		const blocked = await rt.finishWf("boss", { wfId: "wf-dep002", outcome: "done", merge: true });
+		expect(blocked.ok).toBe(false);
+		expect(blocked.message).toContain("wf-base01");
+		expect(existsSync(join(dir, "shared.ts"))).toBe(false);
+
+		// Merging wf-base01 succeeds and reports that wf-dep002 was unblocked!
+		const mergedBase = await rt.finishWf("boss", { wfId: "wf-base01", outcome: "done", merge: true });
+		expect(mergedBase.ok, mergedBase.message).toBe(true);
+		expect(mergedBase.message).toContain("wf-dep002");
+		expect(readFileSync(join(dir, "shared.ts"), "utf8")).toContain("export const b = 2;");
+
+		// Now wf-dep002 merges cleanly!
+		const mergedDep = await rt.finishWf("boss", { wfId: "wf-dep002", outcome: "done", merge: true });
+		expect(mergedDep.ok, mergedDep.message).toBe(true);
+		expect(readFileSync(join(dir, "shared.ts"), "utf8")).toContain("export const c = 3;");
+	});
+
+	it("handles nested departments (blocks until child dept merges into parent, then merges cleanly to root)", async () => {
+		const dir = freshTemplateRepo("dept-one-shot-nested", {
+			branch: "master",
+			files: { "root.ts": "export const root = 1;\n" },
+			userName: "Test",
+			userEmail: "test@example.com",
+			commitMessage: "init",
+		});
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "meng", codename: "EngLead", role: "manager", department: "eng" },
+			{ name: "mui", codename: "UiLead", role: "worker", department: "eng" },
+		]);
+		createDepartment(team, paths, { name: "ui", manager: "mui", parent: "eng" });
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-nested-dept", deliverToBoss: () => {} });
+		trackRuntime(rt);
+		stubPool(rt);
+
+		const parentRes = rt.ensureDepartmentWorktree("eng", { owner: "meng" });
+		expect(parentRes.ok, parentRes.message).toBe(true);
+		const parentWt = parentRes.ok ? parentRes.record : undefined;
+		const childRes = rt.ensureDepartmentWorktree("ui", { owner: "mui" });
+		expect(childRes.ok, childRes.message).toBe(true);
+		const childWt = childRes.ok ? childRes.record : undefined;
+		expect(parentWt && childWt).toBeTruthy();
+
+		seedDeptWorkflow(paths, {
+			wfId: "wf-eng001",
+			name: "Ship UI feature",
+			owner: "boss",
+			ownerDepartment: "root",
+			manager: "meng",
+			deptWorktreeId: parentWt!.taskId,
+			deptPath: parentWt!.path,
+			deptBranch: parentWt!.branch,
+			taskId: "wf-eng001-mgr",
+		});
+		seedDeptWorkflow(paths, {
+			wfId: "wf-ui0002",
+			name: "Build UI widget",
+			owner: "meng",
+			ownerDepartment: "eng",
+			parentWfId: "wf-eng001-mgr",
+			manager: "mui",
+			deptWorktreeId: childWt!.taskId,
+			deptPath: childWt!.path,
+			deptBranch: childWt!.branch,
+			taskId: "wf-ui0002-mgr",
+		});
+
+		writeFileSync(join(childWt!.path, "widget.ts"), "export const widget = 42;\n", "utf8");
+		runGit(childWt!.path, ["add", "widget.ts"]);
+		runGit(childWt!.path, ["commit", "-m", "feat(ui): widget\n\nOrdon-Unit: wf-ui0002"]);
+
+		// Boss cannot merge wf-eng001 while child workflow wf-ui0002 is still open & unmerged.
+		const blockedParent = await rt.finishWf("boss", { wfId: "wf-eng001", outcome: "done", merge: true });
+		expect(blockedParent.ok).toBe(false);
+		expect(blockedParent.message).toContain("wf-ui0002");
+
+		// Parent manager `meng` merges nested child `wf-ui0002` into `dept-eng` via one-shot finish_wf!
+		const mergedChild = await rt.finishWf("meng", { wfId: "wf-ui0002", outcome: "done", merge: true });
+		expect(mergedChild.ok, mergedChild.message).toBe(true);
+		expect(existsSync(join(parentWt!.path, "widget.ts"))).toBe(true);
+		expect(existsSync(join(dir, "widget.ts"))).toBe(false);
+
+		// Now Boss merges `wf-eng001` cleanly into root `master`!
+		const mergedParent = await rt.finishWf("boss", {
+			wfId: "wf-eng001",
+			outcome: "done",
+			merge: true,
+			strategy: "squash",
+			message: "feat(eng): ship UI widget",
+		});
+		expect(mergedParent.ok, mergedParent.message).toBe(true);
+		expect(readFileSync(join(dir, "widget.ts"), "utf8")).toContain("export const widget = 42;");
+	});
+
+	it("auto-recognizes, CAS-verifies, and cleans up a matching verified integration snapshot on finish_wf({ merge: true })", async () => {
+		const { dir, paths, rt, deptWt } = setupDeptRepo("dept-one-shot-snap");
+
+		seedDeptWorkflow(paths, {
+			wfId: "wf-snap01",
+			name: "Verified editor fix",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+		writeFileSync(join(deptWt.path, "verified.ts"), "export const ok = true;\n", "utf8");
+		runGit(deptWt.path, ["add", "verified.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "fix(editor): verified fix\n\nOrdon-Unit: wf-snap01"]);
+
+		// Create an integration snapshot for wf-snap01 and attach a passing verification record on its exact tree.
+		const snapRes = rt.createIntegrationSnapshot([deptWt.taskId], {
+			owner: "boss",
+			strategy: "linear",
+			units: ["wf-snap01"],
+		});
+		expect(snapRes.ok, snapRes.message).toBe(true);
+		const snapId = snapRes.record!.taskId;
+		const snapTree = snapRes.record!.snapshotMeta!.treeSha!;
+		recordTaskVerification(paths, snapId, {
+			command: "pnpm test",
+			normalizedCommand: "pnpm test",
+			relCwd: ".",
+			ok: true,
+			exitCode: 0,
+			durationMs: 120,
+			source: "bg",
+			fingerprint: `tree:${snapTree}`,
+			contentDigest: `git:${snapTree}`,
+			at: Date.now(),
+		});
+
+		const fin = await rt.finishWf("boss", {
+			wfId: "wf-snap01",
+			outcome: "done",
+			merge: true,
+			strategy: "squash",
+			message: "fix(editor): verified via snapshot",
+		});
+		expect(fin.ok, fin.message).toBe(true);
+		expect(fin.message).toContain(snapId);
+		expect(rt.worktreeOf(snapId), "consumed verified snapshot must be cleaned up automatically").toBeUndefined();
+		expect(readFileSync(join(dir, "verified.ts"), "utf8")).toContain("export const ok = true;");
 	});
 });

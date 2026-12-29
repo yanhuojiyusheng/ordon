@@ -861,9 +861,9 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 			automatic: false,
 			readyToSettle: true,
 			settlementMode: "manual",
-			mergeMode: "worktree_then_finish_wf",
-			mergeTool: "worktree",
-			mergeId: deptId,
+			mergeMode: "finish_wf",
+			mergeTool: "finish_wf",
+			mergeId: "wf-dept1",
 			settleTool: "finish_wf",
 			settleId: "wf-dept1",
 		});
@@ -998,9 +998,9 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 			automatic: false,
 			readyToSettle: true,
 			settlementMode: "manual",
-			mergeMode: "worktree_then_finish_wf",
-			mergeTool: "worktree",
-			mergeId: deptId,
+			mergeMode: "finish_wf",
+			mergeTool: "finish_wf",
+			mergeId: "wf-dept1",
 			settleTool: "finish_wf",
 			settleId: "wf-dept1",
 		});
@@ -1024,7 +1024,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 			{ wf: deptWf },
 			{ wf: pipelineWf },
 		]).join("\n");
-		expect(dossier).toContain(`Workspace: department ${deptId} (merge: worktree({ action: "merge", id: "${deptId}" }), settle: finish_wf({ wfId: "wf-dept1" }))`);
+		expect(dossier).toContain(`Workspace: department ${deptId} (merge/settle: finish_wf({ wfId: "wf-dept1" }))`);
 		expect(dossier).toContain('Workspace: pipeline wf-pipe1 (merge/settle: finish_wf({ wfId: "wf-pipe1" }))');
 		expect(dossier).not.toContain("merge: true");
 
@@ -1048,7 +1048,7 @@ describe("batch settlement dossier rendering (get_wf ready/decisions)", () => {
 
 		const deptDoneCard = formatCompletedOrSettlementCard(fakeHost, deptWf, true);
 		expect(deptDoneCard).toContain(
-			`[next] worktree({ action: "merge", id: "${deptId}" }) + finish_wf({ wfId: "wf-dept1" }) | create_wf({ wfId: "wf-dept1", ... }) | finish_wf({ wfId: "wf-dept1", outcome: "cancelled" })`,
+			`[next] finish_wf({ wfId: "wf-dept1", merge: true }) | create_wf({ wfId: "wf-dept1", ... }) | finish_wf({ wfId: "wf-dept1", outcome: "cancelled" })`,
 		);
 		const pipeDoneCard = formatCompletedOrSettlementCard(fakeHost, pipelineWf, true);
 		expect(pipeDoneCard).toContain(

@@ -2340,9 +2340,9 @@ export function describeWorkflowSettlementMechanics(
 				automatic: false,
 				readyToSettle: true,
 				settlementMode: "manual",
-				mergeMode: "worktree_then_finish_wf",
-				mergeTool: "worktree",
-				mergeId: deptWtId,
+				mergeMode: "finish_wf",
+				mergeTool: "finish_wf",
+				mergeId: wf.id,
 				settleTool: "finish_wf",
 				settleId: wf.id,
 			};
@@ -2413,11 +2413,9 @@ export function describeWorkflowSettlementMechanics(
 				: "automatic";
 	const automatic = settlementMode === "automatic";
 	const mergeMode: GetWfJsonSettlementMechanics["mergeMode"] =
-		hasPipelineWt || (settlementMode === "manual" && guaranteedPipelineWt)
+		hasPipelineWt || (settlementMode === "manual" && guaranteedPipelineWt) || (!automatic && deptWtId)
 			? "finish_wf"
-			: !automatic && deptWtId
-				? "worktree_then_finish_wf"
-				: "none";
+			: "none";
 
 	return {
 		automatic,

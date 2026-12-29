@@ -573,6 +573,7 @@ export interface RuntimeHost {
 			skipTempSweep?: boolean;
 			deferMergedRecord?: boolean;
 			abortOnConflict?: boolean;
+			snapshotVerification?: import("./worktree.js").SnapshotMergeVerification;
 		},
 	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];

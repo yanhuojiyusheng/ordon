@@ -428,12 +428,17 @@ export function renderAwaitingSettlementWorkflowsBlock(inputs: readonly Settleme
 					}
 				: undefined,
 		);
-		if (mech.mergeMode === "worktree_then_finish_wf" && mech.mergeId) {
+		const deptWtId =
+			(wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() : undefined) ||
+			item.departmentWorktreeId?.trim();
+		if (mech.mergeMode === "finish_wf" && wf.worktreeId) {
+			lines.push(`    Workspace: pipeline ${wf.worktreeId} (merge/settle: finish_wf({ wfId: "${wf.id}" }))`);
+		} else if (mech.mergeMode === "finish_wf" && deptWtId) {
+			lines.push(`    Workspace: department ${deptWtId} (merge/settle: finish_wf({ wfId: "${wf.id}" }))`);
+		} else if (mech.mergeMode === "worktree_then_finish_wf" && mech.mergeId) {
 			lines.push(
 				`    Workspace: department ${mech.mergeId} (merge: worktree({ action: "merge", id: "${mech.mergeId}" }), settle: finish_wf({ wfId: "${wf.id}" }))`,
 			);
-		} else if (mech.mergeMode === "finish_wf" && wf.worktreeId) {
-			lines.push(`    Workspace: pipeline ${wf.worktreeId} (merge/settle: finish_wf({ wfId: "${wf.id}" }))`);
 		}
 
 		const observedChecks = formatRuntimeChecks(

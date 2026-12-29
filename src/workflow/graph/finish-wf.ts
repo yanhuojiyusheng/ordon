@@ -4,19 +4,15 @@
  */
 
 import { existsSync } from "node:fs";
-import { departmentOf } from "../../team/department.js";
 import { findMember } from "../../team/team.js";
 import type { BossFinishWfParams, MemberFinishWfParams } from "../../tools/wf-schema.js";
-import { deriveTaskTitle } from "../brief.js";
-import { isWriteNode } from "../graph-model.js";
+import { ORDON_UNIT_TRAILER } from "../dept-unit-inspect.js";
 import {
 	mutateWorkflowLedger,
-	ownNode,
 	ownWorkflow,
 	readWorkflowHistoryMap,
 	readWorkflowLedgerStrict,
 } from "../graph-store.js";
-import { redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import { readAllTaskVerifications } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
@@ -31,13 +27,9 @@ import {
 	type WorktreeMergeStrategy,
 	worktreeChangeState,
 } from "../worktree.js";
-import {
-	buildStaleSettlementAuditNote,
-	nodeIsNonReadOnlyManager,
-	resolveActorScope,
-	staleWorkflowActor,
-} from "./context.js";
+import { buildStaleSettlementAuditNote, resolveActorScope, staleWorkflowActor } from "./context.js";
 import { archiveWorkflow, finishArchivedWorkflowCloseout } from "./effects.js";
+import { buildFinishMergeCommitMessage, resolveFinishMergePlan } from "./finish-merge-plan.js";
 import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import {
 	collectDescendantOpenWorkflowIds,
@@ -405,53 +397,140 @@ export async function finishWfForHost(
 				});
 				continue;
 			}
-			if (!hasLiveWt && !wf.worktreeId && entry.merge === true) {
-				const managerNode = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => nodeIsNonReadOnlyManager(host, n));
-				if (managerNode) {
-					const mgrMember = findMember(host.team, managerNode.assignedMember ?? managerNode.target ?? "");
-					const deptName = mgrMember ? departmentOf(mgrMember) : undefined;
-					const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
-					results.push({
-						wfId: entry.wfId,
-						ok: false,
-						outcome: entryOutcome,
-						message: deptWt
-							? `Refused: workflow "${entry.wfId}" ran on standing department branch "${deptWt.branch}" (dept "${deptName}"), not an isolated pipeline worktree, so finish_wf({ merge: true }) cannot merge it. Merge department "${deptName}" via worktree({ action: "merge", id: "${deptWt.taskId}" }) first, then settle with finish_wf({ wfId: "${entry.wfId}" }) (without merge: true).`
-							: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree to merge (manager workflow${deptName ? ` for dept "${deptName}"` : ""}). Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
-					});
-					continue;
-				}
-				results.push({
-					wfId: entry.wfId,
-					ok: false,
-					outcome: entryOutcome,
-					message: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree to merge. Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
-				});
-				continue;
-			}
-
 			let merged = false;
 			let mergeNote = "";
 			let staleAuditNote: string | undefined;
 
+			if (!hasLiveWt && !wf.worktreeId && entry.merge === true) {
+				const plan = resolveFinishMergePlan(host, wf, {
+					...(entry.strategy ? { strategy: entry.strategy } : {}),
+				});
+				if (plan.kind !== "department" || !plan.deptWorktree || !plan.deptName) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: `Refused: workflow "${entry.wfId}" has no isolated pipeline worktree or standing department worktree to merge. Settle with finish_wf({ wfId: "${entry.wfId}" }) without merge: true.`,
+					});
+					continue;
+				}
+				if (plan.blockedReasons.length > 0) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: `Refused: cannot merge department "${plan.deptName}" delivery for ${entry.wfId}: ${plan.blockedReasons.join(" ")}`,
+						...(plan.blockedReasonsZh.length > 0
+							? { messageZh: `拒绝：无法合入部门 "${plan.deptName}" 的 ${entry.wfId} 交付：${plan.blockedReasonsZh.join(" ")}` }
+							: {}),
+					});
+					continue;
+				}
+
+				staleAuditNote = buildStaleSettlementAuditNote(host, wf);
+				const ownedUnits = plan.ownedUnits ?? [];
+				const otherUnits = plan.otherUnits ?? [];
+				const downstream = plan.downstreamDependents ?? [];
+
+				if (ownedUnits.length === 0 && plan.alreadyUpToDate) {
+					merged = (plan.alreadyLandedUnits?.length ?? 0) > 0;
+					mergeNote = ` · department ${plan.deptName} (${plan.deptWorktree.taskId}) already up to date on ${plan.baseBranch ?? plan.deptWorktree.base} (worktree kept open)`;
+				} else {
+					let commitMsg = buildFinishMergeCommitMessage(wf, plan, entry.message);
+					if (plan.isNested && !new RegExp(`^${ORDON_UNIT_TRAILER}:\\s*${wf.id}\\b`, "im").test(commitMsg)) {
+						commitMsg = `${commitMsg}\n\n${ORDON_UNIT_TRAILER}: ${wf.id}`;
+					}
+					const matchedSnap = plan.matchedSnapshot;
+					let deptMergeOk = false;
+					let deptMergeMsg = "";
+					let deptMergeMsgZh: string | undefined;
+
+					if (plan.strategy === "no-ff") {
+						const mergeRes = await host.settleWorktree(plan.deptWorktree.taskId, "merge", {
+							strategy: "no-ff",
+							keepWorktree: true,
+							message: commitMsg,
+							...(actor !== "boss" ? { requester: actor } : {}),
+							...(matchedSnap ? { snapshotVerification: matchedSnap.verification } : {}),
+							abortOnConflict: isBatch,
+						});
+						deptMergeOk = mergeRes.ok;
+						deptMergeMsg = mergeRes.message;
+						deptMergeMsgZh = mergeRes.messageZh;
+					} else {
+						const unitRes = await host.linearMergeDepartmentWorktree(plan.deptWorktree.taskId, {
+							units: ownedUnits.map((u) => u.sha),
+							mode: plan.strategy === "linear" ? "linear" : "squash",
+							message: commitMsg,
+							keepWorktree: true,
+							...(actor !== "boss" ? { requester: actor } : {}),
+							...(matchedSnap ? { snapshotVerification: matchedSnap.verification } : {}),
+						});
+						deptMergeOk = unitRes.ok;
+						deptMergeMsg = unitRes.message;
+						deptMergeMsgZh = unitRes.messageZh;
+					}
+
+					if (!deptMergeOk) {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: entryOutcome,
+							message: `Merge failed for ${entry.wfId} (${plan.deptWorktree.taskId}): ${deptMergeMsg}`,
+							...(deptMergeMsgZh ? { messageZh: deptMergeMsgZh } : {}),
+						});
+						continue;
+					}
+
+					merged = true;
+					const noteParts: string[] = [deptMergeMsg];
+					if (matchedSnap) {
+						try {
+							const dropSnap = await host.settleWorktree(matchedSnap.snapshotId, "drop", {
+								force: true,
+								skipTempSweep: true,
+								...(actor !== "boss" ? { requester: actor } : {}),
+							});
+							noteParts.push(
+								dropSnap.ok
+									? `Verified snapshot ${matchedSnap.snapshotId} (tree ${matchedSnap.treeSha.slice(0, 12)}) matched and cleaned up.`
+									: `Verified snapshot ${matchedSnap.snapshotId} matched (cleanup note: ${dropSnap.message}).`,
+							);
+						} catch {
+							noteParts.push(`Verified snapshot ${matchedSnap.snapshotId} matched.`);
+						}
+					}
+					if (otherUnits.length > 0 && !deptMergeMsg.includes("Held back")) {
+						noteParts.push(`Excluded other department unit(s): ${otherUnits.map((u) => u.unitId).join(", ")}.`);
+					}
+					if (downstream.length > 0) {
+						noteParts.push(
+							`Unblocked downstream dependent unit(s): ${downstream.map((d) => d.unitId).join(", ")}.`,
+						);
+					}
+					mergeNote = ` · ${noteParts.join(" ")}`;
+					if (plan.targetDir) {
+						const landedTarget = canonicalDir(plan.targetDir);
+						const list = landedByTarget.get(landedTarget) ?? [];
+						list.push(entry.wfId);
+						landedByTarget.set(landedTarget, list);
+					}
+				}
+			}
+
 			if (hasLiveWt && wt) {
 				if (entry.merge === true) {
 					staleAuditNote = buildStaleSettlementAuditNote(host, wf);
-					const firstWrite = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => n && isWriteNode(n));
-					const derivedTitle = deriveTaskTitle(wf.name ?? firstWrite?.title, firstWrite?.goal ?? wf.id);
-					const commitMsg = redactCommandSecrets(
-						entry.message ??
-							(derivedTitle
-								? /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(derivedTitle)
-									? `${derivedTitle} (${wf.id})`
-									: `ordon: ${derivedTitle} (${wf.id})`
-								: `ordon: merge ${wf.id}`),
-					);
+					const wtPlan = resolveFinishMergePlan(host, wf, {
+						...(entry.strategy ? { strategy: entry.strategy } : {}),
+					});
+					const commitMsg = buildFinishMergeCommitMessage(wf, wtPlan, entry.message);
 					const mergeRes = await host.settleWorktree(wf.worktreeId!, "merge", {
 						// A resident department manager merging its own department pipeline is in flight inside its own turn, so it must be exempted as the verified requester (boss carries no member identity and stays unset).
 						...(actor !== "boss" ? { requester: actor } : {}),
 						...(entry.strategy ? { strategy: entry.strategy } : {}),
 						message: commitMsg,
+						...(wtPlan.matchedSnapshot ? { snapshotVerification: wtPlan.matchedSnapshot.verification } : {}),
 						abortOnConflict: isBatch,
 					});
 					if (!mergeRes.ok) {
@@ -481,7 +560,22 @@ export async function finishWfForHost(
 						continue;
 					}
 					merged = true;
-					mergeNote = ` · ${mergeRes.message}`;
+					let snapSuffix = "";
+					if (wtPlan.matchedSnapshot) {
+						try {
+							const dropSnap = await host.settleWorktree(wtPlan.matchedSnapshot.snapshotId, "drop", {
+								force: true,
+								skipTempSweep: true,
+								...(actor !== "boss" ? { requester: actor } : {}),
+							});
+							snapSuffix = dropSnap.ok
+								? ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched and cleaned up.`
+								: ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched.`;
+						} catch {
+							snapSuffix = ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched.`;
+						}
+					}
+					mergeNote = ` · ${mergeRes.message}${snapSuffix}`;
 					const landedTarget = canonicalDir(wt.parentPath ?? wt.root);
 					const list = landedByTarget.get(landedTarget) ?? [];
 					list.push(entry.wfId);
