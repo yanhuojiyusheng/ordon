@@ -145,7 +145,7 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const esc = (v: string): string => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 	appendFileSync(
 		join(stagingDir, ".git", "config"),
-		`\n[user]\n\temail = "${esc(userEmail)}"\n\tname = "${esc(userName)}"\n[commit]\n\tgpgsign = false\n`,
+		`\n[user]\n\temail = "${esc(userEmail)}"\n\tname = "${esc(userName)}"\n[commit]\n\tgpgsign = false\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n`,
 		"utf8",
 	);
 	// Keep `trackTempDir`'s `.ordon-tmp-owner.json` marker invisible to git status without polluting `.gitignore` or commit history.

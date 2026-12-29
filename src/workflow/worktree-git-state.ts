@@ -316,14 +316,26 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 	try {
 		// Linked member worktrees always neutralize `core.fsmonitor` and `core.hooksPath` via `GIT_CONFIG_COUNT`
 		// so tampered worktree metadata cannot execute host hooks while keeping `argv[1]` untouched and preserving
-		// main-repository hooks (e.g. `git worktree add` post-checkout validation).
+		// main-repository hooks (e.g. `git worktree add` post-checkout validation). Both linked and main-repo calls
+		// disable `maintenance.autoDetach` / `gc.autoDetach` so automated commits/merges never daemonize detached
+		// `git maintenance` processes.
+		const env = integrity.gitDir
+			? safeHostGitEnv(process.env, gitEnvExtras)
+			: sanitizedGitEnv(process.env, {
+					...gitEnvExtras,
+					GIT_CONFIG_COUNT: "2",
+					GIT_CONFIG_KEY_0: "maintenance.autoDetach",
+					GIT_CONFIG_VALUE_0: "false",
+					GIT_CONFIG_KEY_1: "gc.autoDetach",
+					GIT_CONFIG_VALUE_1: "false",
+				});
 		const stdout = execFileSync("git", args, {
 			cwd,
 			encoding: "utf8",
 			maxBuffer: GIT_DEFAULT_MAX_BUFFER,
 			timeout: GIT_DEFAULT_TIMEOUT_MS,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: integrity.gitDir ? safeHostGitEnv(process.env, gitEnvExtras) : sanitizedGitEnv(process.env, gitEnvExtras),
+			env,
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {

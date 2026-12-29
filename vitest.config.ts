@@ -122,6 +122,8 @@ export default defineConfig({
 			GIT_COMMITTER_NAME: "Test",
 			GIT_COMMITTER_EMAIL: "test@example.com",
 			GIT_CONFIG_NOSYSTEM: "1",
+			// Prevent ephemeral test commits/merges from spawning detached `git maintenance run --auto --detach` daemons.
+			GIT_CONFIG_PARAMETERS: "'maintenance.auto=false' 'gc.auto=0'",
 		},
 		unstubEnvs: true,
 		restoreMocks: true,

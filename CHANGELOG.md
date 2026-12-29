@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed host-side `git` commands (`safeHostGitEnv` and `worktree-git-state.ts:git()`) allowing Git's automatic background `git maintenance run --auto --detach` / `gc` daemons to fork and detach on commits and merges, which piled up `Zs git <defunct>` zombies in non-reaping PID namespaces/containers and risked lock contention with concurrent worktree operations (`src/project/git-env.ts`, `src/workflow/worktree-git-state.ts`).
 - Fixed `/ordon view` workflow graphs drawing a misleading `┼` junction where edges cross orthogonally without turning, and stacked bottom-dropping loop lanes inside equal-span side-gutter loops so drops and `✗` labels never cut across another loop's horizontal lane (`src/tui/view/wf-draw.ts`, `src/tui/view/wf-layout.ts`).
 - Fixed `/ordon view` workflow cards attaching bottom loop edges in the middle of the state text (and overwriting it in ASCII mode, e.g. `wait+ng`); card loop ports now sit on the clear right end of the bottom border with a proper `┬` joint (`src/tui/view/wf-layout.ts`, `src/tui/view/wf-draw.ts`).
 - Fixed `/ordon view` global running-workflows overview connectors leaving the Boss root / parent cards without a border joint (`│──` now renders `├──`, bottom drops render `┬`) (`src/tui/view/wf-overview.ts`).

@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { rackSpawnEnv } from "../../src/rack/host.ts";
-import { GIT_REDIRECT_ENV_KEYS, sanitizedGitEnv } from "../../src/project/git-env.ts";
+import { GIT_REDIRECT_ENV_KEYS, safeHostGitEnv, sanitizedGitEnv } from "../../src/project/git-env.ts";
 import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { buildRepoSkeleton } from "../../src/workflow/repo-map.ts";
-import { checkpointWorktreeCommit, repoRoot } from "../../src/workflow/worktree.ts";
+import { checkpointWorktreeCommit, git as hostGit, repoRoot } from "../../src/workflow/worktree.ts";
 import { verifyLinkedWorktreeGitIntegrity } from "../../src/workflow/worktree-git-state.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 
@@ -22,6 +22,8 @@ function initRepo(dir: string, commits: Array<Record<string, string>>): string[]
 	execFileSync("git", ["init", "-q", "-b", "master"], { cwd: dir, env });
 	execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir, env });
 	execFileSync("git", ["config", "user.name", "Test"], { cwd: dir, env });
+	execFileSync("git", ["config", "maintenance.auto", "false"], { cwd: dir, env });
+	execFileSync("git", ["config", "gc.auto", "0"], { cwd: dir, env });
 	const shas: string[] = [];
 	for (const [index, files] of commits.entries()) {
 		for (const [name, content] of Object.entries(files)) {
@@ -279,5 +281,20 @@ describe("git redirect environment isolation", () => {
 		const badDotGit = checkpointWorktreeCommit(wtDir, "must fail");
 		expect(badDotGit.ok).toBe(false);
 		expect(badDotGit.ok ? "" : badDotGit.reason).toContain("inside the worktree");
+	});
+
+	it("host git helpers disable detached maintenance/gc daemons on both linked worktrees and main repos", () => {
+		const hostEnv = safeHostGitEnv();
+		expect(hostEnv.GIT_CONFIG_COUNT).toBe("4");
+		expect(hostEnv.GIT_CONFIG_KEY_2).toBe("maintenance.autoDetach");
+		expect(hostEnv.GIT_CONFIG_VALUE_2).toBe("false");
+		expect(hostEnv.GIT_CONFIG_KEY_3).toBe("gc.autoDetach");
+		expect(hostEnv.GIT_CONFIG_VALUE_3).toBe("false");
+
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-git-nodetach-")));
+		const repo = join(root, "repo");
+		initRepo(repo, [{ "a.ts": "export const a = 1;\n" }]);
+		expect(hostGit(repo, ["config", "--get", "maintenance.autoDetach"]).stdout).toBe("false");
+		expect(hostGit(repo, ["config", "--get", "gc.autoDetach"]).stdout).toBe("false");
 	});
 });
