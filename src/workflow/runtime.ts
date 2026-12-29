@@ -414,6 +414,8 @@ export class OrdonRuntime {
 	private tmpSweepInterval: NodeJS.Timeout | undefined;
 	/** /** Current conversation target: undefined = boss (default), a member name = talk to that person directly. */
 	private target: string | undefined;
+	/** Generation of the focused member; a same-name rehire must not silently inherit the previous member's focus. */
+	private targetGeneration: number | undefined;
 
 	private readonly options: OrdonRuntimeOptions;
 	private readonly usage: UsageAccountant;
@@ -1774,14 +1776,36 @@ export class OrdonRuntime {
 			: { sessionFile: freshMember.sessionFile || undefined };
 	}
 
-	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */
-	reload(): Team {
+	/**
+	 * Keep focus bound to the exact roster identity the user selected: firing, department suspension, temporary auto-release
+	 * and a same-name rehire (new generation) all invalidate the old focus instead of silently retargeting another member.
+	 */
+	private reconcileFocus(): void {
+		if (!this.target) {
+			this.targetGeneration = undefined;
+			return;
+		}
+		const member = this.team.members[this.target];
+		if (!member || (member.generation ?? 1) !== (this.targetGeneration ?? 1)) {
+			this.target = undefined;
+			this.targetGeneration = undefined;
+		}
+	}
+
+	/** Re-read the roster when its file stat changed, then reconcile the focused member against the latest roster. */
+	private syncRosterFromDisk(): void {
 		const nextTeamKey = fileStatKey(this.paths.team);
 		if (nextTeamKey !== this.teamStatKey) {
 			this.team = this.loadRoster();
 			if (migrateDirect(this.team)) alignDepartments(this.team);
 			this.teamStatKey = nextTeamKey;
 		}
+		this.reconcileFocus();
+	}
+
+	/** /** Re-read the roster and approvals from disk (parse JSON only when the file stat changed). */
+	reload(): Team {
+		this.syncRosterFromDisk();
 		const nextApprovalKey = fileStatKey(this.paths.approval);
 		if (nextApprovalKey !== this.approvalStatKey) {
 			this.approval = reconcileApproval(this.paths, this.config);
@@ -1811,6 +1835,7 @@ export class OrdonRuntime {
 			throw new Error(`Cannot save the roster: ${(error as Error).message}`);
 		}
 		this.teamStatKey = fileStatKey(this.paths.team);
+		this.reconcileFocus();
 	}
 
 	/**
@@ -1822,6 +1847,7 @@ export class OrdonRuntime {
 	 */
 	markRosterSaved(): void {
 		this.teamStatKey = fileStatKey(this.paths.team);
+		this.reconcileFocus();
 	}
 
 	// // ---- Team headcount, approvals, pause/recall and handover (delegated to RosterController) ----
@@ -4566,6 +4592,15 @@ export class OrdonRuntime {
 	}
 
 	get focus(): string | undefined {
+		if (this.target) {
+			// Rendering/input routing reads `focus` outside `reload()`, so pick up roster changes written by another foreground
+			// before returning it. A transiently unreadable roster keeps the last known focus here; `canTakeUserInput()` fails closed.
+			try {
+				this.syncRosterFromDisk();
+			} catch {
+				// Leave the stored focus untouched; callers that need hard availability still reload and fail closed.
+			}
+		}
 		return this.target;
 	}
 
@@ -4573,6 +4608,7 @@ export class OrdonRuntime {
 		const want = name?.trim();
 		if (!want || want === "boss") {
 			this.target = undefined;
+			this.targetGeneration = undefined;
 			this.options.onChange?.();
 			return { ok: true, who: "boss" };
 		}
@@ -4580,6 +4616,7 @@ export class OrdonRuntime {
 		const result = this.memberTarget(want, "switch");
 		if ("message" in result) return { ok: false, message: result.message, ...(result.messageZh ? { messageZh: result.messageZh } : {}) };
 		this.target = result.member.name;
+		this.targetGeneration = result.member.generation ?? 1;
 		this.options.onChange?.();
 		return { ok: true, who: result.member.codename };
 	}

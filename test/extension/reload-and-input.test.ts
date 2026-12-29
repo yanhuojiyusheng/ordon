@@ -977,7 +977,7 @@ it("P1 regression: a focused member with its own paused work (no team-wide pause
 });
 
 // Another foreground may fire the focused member while this session still holds a stale roster copy.
-it("P1 regression: a focused member fired by another foreground is not offered as the input owner and the line falls back to the boss", async () => {
+it("P1 regression: a focused member fired by another foreground clears focus and the line follows the normal boss transform", async () => {
 	const { default: install } = __load4;
 	const { OrdonRuntime } = runtimeModule;
 	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
@@ -1058,15 +1058,16 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 
 		expect(rt.canTakeUserInput(), "a fired focused member must not take input from a stale roster copy").toBe(false);
 		const result = (await hookOf(handlers, "input")({ source: "interactive", text: "please review the README" }, ctx)) as
-			| { action?: string }
+			| { action?: string; text?: string }
 			| undefined;
 		await new Promise((r) => setTimeout(r, 20));
-		expect(result?.action, `the line must not be dispatched to a fired member: ${JSON.stringify(result)}`).toBe("handled");
+		expect(result?.action, `a stale focus must fall back to normal boss input: ${JSON.stringify(result)}`).toBe("transform");
+		expect(String(result?.text ?? "").startsWith("[from user]\nplease review the README"), "the transformed line reaches the boss as a normal user turn").toBe(true);
 		expect(delivered.length, "the fired member must not receive a dispatch").toBe(0);
 		expect(
 			sentToBoss.some((text) => text.includes("[from user]\nplease review the README")),
-			`the line must reach the boss instead of failing with an unknown member: ${JSON.stringify(sentToBoss)}`,
-		).toBe(true);
+			"the line must not be forwarded as a disconnected boss message",
+		).toBe(false);
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
 		OrdonRuntime.prototype.start = origStart;
