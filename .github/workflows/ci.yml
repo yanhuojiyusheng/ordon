@@ -1,5 +1,15 @@
 name: CI
 
+# Fast/slow split with a single versioned aggregate gate (`All required checks pass (v1)`):
+# - `static-and-build`: bare-checkout hygiene + typecheck + lint + docs + strip-types + build + pack + offline probes
+#   in ONE job (`!cancelled()` per step so one failure never masks another).
+# - `unit`: Linux full Vitest suite across Node 22 & 24, sharded 2 ways with `fail-fast: false`.
+# - `macos-os`: targeted macOS/POSIX portability surface (symlinks, locks, worktrees, process trees, rack).
+# - `all-checks-pass`: single required check for branch protection; bump the `(vN)` suffix whenever a new
+#   required job is added so stale greens on open PRs cannot bypass it.
+#
+# SECURITY: this workflow executes PR-controlled code. Never pass `secrets: inherit` or write tokens here.
+
 on:
   push:
     branches: [master]
@@ -10,83 +20,170 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
-    name: check (${{ matrix.os }}, node ${{ matrix.node }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            node: '22'
-            python_selfcheck: true
-          - os: ubuntu-latest
-            node: '24'
-            python_selfcheck: false
-          - os: macos-latest
-            node: '24'
-            python_selfcheck: false
+  static-and-build:
+    name: Static, build & release pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Bare-checkout repository hygiene
+        if: ${{ !cancelled() }}
+        run: node scripts/check-repo-hygiene.mjs
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           version: 10.34.9
-      - uses: actions/setup-node@v6
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '24'
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm check
-      - name: Build dist and verify release metadata
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        id: install
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile
+
+      - name: Typecheck (src & test)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm typecheck
+
+      - name: Lint (Biome)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm lint
+
+      - name: Docs & prompt contracts
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm check:docs
+
+      - name: Strip-types direct-run gate
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm check:strip-types
+
+      - name: Build dist & verify version metadata
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm build && pnpm version:check
-      - name: Smoke-test compiled dist/rack without TypeScript stripping
-        run: >-
-          node --no-experimental-strip-types --check dist/rack/rack.js &&
-          node --no-experimental-strip-types -e "import { existsSync } from 'node:fs'; import { runMemberTasksRequest } from './dist/rack/member-tasks-worker.js'; if (typeof runMemberTasksRequest !== 'function') throw new Error('worker missing'); for (const f of ['dist/prompts/boss.md', 'dist/prompts/manager.md', 'dist/prompts/worker.md', 'dist/prompts/reviewer.md', 'dist/prompts/explorer.md']) { if (!existsSync(f)) throw new Error('missing ' + f); } console.log('dist/rack smoke ok');"
+
+      - name: Smoke-test dist/rack & verify npm pack tarball
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pnpm verify:pack
+
       - name: Run offline contract and subprocess probes
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           node scripts/role-probe.mjs --selfcheck
           pnpm probe:bili
-      - name: Verify npm package tarball contents
-        run: |
-          npm pack --dry-run --ignore-scripts --json | node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            const raw = JSON.parse(readFileSync(0, "utf8"));
-            const pkg = Array.isArray(raw) ? raw[0] : Object.values(raw)[0];
-            if (!pkg || !Array.isArray(pkg.files)) throw new Error("unexpected npm pack --json output");
-            const paths = new Set(pkg.files.map((f) => f.path));
-            const required = [
-              "package.json",
-              "LICENSE",
-              "README.md",
-              "README.zh-CN.md",
-              "CHANGELOG.md",
-              "src/index.ts",
-              "dist/rack/rack.js",
-              "dist/rack/member-tasks-worker.js",
-              "dist/prompts/boss.md",
-              "dist/prompts/manager.md",
-              "dist/prompts/worker.md",
-              "dist/prompts/reviewer.md",
-              "dist/prompts/explorer.md",
-            ];
-            const missing = required.filter((p) => !paths.has(p));
-            if (missing.length > 0) throw new Error("missing required tarball files: " + missing.join(", "));
-            const forbidden = [...paths].filter((p) => p.startsWith(".pi/") || p.startsWith(".env") || p.startsWith("test/"));
-            if (forbidden.length > 0) throw new Error("unexpected tarball files: " + forbidden.slice(0, 10).join(", "));
-            console.log(`npm pack verified: ${pkg.files.length} files, ${pkg.size} bytes`);
-          '
-      - uses: actions/setup-python@v6
-        if: matrix.python_selfcheck
-        with:
-          python-version: '3.12'
+
       - name: Offline TUI E2E self-check and preflight
-        if: matrix.python_selfcheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           python3 scripts/e2e-tui.py --selfcheck
           python3 scripts/e2e-tui.py --preflight
+
+  unit:
+    name: Unit tests (ubuntu, node ${{ matrix.node }}, shard ${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 10.34.9
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+
+      - name: Install dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile
+
+      - name: Drop stale Vitest run history
+        run: rm -rf node_modules/.vite/vitest
+
+      - name: Run Vitest shard ${{ matrix.shard }}/2
+        run: pnpm exec vitest run --configLoader native --shard=${{ matrix.shard }}/2
+
+  macos-os:
+    name: OS portability tests (macos-latest, node 24)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 10.34.9
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile
+
+      - name: Drop stale Vitest run history
+        run: rm -rf node_modules/.vite/vitest
+
+      - name: Run targeted macOS/POSIX portability suite
+        run: pnpm test:macos-os
+
+  all-checks-pass:
+    name: All required checks pass (v1)
+    needs: [static-and-build, unit, macos-os]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate required CI jobs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          node --input-type=module -e '
+            import { appendFileSync } from "node:fs";
+            const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
+            const entries = Object.entries(needs);
+            const lines = ["### CI Gate Summary", "", "| Job | Result |", "| --- | --- |"];
+            const bad = [];
+            for (const [name, info] of entries) {
+              const result = info?.result ?? "unknown";
+              lines.push(`| ${name} | ${result} |`);
+              if (result !== "success") bad.push(`${name}=${result}`);
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n", "utf8");
+            }
+            console.log(lines.join("\n"));
+            if (entries.length === 0 || bad.length > 0) {
+              console.error(`Required CI gate failed: ${bad.join(", ") || "no jobs evaluated"}`);
+              process.exit(1);
+            }
+          '

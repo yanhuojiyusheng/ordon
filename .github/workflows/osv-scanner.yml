@@ -1,0 +1,30 @@
+name: OSV-Scanner
+
+# Scans `pnpm-lock.yaml` against the OSV vulnerability database on a weekly schedule
+# (and on manual dispatch). Deliberately kept out of per-PR CI so repo-wide pinned-dep
+# CVE baselines land cleanly in the Security tab without adding noise or API rate-limit
+# pressure to every pull request.
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+concurrency:
+  group: osv-scanner-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Scan pnpm-lock.yaml
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+    with:
+      scan-args: |-
+        --lockfile=pnpm-lock.yaml
+      results-file-name: osv-results.sarif
+      fail-on-vuln: false

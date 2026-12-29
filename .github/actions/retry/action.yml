@@ -1,0 +1,49 @@
+name: Retry a flaky command
+description: >-
+  Run a shell command, retrying on non-zero exit for network/registry flakes
+  (such as `pnpm install`). Passes the command through `env` instead of
+  interpolating `${{ inputs.command }}` into the script body so special
+  characters or quotes cannot inject into the runner shell.
+
+inputs:
+  command:
+    description: Shell command to run (and retry on non-zero exit).
+    required: true
+  attempts:
+    description: Maximum attempts before failing.
+    default: '3'
+  delay:
+    description: Seconds to sleep between failed attempts.
+    default: '10'
+  working-directory:
+    description: Working directory for the command.
+    default: '.'
+
+runs:
+  using: composite
+  steps:
+    - id: retry
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        _CMD: ${{ inputs.command }}
+        _ATTEMPTS: ${{ inputs.attempts }}
+        _DELAY: ${{ inputs.delay }}
+      run: |
+        set -uo pipefail
+        n=0
+        while :; do
+          n=$((n + 1))
+          echo "::group::attempt ${n}/${_ATTEMPTS}: ${_CMD}"
+          if bash -c "${_CMD}"; then
+            echo "::endgroup::"
+            exit 0
+          fi
+          echo "::endgroup::"
+          if [ "${n}" -ge "${_ATTEMPTS}" ]; then
+            echo "::error::Command failed after ${n} attempts: ${_CMD}"
+            exit 1
+          fi
+          echo "::warning::Attempt ${n}/${_ATTEMPTS} failed; retrying in ${_DELAY}s: ${_CMD}"
+          sleep "${_DELAY}"
+        done
