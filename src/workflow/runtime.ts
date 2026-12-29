@@ -2477,6 +2477,7 @@ export class OrdonRuntime {
 			worktreeOf: (id) => rt.worktrees.worktreeOf(id),
 			departmentWorktreeOf: (dept) => rt.worktrees.departmentWorktreeOf(dept),
 			resolveWorktreeDepartment: (wt) => rt.resolveWorktreeDepartment(wt),
+			memberDirOf: (member) => rt.pool.memberDirOf(member),
 			blockedFromEditing: () => rt.blockedFromEditing(),
 			shellGate: (cmd, sandboxed) => rt.shellGate(cmd, sandboxed),
 			noteAcknowledgedBgTask: (id) => rt.noteAcknowledgedBgTask(id),

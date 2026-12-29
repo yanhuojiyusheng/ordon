@@ -11,6 +11,8 @@ import { authorizeShellCommand, deriveExecutionPolicy } from "../rack/worktree-g
 import { actingSuperiorOfDepartment, isSameOrDirectChildDepartment } from "../team/department.js";
 import type { Member, Team } from "../team/types.js";
 import {
+	BG_TASK_MAX_CONCURRENT_LEAF,
+	BG_TASK_MAX_CONCURRENT_PER_OWNER,
 	captureBgGitSnapshot,
 	type BgTaskActionResult,
 	type BgTaskManager,
@@ -37,6 +39,7 @@ export interface BgTaskExecHost {
 	worktreeOf(id: string): WorktreeRecord | undefined;
 	departmentWorktreeOf(department: string): WorktreeRecord | undefined;
 	resolveWorktreeDepartment(wt: WorktreeRecord): string | undefined;
+	memberDirOf?(member: string): string | undefined;
 	blockedFromEditing(): string | undefined;
 	shellGate(command: string, sandboxed?: boolean): { allow: boolean; argv?: string[] };
 	noteAcknowledgedBgTask(bgTaskId: string): void;
@@ -77,7 +80,7 @@ export function resolveBgTaskWorktree(
 	return undefined;
 }
 
-/** Execute a managed asynchronous background command (`bg_task`) for Boss or a sitting Manager. */
+/** Execute a managed asynchronous background command (`bg_task`) for Boss, Managers, or leaf members. */
 export function runBgTaskForHost(
 	host: BgTaskExecHost,
 	owner: string,
@@ -98,30 +101,33 @@ export function runBgTaskForHost(
 		if (actorGeneration !== undefined && (member.generation ?? 1) !== actorGeneration) {
 			return { ok: false, text: "Member session has expired or its generation is stale." };
 		}
-		if (member.role !== "manager") {
-			return { ok: false, text: "Refused: bg_task is only available to boss and department managers." };
-		}
 	}
+	const isLeaf = Boolean(member && member.role !== "manager");
 
-	const action = params.action ?? (params.command?.trim() ? "start" : "list");
+	const action = params.action ?? (params.command?.trim() ? "start" : isLeaf ? "status" : "list");
 	if (action === "list") {
 		return host.bgTasks.list(owner);
 	}
 	if (action === "status") {
-		if (!params.id?.trim()) {
-			return { ok: false, text: 'Refused: bg_task status requires id (call bg_task({ action: "list" }) to see ids).' };
+		const targetId = params.id?.trim() || (isLeaf ? host.bgTasks.latestIdOf(owner) : undefined);
+		if (!targetId) {
+			return isLeaf
+				? { ok: true, text: "[BG TASKS]\nNo running or recent background tasks.", runningIds: [] }
+				: { ok: false, text: 'Refused: bg_task status requires id (call bg_task({ action: "list" }) to see ids).' };
 		}
-		const res = host.bgTasks.status(owner, params.id, params.tailLines);
-		if (res.ok && res.task && res.task.status !== "running") {
+		const res = host.bgTasks.status(owner, targetId, params.tailLines);
+		if (res.ok && res.task && res.task.status !== "running" && res.task.status !== "queued") {
 			host.noteAcknowledgedBgTask(res.task.id);
 		}
 		return res;
 	}
 	if (action === "cancel") {
-		if (!params.id?.trim()) {
-			return { ok: false, text: "Refused: bg_task cancel requires id." };
+		const targetId = params.id?.trim() || (isLeaf ? host.bgTasks.runningIdsOf(owner)[0] : undefined);
+		if (!targetId) {
+			return isLeaf
+				? { ok: false, text: "No active background task to cancel.", runningIds: [] }
+				: { ok: false, text: "Refused: bg_task cancel requires id." };
 		}
-		const targetId = params.id.trim();
 		const res = host.bgTasks.cancel(owner, targetId);
 		if (res.ok) {
 			host.noteAcknowledgedBgTask(targetId);
@@ -200,63 +206,98 @@ export function runBgTaskForHost(
 			if (dirLabel === "root") dirLabel = "root (read-only)";
 		}
 	} else {
-		const mgr = member!;
-		const mgrDept = (mgr.department ?? "").trim();
-		if (cleanSnapshotId) {
-			const wt = host.worktreeOf(cleanSnapshotId);
-			if (!wt || !existsSync(wt.path)) {
-				return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" does not exist.` };
-			}
-			if (!isSnapshotWorktree(wt)) {
+		if (isLeaf) {
+			if (cleanSnapshotId || cleanRef) {
 				return {
 					ok: false,
-					text: `Refused: "${cleanSnapshotId}" is not an integration snapshot (pass wfId for workflow or department worktrees).`,
+					text: "Refused: leaf roles cannot pass wfId or snapshotId to bg_task; commands always run in your current bound workspace.",
 				};
 			}
-			const wtDept = host.resolveWorktreeDepartment(wt) ?? "";
-			const authorized = wt.owner === mgr.name || Boolean(mgrDept && wtDept && wtDept === mgrDept);
-			if (!authorized) {
-				return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" is outside your department's scope.` };
+			host.reloadAssignedTasks();
+			const ownOpen = [...host.assignedTasks.values()]
+				.filter((rec) => rec.target === member!.name && (rec.state === "active" || rec.state === "pending_review"))
+				.sort((a, b) => (a.state === "active" ? 0 : 1) - (b.state === "active" ? 0 : 1));
+			const current = ownOpen[0];
+			const wtRef = current?.worktreeId ?? current?.workflowId;
+			const boundWt = wtRef ? host.worktreeOf(wtRef) : undefined;
+			if (boundWt && existsSync(boundWt.path)) {
+				targetDir = boundWt.path;
+				dirLabel = resolveLabel(boundWt, wtRef ?? member!.name);
+				boundTaskId = boundWt.taskId;
+			} else {
+				const liveDir = host.memberDirOf?.(member!.name);
+				if (liveDir && liveDir !== host.cwd && existsSync(liveDir)) {
+					targetDir = liveDir;
+					dirLabel = `workspace:${member!.name}`;
+				} else if (
+					member!.role === "reviewer" ||
+					member!.role === "explorer" ||
+					current?.readOnly === true ||
+					!current ||
+					current.state !== "active"
+				) {
+					dirLabel = "root (read-only)";
+				}
 			}
-			targetDir = wt.path;
-			dirLabel = `snap:${wt.taskId}`;
-			boundTaskId = wt.taskId;
-		} else if (cleanRef) {
-			const wt = resolveBgTaskWorktree(host, cleanRef);
-			if (!wt || !existsSync(wt.path)) {
-				return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
-			}
-			const wtDept = host.resolveWorktreeDepartment(wt) ?? "";
-			const inDeptScope = Boolean(
-				mgrDept &&
-					wtDept &&
-					(wtDept === mgrDept ||
-						isSameOrDirectChildDepartment(host.team, wtDept, mgrDept) ||
-						actingSuperiorOfDepartment(host.team, wtDept) === mgr.name),
-			);
-			const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;
-			if (!authorized) {
-				return { ok: false, text: `Refused: worktree "${cleanRef}" is outside your department's scope.` };
-			}
-			targetDir = wt.path;
-			dirLabel = resolveLabel(wt, wtDept || mgrDept);
-			boundTaskId = wt.taskId;
 		} else {
-			const deptWt = mgrDept ? host.departmentWorktreeOf(mgrDept) : undefined;
-			if (deptWt && existsSync(deptWt.path)) {
-				targetDir = deptWt.path;
-				dirLabel = `dept:${mgrDept}`;
-				boundTaskId = deptWt.taskId;
-			} else if (captureBgGitSnapshot(host.cwd).isGit) {
-				const gate = host.shellGate(command, host.sandboxed);
-				if (!gate.allow) {
+			const mgr = member!;
+			const mgrDept = (mgr.department ?? "").trim();
+			if (cleanSnapshotId) {
+				const wt = host.worktreeOf(cleanSnapshotId);
+				if (!wt || !existsSync(wt.path)) {
+					return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" does not exist.` };
+				}
+				if (!isSnapshotWorktree(wt)) {
 					return {
 						ok: false,
-						text: 'Refused: your department has no active worktree yet, so running potentially mutating commands in the root repository is blocked. Call worktree({ action: "init" }) first, or run a read-only command.',
+						text: `Refused: "${cleanSnapshotId}" is not an integration snapshot (pass wfId for workflow or department worktrees).`,
 					};
 				}
-				sandboxArgv = gate.argv;
-				dirLabel = "root (read-only)";
+				const wtDept = host.resolveWorktreeDepartment(wt) ?? "";
+				const authorized = wt.owner === mgr.name || Boolean(mgrDept && wtDept && wtDept === mgrDept);
+				if (!authorized) {
+					return { ok: false, text: `Refused: integration snapshot "${cleanSnapshotId}" is outside your department's scope.` };
+				}
+				targetDir = wt.path;
+				dirLabel = `snap:${wt.taskId}`;
+				boundTaskId = wt.taskId;
+			} else if (cleanRef) {
+				const wt = resolveBgTaskWorktree(host, cleanRef);
+				if (!wt || !existsSync(wt.path)) {
+					return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
+				}
+				const wtDept = host.resolveWorktreeDepartment(wt) ?? "";
+				const inDeptScope = Boolean(
+					mgrDept &&
+						wtDept &&
+						(wtDept === mgrDept ||
+							isSameOrDirectChildDepartment(host.team, wtDept, mgrDept) ||
+							actingSuperiorOfDepartment(host.team, wtDept) === mgr.name),
+				);
+				const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;
+				if (!authorized) {
+					return { ok: false, text: `Refused: worktree "${cleanRef}" is outside your department's scope.` };
+				}
+				targetDir = wt.path;
+				dirLabel = resolveLabel(wt, wtDept || mgrDept);
+				boundTaskId = wt.taskId;
+			} else {
+				const deptWt = mgrDept ? host.departmentWorktreeOf(mgrDept) : undefined;
+				if (deptWt && existsSync(deptWt.path)) {
+					targetDir = deptWt.path;
+					dirLabel = `dept:${mgrDept}`;
+					boundTaskId = deptWt.taskId;
+				} else if (captureBgGitSnapshot(host.cwd).isGit) {
+					const gate = host.shellGate(command, host.sandboxed);
+					if (!gate.allow) {
+						return {
+							ok: false,
+							text: 'Refused: your department has no active worktree yet, so running potentially mutating commands in the root repository is blocked. Call worktree({ action: "init" }) first, or run a read-only command.',
+						};
+					}
+					sandboxArgv = gate.argv;
+					dirLabel = "root (read-only)";
+				}
 			}
 		}
 		// `bg_task` runs host-side in `targetDir`, bypassing the member's `tool_call` guard. Route through the
@@ -305,6 +346,7 @@ export function runBgTaskForHost(
 		...(boundTaskId ? { taskId: boundTaskId } : {}),
 		...(startFingerprint ? { startFingerprint } : {}),
 		...(computeFingerprint ? { computeFingerprint } : {}),
+		maxConcurrent: isLeaf ? BG_TASK_MAX_CONCURRENT_LEAF : BG_TASK_MAX_CONCURRENT_PER_OWNER,
 		...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 		...(sandboxArgv ? { sandboxArgv } : {}),
 	});

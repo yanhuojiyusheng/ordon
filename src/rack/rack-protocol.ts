@@ -530,9 +530,7 @@ export function checkMemberWait(input: {
 	const wantedTasks = isManager
 		? input.requestedTasks?.map((id) => id.trim()).filter(Boolean)
 		: undefined;
-	const wantedBgTasks = isManager
-		? input.requestedBgTasks?.map((id) => id.trim()).filter(Boolean)
-		: undefined;
+	const wantedBgTasks = input.requestedBgTasks?.map((id) => id.trim()).filter(Boolean);
 	const wantedEvents = input.requestedEvents?.filter(Boolean);
 
 	const activeIds = new Set(outgoingActive.map((t) => t.taskId));
@@ -567,7 +565,7 @@ export function checkMemberWait(input: {
 					return isManager && (wantedTasks?.length ? hasWantedTask : outgoingActive.length > 0 || hasRunningWf);
 				case "bg_complete":
 				case "bg_failed":
-					return isManager && (wantedBgTasks?.length ? hasWantedBg : hasRunningBg);
+					return wantedBgTasks?.length ? hasWantedBg : hasRunningBg;
 				case "talk":
 					return input.awaitingReply || (isManager && (outgoingActive.length > 0 || hasRunningWf));
 				case "approval":
@@ -587,6 +585,7 @@ export function checkMemberWait(input: {
 		return { allowed: true };
 	}
 	const hasManagerInFlight = isManager && (outgoingActive.length > 0 || hasRunningBg || hasRunningWf);
+	const hasOwnInFlight = hasRunningBg || hasManagerInFlight;
 	if (isManager && !input.awaitingReply) {
 		const awaitingIds = input.awaitingSettlementWorkflowIds ?? [];
 		const blockedIds = input.blockedWorkflowIds ?? [];
@@ -603,7 +602,7 @@ export function checkMemberWait(input: {
 			};
 		}
 	}
-	if (hasManagerInFlight || input.awaitingReply) {
+	if (hasOwnInFlight || input.awaitingReply) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -640,14 +639,12 @@ export function waitBarrierTasks(
 		: undefined;
 }
 
-/** Trim `bgTasks` targets on `wait_barrier` by role: only managers own `bg_task` instances. */
+/** Forward `bgTasks` targets on `wait_barrier` for any member role (every role may own `bg_task` instances). */
 export function waitBarrierBgTasks(
-	role: string | undefined,
+	_role: string | undefined,
 	bgTasks: readonly string[] | undefined,
 ): string[] | undefined {
-	return role === "manager" && bgTasks && bgTasks.length > 0
-		? [...bgTasks]
-		: undefined;
+	return bgTasks && bgTasks.length > 0 ? [...bgTasks] : undefined;
 }
 
 /** Whether a member wait request needs a foreground `wait_barrier` notice (barrier semantics or an idle-stall wake threshold). */
@@ -1266,9 +1263,9 @@ export type RackFrame =
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
 	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "pool", "create_wf", "update_wf", "finish_wf", "get_wf", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_wf", "plan", "worktree", "talk", "deliver", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "talk", "deliver", "report", "wait"],
-	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "talk", "deliver", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_wf", "plan", "worktree", "bg_task", "talk", "deliver", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "bg_task", "talk", "deliver", "report", "wait"],
+	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "bg_task", "talk", "deliver", "report", "wait"],
 };
 
 /** Backwards-compatible name: worker's tool set is the default tool set. */

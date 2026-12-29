@@ -29,7 +29,7 @@ function makeWaitParameters(role: "boss" | "member") {
 				description:
 					role === "boss"
 						? 'Active wfId / bg_task ids to watch (e.g. ["wf-1", "bg-1"]); omit to watch all your in-flight work (converges all when mode="all")'
-						: 'Subordinate wfId / bg_task ids to watch (only applies to managers; e.g. ["wf-1", "bg-1"]); omit to watch all in-flight work (converges all when mode="all")',
+						: 'Active bg_task ids (all roles) or subordinate wfIds (managers only, e.g. ["wf-1", "bg-1"]); omit to watch all in-flight work (converges all when mode="all")',
 			}),
 		),
 		events: Type.Optional(

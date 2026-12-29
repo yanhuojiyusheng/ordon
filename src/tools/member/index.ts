@@ -67,7 +67,7 @@ export function createMemberTools(
 			: []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, role, emit, callHost)] : []),
-		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, emit, callHost)] : []),
+		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, role, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
 		...(tools.includes("pool") ? [createMemberPoolTool(generation, emit, callHost)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),

@@ -177,11 +177,46 @@ function makeBgTaskParametersSchema(scope: ToolScope) {
 export const bossBgTaskParametersSchema = makeBgTaskParametersSchema("boss");
 export const memberBgTaskParametersSchema = makeBgTaskParametersSchema("member");
 
-export function bgTaskToolDocs(scope: ToolScope): { description: string; promptSnippet: string } {
+/** Tailored minimal `bg_task` schema for leaf roles (`worker` / `reviewer` / `explorer`): bound to own workspace, max 1 active, no `wfId`/`snapshotId`. */
+export const leafBgTaskParametersSchema = Type.Object({
+	action: Type.Optional(
+		Type.Enum(["start", "status", "cancel"], {
+			description: "start=queue/run heavy command in background (default with command), status=check state & tail log (default without command), cancel=abort/kill",
+		}),
+	),
+	command: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "start: heavy/long-running shell command only (builds, full test suites, benchmarks; never git push or pure sleep; use bash for quick commands)",
+		}),
+	),
+	id: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "status/cancel: optional bg_task id (auto-binds to your active/latest bg_task when omitted)",
+		}),
+	),
+	label: Type.Optional(Type.String({ description: "start: short display label" })),
+	timeoutSeconds: Type.Optional(
+		Type.Integer({ minimum: 10, maximum: 1800, description: "start: timeout in seconds once running (default 600)" }),
+	),
+	tailLines: Type.Optional(
+		Type.Integer({ minimum: 1, maximum: 200, description: "status: redacted tail lines (default 40)" }),
+	),
+});
+
+export function bgTaskToolDocs(scope: ToolScope | "leaf"): { description: string; promptSnippet: string } {
+	if (scope === "leaf") {
+		return {
+			description:
+				"[model-only] Run heavy/long-running commands (builds, full test suites, benchmarks) asynchronously in your bound workspace through the shared host load-aware queue (max 1 active; use bash for quick commands; never git push). Automatically wakes you on completion with summary; wait or cancel before deliver().",
+			promptSnippet: "Run heavy/slow command asynchronously via host queue (start/status/cancel; max 1).",
+		};
+	}
 	const location = scope === "boss" ? "without blocking orchestration" : "in your department worktree";
 	return {
-		description: `[model-only] Run long build/test commands asynchronously ${location} (max 2 concurrent; never git push). Notifies automatically on completion with check summary and commit drift.`,
-		promptSnippet: "Run long build/test commands in background (start/list/status/cancel).",
+		description: `[model-only] Run heavy/long-running build/test commands asynchronously ${location} through the shared host load-aware queue (max 2 active; never git push). Notifies automatically on completion with check summary and commit drift.`,
+		promptSnippet: "Run heavy/long build/test commands in background via host queue (start/list/status/cancel).",
 	};
 }
 

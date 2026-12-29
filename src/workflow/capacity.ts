@@ -193,6 +193,8 @@ export interface CapacityBgTaskView {
 	id: string;
 	label?: string;
 	command: string;
+	status?: "queued" | "running" | "passed" | "failed" | "cancelled" | "timed_out";
+	queuePosition?: number;
 	startedAt: number;
 	/** Epoch ms of the latest stdout/stderr output chunk (used to detect silent/hung background verification commands). */
 	lastOutputAt?: number;

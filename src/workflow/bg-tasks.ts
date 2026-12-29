@@ -1547,7 +1547,7 @@ export class BgTaskManager {
 			const ids = active.map((t) => t.id);
 			const waitHint =
 				cap === 1
-					? `Wait for ${ids[0]} to finish with wait({ ids: [${JSON.stringify(ids[0])}] }) or cancel it with bg_task({ action: "cancel" }) before starting another.`
+					? `Wait for ${ids[0]} to finish with wait({ targets: [${JSON.stringify(ids[0])}] }) or cancel it with bg_task({ action: "cancel" }) before starting another.`
 					: `Wait for one to finish or cancel it with bg_task({ action: "cancel", id }) before starting another.`;
 			return {
 				ok: false,

@@ -306,6 +306,20 @@ export function deliverDeliverableForHost(
 	sender: Member,
 	event: DeliverEvent,
 ): DeliverOutcome {
+	// Refuse formal delivery while the member still owns an in-flight (`queued` or `running`) `bg_task`:
+	// delivering before background checks/builds finish risks mutating the worktree after downstream takeover.
+	const activeBgIds = host.runningBgTaskIdsOf(sender.name);
+	if (activeBgIds.length > 0) {
+		const summaries = host.runningBgTasksOf(sender.name);
+		const desc = summaries
+			.map((t) => `${t.id} [${t.status ?? "running"}${t.queuePosition !== undefined ? ` #${t.queuePosition}` : ""}]`)
+			.join(", ");
+		const idsJson = JSON.stringify(activeBgIds);
+		return {
+			ok: false,
+			text: `Deliverable refused: you still have active background task(s) (${desc || activeBgIds.join(", ")}). Wait for completion with wait({ targets: ${idsJson} }) or cancel with bg_task({ action: "cancel" }) before delivering.`,
+		};
+	}
 	const safeFields = normalizeDeliverableFields(event.fields);
 	const safeBody = renderDeliverableBody(safeFields);
 	const sink: { value?: DeliverOutcome } = {};

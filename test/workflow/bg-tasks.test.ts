@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/ordon.ts";
 import { countDiskRunningBgTasks, readDiskRunningBgTaskIds } from "../../src/rack/member-tasks.ts";
-import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
+import { checkMemberWait, ROLE_TOOLS, waitBarrierBgTasks } from "../../src/rack/rack-protocol.ts";
 import { pauseStateFile, reportFile, ordonPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.ts";
@@ -23,6 +23,7 @@ import {
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { findReusableVerificationPass } from "../../src/workflow/verification.ts";
 import { readTaskVerification } from "../../src/workflow/verification-store.ts";
+import { createWorktree } from "../../src/workflow/worktree.ts";
 import { freshTemplateRepo, trackChild, trackRuntime, waitChildExit } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -463,10 +464,10 @@ it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", a
 	]);
 	saveTeam(rt.paths, rt.team);
 
-	// Worker cannot use bg_task
-	const workerDenied = rt.runBgTask("w1", { command: "echo hi" }, 1);
-	expect(workerDenied.ok).toBe(false);
-	expect(workerDenied.text).toContain("only available to boss and department managers");
+	// Worker gets tailored bg_task (cannot pass wfId/snapshotId; read-only in root when no active task).
+	const workerCrossWtDenied = rt.runBgTask("w1", { command: "echo hi", wfId: "wf-other" }, 1);
+	expect(workerCrossWtDenied.ok).toBe(false);
+	expect(workerCrossWtDenied.text).toContain("cannot pass wfId or snapshotId");
 
 	// Manager initializes its department worktree, then runs bg_task via member tool + handleMemberRpc
 	const deptInit = rt.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" });
@@ -474,6 +475,7 @@ it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", a
 
 	const memberTool = createMemberBgTaskTool(
 		1,
+		"manager",
 		() => true,
 		(req) => rt.handleMemberRpc("lead", req),
 	);
@@ -1988,4 +1990,133 @@ it("shares one host GateQueue across { run } AcceptanceRunner and BgTaskManager:
 		manager.cancelAll("test cleanup");
 		queue.clear();
 	}
+});
+
+it("exposes tailored leaf bg_task to worker/reviewer/explorer with cap=1 wait reminder, auto-bound status/cancel, read-only guards, and deliver() refusal while active", async () => {
+	const dir = freshGitRepo("bg-leaf-roles");
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-leaf",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+	ensureDirs(rt.paths);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Kai", role: "worker", department: "" },
+		{ name: "rev1", codename: "Lin", role: "reviewer", department: "" },
+		{ name: "exp1", codename: "Zhou", role: "explorer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+
+	// 1) ROLE_TOOLS grants bg_task to all member roles, while leaf tool schema strips wfId/snapshotId.
+	for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
+		expect(ROLE_TOOLS[role]).toContain("bg_task");
+	}
+	const workerTool = createMemberBgTaskTool(1, "worker", () => true, (req) => rt.handleMemberRpc("w1", req));
+	const managerTool = createMemberBgTaskTool(1, "manager", () => true);
+	const workerProps = Object.keys((workerTool.parameters as { properties: Record<string, unknown> }).properties);
+	const managerProps = Object.keys((managerTool.parameters as { properties: Record<string, unknown> }).properties);
+	expect(workerProps).not.toContain("wfId");
+	expect(workerProps).not.toContain("snapshotId");
+	expect(managerProps).toContain("wfId");
+	expect(managerProps).toContain("snapshotId");
+
+	// 2) Assign an isolated task to worker w1 so w1 has a bound worktree to run heavy checks in.
+	const wt = createWorktree({ root: dir, taskId: "t-leaf-1", owner: "w1", assigner: "boss" });
+	const internalTasks = (rt as unknown as { tasks: { mutateAssignedTasks: (fn: (m: Map<string, Record<string, unknown>>, d: () => void) => boolean) => void } }).tasks;
+	internalTasks.mutateAssignedTasks((tasks, markDirty) => {
+		tasks.set("t-leaf-1", {
+			taskId: "t-leaf-1",
+			target: "w1",
+			assigner: "boss",
+			assignerLabel: "boss",
+			reportPath: reportFile(rt.paths, "t-leaf-1"),
+			text: "Implement feature",
+			state: "active",
+			createdAt: Date.now(),
+			worktreeId: wt.taskId,
+			generation: 1,
+		});
+		markDirty();
+		return true;
+	});
+
+	// 3) Worker starts a long-running bg_task via tailored tool; runs inside its bound worktree.
+	const releaseFile = join(wt.path, "release-leaf");
+	const holdCmd = `node -e 'const fs=require("node:fs"); const t=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(releaseFile)})){ clearInterval(t); console.log("LEAF_DONE"); process.exit(0); } }, 20);'`;
+	const startRes = await workerTool.execute("w-bg-1", { command: holdCmd, label: "worker check" }, undefined, undefined, {} as never);
+	expect(startRes.isError).toBeFalsy();
+	const bgId = (startRes.details as { checkId?: string })?.checkId;
+	expect(bgId).toBe("bg-1");
+	expect((startRes.content[0] as { text: string }).text).toContain("Dir: task:t-leaf-1");
+
+	// 4) Second concurrent bg_task from the same leaf member is refused with explicit wait reminder.
+	const secondRes = await workerTool.execute("w-bg-2", { command: "echo second" }, undefined, undefined, {} as never);
+	expect(secondRes.isError).toBe(true);
+	const secondText = (secondRes.content[0] as { text: string }).text;
+	expect(secondText).toContain("concurrency limit reached (1 active bg_task");
+	expect(secondText).toContain(`wait({ targets: ["${bgId}"] })`);
+
+	// 5) Worker can omit `id` on status -> auto-binds to bg-1.
+	const statusNoId = await workerTool.execute("w-bg-3", { action: "status" }, undefined, undefined, {} as never);
+	expect(statusNoId.isError).toBeFalsy();
+	expect((statusNoId.content[0] as { text: string }).text).toContain(`[BG TASK ${bgId}]`);
+
+	// 6) Worker can wait() on its active bg_task, and waitBarrierBgTasks forwards it for leaf roles.
+	expect(
+		checkMemberWait({
+			role: "worker",
+			awaitingReply: false,
+			hasRunningBgTasks: true,
+			runningBgTaskIds: new Set([bgId!]),
+			requestedBgTasks: [bgId!],
+			delegatedTasks: [],
+		}),
+	).toEqual({ allowed: true });
+	expect(waitBarrierBgTasks("worker", [bgId!])).toEqual([bgId!]);
+	expect(waitBarrierBgTasks("reviewer", [bgId!])).toEqual([bgId!]);
+
+	// 7) deliver() is REFUSED while worker's bg_task is active, reminding to wait or cancel first.
+	const deliverBlocked = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-blocked",
+		generation: 1,
+		taskId: "t-leaf-1",
+		body: "Finished feature early",
+		fields: { summary: "Finished feature early" },
+	});
+	expect(deliverBlocked.ok).toBe(false);
+	expect(deliverBlocked.text).toContain("Deliverable refused: you still have active background task(s)");
+	expect(deliverBlocked.text).toContain(bgId!);
+	expect(deliverBlocked.text).toContain(`wait({ targets: ["${bgId}"] })`);
+
+	// 8) Auto-bound cancel (no `id` passed) cancels bg-1 cleanly, after which deliver() succeeds!
+	const cancelNoId = await workerTool.execute("w-bg-4", { action: "cancel" }, undefined, undefined, {} as never);
+	expect(cancelNoId.isError).toBeFalsy();
+	expect((cancelNoId.content[0] as { text: string }).text).toContain(`Cancelled background task ${bgId}`);
+	expect(rt.bgTasks.hasRunning("w1")).toBe(false);
+
+	const deliverOk = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-ok",
+		generation: 1,
+		taskId: "t-leaf-1",
+		body: "Finished feature after bg_task settled",
+		fields: { summary: "Finished feature after bg_task settled" },
+	});
+	expect(deliverOk.ok, deliverOk.text).toBe(true);
+
+	// 9) Reviewer / explorer remain strictly read-only when running bg_task (mutating write command refused when unsandboxed or sandboxed).
+	const revMutate = rt.runBgTask("rev1", { command: "rm -rf app.ts" }, 1);
+	expect(revMutate.ok).toBe(false);
+	const expReadOnly = rt.runBgTask("exp1", { command: "git status --short" }, 1);
+	expect(expReadOnly.ok, expReadOnly.text).toBe(true);
+	await waitFor(() => !rt.bgTasks.hasRunning("exp1"), 4_000);
+	expect(rt.bgTasks.status("exp1", expReadOnly.task!.id).task?.status).toBe("passed");
 });

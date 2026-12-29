@@ -1370,6 +1370,10 @@ async function finishTaskLocked(
 	}
 	if (outcome === "cancelled" && target !== "boss") {
 		host.usageTracker.cancelTask(target, metricGen, cleanId, host.usageOf(target));
+		// Leaf members bind bg_task strictly to their current task workspace; cancel it when their task is cancelled.
+		if (host.team.members[target]?.role !== "manager") {
+			host.cancelBgTasksOf(target, `task ${cleanId} cancelled`);
+		}
 	}
 	const kind = outcome === "cancelled" ? "cancelled" : "done";
 	hooks.notifyWaitersTaskEnded([{ taskId: cleanId, target, assigner }], {
