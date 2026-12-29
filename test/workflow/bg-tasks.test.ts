@@ -22,7 +22,7 @@ import {
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { findReusableVerificationPass } from "../../src/workflow/verification.ts";
 import { readTaskVerification } from "../../src/workflow/verification-store.ts";
-import { freshTemplateRepo, trackRuntime, } from "../helpers/fixture.ts";
+import { freshTemplateRepo, trackChild, trackRuntime, waitChildExit } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -60,9 +60,10 @@ async function waitForReal(predicate: () => boolean, timeoutMs = 3_000): Promise
 }
 
 function escapedSleepCommand(pidFile: string): string {
-	// Portable across Linux and macOS (which lacks `setsid`): spawn a detached descendant that inherits stdio and records its PID.
-	const childCode = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 20_000);`;
-	const launcherCode = `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "inherit" }); c.unref();`;
+	// Portable across Linux and macOS (which lacks `setsid`): spawn a detached descendant that inherits stdio and
+	// record its PID synchronously in the launcher before exiting so cleanup never races against `pidFile` creation.
+	const childCode = "setTimeout(() => {}, 20_000);";
+	const launcherCode = `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "inherit" }); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); c.unref();`;
 	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(launcherCode)}`;
 }
 
@@ -738,7 +739,7 @@ it("bg_task settles and releases the log fd when an escaped descendant keeps std
 	const startedAt = Date.now();
 	const res = manager.start({
 		owner: "boss",
-		command: `${escapedSleepCommand(pidFile)} &`,
+		command: escapedSleepCommand(pidFile),
 		dir,
 		dirLabel: ".",
 	});
@@ -768,7 +769,7 @@ it("bg_task timeout settles and releases the log fd despite an escaped descendan
 		const startedAt = Date.now();
 		const res = manager.start({
 			owner: "boss",
-			command: `${escapedSleepCommand(pidFile)} & sleep 20`,
+			command: `${escapedSleepCommand(pidFile)}; sleep 20`,
 			dir,
 			dirLabel: ".",
 			timeoutSeconds: 10,
@@ -798,7 +799,7 @@ it("bg_task cancel settles and releases the log fd despite an escaped descendant
 	const pidFile = join(dir, "escaped.pid");
 	const res = manager.start({
 		owner: "boss",
-		command: `${escapedSleepCommand(pidFile)} & sleep 20`,
+		command: `${escapedSleepCommand(pidFile)}; sleep 20`,
 		dir,
 		dirLabel: ".",
 	});
@@ -1524,7 +1525,7 @@ it("reconciles stale running bg_task when runnerPid is alive but Linux startTick
 	const dir = freshGitRepo("bg-pid-reuse");
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" });
+	const child = trackChild(spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore" }));
 	try {
 		await waitFor(() => typeof child.pid === "number" && child.pid > 0, 2_000);
 		const now = Date.now();
@@ -1561,6 +1562,7 @@ it("reconciles stale running bg_task when runnerPid is alive but Linux startTick
 		expect(manager.peekInterruptedByOwner().get("boss")?.map((t) => t.id)).toEqual(["bg-1"]);
 	} finally {
 		child.kill("SIGKILL");
+		await waitChildExit(child);
 	}
 });
 
@@ -1636,7 +1638,7 @@ it("skips a demoted former manager still listed on dept.manager and routes inter
 	rt.stop();
 });
 
-it("status log fallback reports the actual tail line count instead of the requested limit", () => {
+it("status log fallback reports the actual tail line count instead of the requested limit", async () => {
 	const dir = freshGitRepo("bg-tail-fallback-count");
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
@@ -1656,10 +1658,11 @@ it("status log fallback reports the actual tail line count instead of the reques
 		expect(reported).toBe(shownLines);
 	} finally {
 		manager.cancel("boss", id, "test cleanup");
+		await waitFor(() => Boolean(manager.status("boss", id).task?.finishedAt), 2_000);
 	}
 });
 
-it("status log fallback strips bg log framing so silent logs and tail=1 never report header/footer metadata as output", () => {
+it("status log fallback strips bg log framing so silent logs and tail=1 never report header/footer metadata as output", async () => {
 	const dir = freshGitRepo("bg-tail-fallback-framing");
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
@@ -1701,6 +1704,7 @@ it("status log fallback strips bg log framing so silent logs and tail=1 never re
 		expect(one.text).not.toContain("# finished:");
 	} finally {
 		manager.cancel("boss", id, "test cleanup");
+		await waitFor(() => Boolean(manager.status("boss", id).task?.finishedAt), 2_000);
 	}
 });
 

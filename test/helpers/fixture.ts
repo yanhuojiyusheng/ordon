@@ -63,15 +63,35 @@ export function trackChild(child: ChildProcess, identity?: ProcessIdentity | nul
 	return child;
 }
 
+/** Wait (bounded) for a spawned ChildProcess to be reaped by Node so isolated workers do not reparent dying children to PID 1. */
+export function waitChildExit(child: ChildProcess, timeoutMs = 1_500): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+	if (typeof child.once !== "function") return Promise.resolve();
+	return new Promise<void>((resolve) => {
+		const done = () => {
+			clearTimeout(timer);
+			child.removeListener("exit", done);
+			child.removeListener("error", done);
+			resolve();
+		};
+		const timer = setTimeout(done, timeoutMs);
+		timer.unref();
+		child.once("exit", done);
+		child.once("error", done);
+	});
+}
+
 /**
  * Reap every registered child: kill its descendant tree, then the child itself (only while it is still unreaped).
- * Extracted from `afterEach` so the reclamation path itself can be unit-tested.
+ * Extracted from `afterEach` so the reclamation path itself can be unit-tested. Returns any live children that
+ * were sent `SIGKILL` so async callers (`cleanupTracked`) can await their exit before the worker exits.
  *
  * A child that already exited but whose identity could not be captured is skipped: its pid may have been recycled by
  * an unrelated process, and enumerating that pid's tree would kill innocent descendants. Nothing is lost: once the
  * child died its own descendants were reparented to init, so they are not reachable through that pid anyway.
  */
-export function reapTrackedChildren(): void {
+export function reapTrackedChildren(): ChildProcess[] {
+	const signalled: ChildProcess[] = [];
 	for (const child of children) {
 		if (child.pid === undefined) continue;
 		const exited = child.exitCode !== null || child.signalCode !== null;
@@ -81,12 +101,14 @@ export function reapTrackedChildren(): void {
 		if (!exited) {
 			try {
 				child.kill("SIGKILL");
+				signalled.push(child);
 			} catch {
 				// kill reports ESRCH when the process already exited on its own; reclamation must not turn the whole run red for that.
 			}
 		}
 	}
 	children.clear();
+	return signalled;
 }
 
 const templateRepos = new Map<string, string>();
@@ -235,7 +257,10 @@ export async function cleanupTracked(options: { keepTempDirs?: boolean } = {}): 
 		}
 	}
 	runtimes.clear();
-	reapTrackedChildren();
+	const signalled = reapTrackedChildren();
+	if (signalled.length > 0) {
+		await Promise.all(signalled.map((child) => waitChildExit(child, 500)));
+	}
 	if (!options.keepTempDirs) {
 		for (const dir of tempDirs) {
 			try {

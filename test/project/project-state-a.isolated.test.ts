@@ -1,5 +1,6 @@
 /** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
+import { waitChildExit } from "../helpers/fixture.ts";
 import * as __load0 from "../../src/project/config.js";
 import * as __load9 from "../../src/project/lock.js";
 import * as __load5 from "../../src/project/paths.js";
@@ -1154,6 +1155,7 @@ it("lock wait: with a cross-process hold the busy timeout must wait and succeed 
 		release();
 	} finally {
 		child.kill("SIGKILL");
+		await waitChildExit(child);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

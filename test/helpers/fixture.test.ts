@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { childEnumMode, descendantPids, isProcessAlive, killDescendantTree } from "./process-tree.ts";
-import { cleanupTracked, reapTrackedChildren, trackChild, trackRuntime, trackTempDir } from "./fixture.ts";
+import { cleanupTracked, reapTrackedChildren, trackChild, trackRuntime, trackTempDir, waitChildExit } from "./fixture.ts";
 
 it("trackTempDir: rejects a non-absolute path instead of registering it", () => {
 	expect(() => trackTempDir("ordon-relative-prefix-"), "a relative path must fail loudly").toThrow(/requires an absolute path/);
@@ -102,6 +102,7 @@ it("reapTrackedChildren: an exited child whose pid was recycled must not signal 
 		} catch {
 			// Already gone.
 		}
+		await waitChildExit(shell);
 	}
 });
 
@@ -135,6 +136,7 @@ it("reapTrackedChildren: an auto-captured identity still reaps a child whose exi
 		} catch {
 			// Already gone.
 		}
+		await waitChildExit(shell);
 	}
 });
 
@@ -159,5 +161,16 @@ it("reapTrackedChildren: a live child and its grandchild are still reaped", asyn
 		} catch {
 			// Already gone.
 		}
+		await waitChildExit(shell);
 	}
+});
+
+it("cleanupTracked: awaits exit of signalled tracked children before resolving", async () => {
+	const sleeper = trackChild(spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" }));
+	expect(sleeper.exitCode === null && sleeper.signalCode === null).toBe(true);
+	await cleanupTracked();
+	expect(
+		sleeper.exitCode !== null || sleeper.signalCode !== null,
+		"cleanupTracked must reap tracked children before returning so isolated workers never reparent dying children to PID 1",
+	).toBe(true);
 });

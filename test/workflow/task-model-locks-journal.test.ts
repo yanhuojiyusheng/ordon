@@ -10,7 +10,7 @@ function setLoose(tasks: Map<string, AssignedTaskRecord>, id: string, record: ob
 
 import { fileURLToPath } from "node:url";
 import { spawnProbe } from "../helpers/child-probe.ts";
-import { freshProject } from "../helpers/fixture.ts";
+import { freshProject, trackChild, waitChildExit } from "../helpers/fixture.ts";
 import { ordonPaths, notesFile, } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, } from "../../src/team/team.ts";
 import * as __load4 from "../../src/tools/boss/finish-wf.ts";
@@ -197,7 +197,7 @@ it("task-model/claim: cross-process worktreeClaim judges liveness by owner pid â
 	const deadPid = Number(String(dead.stdout).trim());
 	expect(Number.isInteger(deadPid) && deadPid > 0, `should get the pid of an exited child process: ${JSON.stringify(dead.stdout)}`).toBeTruthy();
 	// Live process: the parent keeps holding the stdin pipe so the child's `process.stdin.resume()` stays alive (no wall clock, so it does not exit early on a slow machine).
-	const alive = spawn(process.execPath, ["-e", "process.stdin.resume();"], { stdio: ["pipe", "ignore", "ignore"] });
+	const alive = trackChild(spawn(process.execPath, ["-e", "process.stdin.resume();"], { stdio: ["pipe", "ignore", "ignore"] }));
 	try {
 		expect(Number.isInteger(alive.pid) && alive.pid !== undefined && alive.pid > 0, "should get a live child process pid").toBeTruthy();
 		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
@@ -238,6 +238,7 @@ it("task-model/claim: cross-process worktreeClaim judges liveness by owner pid â
 	} finally {
 		alive.stdin?.destroy();
 		alive.kill("SIGKILL");
+		await waitChildExit(alive);
 	}
 });
 

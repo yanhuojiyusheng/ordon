@@ -1,5 +1,6 @@
 /** Migrated from the old `scripts/unit/project-state.mjs` (native Vitest); case titles kept verbatim. */
 import { afterEach, expect, it, vi } from "vitest";
+import { waitChildExit } from "../helpers/fixture.ts";
 import { runOrdonCommand } from "../../src/index.js";
 import * as __load20 from "../../src/extension/plan-entry.js";
 import * as __load17 from "../../src/extension/ordon.js";
@@ -595,12 +596,16 @@ it("lock hardening: the worktree-locks registry persists against POSIX races, cr
 		expect(!git(dir2, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-rollback-1"]).ok, "after an index write failure the just-created orphan branch must be rolled back").toBeTruthy();
 		expect(!existsSync(join(paths2.root, "worktrees", "t-rollback-1")), "after an index write failure the just-created checkout dir must be rolled back").toBeTruthy();
 		holder.kill("SIGKILL");
+		await waitChildExit(holder);
 		holder = undefined;
 		// After the lock is released the same taskId can be created normally again (unpoisoned)
 		const rec = createWorktree({ root: dir2, taskId: "t-rollback-1" });
 		expect(existsSync(rec.path), "after releasing the lock the same taskId should create a worktree normally").toBeTruthy();
 	} finally {
-		holder?.kill("SIGKILL");
+		if (holder) {
+			holder.kill("SIGKILL");
+			await waitChildExit(holder);
+		}
 		rmSync(dir2, { recursive: true, force: true });
 	}
 

@@ -19,7 +19,11 @@ afterEach(() => {
 });
 
 function escapedSleepCommand(pidFile: string): string {
-	return `setsid bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 20'`;
+	// Spawn a detached descendant holding inherited stdio and record its PID synchronously in the launcher before
+	// exiting so `killRecordedProcess(pidFile)` never races against PID-file creation and leaks a 20s orphan.
+	const childCode = "setTimeout(() => {}, 20_000);";
+	const launcherCode = `const { spawn } = require("node:child_process"); const c = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "inherit" }); require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); c.unref();`;
+	return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(launcherCode)}`;
 }
 
 function killRecordedProcess(pidFile: string): void {
@@ -41,7 +45,7 @@ it("settles with timeout when an escaped child keeps stdio pipes open after proc
 	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-timeout-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
-	const command = `${escapedSleepCommand(pidFile)} & sleep 20`;
+	const command = `${escapedSleepCommand(pidFile)}; sleep 20`;
 	const runner = new AcceptanceRunner();
 
 	try {
@@ -75,7 +79,7 @@ it("settles after exit when an escaped child keeps stdio pipes open without a ti
 	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-exit-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
-	const command = `${escapedSleepCommand(pidFile)} &`;
+	const command = escapedSleepCommand(pidFile);
 	const runner = new AcceptanceRunner();
 
 	try {
@@ -108,7 +112,7 @@ it("settles as aborted when cancelled while an escaped child keeps stdio pipes o
 	const dir = mkdtempSync(join(tmpdir(), "ordon-accept-cancel-escape-"));
 	tmpDirs.push(dir);
 	const pidFile = join(dir, "escaped.pid");
-	const command = `${escapedSleepCommand(pidFile)} & sleep 20`;
+	const command = `${escapedSleepCommand(pidFile)}; sleep 20`;
 	const runner = new AcceptanceRunner();
 
 	try {
