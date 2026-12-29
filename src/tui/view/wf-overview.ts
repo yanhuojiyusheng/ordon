@@ -652,6 +652,19 @@ function drawTreeConnectors(
 			if (sx < vp.x || sx >= vp.x + vp.w || sy < vp.y || sy >= vp.y + vp.h) continue;
 			canvas.setCell(sx, sy, arrowChar, a.style);
 		}
+		// Joints where a connector leaves its parent's border (`│──` → `├──`, bottom `──` → `┬`), keeping the border style.
+		const RIGHT_JOINT: Record<string, string> = ascii
+			? { "|": "+" }
+			: { "│": "├", "┃": "┣", "║": "╟", "┆": "├", "╎": "├" };
+		const BOTTOM_JOINT: Record<string, string> = ascii ? { "-": "+" } : { "─": "┬", "━": "┳", "═": "╤", "┄": "┬", "╌": "┬" };
+		for (const c of connectors) {
+			if (c.targets.length === 0) continue;
+			const sx = vp.x + (c.kind === "right" ? c.fromX - 1 : c.fromX) - panX;
+			const sy = vp.y + (c.kind === "right" ? c.fromY : c.fromY - 1) - panY;
+			if (sx < vp.x || sx >= vp.x + vp.w || sy < vp.y || sy >= vp.y + vp.h) continue;
+			const joint = (c.kind === "right" ? RIGHT_JOINT : BOTTOM_JOINT)[canvas.getChar(sx, sy) ?? ""];
+			if (joint) canvas.setCell(sx, sy, joint, canvas.getStyle(sx, sy));
+		}
 	});
 }
 

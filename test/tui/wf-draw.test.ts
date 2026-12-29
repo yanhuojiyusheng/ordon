@@ -673,6 +673,28 @@ describe("workflow graph drawing", () => {
 		expect(findYuanBorder(ovRun0)?.fg).toBe(palette.style("accent").fg);
 	});
 
+	it("draws a border joint where global-overview connectors leave the Boss root card", () => {
+		for (const ascii of [false, true]) {
+			const palette = createPalette(fakeTheme(), ascii, "en");
+			const c = new Canvas(140, 16);
+			drawWorkflowsOverview(c, [sampleWorkflow()], { x: 0, y: 0, w: 140, h: 16 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+				state: { cursor: 0, focus: "graph", overview: true },
+			});
+			const lines = c.toLines().map(strip);
+			const y0 = lines.findIndex((l) => l.includes("BOSS"));
+			expect(y0, lines.join("\n")).toBeGreaterThanOrEqual(0);
+			const x0 = lines[y0]!.indexOf(ascii ? "+" : "╭");
+			const x1 = lines[y0]!.indexOf(ascii ? "+" : "╮", x0 + 1);
+			// The Boss card exits on its subtitle row (exitY = 2): `│──` must become `├──`.
+			expect(c.getChar(x1, y0 + 2), lines.join("\n")).toBe(ascii ? "+" : "├");
+			expect(c.getChar(x1 + 1, y0 + 2)).toBe(ascii ? "-" : "─");
+		}
+	});
+
 	it("highlights workflow exit nodes prominently on both external tails and inline mid-graph exits", () => {
 		const wf: ViewWorkflow = {
 			id: "wf-exits",
