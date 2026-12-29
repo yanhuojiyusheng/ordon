@@ -58,7 +58,7 @@ describe("workflow graph drawing", () => {
 		expect(text).toContain("↺ 1/3"); // loop counter on the lane
 		expect(text).toContain("▲"); // upward loop entry arrow under impl
 		expect(text).toContain("╎✗"); // fail label under review
-		expect(text).toContain("─▶⇥"); // external exit tail on terminal output node
+		expect(text).toContain("├──⇥"); // quiet external exit tail on terminal output node
 		expect(text).toContain("▸│ xiaozhou"); // entry marker left of layer-0 entry node
 		expect(text).toMatch(/ro ├─╮/); // fork joint on the source border
 		expect(text).toMatch(/├─▶│ laoxu/); // fan-in joins into one arrow
@@ -413,7 +413,7 @@ describe("workflow graph drawing", () => {
 		expect(sawBackDot).toBe(true);
 	});
 
-	it("renders aligned external exit tails (─▶⇥) on both stacked terminal output nodes even when the upper output has a back-edge", () => {
+	it("renders aligned external exit tails (──⇥) on both stacked terminal output nodes even when the upper output has a back-edge", () => {
 		const wf = sampleWorkflow({
 			nodes: [
 				wfNode("repair", { state: "running", label: "Min", isEntry: true }),
@@ -447,8 +447,8 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const rendered = canvas.toLines().map(strip).join("\n");
-		const tailMatches = rendered.match(/─▶⇥/g) ?? [];
-		expect(tailMatches.length, `both listingFinal and costFinal must render external ─▶⇥ exit tails:\n${rendered}`).toBe(2);
+		const tailMatches = rendered.match(/──⇥/g) ?? [];
+		expect(tailMatches.length, `both listingFinal and costFinal must render external ──⇥ exit tails:\n${rendered}`).toBe(2);
 	});
 
 	it("renders pool nodes with distinct double-line frames (╔═╗/║/╚═╝), ⊞ pool badges, double-border edge joints, queued timers, and pill markers", () => {
@@ -509,7 +509,7 @@ describe("workflow graph drawing", () => {
 		expect(zhRendered).toContain("╝");
 		expect(zhRendered).toContain("║");
 		// Double-line right/bottom edge joints (`╟` on exit / forward edge, `╤` on bottom back-edge).
-		expect(zhRendered).toContain("╟─▶⇥");
+		expect(zhRendered).toContain("╟──⇥");
 		expect(zhRendered).toContain("╤");
 		// Pool icon `⊞` appears on both unclaimed (`finalcheck`) and claimed (`Evan`) pool cards.
 		expect(zhRendered).toContain("⊞ finalcheck");
@@ -741,30 +741,30 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const rendered = canvas.toLines().map(strip).join("\n");
-		// Terminal exit draws green `─▶` + inverted bold green `⇥`, plus the localized exit word on the bottom border when room fits.
-		expect(rendered).toContain("─▶⇥");
-		expect(rendered).toContain("出口");
+		// Terminal exit draws a quiet green `──⇥` tail (no inverse block, no repeated exit word on the card border).
+		expect(rendered).toContain("──⇥");
+		expect(rendered).not.toContain("出口");
 		const finalBox = layout.boxes.get("final_exit_node")!;
 		const tailTipStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1);
+		expect(canvas.getChar(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1)).toBe("⇥");
 		expect(tailTipStyle?.fg).toBe(palette.style("success").fg);
-		expect(tailTipStyle?.bold).toBe(true);
-		expect(tailTipStyle?.inverse).toBe(true);
-		const tailArrowStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1);
-		expect(tailArrowStyle?.fg).toBe(palette.style("success").fg);
+		expect(tailTipStyle?.inverse).toBeFalsy();
+		const tailLineStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1);
+		expect(tailLineStyle?.fg).toBe(palette.style("success").fg);
 
-		// Mid-graph exit (has outgoing forward edge, so `inlineExit = true`) renders an inverted bold green `⇥` badge on its bottom border.
+		// Mid-graph exit (has outgoing forward edge, so `inlineExit = true`) renders a plain bold green `⇥` on its bottom border.
 		const midBox = layout.boxes.get("mid_exit_node")!;
 		const midBottomY = 1 + midBox.y + midBox.h - 1;
-		let foundInlineInverse = false;
+		let foundInline = false;
 		for (let cx = 1 + midBox.x; cx < 1 + midBox.x + midBox.w; cx += 1) {
 			if (canvas.getChar(cx, midBottomY) === "⇥") {
 				const st = canvas.getStyle(cx, midBottomY);
-				if (st && st.fg === palette.style("success").fg && st.bold && st.inverse) {
-					foundInlineInverse = true;
+				if (st && st.fg === palette.style("success").fg && st.bold && !st.inverse) {
+					foundInline = true;
 				}
 			}
 		}
-		expect(foundInlineInverse, `mid-graph exit node must render an inverted bold green ⇥ badge:\n${rendered}`).toBe(true);
+		expect(foundInline, `mid-graph exit node must render a plain bold green ⇥ on its bottom border:\n${rendered}`).toBe(true);
 	});
 
 	it("draws unrelated crossings as bridges while same-net fan-out / fan-in buses keep real junctions", () => {

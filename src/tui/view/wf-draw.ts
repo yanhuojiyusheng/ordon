@@ -484,7 +484,7 @@ export function drawWorkflowGraph(
 					const exitChar = ascii ? "#" : "⇥";
 					const exitX = x + used - 2;
 					if (canvas.getChar(exitX, y) === exitChar) {
-						canvas.setCell(exitX, y, exitChar, palette.style("success", { bold: true, inverse: !selected }));
+						canvas.setCell(exitX, y, exitChar, selected ? { ...palette.style("success", { bold: true }), inverse: true } : palette.style("success", { bold: true }));
 					}
 				}
 				continue;
@@ -528,7 +528,7 @@ export function drawWorkflowGraph(
 				const ms = node.readOnly ? palette.style("dim") : palette.style("warning", { bold: true });
 				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
 			}
-			// Bottom border: state word / clock · ×N; terminal output nodes draw an external `─▶⇥` tail when room is free.
+			// Bottom border: state word / clock · ×N; terminal output nodes draw a quiet external `──⇥` tail when room is free.
 			const runSince = node.state === "running" && !isQueued ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
 			const waitSince = isMemberWaiting ? (node.memberWaitSince ?? runSince) : undefined;
 			let status = isQueuedGate
@@ -567,35 +567,25 @@ export function drawWorkflowGraph(
 			const statusW = outPort !== undefined ? rightLimit - (inlineExit ? 4 : 1) : box.w - (inlineExit ? 4 : 3);
 			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, frame, Math.max(1, statusW), true, ascii);
 			const exitGlyph = ascii ? "#" : "⇥";
-			const exitWord = pickLang(lang, TXT.wf.exitBadge);
-			const exitBadgeStyle = palette.style("success", { bold: true, inverse: true });
+			const exitStyle = palette.style("success", { bold: true });
 			const spareRight = rightLimit - 1 - statusUsed;
 			if (inlineExit) {
-				const fullBadge = ` ${exitGlyph} ${exitWord} `;
-				const shortBadge = ` ${exitGlyph} `;
-				const fullW = visibleWidth(fullBadge);
-				if (spareRight >= fullW) {
-					canvas.drawText(x + rightLimit - fullW, y + box.h - 1, fullBadge, exitBadgeStyle, fullW, false, ascii);
-				} else if (spareRight >= 3) {
-					canvas.drawText(x + rightLimit - 3, y + box.h - 1, shortBadge, exitBadgeStyle, 3, false, ascii);
+				// No room for a tail (mid-graph exit or crowded gutter): a plain green `⇥` on the bottom border.
+				if (spareRight >= 3) {
+					canvas.drawText(x + rightLimit - 3, y + box.h - 1, ` ${exitGlyph} `, exitStyle, 3, false, ascii);
 				} else {
-					canvas.setCell(x + rightLimit - 1, y + box.h - 1, exitGlyph, exitBadgeStyle);
+					canvas.setCell(x + rightLimit - 1, y + box.h - 1, exitGlyph, exitStyle);
 				}
 			}
 			if (tailFree) {
 				const finished = node.state === "passed" || node.state === "done";
-				const tailStyle = palette.style("success", { bold: finished });
+				const tailStyle = palette.style("success", finished ? {} : { dim: true });
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
 				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
 				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, frame);
 				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
-				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
-				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, exitBadgeStyle);
-				const wordTag = ` ${exitWord} `;
-				const wordW = visibleWidth(wordTag);
-				if (spareRight >= wordW) {
-					canvas.drawText(x + rightLimit - wordW, y + box.h - 1, wordTag, palette.style("success", { bold: true }), wordW, false, ascii);
-				}
+				canvas.setCell(x + box.w + 1, y + 1, ascii ? "-" : "─", tailStyle);
+				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, finished ? exitStyle : palette.style("success"));
 			}
 		}
 

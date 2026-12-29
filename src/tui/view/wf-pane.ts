@@ -457,7 +457,7 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 		...(node.isOutput
 			? [
 					dot,
-					[` ${ascii ? "#" : "⇥"} ${pickLang(lang, TXT.wf.exitBadge)} `, palette.style("success", { bold: true, inverse: true })] as Segment,
+					[`${ascii ? "#" : "⇥"} ${pickLang(lang, TXT.wf.exitBadge)}`, palette.style("success", { bold: true })] as Segment,
 				]
 			: []),
 	];
