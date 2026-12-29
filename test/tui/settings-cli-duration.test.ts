@@ -23,7 +23,12 @@ function durationPatch(key: string, value: string): number | undefined {
 	return (res.patch as Record<string, number | undefined>)[key];
 }
 
-const DURATION_KEYS = ["taskTimeoutMs", "maxTaskDurationMs"] as const;
+const DURATION_KEYS = [
+	"taskTimeoutMs",
+	"maxTaskDurationMs",
+	"lowConcurrencyAlertMs",
+	"memberLongTaskAlertMs",
+] as const;
 
 it("settings/cli-duration: illegal durations are always rejected for taskTimeoutMs/maxTaskDurationMs, never silently written as 0 or NaN", () => {
 	for (const key of DURATION_KEYS) {
@@ -126,6 +131,8 @@ function createPanelHarness(initial: Partial<OrdonConfig>) {
 				...cfg,
 				...(patch.taskTimeoutMs !== undefined ? { taskTimeoutMs: patch.taskTimeoutMs } : {}),
 				...(patch.maxTaskDurationMs !== undefined ? { maxTaskDurationMs: patch.maxTaskDurationMs } : {}),
+				...(patch.lowConcurrencyAlertMs !== undefined ? { lowConcurrencyAlertMs: patch.lowConcurrencyAlertMs } : {}),
+				...(patch.memberLongTaskAlertMs !== undefined ? { memberLongTaskAlertMs: patch.memberLongTaskAlertMs } : {}),
 				...(patch.waitTimeoutMs !== undefined ? { waitTimeoutMs: patch.waitTimeoutMs } : {}),
 				...(patch.stallTimeoutMs !== undefined ? { stallTimeoutMs: patch.stallTimeoutMs } : {}),
 				...(patch.notifyCoalesceMs !== undefined ? { notifyCoalesceMs: patch.notifyCoalesceMs } : {}),
@@ -421,4 +428,34 @@ it("settings/scope copy: the panel states snapshot teams read only their own con
 	expect(zhScreen, "zh scope description must mention the snapshot-team exception").toContain("仅读自身快照");
 	expect(zhScreen, "zh scope description must still describe the normal merge order").toContain("读取按 全局 → 项目 → 团队 合并");
 	expect(zhScreen, "zh scope description must not claim reads always merge").not.toContain("始终");
+});
+
+it("settings/long-tail reminders: lowConcurrencyAlertMs (default 30m) and memberLongTaskAlertMs (default 1h) work across summary, CLI, and TUI panel", () => {
+	expect(DEFAULT_CONFIG.lowConcurrencyAlertMs).toBe(30 * 60_000);
+	expect(DEFAULT_CONFIG.memberLongTaskAlertMs).toBe(60 * 60_000);
+
+	const summary = formatSettingsSummary({ ...DEFAULT_CONFIG }, "config.json");
+	expect(summary).toContain("lowConcurrencyAlertMs");
+	expect(summary).toContain("30m");
+	expect(summary).toContain("memberLongTaskAlertMs");
+	expect(summary).toContain("60m");
+
+	const h = createPanelHarness({});
+	h.selectByLabel("Low-Concurrency Tail Alert (m)");
+	h.panel.handleInput("\x1b[D"); // -5m -> 25m
+	expect(h.getConfig().lowConcurrencyAlertMs).toBe(25 * 60_000);
+	h.panel.handleInput("\r");
+	h.panel.handleInput("\x15");
+	h.panel.handleInput("0");
+	h.panel.handleInput("\r");
+	expect(h.getConfig().lowConcurrencyAlertMs).toBe(0);
+
+	h.selectByLabel("Employee Long-Task Nudge (m)");
+	h.panel.handleInput("\x1b[C"); // +10m -> 70m
+	expect(h.getConfig().memberLongTaskAlertMs).toBe(70 * 60_000);
+	h.panel.handleInput("\r");
+	h.panel.handleInput("\x15");
+	for (const ch of "45m") h.panel.handleInput(ch);
+	h.panel.handleInput("\r");
+	expect(h.getConfig().memberLongTaskAlertMs).toBe(45 * 60_000);
 });

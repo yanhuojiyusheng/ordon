@@ -520,6 +520,8 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 | `stallTimeoutMs` | `120000` |
 | `taskTimeoutMs` | `900000` |
 | `maxTaskDurationMs` | `0` |
+| `lowConcurrencyAlertMs` | `1800000` |
+| `memberLongTaskAlertMs` | `3600000` |
 | `waitTimeoutMs` | `3600000` |
 | `notifyCoalesceMs` | `3000` |
 | `bossDelivery` | `"auto"` |

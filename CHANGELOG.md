@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **Configurable Low-Concurrency Long-Tail Reminder (`lowConcurrencyAlertMs`) & Employee Single-Task Reminder (`memberLongTaskAlertMs`)**: Added two domain-agnostic long-tail safeguards configurable in `config.json` and `/ordon settings` (CLI & TUI panel, hot-applied live) (`src/workflow/capacity.ts`, `src/workflow/runtime-delivery.ts`, `src/workflow/runtime.ts`, `src/workflow/tasks/execution.ts`, `src/team/types.ts`, `src/project/config.ts`, `src/tui/settings/`):
+  - **Isomorphic Low-Concurrency Tail Alert (`lowConcurrencyAlertMs`, default `30m`, `0` disables)**: Applies symmetrically to Boss and every sitting Manager — computes `totalUnits` (each direct non-pooled member, direct `pool`, and direct child department counts as `1` unit), exempts any echelon with an active child department (including a child manager suspended in `wait()`) or concurrency above `max(1, floor(totalUnits * 0.3))`, and wakes the superior (including a waiting Manager) once an active direct/pool member task crosses the threshold;
+  - **Employee Single-Task System Nudge (`memberLongTaskAlertMs`, default `1h`, `0` disables)**: Applies exclusively to ordinary employees (`worker`, `reviewer`, `explorer`; never Boss or Managers), injecting a concise steer reminder after a single active task runs past the threshold without delivering and cancelling cleanly on delivery, pause, or disable.
+
 ### Changed
 
 - Raised standing direct `pool` span weighting in `permanentDirectSpan` from `50%` to `80%` (`Math.max(1, Math.ceil(count * 0.8))`, temporary pools still exempt) so large direct pools surface department-organization reminders earlier.

@@ -520,6 +520,8 @@ One project directory holds one `.pi/ordon/`; two bosses never share state. Mult
 | `stallTimeoutMs` | `120000` |
 | `taskTimeoutMs` | `900000` |
 | `maxTaskDurationMs` | `0` |
+| `lowConcurrencyAlertMs` | `1800000` |
+| `memberLongTaskAlertMs` | `3600000` |
 | `waitTimeoutMs` | `3600000` |
 | `notifyCoalesceMs` | `3000` |
 | `bossDelivery` | `"auto"` |

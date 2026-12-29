@@ -24,6 +24,7 @@ import {
 	TAIL_ALERT_WAKE_MAX_RETRIES,
 	TAIL_ALERT_WAKE_RETRY_MS,
 	TAIL_LONG_TASK_MS,
+	TAIL_LOW_CONCURRENCY_ALERT_MS,
 	TAIL_NO_PROGRESS_MS,
 	TAIL_REWORK_ROUND_MS,
 	TailAlertTracker,
@@ -1242,6 +1243,7 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 	saveTeam(paths, team);
 
 	const bossPayloads: string[] = [];
+	const bossViz: Array<{ kind: string; from?: string; to?: string; messageKind?: string; summary?: string }> = [];
 	const rt = new OrdonRuntime({
 		cwd: dir,
 		sessionId: "sess-tail-runtime-wake",
@@ -1249,6 +1251,9 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 		deliverToBoss: (text) => {
 			bossPayloads.push(text);
 			return true;
+		},
+		onViz: (event) => {
+			bossViz.push(event as { kind: string; from?: string; to?: string; messageKind?: string; summary?: string });
 		},
 	});
 	rt.pool.say = async () => {};
@@ -1278,6 +1283,17 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 		expect(tailAlertWakes()[0]).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
 		expect(tailAlertWakes()[0]).toContain("no progress");
 		expect((tailAlertWakes()[0]!.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+		expect(
+			bossViz.some(
+				(e) =>
+					e.kind === "message" &&
+					e.from === "system" &&
+					e.to === "boss" &&
+					e.messageKind === "system" &&
+					e.summary?.includes("[Tail-alert]"),
+			),
+			"boss tail-alert wake must animate from the top-right system node",
+		).toBe(true);
 
 		// One wake per alert: the committed cooldown holds the next 10 minutes, then the same straggler alerts again.
 		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS - 1);
@@ -2039,6 +2055,359 @@ it("capacity: hire, dept, and create_wf tool receipts append a single-line [Capa
 		expect(mgrHire.ok, mgrHire.text).toBe(true);
 		expect(mgrHire.text).toContain("[Capacity] W 1/3 (idle: e2, w2) · R 0/1 (idle: e3)");
 	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("tail-alert Trigger L: isomorphic low-concurrency math (30% floor, pool=1 unit, dept=1 unit, waiting manager counts as working)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-low-conc-unit-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "e1", codename: "Eve", role: "explorer", department: "" },
+		{ name: "p1", codename: "Pia", role: "worker", department: "" },
+		{ name: "p2", codename: "Pax", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "" },
+	]);
+	team.pools = [
+		{ name: "pool-a", role: "worker", department: "", members: ["p1", "p2"], createdAt: new Date().toISOString() },
+	];
+	createDepartment(team, paths, { name: "eng", manager: "m1" });
+	hireMembers(team, paths, [
+		{ name: "ew1", codename: "Eli", role: "worker", department: "eng" },
+		{ name: "er1", codename: "Ena", role: "reviewer", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	// Boss topology: 2 direct members (w1, e1) + 1 pool (pool-a) + 1 child dept (eng) = 4 units -> floor(4 * 0.3) = 1.
+	const now = 5_000_000;
+	const longDirectWorker: CapacityTaskView = {
+		taskId: "t-w1",
+		workflowId: "wf-w1",
+		workflowNodeId: "impl",
+		target: "w1",
+		assigner: "boss",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 60_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 60_000,
+		lastProgressAt: now - 5_000,
+	};
+	const longDirectExplorer: CapacityTaskView = {
+		taskId: "t-e1",
+		workflowId: "wf-e1",
+		target: "e1",
+		assigner: "boss",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		lastProgressAt: now - 5_000,
+	};
+	const longPool1: CapacityTaskView = {
+		taskId: "t-p1",
+		target: "p1",
+		pool: "pool-a",
+		assigner: "boss",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		lastProgressAt: now - 5_000,
+	};
+	const longPool2: CapacityTaskView = {
+		taskId: "t-p2",
+		target: "p2",
+		pool: "pool-a",
+		assigner: "boss",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		lastProgressAt: now - 5_000,
+	};
+
+	// 1) Before 30m: no Trigger L alert.
+	const earlyFooter = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [{ ...longDirectWorker, startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS + 1_000, createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS + 1_000 }],
+		now,
+	});
+	expect(earlyFooter).not.toContain("[Tail-alert] Low concurrency");
+
+	// 2) Single direct worker >= 30m (1/4 active, no child dept working) -> fires Trigger L.
+	const singleDirect = buildCapacityFooter({ owner: "boss", team, tasks: [longDirectWorker], now });
+	expect(singleDirect).toContain("[Tail-alert] Low concurrency (1/4 active, no child dept working)");
+	expect(singleDirect).toContain("w1(worker) on wf-w1/impl");
+	expect(singleDirect).toContain("consider handing off to a department, sending help, or continuing to wait");
+
+	// 3) Single direct explorer >= 30m also fires Trigger L (not restricted to workers).
+	const singleExplorer = buildCapacityFooter({ owner: "boss", team, tasks: [longDirectExplorer], now });
+	expect(singleExplorer).toContain("[Tail-alert] Low concurrency (1/4 active, no child dept working)");
+	expect(singleExplorer).toContain("e1(explorer) on wf-e1");
+
+	// 4) Single pool member >= 30m -> fires Trigger L.
+	const singlePool = buildCapacityFooter({ owner: "boss", team, tasks: [longPool1], now });
+	expect(singlePool).toContain("[Tail-alert] Low concurrency (1/4 active, no child dept working)");
+	expect(singlePool).toContain("p1(worker, pool:pool-a)");
+
+	// 5) Two pool members active (2 > lowCap=1) -> exempt!
+	const twoPool = buildCapacityFooter({ owner: "boss", team, tasks: [longPool1, longPool2], now });
+	expect(twoPool).not.toContain("[Tail-alert] Low concurrency");
+
+	// 6) One direct + one pool member active (2 > lowCap=1) -> exempt!
+	const directPlusPool = buildCapacityFooter({ owner: "boss", team, tasks: [longDirectWorker, longPool1], now });
+	expect(directPlusPool).not.toContain("[Tail-alert] Low concurrency");
+
+	// 7) Child department manager in `wait()` counts as working -> Boss exempt!
+	const childMgrWaiting = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [longDirectWorker],
+		waitingMembers: new Set(["m1"]),
+		now,
+	});
+	expect(childMgrWaiting).not.toContain("[Tail-alert] Low concurrency");
+
+	// 8) lowConcurrencyAlertMs: 0 disables Trigger L cleanly.
+	const disabled = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [longDirectWorker],
+		lowConcurrencyAlertMs: 0,
+		now,
+	});
+	expect(disabled).not.toContain("[Tail-alert] Low concurrency");
+
+	// 9) Isomorphic Manager view (`eng`: ew1 + er1 => totalUnits=2, lowCap=1):
+	//    ew1 runs >= 30m while m1 is in `wait()` -> Boss is exempt, Manager `m1` fires Trigger L!
+	const deptWorkerTask: CapacityTaskView = {
+		taskId: "t-ew1",
+		target: "ew1",
+		assigner: "m1",
+		assignerDepartment: "eng",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		lastProgressAt: now - 5_000,
+	};
+	const bossWhileDeptWorks = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [deptWorkerTask],
+		waitingMembers: new Set(["m1"]),
+		now,
+	});
+	expect(bossWhileDeptWorks).not.toContain("[Tail-alert] Low concurrency");
+
+	const mgrLowConc = buildCapacityFooter({
+		owner: "m1",
+		team,
+		tasks: [deptWorkerTask],
+		waitingMembers: new Set(["m1"]),
+		now,
+	});
+	expect(mgrLowConc).toContain("[Tail-alert] Low concurrency (1/2 active, no child dept working)");
+	expect(mgrLowConc).toContain("ew1(worker) on t-ew1");
+
+	// 10) High concurrency inside `eng` (both ew1 and er1 active, 2 > lowCap=1) -> manager exempt!
+	const deptReviewerTask: CapacityTaskView = {
+		taskId: "t-er1",
+		target: "er1",
+		assigner: "m1",
+		assignerDepartment: "eng",
+		state: "active",
+		createdAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		startedAt: now - TAIL_LOW_CONCURRENCY_ALERT_MS - 1_000,
+		lastProgressAt: now - 5_000,
+	};
+	const mgrHighConc = buildCapacityFooter({
+		owner: "m1",
+		team,
+		tasks: [deptWorkerTask, deptReviewerTask],
+		waitingMembers: new Set(["m1"]),
+		now,
+	});
+	expect(mgrHighConc).not.toContain("[Tail-alert] Low concurrency");
+});
+
+it("runtime low-concurrency wake: wakes a sitting manager suspended in wait() while keeping Boss exempt", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-mgr-lowconc-wake-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "Mia", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "eng", manager: "m1" });
+	hireMembers(team, paths, [
+		{ name: "ew1", codename: "Eli", role: "worker", department: "eng" },
+		{ name: "er1", codename: "Ena", role: "reviewer", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const bossPayloads: string[] = [];
+	const memberInserts: Array<{ member: string; text: string; mode?: string }> = [];
+	const vizEvents: Array<{ kind: string; from?: string; to?: string; messageKind?: string; summary?: string }> = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-mgr-lowconc-wake",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+		onViz: (event) => {
+			vizEvents.push(event as { kind: string; from?: string; to?: string; messageKind?: string; summary?: string });
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, skipped: true });
+	rt.pool.insert = async (member: string, text: string, _deliveryId?: string, mode?: "steer" | "followUp") => {
+		memberInserts.push({ member, text, mode });
+		return "";
+	};
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		rt.updateConfig({ lowConcurrencyAlertMs: 120_000, memberLongTaskAlertMs: 0 });
+		const task = await rt.createTask("ew1", "Long module rewrite", "m1");
+		await vi.advanceTimersByTimeAsync(0);
+
+		// Simulate manager `m1` entering `wait()` for its subordinate task.
+		rt.tracker.observe("m1", { kind: "waiting", deadlineAt: Date.now() + 3_600_000 });
+		rt.armWaitBarrier("m1", { tasks: [task.taskId], mode: "all" });
+		(rt as unknown as { delivery: { armAllTailAlertWakes: () => void } }).delivery.armAllTailAlertWakes();
+		bossPayloads.length = 0;
+		memberInserts.length = 0;
+
+		await vi.advanceTimersByTimeAsync(119_999);
+		expect(memberInserts.filter((m) => m.member === "m1")).toHaveLength(0);
+
+		// Crossing 120s wakes manager `m1` via steer while Boss remains exempt (child dept `eng` is working).
+		await vi.advanceTimersByTimeAsync(1);
+		const mgrAlerts = memberInserts.filter((m) => m.member === "m1" && m.text.includes("[Tail-alert] Low concurrency"));
+		expect(mgrAlerts).toHaveLength(1);
+		expect(mgrAlerts[0]!.mode).toBe("steer");
+		expect(mgrAlerts[0]!.text).toContain("ew1(worker)");
+		expect(bossPayloads.filter((p) => p.includes("[Tail-alert] Low concurrency"))).toHaveLength(0);
+		expect(
+			vizEvents.some(
+				(e) => e.kind === "message" && e.from === "system" && e.to === "m1" && e.messageKind === "system" && e.summary?.includes("[Tail-alert]"),
+			),
+			"manager low-concurrency wake must animate from the top-right system node",
+		).toBe(true);
+
+		// Disabling via hot-reload suppresses future wakes cleanly.
+		rt.updateConfig({ lowConcurrencyAlertMs: 0 });
+		memberInserts.length = 0;
+		await vi.advanceTimersByTimeAsync(300_000);
+		expect(memberInserts.filter((m) => m.member === "m1" && m.text.includes("[Tail-alert] Low concurrency"))).toHaveLength(0);
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime memberLongTaskAlertMs: injects 1h system steer only for ordinary employees, cancels on deliver, and respects hot-reload disable", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-member-long-nudge-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "e1", codename: "Eve", role: "explorer", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "eng", manager: "m1" });
+	saveTeam(paths, team);
+
+	const memberInserts: Array<{ member: string; text: string; mode?: string }> = [];
+	const vizEvents: Array<{ kind: string; from?: string; to?: string; messageKind?: string; taskId?: string; summary?: string }> = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-member-long-nudge",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+		onViz: (event) => {
+			vizEvents.push(event as { kind: string; from?: string; to?: string; messageKind?: string; taskId?: string; summary?: string });
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, skipped: true });
+	rt.pool.insert = async (member: string, text: string, _deliveryId?: string, mode?: "steer" | "followUp") => {
+		memberInserts.push({ member, text, mode });
+		return "";
+	};
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		rt.updateConfig({ lowConcurrencyAlertMs: 0, memberLongTaskAlertMs: 60_000 });
+		const tWorker = await rt.createTask("w1", "Deep refactor");
+		await rt.createTask("e1", "Deep repo exploration");
+		await rt.createTask("m1", "Department umbrella task");
+		await vi.advanceTimersByTimeAsync(0);
+		memberInserts.length = 0;
+
+		const nudgesFor = (name: string) =>
+			memberInserts.filter((m) => m.member === name && m.text.includes("[Time check]"));
+
+		await vi.advanceTimersByTimeAsync(59_999);
+		expect(nudgesFor("w1")).toHaveLength(0);
+		expect(nudgesFor("e1")).toHaveLength(0);
+		expect(nudgesFor("m1")).toHaveLength(0);
+
+		// Crossing threshold injects steer to worker and explorer, never to manager.
+		await vi.advanceTimersByTimeAsync(1);
+		expect(nudgesFor("w1")).toHaveLength(1);
+		expect(nudgesFor("w1")[0]!.mode).toBe("steer");
+		expect(nudgesFor("e1")).toHaveLength(1);
+		expect(nudgesFor("m1"), "managers must never receive employee single-task nudges").toHaveLength(0);
+		expect(
+			vizEvents.some(
+				(e) =>
+					e.kind === "message" &&
+					e.from === "system" &&
+					e.to === "w1" &&
+					e.messageKind === "system" &&
+					e.taskId === tWorker.taskId &&
+					e.summary?.includes("[Time check]"),
+			),
+			"employee long-task nudge must animate from the top-right system node",
+		).toBe(true);
+
+		// Deliver w1's task -> cancels future nudges for w1, while e1 gets its 2nd nudge at 2x interval.
+		const loaded = loadTeam(paths);
+		(
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (m: (typeof loaded.members)["w1"], e: RackEvent) => void;
+				};
+			}
+		).delivery.deliverDeliverable(loaded.members.w1!, {
+			kind: "deliver",
+			generation: 1,
+			taskId: tWorker.taskId,
+			fields: { summary: "Finished refactor." },
+			body: "## Summary\n\nFinished refactor.",
+			expectedVersion: 1,
+		});
+
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(nudgesFor("w1"), "delivered worker receives no more nudges").toHaveLength(1);
+		expect(nudgesFor("e1"), "undelivered explorer repeats once per interval").toHaveLength(2);
+		expect(nudgesFor("m1")).toHaveLength(0);
+
+		// Hot-reload disable (`0`) cancels remaining timer for e1.
+		rt.updateConfig({ memberLongTaskAlertMs: 0 });
+		await vi.advanceTimersByTimeAsync(180_000);
+		expect(nudgesFor("e1"), "disabling memberLongTaskAlertMs stops future nudges").toHaveLength(2);
+	} finally {
+		vi.useRealTimers();
 		await rt.stopAndWait();
 	}
 });

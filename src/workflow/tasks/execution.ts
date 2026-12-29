@@ -222,6 +222,7 @@ export function queueTaskForHost(
 			if (host.taskQueues.get(target) === tracked) host.taskQueues.delete(target);
 			host.draining.delete(tracked);
 			try {
+				host.cancelMemberLongTaskNudge?.(target);
 				host.armTailAlertWake();
 			} catch {
 				// Tail-alert wake scheduling must never prevent queue cleanup or pool draining.
@@ -1741,6 +1742,14 @@ export async function executeTaskBodyForHost(
 		}
 		if (consumedTimeout && hooks.lastTimeoutByMember.get(target) === consumedTimeout) {
 			hooks.lastTimeoutByMember.delete(target);
+		}
+		try {
+			if (!activeResumeWait && memberRole !== "manager" && memberRole !== "boss") {
+				host.armMemberLongTaskNudge?.(target);
+			}
+			host.armTailAlertWake();
+		} catch {
+			// Reminder scheduling must never block task execution.
 		}
 		let crashedOnFirstTry = false;
 		const runOrHoldWait = () =>

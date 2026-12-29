@@ -397,8 +397,12 @@ export interface RuntimeHost {
 	readonly sendingHandovers: Map<string, Promise<number>>;
 	readonly memberSnapshots: Map<string, SnapshotMemory>;
 	readonly draining: Set<Promise<void>>;
-	/** Re-arm the boss tail-alert wake after a real lifecycle transition (a settled ticket or a finished member run): such a transition produces no boss-bound outbound footer. */
-	armTailAlertWake: () => void;
+	/** Re-arm the tail-alert wake(s) after a real lifecycle transition (a settled ticket or a finished member run); omit `owner` to refresh boss and all sitting managers. */
+	armTailAlertWake: (owner?: string) => void;
+	/** Arm or refresh the per-employee single-task long-run system steer reminder (ordinary leaf members only). */
+	armMemberLongTaskNudge?: (member: string) => void;
+	/** Cancel an armed per-employee single-task long-run system steer reminder (`member` omitted cancels all). */
+	cancelMemberLongTaskNudge?: (member?: string) => void;
 	readonly taskQueues: Map<string, Promise<void>>;
 
 	team: Team;

@@ -719,7 +719,12 @@ export class OrdonRuntime {
 			get sendingHandovers() { return rt.sendingHandovers; },
 			get memberSnapshots() { return rt.memberSnapshots; },
 			get draining() { return rt.draining; },
-			armTailAlertWake: () => { rt.delivery?.armTailAlertWake("boss"); },
+			armTailAlertWake: (owner?: string) => {
+				if (owner) rt.delivery?.armTailAlertWake(owner);
+				else rt.delivery?.armAllTailAlertWakes();
+			},
+			armMemberLongTaskNudge: (member: string) => { rt.delivery?.armMemberLongTaskNudge(member); },
+			cancelMemberLongTaskNudge: (member?: string) => { rt.delivery?.cancelMemberLongTaskNudge(member); },
 			get taskQueues() { return rt.taskQueues; },
 			get team() { return rt.team; },
 			set team(value) { rt.team = value; },
@@ -970,8 +975,10 @@ export class OrdonRuntime {
 					this.options.onWarning?.(`${member.name}: restoring the department worktree residency failed: ${error.message}`);
 				});
 		}
-		// A runtime that stays silent (no boss-bound message at all) still has to wake at the next tail-alert crossing.
-		this.delivery.armTailAlertWake("boss");
+		// A runtime that stays silent (no boss/manager-bound message at all) still has to wake at the next tail-alert crossing,
+		// and active ordinary employees need their single-task long-run system reminder armed.
+		this.delivery.armAllTailAlertWakes();
+		this.delivery.rearmAllMemberLongTaskNudges();
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
 		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
@@ -1074,6 +1081,9 @@ export class OrdonRuntime {
 							member,
 							this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going."),
 						);
+					} else if (sender.role === "manager") {
+						// A waiting manager counts as working for its superior's low-concurrency check and may itself receive tail alerts.
+						this.delivery.armAllTailAlertWakes();
 					}
 				} else if (event.kind === "wait_timeout") {
 					this.waitInspector.clearIdleStallWake(sender.name);
@@ -1105,12 +1115,20 @@ export class OrdonRuntime {
 				this.waitInspector.clearAwaitingReply(member);
 				this.waitInspector.clearWakingWaiter(member);
 				this.waitInspector.clearIdleStallWake(member);
+				if (active.role === "manager") {
+					this.delivery.cancelTailAlertWake(member);
+				} else if (active.role !== "boss") {
+					this.delivery.armMemberLongTaskNudge(member);
+				}
 			}
 			if (event.kind === "request_start") {
 				this.waitInspector.clearWakingWaiter(member);
 				this.waitInspector.clearIdleStallWake(member);
 				if (this.waitBarriers.has(member)) {
 					this.releaseWaitBarrier(member, "interrupted", true);
+				}
+				if (active.role === "manager") {
+					this.delivery.cancelTailAlertWake(member);
 				}
 			}
 			if (event.kind === "log" && event.level === "warning" && typeof event.text === "string") {
@@ -1165,8 +1183,16 @@ export class OrdonRuntime {
 				this.waitInspector.clearAwaitingReply(member);
 				this.waitInspector.clearWakingWaiter(member);
 				this.waitInspector.clearIdleStallWake(member);
+				if (active.role === "manager") {
+					this.delivery.armAllTailAlertWakes();
+				}
 			} else if (event.kind === "waiting") {
 				this.waitInspector.clearWakingWaiter(member);
+				if (active.role === "manager") {
+					this.delivery.armAllTailAlertWakes();
+				} else if (active.role !== "boss") {
+					this.delivery.cancelMemberLongTaskNudge(member);
+				}
 			}
 			let flushedOnEvent = false;
 			if (
@@ -1387,6 +1413,7 @@ export class OrdonRuntime {
 		this.waitInspector.clear();
 		this.delivery.cancelIdleCoalesce();
 		this.delivery.cancelTailAlertWake();
+		this.delivery.cancelMemberLongTaskNudge();
 		this.delivery.resetFooterDelta();
 		this.wfChangesTracker.reset();
 		this.completedBgReceiptIds.clear();
@@ -1467,13 +1494,23 @@ export class OrdonRuntime {
 	}
 
 	/** Pause every working member (and optionally boss) while keeping tasks, ledger and worktree state; idle members stay idle. */
-	pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
-		return this.pause.pauseWork(reason, options);
+	async pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
+		const res = await this.pause.pauseWork(reason, options);
+		if (this.pause.isPaused) {
+			this.delivery.cancelTailAlertWake();
+			this.delivery.cancelMemberLongTaskNudge();
+		}
+		return res;
 	}
 
 	/** Resume paused work: only wake the members that were working before the pause (clear their old status block and inject the latest `[ORDON ACTIVE]` block); idle members stay idle. */
-	resumeWork(): Promise<ResumeResult> {
-		return this.pause.resumeWork();
+	async resumeWork(): Promise<ResumeResult> {
+		const res = await this.pause.resumeWork();
+		if (!this.pause.isPaused && this.started && !this.stopped && !this.closing) {
+			this.delivery.armAllTailAlertWakes();
+			this.delivery.rearmAllMemberLongTaskNudges();
+		}
+		return res;
 	}
 
 	/** /** Wait for the current in-flight tasks to wrap up, used by the runtime probes and tests. */
@@ -1531,6 +1568,8 @@ export class OrdonRuntime {
 		const targetPath = resolveConfigScopePath(this.paths, scope, options?.globalConfigPath);
 		const prevCodemode = this.config.codemode;
 		const prevSandbox = this.config.readonlySandbox;
+		const prevLowConcurrencyAlertMs = this.config.lowConcurrencyAlertMs;
+		const prevMemberLongTaskAlertMs = this.config.memberLongTaskAlertMs;
 		const prevCompactionKey = JSON.stringify(this.config.memberCompaction);
 		const prevRoleModelsKey = JSON.stringify(this.config.roleModels ?? {});
 		const prevRoleThinkingKey = JSON.stringify(this.config.roleThinking ?? {});
@@ -1605,6 +1644,14 @@ export class OrdonRuntime {
 			}
 		} else if (roleBindingChanged) {
 			dirtyMembers = members.length;
+		}
+		if (this.started && !this.stopped && !this.closing && !this.isPaused) {
+			if (this.config.lowConcurrencyAlertMs !== prevLowConcurrencyAlertMs) {
+				this.delivery.armAllTailAlertWakes();
+			}
+			if (this.config.memberLongTaskAlertMs !== prevMemberLongTaskAlertMs) {
+				this.delivery.rearmAllMemberLongTaskNudges();
+			}
 		}
 		this.options.onChange?.();
 		return {
@@ -2869,7 +2916,7 @@ export class OrdonRuntime {
 				insert: (dest, payload, opts) => this.insert(dest, payload, opts),
 				finishTask: (actor, id, opts) => this.finishTask(actor, id, opts),
 				clearAutoReleasePending: (member) => this.roster.clearAutoReleasePending(member),
-				armBossTailAlertWake: () => this.delivery.armTailAlertWake("boss"),
+				armBossTailAlertWake: () => this.delivery.armAllTailAlertWakes(),
 			},
 			target,
 			text,
@@ -3028,6 +3075,10 @@ export class OrdonRuntime {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();
 		}
+		if (this.started && !this.stopped && !this.closing && !this.isPaused) {
+			this.delivery.armAllTailAlertWakes();
+			this.delivery.rearmAllMemberLongTaskNudges();
+		}
 		return resumed;
 	}
 
@@ -3072,7 +3123,7 @@ export class OrdonRuntime {
 	setBossState(state: string, options?: { skipTailWake?: boolean }): void {
 		if (state === "running") {
 			this.delivery.cancelIdleCoalesce("boss");
-			this.delivery.cancelTailAlertWake();
+			this.delivery.cancelTailAlertWake("boss");
 		}
 		if (this.bossLiveState === state) return;
 		const prev = this.bossLiveState;

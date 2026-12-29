@@ -328,6 +328,8 @@ export class OrdonSettingsComponent extends Container {
 			numeric("stallTimeoutMs"),
 			numeric("taskTimeoutMs"),
 			numeric("maxTaskDurationMs"),
+			numeric("lowConcurrencyAlertMs"),
+			numeric("memberLongTaskAlertMs"),
 			numeric("waitTimeoutMs"),
 			numeric("notifyCoalesceMs"),
 			{

@@ -215,7 +215,9 @@ export function parseSettingCliAssignment(
 			return { ok: true, patch: { stallTimeoutMs: ms }, display: `stallTimeoutMs = ${formatDurationMs(ms, "120s")}` };
 		}
 		case "taskTimeoutMs":
-		case "maxTaskDurationMs": {
+		case "maxTaskDurationMs":
+		case "lowConcurrencyAlertMs":
+		case "memberLongTaskAlertMs": {
 			const ms = parseDurationLabel(val);
 			if (!Number.isFinite(ms) || ms < 0) {
 				return {
@@ -523,7 +525,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / deptAutoCheckpoint / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / deptAutoCheckpoint / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / lowConcurrencyAlertMs / memberLongTaskAlertMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -570,6 +572,8 @@ export function formatSettingsSummary(cfg: OrdonConfig, configPath: string): str
 		`  stallTimeoutMs                  ${formatDurationMs(cfg.stallTimeoutMs, "120s")}`,
 		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, offLabel(lang))}`,
 		`  maxTaskDurationMs               ${formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang))}`,
+		`  lowConcurrencyAlertMs           ${formatDurationMs(cfg.lowConcurrencyAlertMs, offLabel(lang))}`,
+		`  memberLongTaskAlertMs           ${formatDurationMs(cfg.memberLongTaskAlertMs, offLabel(lang))}`,
 		`  waitTimeoutMs                   ${formatDurationMs(cfg.waitTimeoutMs, "60m")}`,
 		`  notifyCoalesceMs                ${cfg.notifyCoalesceMs <= 0 ? offLabel(lang) : formatDurationMs(cfg.notifyCoalesceMs, "3s")}`,
 		`  view.motion                     ${cfg.view?.motion ?? "on"}`,

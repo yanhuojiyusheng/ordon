@@ -28,6 +28,7 @@ import {
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { isWorkflowQuiescent } from "./graph-model.js";
 import { readWorkflowLedgerStrict } from "./graph-store.js";
+import { formatDuration } from "./metrics.js";
 import { incrementOpsCounters } from "./ops-counters.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { classifyWorkflowStepRow, computeActorReadScope } from "./wf-read-model.js";
@@ -82,18 +83,19 @@ import {
 	handleMemberWorktreeForHost,
 	replyToManagerForHost,
 } from "./delivery/member-rpc.js";
-import type {
-	AssignedTaskRecord,
-	BoardEvent,
-	DelegateEvent,
-	DeliverEvent,
-	DeptEvent,
-	MemberIdentity,
-	PlanEvent,
-	ReportEvent,
-	RuntimeHost,
-	TalkEvent,
-	WorktreeEvent,
+import {
+	messageFrom,
+	type AssignedTaskRecord,
+	type BoardEvent,
+	type DelegateEvent,
+	type DeliverEvent,
+	type DeptEvent,
+	type MemberIdentity,
+	type PlanEvent,
+	type ReportEvent,
+	type RuntimeHost,
+	type TalkEvent,
+	type WorktreeEvent,
 } from "./runtime-types.js";
 import { readTasks, type StoredTask } from "./task-journal.js";
 import type { BufferedReceipt, WaitEventType, WaitRequest } from "./wait-barrier.js";
@@ -135,10 +137,21 @@ export class DeliveryController {
 	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
 	private readonly tailAlerts = new TailAlertTracker();
 	private readonly footerDelta = new FooterDeltaTracker();
-	/** Single armed wake for the next boss-facing `[Tail-alert]` (see `armTailAlertWake`); re-armed by every outbound footer. */
-	private tailWake: { dueAt: number; cancel: () => void } | undefined;
-	/** Consecutive retries of a wake that rendered nothing or was refused; reset only by a real outbound footer or a delivered wake. */
-	private tailWakeRetries = 0;
+	/** Armed per-owner wakes (`"boss"` and sitting managers) for the next `[Tail-alert]` due point; re-armed by outbound footers and lifecycle transitions. */
+	private readonly tailWakes = new Map<string, { dueAt: number; cancel: () => void }>();
+	/** Per-owner consecutive retries of a wake that rendered nothing or was refused; reset by a real outbound footer or delivered wake. */
+	private readonly tailWakeRetriesMap = new Map<string, number>();
+	/** Boss-focused read-only views for runtime diagnostics/tests inspecting the boss wake slot. */
+	get tailWake(): { dueAt: number; cancel: () => void } | undefined {
+		return this.tailWakes.get("boss");
+	}
+	get tailWakeRetries(): number {
+		return this.tailWakeRetriesMap.get("boss") ?? 0;
+	}
+	/** Armed per-employee single-task long-run system steer nudges (`worker` / `reviewer` / `explorer` only; never boss/managers). */
+	private readonly memberLongTaskTimers = new Map<string, { taskId: string; dueAt: number; cancel: () => void }>();
+	/** Last nudge timestamp keyed by `${member}|${taskId}` so repeats occur at most once per `memberLongTaskAlertMs`. */
+	private readonly memberLongTaskNudgedAt = new Map<string, number>();
 	/** `owner|taskId|version` of receipts whose sink call is in flight (taken from the batch, not yet settled): a replay must not queue a second copy. */
 	private readonly receiptsInFlight = new Set<string>();
 
@@ -189,11 +202,34 @@ export class DeliveryController {
 		this.idleCoalesceTimers.clear();
 	}
 
-	/** Drop the armed tail-alert wake (shutdown/stop); a survivor here would fire into a closed runtime or leak a timer. */
-	cancelTailAlertWake(): void {
-		if (!this.tailWake) return;
-		this.tailWake.cancel();
-		this.tailWake = undefined;
+	/** Drop one owner's armed tail-alert wake, or all armed wakes when `owner` is omitted (shutdown/stop/pause). */
+	cancelTailAlertWake(owner?: string): void {
+		if (owner !== undefined) {
+			const entry = this.tailWakes.get(owner);
+			if (!entry) return;
+			entry.cancel();
+			this.tailWakes.delete(owner);
+			return;
+		}
+		for (const entry of this.tailWakes.values()) {
+			entry.cancel();
+		}
+		this.tailWakes.clear();
+	}
+
+	/** Cancel one employee's armed long-task system nudge, or all when `member` is omitted (shutdown/stop/pause). */
+	cancelMemberLongTaskNudge(member?: string): void {
+		if (member !== undefined) {
+			const entry = this.memberLongTaskTimers.get(member);
+			if (!entry) return;
+			entry.cancel();
+			this.memberLongTaskTimers.delete(member);
+			return;
+		}
+		for (const entry of this.memberLongTaskTimers.values()) {
+			entry.cancel();
+		}
+		this.memberLongTaskTimers.clear();
 	}
 
 	/** Reset outbound `[Capacity]` / `[READY Δ]` / `[Hint]` baseline for one owner (compaction/branch switch) or all owners (stop). */
@@ -201,73 +237,293 @@ export class DeliveryController {
 		this.footerDelta.reset(owner);
 	}
 
+	private isMemberPausedSafely(name: string): boolean {
+		let storedTasks: readonly StoredTask[];
+		try {
+			storedTasks = readTasks(this.host.paths);
+		} catch {
+			// Fail closed on corrupt/unreadable tasks.json without re-emitting duplicate ledger warnings.
+			return true;
+		}
+		return this.host.pausedTarget(name, storedTasks);
+	}
+
+	private isTailWakeOwnerEligible(owner: string): boolean {
+		if (owner === "boss") return true;
+		const member = this.host.team.members[owner];
+		if (!member || member.role !== "manager") return false;
+		if (this.host.stoppingMembers.has(owner) || this.isMemberPausedSafely(owner)) return false;
+		return Boolean((member.department ?? "").trim());
+	}
+
 	/**
-	 * Arm exactly one wake for the next boss-facing `[Tail-alert]` due point, replacing any previous one.
-	 *
-	 * Until this existed, `nextTailAlertDueAt` / `createTailAlertWake` had no production caller, so a boss who stayed silent
-	 * past the 15-minute crossing only learned about a straggler on their next unrelated message. The wake itself sends
-	 * nothing but the re-rendered footer (and only when a `[Tail-alert]` is actually due), so ordinary capacity dedupe still
-	 * applies; every outbound boss footer re-arms it from the freshest task state, the runtime arms it at startup and after
-	 * each created task (a task can start without any boss-bound message when a manager dispatched it), and the timer is
-	 * `unref`'d. Retries floor the delay at `TAIL_ALERT_WAKE_RETRY_MS` so a still-due-but-nothing-to-say wake never spins.
+	 * Whether `owner` is actively streaming a turn (defer standalone wakes until they settle or enter `wait()`).
+	 * A sitting manager suspended inside `wait()` is NOT streaming a turn — it MUST stay eligible so low-concurrency
+	 * `[Tail-alert]` reminders can wake it out of `wait()`.
+	 */
+	private isTailWakeOwnerRunningTurn(owner: string): boolean {
+		if (owner === "boss") return this.host.bossState === "running";
+		if (this.host.waitBarriers.has(owner)) return false;
+		const state = this.host.tracker.get(owner)?.state;
+		return state === "running";
+	}
+
+	/** Arm tail-alert wakes for Boss and every sitting Manager, pruning stale owners no longer on the roster. */
+	armAllTailAlertWakes(): void {
+		const validOwners = new Set<string>(["boss"]);
+		for (const member of Object.values(this.host.team.members)) {
+			if (member.role === "manager" && (member.department ?? "").trim()) {
+				validOwners.add(member.name);
+			}
+		}
+		for (const owner of [...this.tailWakes.keys()]) {
+			if (!validOwners.has(owner)) {
+				this.cancelTailAlertWake(owner);
+				this.tailWakeRetriesMap.delete(owner);
+			}
+		}
+		for (const owner of validOwners) {
+			this.armTailAlertWake(owner);
+			if (this.host.taskStore.readFault !== undefined) break;
+		}
+	}
+
+	/**
+	 * Arm exactly one wake for `owner`'s (`"boss"` or a sitting `manager`) next `[Tail-alert]` due point, replacing any
+	 * previous wake for that owner. The timer is `unref`'d; retries floor the delay at `TAIL_ALERT_WAKE_RETRY_MS` so a
+	 * still-due-but-nothing-to-say wake never spins.
 	 */
 	armTailAlertWake(owner: string, retry = false): void {
-		if (owner !== "boss") return;
-		if (!retry) this.tailWakeRetries = 0;
-		this.cancelTailAlertWake();
+		if (!this.isTailWakeOwnerEligible(owner)) {
+			this.cancelTailAlertWake(owner);
+			this.tailWakeRetriesMap.delete(owner);
+			return;
+		}
+		if (!retry) this.tailWakeRetriesMap.set(owner, 0);
+		this.cancelTailAlertWake(owner);
 		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
-		// While boss is already running a turn, defer standalone wakes until boss leaves `running` (`setBossState`);
-		// otherwise crossing timers bypass `followUpBatcher` and stack stale standalone follow-ups in Pi's TUI queue.
-		if (this.host.bossState === "running") return;
+		if (this.isTailWakeOwnerRunningTurn(owner)) return;
 		const input = this.buildCapacityInput(owner);
 		if (!input) return;
 		const wake = createTailAlertWake(
 			input,
 			() => {
-				this.tailWake = undefined;
-				this.fireTailAlertWake();
+				this.tailWakes.delete(owner);
+				if (owner === "boss") this.fireTailAlertWake();
+				else this.fireOwnerTailAlertWake(owner);
 			},
 			retry ? TAIL_ALERT_WAKE_RETRY_MS : 0,
 		);
-		if (wake) this.tailWake = { dueAt: wake.dueAt, cancel: wake.cancel };
+		if (wake) this.tailWakes.set(owner, { dueAt: wake.dueAt, cancel: wake.cancel });
 	}
 
-	private retryTailAlertWake(): void {
+	private retryTailAlertWake(owner: string): void {
 		// Bounded: a wake that rendered nothing or was refused retries a few times, then stays quiet until the next real
 		// outbound footer (which resets the counter) re-arms it. This is what keeps the 0ms self-spin out.
-		if (this.tailWakeRetries >= TAIL_ALERT_WAKE_MAX_RETRIES) return;
-		this.tailWakeRetries += 1;
-		this.armTailAlertWake("boss", true);
+		const count = this.tailWakeRetriesMap.get(owner) ?? 0;
+		if (count >= TAIL_ALERT_WAKE_MAX_RETRIES) return;
+		this.tailWakeRetriesMap.set(owner, count + 1);
+		this.armTailAlertWake(owner, true);
 	}
 
 	private fireTailAlertWake(): void {
+		this.fireOwnerTailAlertWake("boss");
+	}
+
+	private fireOwnerTailAlertWake(owner: string): void {
 		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
-		if (this.host.bossState === "running") {
-			this.cancelTailAlertWake();
+		if (!this.isTailWakeOwnerEligible(owner)) {
+			this.cancelTailAlertWake(owner);
+			return;
+		}
+		if (this.isTailWakeOwnerRunningTurn(owner)) {
+			this.cancelTailAlertWake(owner);
 			return;
 		}
 		// `armWake: false`: this render is not a real footer, so it must not arm or reset the retry budget; this turn alone
 		// decides the next arm below. `forceFull: true` gives a silent-stretch wake a fresh compact `[Capacity]` alongside `[Tail-alert]`.
-		const decorated = this.decorateOutboundPayload("boss", "", { armWake: false, forceFull: true });
+		const decorated = this.decorateOutboundPayload(owner, "", { armWake: false, forceFull: true });
 		// Defensive: drop any slot still armed from an earlier turn so this fire owns the next due point.
-		this.cancelTailAlertWake();
+		this.cancelTailAlertWake(owner);
 		// The due point is deliberately conservative (it ignores the numeric idle-ratio/straggler-count thresholds), so a wake
 		// that renders only `[Capacity]` has nothing to say: stay quiet and retry later instead of spinning.
 		if (!decorated.footer.includes("[Tail-alert]")) {
 			decorated.release();
-			this.retryTailAlertWake();
+			this.retryTailAlertWake(owner);
 			return;
 		}
-		if (this.host.options.deliverToBoss(decorated.text, "queue") === false) {
-			// Front end refused the wake: release the alert lease so the retried/next-rendered footer keeps it, and retry later.
-			decorated.release();
-			this.retryTailAlertWake();
+		const alertLine = decorated.footer.split("\n").find((line) => line.startsWith("[Tail-alert]")) ?? "[Tail-alert]";
+		if (owner === "boss") {
+			if (this.host.options.deliverToBoss(decorated.text, "queue") === false) {
+				// Front end refused the wake: release the alert lease so the retried/next-rendered footer keeps it, and retry later.
+				decorated.release();
+				this.retryTailAlertWake("boss");
+				return;
+			}
+			decorated.commit();
+			this.host.emitViz({
+				kind: "message",
+				from: "system",
+				to: "boss",
+				toLabel: "Boss",
+				messageKind: "system",
+				summary: clipText(alertLine, 120),
+			});
+			// A delivered wake is a real rendering: the retry budget is spent and starts over.
+			this.tailWakeRetriesMap.set("boss", 0);
+			this.armTailAlertWake("boss");
 			return;
 		}
-		decorated.commit();
-		// A delivered wake is a real rendering: the retry budget is spent and starts over.
-		this.tailWakeRetries = 0;
-		this.armTailAlertWake("boss");
+		const targetMember = this.host.team.members[owner];
+		void this.host.pool.insert(owner, messageFrom("ordon", decorated.text), undefined, "steer").then(
+			() => {
+				decorated.commit();
+				this.tailWakeRetriesMap.set(owner, 0);
+				if (targetMember) {
+					this.host.emitViz({
+						kind: "message",
+						from: "system",
+						to: owner,
+						toLabel: targetMember.codename,
+						messageKind: "system",
+						...(targetMember.department?.trim() ? { department: targetMember.department.trim() } : {}),
+						summary: clipText(alertLine, 120),
+					});
+				}
+				this.armTailAlertWake(owner);
+			},
+			() => {
+				decorated.release();
+				this.retryTailAlertWake(owner);
+			},
+		);
+	}
+
+	/**
+	 * Arm a single-task long-run system steer reminder for an ordinary employee (`worker` / `reviewer` / `explorer`).
+	 * Never arms for `boss` or `manager`s, never fires when `config.memberLongTaskAlertMs <= 0`, and repeats at most
+	 * once per `memberLongTaskAlertMs` while the same active non-delivered task keeps running.
+	 */
+	armMemberLongTaskNudge(member: string): void {
+		this.cancelMemberLongTaskNudge(member);
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		const thresholdMs = this.host.config.memberLongTaskAlertMs;
+		if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return;
+		const info = this.host.team.members[member];
+		if (!info || info.role === "boss" || info.role === "manager") return;
+		if (this.host.stoppingMembers.has(member)) return;
+		const liveState = this.host.tracker.get(member)?.state;
+		if (liveState === "waiting") return;
+		const hasPendingForMember = [...this.host.pending.values()].some((p) => p.target === member);
+		if (!hasPendingForMember && liveState !== "running") return;
+		if (this.isMemberPausedSafely(member)) return;
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) return;
+		let activeRec: AssignedTaskRecord | undefined;
+		for (const rec of this.host.assignedTasks.values()) {
+			if (
+				rec.target === member &&
+				rec.state === "active" &&
+				rec.reportedDone !== true &&
+				!rec.waitingDependency &&
+				!rec.waitingPool
+			) {
+				if (!activeRec || (rec.roundStartedAt ?? rec.startedAt ?? rec.createdAt) < (activeRec.roundStartedAt ?? activeRec.startedAt ?? activeRec.createdAt)) {
+					activeRec = rec;
+				}
+			}
+		}
+		if (!activeRec) return;
+		if (!this.host.pending.has(activeRec.taskId) && liveState !== "running") return;
+		const startAt = activeRec.roundStartedAt ?? activeRec.startedAt ?? activeRec.run?.started?.at ?? activeRec.createdAt;
+		const nudgeKey = `${member}|${activeRec.taskId}`;
+		const lastNudgedAt = this.memberLongTaskNudgedAt.get(nudgeKey);
+		const anchor = lastNudgedAt !== undefined && lastNudgedAt >= startAt ? lastNudgedAt : startAt;
+		const now = Date.now();
+		const delay = Math.max(0, anchor + thresholdMs - now);
+		const expectedGen = info.generation ?? 1;
+		const taskId = activeRec.taskId;
+		const timer = setTimeout(() => {
+			this.memberLongTaskTimers.delete(member);
+			this.fireMemberLongTaskNudge(member, taskId, expectedGen);
+		}, delay);
+		timer.unref();
+		this.memberLongTaskTimers.set(member, { taskId, dueAt: now + delay, cancel: () => clearTimeout(timer) });
+	}
+
+	/** Refresh long-task system nudge timers for all ordinary employees (startup, resume, config hot-reload). */
+	rearmAllMemberLongTaskNudges(): void {
+		this.cancelMemberLongTaskNudge();
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		const thresholdMs = this.host.config.memberLongTaskAlertMs;
+		if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return;
+		for (const member of Object.values(this.host.team.members)) {
+			if (member.role === "boss" || member.role === "manager") continue;
+			this.armMemberLongTaskNudge(member.name);
+		}
+	}
+
+	private fireMemberLongTaskNudge(member: string, taskId: string, expectedGen: number): void {
+		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		const thresholdMs = this.host.config.memberLongTaskAlertMs;
+		if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return;
+		const info = this.host.reload().members[member];
+		if (!info || info.role === "boss" || info.role === "manager") return;
+		if ((info.generation ?? 1) !== expectedGen) return;
+		if (this.host.stoppingMembers.has(member) || this.isMemberPausedSafely(member)) return;
+		const liveState = this.host.tracker.get(member)?.state;
+		if (liveState === "waiting") return;
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) return;
+		const rec = this.host.assignedTasks.get(taskId);
+		if (
+			!rec ||
+			rec.target !== member ||
+			rec.state !== "active" ||
+			rec.reportedDone === true ||
+			rec.waitingDependency === true ||
+			rec.waitingPool === true
+		) {
+			return;
+		}
+		if (!this.host.pending.has(taskId) && liveState !== "running") return;
+		const now = Date.now();
+		const startAt = rec.roundStartedAt ?? rec.startedAt ?? rec.run?.started?.at ?? rec.createdAt;
+		const elapsedMs = Math.max(0, now - startAt);
+		if (elapsedMs < thresholdMs) {
+			this.armMemberLongTaskNudge(member);
+			return;
+		}
+		const nudgeKey = `${member}|${taskId}`;
+		const ref = rec.workflowId
+			? rec.workflowNodeId
+				? `${rec.workflowId}/${rec.workflowNodeId}`
+				: rec.workflowId
+			: taskId;
+		const text = `[Time check] You have been working on ${ref} for ${formatDuration(elapsedMs)} without delivering. Please wrap up and deliver() your completed findings/changes, or call report({ kind: "progress" | "blocker", ... }) to update your superior if you are blocked or need scope split.`;
+		if (this.memberLongTaskNudgedAt.size >= 256 && !this.memberLongTaskNudgedAt.has(nudgeKey)) {
+			const oldest = this.memberLongTaskNudgedAt.keys().next();
+			if (!oldest.done) this.memberLongTaskNudgedAt.delete(oldest.value);
+		}
+		this.memberLongTaskNudgedAt.set(nudgeKey, now);
+		void this.host.pool.insert(member, messageFrom("ordon", text), undefined, "steer").then(
+			() => {
+				this.host.emitViz({
+					kind: "message",
+					from: "system",
+					to: member,
+					toLabel: info.codename,
+					messageKind: "system",
+					taskId,
+					...(info.department?.trim() ? { department: info.department.trim() } : {}),
+					summary: `[Time check] ${ref} running ${formatDuration(elapsedMs)}`,
+				});
+				this.armMemberLongTaskNudge(member);
+			},
+			() => {
+				// Avoid tight retry loops on transport failures; next lifecycle transition or interval will re-arm.
+			},
+		);
 	}
 
 	private scheduleIdleCoalesce(
@@ -659,6 +915,7 @@ export class DeliveryController {
 			tasks.push({
 				taskId: rec.taskId,
 				...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
+				...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
 				target: rec.target,
 				assigner: rec.assigner,
 				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
@@ -718,6 +975,12 @@ export class DeliveryController {
 			.filter((wf) => wf.status === "blocked")
 			.map((wf) => wf.id);
 		const activeWfOwners = collectActiveWorkflowOwners(liveWorkflows);
+		const waitingMembers = new Set<string>();
+		for (const name of Object.keys(this.host.team.members)) {
+			if (this.host.tracker.get(name)?.state === "waiting" || this.host.waitBarriers.has(name)) {
+				waitingMembers.add(name);
+			}
+		}
 		return {
 			owner,
 			team: this.host.team,
@@ -726,6 +989,8 @@ export class DeliveryController {
 			runningBgTasks: this.host.runningBgTasksOf(owner),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
+			lowConcurrencyAlertMs: this.host.config.lowConcurrencyAlertMs,
+			waitingMembers,
 			ownedWorkflows: wfLoad.ownedWorkflows,
 			runningWorkflows,
 			awaitingWorkflows: wfLoad.readyWorkflows,
@@ -1958,7 +2223,12 @@ export class DeliveryController {
 	}
 
 	deliverDeliverable(sender: Member, event: DeliverEvent): DeliverOutcome {
-		return deliverDeliverableForHost(this.host, this.submissionHooks(), sender, event);
+		const outcome = deliverDeliverableForHost(this.host, this.submissionHooks(), sender, event);
+		if (outcome.ok) {
+			this.cancelMemberLongTaskNudge(sender.name);
+			this.armAllTailAlertWakes();
+		}
+		return outcome;
 	}
 
 	deliverReport(

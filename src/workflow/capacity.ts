@@ -73,6 +73,12 @@ export const TAIL_ALERT_WAKE_MAX_RETRIES = 3;
 /** Minimum idle-worker ratio (60%) required to flag an active straggler bottleneck. */
 export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 
+/** Default threshold (30 minutes) for the isomorphic low-concurrency long-tail reminder (boss & sitting managers). */
+export const TAIL_LOW_CONCURRENCY_ALERT_MS = 30 * 60_000;
+
+/** Low-concurrency floor ratio (`busyCount <= max(1, floor(totalUnits * 0.3))`, where each pool and child dept counts as 1 unit). */
+export const TAIL_LOW_CONCURRENCY_RATIO = 0.3;
+
 /** Maximum rows shown inside the inline outbound `[READY]` footer before pointing the caller to `get_wf({ section: "ready" })`. */
 export const READY_FOOTER_MAX_ROWS = 8;
 
@@ -121,6 +127,8 @@ export interface CapacityTaskView {
 	taskId: string;
 	/** Originating workflow id when this row is a workflow step task. */
 	workflowId?: string;
+	/** Originating workflow node id when this row is a workflow step task. */
+	workflowNodeId?: string;
 	target: string;
 	assigner: string;
 	assignerDepartment?: string;
@@ -287,6 +295,10 @@ export interface CapacityInput {
 	poolSnapshots?: ReadonlyMap<string, GetWfJsonPool>;
 	/** Optional team-paused flag (marks pools as paused rather than accepting in `[ORG]`). */
 	teamPaused?: boolean;
+	/** Optional threshold (ms) for the isomorphic low-concurrency reminder (default 30m; `0` disables). */
+	lowConcurrencyAlertMs?: number;
+	/** Optional set of members currently suspended inside `wait()` (counted as working for child-dept exemption & busy counts). */
+	waitingMembers?: ReadonlySet<string>;
 }
 
 /**
@@ -1544,6 +1556,13 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 			busyMembers.add(t.target);
 		}
 	}
+	if (input.waitingMembers) {
+		for (const name of input.waitingMembers) {
+			if (name !== "boss" && team.members[name] && !isUnavailable?.(name)) {
+				busyMembers.add(name);
+			}
+		}
+	}
 
 	const directPools = poolsInScope(team, mgrDept);
 	const pooledMemberNames = new Set<string>(directPools.flatMap((p) => p.members));
@@ -1702,6 +1721,90 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		capacitySig,
 		renderCapacityLine,
 	};
+}
+
+function lowConcurrencyKeyOf(owner: string, taskId: string): string {
+	return `${owner}\0low-concurrency\0${taskId}`;
+}
+
+function isChildDeptWorking(s: DeptSummary): boolean {
+	return Boolean(s.managerActive || s.totalBusyStaff > 0 || s.leafActiveTasks.length > 0);
+}
+
+interface LowConcurrencyEvaluation {
+	thresholdMs: number;
+	totalUnits: number;
+	lowCap: number;
+	busyCount: number;
+	activeTasks: CapacityTaskView[];
+	overdueTasks: CapacityTaskView[];
+}
+
+function evaluateLowConcurrencyState(
+	summary: CapacitySummaryComputation,
+	input: CapacityInput,
+	now: number,
+): LowConcurrencyEvaluation | undefined {
+	const thresholdMs =
+		input.lowConcurrencyAlertMs === undefined ? TAIL_LOW_CONCURRENCY_ALERT_MS : input.lowConcurrencyAlertMs;
+	if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) return undefined;
+
+	// Any working direct child department (including a child manager in `wait()`) exempts this echelon.
+	if (summary.childSummaries.some(isChildDeptWorking)) return undefined;
+
+	const directNonPooledTotal =
+		summary.directBuckets.worker.busy.length +
+		summary.directBuckets.worker.idle.length +
+		summary.directBuckets.reviewer.busy.length +
+		summary.directBuckets.reviewer.idle.length +
+		summary.directBuckets.explorer.busy.length +
+		summary.directBuckets.explorer.idle.length;
+	const directPoolUnits = summary.poolSummaries.filter((p) => p.total > 0).length;
+	const directDeptUnits = summary.childSummaries.length;
+	const totalUnits = directNonPooledTotal + directPoolUnits + directDeptUnits;
+	if (totalUnits <= 0) return undefined;
+
+	const lowCap = totalUnits >= 2 ? Math.max(1, Math.floor(totalUnits * TAIL_LOW_CONCURRENCY_RATIO)) : 1;
+	const directNonPooledBusy =
+		summary.directBuckets.worker.busy.length +
+		summary.directBuckets.reviewer.busy.length +
+		summary.directBuckets.explorer.busy.length;
+	const directPoolBusy = summary.poolSummaries.reduce((sum, p) => sum + p.busy, 0);
+	const busyCount = directNonPooledBusy + directPoolBusy;
+	if (busyCount < 1 || busyCount > lowCap) return undefined;
+
+	const { owner, team, isUnavailable } = input;
+	const activeTasks = summary.taskList.filter((t) => {
+		if (t.target === owner || t.target === "boss" || t.waitingDependency === true || t.waitingPool === true) return false;
+		if ((t.state !== "active" && t.state !== "queued") || t.reportedDone === true) return false;
+		if (isUnavailable?.(t.target)) return false;
+		if (isLegitimatelyQueuedBehindActive(t, summary.activeTargets)) return false;
+		const targetMember = team.members[t.target];
+		if (targetMember?.role === "manager") return false;
+		if (!isDirectTierScopeTask(team, summary.mgrDept, summary.isBoss, t)) return false;
+		return isTaskOwnedByDispatcher(t, owner, summary.mgrDept, team);
+	});
+	if (activeTasks.length === 0) return undefined;
+
+	const overdueTasks = activeTasks
+		.filter((t) => roundAgeMs(t, now) >= thresholdMs)
+		.sort((a, b) => roundAgeMs(b, now) - roundAgeMs(a, now));
+
+	return {
+		thresholdMs,
+		totalUnits,
+		lowCap,
+		busyCount,
+		activeTasks,
+		overdueTasks,
+	};
+}
+
+function formatLowConcurrencyTaskLabel(team: Team, task: CapacityTaskView, now: number): string {
+	const role = team.members[task.target]?.role ?? "member";
+	const poolTag = task.pool ? `, pool:${task.pool}` : "";
+	const ref = task.workflowId ? (task.workflowNodeId ? `${task.workflowId}/${task.workflowNodeId}` : task.workflowId) : task.taskId;
+	return `${task.target}(${role}${poolTag}) on ${ref} (${formatDuration(roundAgeMs(task, now))})`;
 }
 
 function pluralRoleWord(role: "worker" | "reviewer" | "explorer", count: number): string {
@@ -2606,6 +2709,43 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
+	// Trigger L: Isomorphic low-concurrency long-tail reminder (boss & sitting managers).
+	// Fires when no narrower bottleneck alert already fired, no direct child department is working (including managers
+	// in `wait()`), active direct + direct-pool count is <= max(1, floor(totalUnits * 0.3)) (each pool & child dept =
+	// 1 unit), and at least one direct/pool member task has run >= lowConcurrencyAlertMs without delivering.
+	if (ownerCanAlert && !alertLine) {
+		const lowState = evaluateLowConcurrencyState(computed, input, now);
+		if (lowState && lowState.overdueTasks.length > 0) {
+			const eligible = lowState.overdueTasks.filter(
+				(t) => !alertTracker || alertTracker.suppressionEndAt(lowConcurrencyKeyOf(owner, t.taskId), now) === undefined,
+			);
+			if (eligible.length > 0) {
+				const primary = eligible[0]!;
+				const cdKey = lowConcurrencyKeyOf(owner, primary.taskId);
+				const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+				const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+				if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
+					alertTracker.releaseOwnerAlert(owner, ownerLease);
+				}
+				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
+					const items = eligible.slice(0, 3).map((t) => formatLowConcurrencyTaskLabel(team, t, now));
+					const extra = eligible.length > 3 ? ` (+${eligible.length - 3} more)` : "";
+					alertLine = `[Tail-alert] Low concurrency (${lowState.busyCount}/${lowState.totalUnits} active, no child dept working): check whether unblocked work can be dispatched ahead. Long-running >= ${formatDuration(lowState.thresholdMs)}: ${items.join(", ")}${extra} — consider handing off to a department, sending help, or continuing to wait.`;
+					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
+						alertCommit = () => {
+							alertTracker.confirmCooldown(cdKey, cdLease, now, lowState.thresholdMs);
+							alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+						};
+						alertRelease = () => {
+							alertTracker.releaseEdgeLease(cdKey, cdLease);
+							alertTracker.releaseOwnerAlert(owner, ownerLease);
+						};
+					}
+				}
+			}
+		}
+	}
+
 	const totalBusyInScope =
 		directBuckets.worker.busy.length +
 		directBuckets.reviewer.busy.length +
@@ -2922,6 +3062,22 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 				if (suppressedUntil !== undefined && suppressedUntil > due) due = suppressedUntil;
 			}
 			consider(due);
+		}
+	}
+	// Trigger L scheduling: isomorphic low-concurrency long-tail crossing (boss & sitting managers).
+	const lowSummary = computeCapacitySummary(input);
+	if (lowSummary) {
+		const lowState = evaluateLowConcurrencyState(lowSummary, input, now);
+		if (lowState) {
+			for (const task of lowState.activeTasks) {
+				const lowKey = lowConcurrencyKeyOf(owner, task.taskId);
+				let due = Math.max(roundStartAtOf(task) + lowState.thresholdMs, now);
+				if (alertTracker) {
+					const suppressedUntil = alertTracker.suppressionEndAt(lowKey, now);
+					if (suppressedUntil !== undefined && suppressedUntil > due) due = suppressedUntil;
+				}
+				consider(due);
+			}
 		}
 	}
 	// Nothing pending in scope: no wake at all. Otherwise defer by any active owner-level `[Tail-alert]` cooldown/lease too.

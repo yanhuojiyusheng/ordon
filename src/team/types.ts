@@ -376,6 +376,18 @@ export interface OrdonConfig {
 	 */
 	maxTaskDurationMs: number;
 	/**
+	 * Isomorphic low-concurrency long-tail reminder threshold for boss and sitting managers (ms, 30 minutes by default, `0` disables).
+	 * Fires when no direct child department is working (including managers in `wait()`), active direct + direct-pool count is at or
+	 * below `max(1, floor(totalUnits * 0.3))` (with each pool and each child department counting as 1 unit), and at least one active
+	 * direct/pool member task has run for at least this long without delivering.
+	 */
+	lowConcurrencyAlertMs: number;
+	/**
+	 * Single-task long-running system reminder injected into an ordinary member (`worker` / `reviewer` / `explorer`, never boss or managers)
+	 * once an active task runs this long without delivering (ms, 60 minutes by default, `0` disables).
+	 */
+	memberLongTaskAlertMs: number;
+	/**
 	 * Fallback wake-up timeout for `wait()` calls by boss and members when no receipt or message arrives (ms, 60 minutes by default; minimum 1000ms).
 	 */
 	waitTimeoutMs: number;
@@ -489,6 +501,8 @@ export const DEFAULT_CONFIG: OrdonConfig = {
 	stallTimeoutMs: 120_000,
 	taskTimeoutMs: 15 * 60_000,
 	maxTaskDurationMs: 0,
+	lowConcurrencyAlertMs: 30 * 60_000,
+	memberLongTaskAlertMs: 60 * 60_000,
 	waitTimeoutMs: 60 * 60_000,
 	notifyCoalesceMs: 3_000,
 	bossDelivery: "auto",

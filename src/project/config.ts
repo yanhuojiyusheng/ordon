@@ -413,6 +413,8 @@ export function pickConfig(raw: unknown, path: string, base: OrdonConfig = DEFAU
 		stallTimeoutMs: Math.min(pickNumber("stallTimeoutMs", 1, true), 2_147_483_647),
 		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 0, true), 2_147_483_647),
 		maxTaskDurationMs: Math.min(pickNumber("maxTaskDurationMs", 0, true), 2_147_483_647),
+		lowConcurrencyAlertMs: Math.min(pickNumber("lowConcurrencyAlertMs", 0, true), 2_147_483_647),
+		memberLongTaskAlertMs: Math.min(pickNumber("memberLongTaskAlertMs", 0, true), 2_147_483_647),
 		waitTimeoutMs: Math.min(pickNumber("waitTimeoutMs", 1_000, true), 2_147_483_647),
 		notifyCoalesceMs: (() => {
 			const v = pickNumber("notifyCoalesceMs", 0, true);
@@ -661,6 +663,8 @@ export interface ConfigPatch {
 	stallTimeoutMs?: number;
 	taskTimeoutMs?: number;
 	maxTaskDurationMs?: number;
+	lowConcurrencyAlertMs?: number;
+	memberLongTaskAlertMs?: number;
 	waitTimeoutMs?: number;
 	notifyCoalesceMs?: number;
 	memberCompaction?: {
@@ -813,6 +817,8 @@ function applyConfigPatch(
 		"stallTimeoutMs",
 		"taskTimeoutMs",
 		"maxTaskDurationMs",
+		"lowConcurrencyAlertMs",
+		"memberLongTaskAlertMs",
 		"waitTimeoutMs",
 		"notifyCoalesceMs",
 	] as const;
