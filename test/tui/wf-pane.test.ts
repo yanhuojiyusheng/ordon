@@ -172,6 +172,21 @@ function makeComponent(
 }
 
 describe("k pane [5] Workflows tab", () => {
+	it("splits the node inspector into an identity/state row and an indented metadata row on tall panes", () => {
+		const { comp, plain } = makeComponent();
+		comp.render(130);
+		comp.handleInput("w");
+		comp.handleInput("\r");
+		const lines = plain(130).split("\n");
+		const headIdx = lines.findIndex((l) => l.includes("▸ ● impl · running"));
+		expect(headIdx, lines.join("\n")).toBeGreaterThan(0);
+		expect(lines[headIdx]).toContain("↺ review✗ 1/3");
+		expect(lines[headIdx]).not.toContain("src/cache/**");
+		expect(lines[headIdx + 1]).toMatch(/│ {3}agent · ✎ src\/cache\/\*\* · .+ · t-impl · ×2 · via /);
+		expect(lines[headIdx + 2]).toContain("goal  Rewrite LRU cache");
+		comp.dispose();
+	});
+
 	it("opens via `w` (and toggles off), or via `k` + `5`, and cycles through all 5 tabs", () => {
 		const { comp, internals, plain } = makeComponent();
 		comp.render(130);

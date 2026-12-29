@@ -224,9 +224,11 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 
 	const showLegend = right.h >= 10 && area.w > TEXT_FALLBACK_MAX;
 	const showInspector = right.h >= 15 && area.w > TEXT_FALLBACK_MAX;
+	// Tall panes split the inspector header into an identity/state row and a metadata row (4 rows instead of 3).
+	const inspectorRows = right.h >= 18 ? 4 : 3;
 	let bottom = maxY;
 	if (showLegend) bottom -= 1;
-	if (showInspector) bottom -= 4;
+	if (showInspector) bottom -= inspectorRows + 1;
 	if (right.h >= 14 && area.w > TEXT_FALLBACK_MAX) y += 1; // breathing room under the header
 	if (!wf.hasTopology && y <= bottom) {
 		canvas.drawText(right.x, y, pickLang(lang, TXT.wf.noTopology), palette.style("dim", { italic: true }), right.w, true, ascii);
@@ -289,12 +291,12 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 		canvas.drawHLine(right.x, iy, right.w, ascii ? "-" : "─", palette.style("borderMuted"));
 		iy += 1;
 		const node = wf.nodes.find((n) => n.id === selectedNode);
-		const lines = inspectorLines(wf, node, opts);
-		for (let i = 0; i < 3; i += 1) {
+		const lines = inspectorLines(wf, node, opts, inspectorRows === 4);
+		for (let i = 0; i < inspectorRows; i += 1) {
 			const line = lines[i];
 			if (line) drawSegments(canvas, right.x, iy + i, right.w, line, ascii);
 		}
-		iy += 3;
+		iy += inspectorRows;
 	}
 	if (showLegend) {
 		canvas.drawText(right.x, iy, pickLang(lang, ascii ? TXT.wf.legendAscii : TXT.wf.legend), palette.style("dim"), right.w, true, ascii);
@@ -416,7 +418,7 @@ function drawHeader(canvas: Canvas, wf: ViewWorkflow, rect: Rect, opts: PaneOpts
 	drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
 }
 
-function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: PaneOpts): Segment[][] {
+function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: PaneOpts, splitMeta = false): Segment[][] {
 	const { palette, lang } = opts;
 	const ascii = palette.ascii;
 	if (!node) return [];
@@ -484,33 +486,38 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 		const anyUsed = boundedEdges.some((e) => e.runs > 0);
 		head.push(dot, [`${loopIcon} ${items.join(", ")}`, palette.style(anyUsed ? "warning" : "muted")]);
 	}
-	head.push(
-		dot,
-		[
-			node.kind === "external"
-				? pickLang(lang, TXT.wfState.external)
-				: node.pool
-					? `${palette.icons.pool} pool`
-					: node.kind,
-			palette.style(node.pool ? "mdLink" : "muted"),
-		],
-	);
+	// Metadata (kind · scope · executor · task · lineage): its own indented row when split, else appended to the head.
+	const meta: Segment[] = [];
+	const metaPush = (seg: Segment): void => {
+		if (meta.length > 0) meta.push(dot);
+		meta.push(seg);
+	};
+	metaPush([
+		node.kind === "external"
+			? pickLang(lang, TXT.wfState.external)
+			: node.pool
+				? `${palette.icons.pool} pool`
+				: node.kind,
+		palette.style(node.pool ? "mdLink" : "muted"),
+	]);
 	if (node.kind === "agent") {
 		const scope = node.readOnly
 			? pickLang(lang, TXT.wf.readOnly)
 			: `${ascii ? "w" : "✎"} ${node.writeScope?.join(", ") || pickLang(lang, TXT.wf.write)}`;
-		head.push(dot, [scope, palette.style(node.readOnly ? "dim" : "warning")]);
+		metaPush([scope, palette.style(node.readOnly ? "dim" : "warning")]);
 		const whoText = node.pool
 			? node.executor
 				? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}${node.role ? ` (${node.role})` : ""}`
 				: `${palette.icons.pool} ${node.pool}${node.role ? ` (${node.role})` : ""}`
 			: `${node.label}${node.role ? ` (${node.role})` : ""}`;
-		head.push(dot, [whoText, palette.style("text", { bold: true })]);
+		metaPush([whoText, palette.style("text", { bold: true })]);
 	}
-	if (node.taskId) head.push(dot, [node.taskId, palette.style("dim")]);
-	if (node.bindingVersion && node.bindingVersion > 1) head.push(dot, [`v${node.bindingVersion}`, palette.style("warning")]);
-	if (node.activations > 1) head.push(dot, [`${ascii ? "x" : "×"}${node.activations}`, palette.style("warning")]);
-	if (node.enteredVia) head.push(dot, [fill(lang, TXT.wf.via, { from: node.enteredVia }), palette.style("warning")]);
+	if (node.taskId) metaPush([node.taskId, palette.style("dim")]);
+	if (node.bindingVersion && node.bindingVersion > 1) metaPush([`v${node.bindingVersion}`, palette.style("warning")]);
+	if (node.activations > 1) metaPush([`${ascii ? "x" : "×"}${node.activations}`, palette.style("warning")]);
+	if (node.enteredVia) metaPush([fill(lang, TXT.wf.via, { from: node.enteredVia }), palette.style("warning")]);
+	const metaLine: Segment[] = splitMeta ? [["  ", palette.style("dim")], ...meta] : [];
+	if (!splitMeta) head.push(dot, ...meta);
 
 	const second: Segment[] = [];
 	if (node.kind === "run" && node.run?.length) {
@@ -541,7 +548,7 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	} else if (!wf.live && wf.reason) {
 		third.push([`  ${pickLang(lang, TXT.wf.labelReason)}  `, palette.style("muted", { bold: true })], [wf.reason, palette.style("dim")]);
 	}
-	return [head, second, third];
+	return splitMeta ? [head, metaLine, second, third] : [head, second, third];
 }
 
 /** Compact text-topology fallback matching `graph-render.ts` for ultra-narrow terminals (< 60 columns). */
