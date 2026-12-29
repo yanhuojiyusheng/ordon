@@ -3,7 +3,9 @@
 import { describe, expect, it } from "vitest";
 import { Canvas } from "../../src/tui/view/canvas.js";
 import { createPalette } from "../../src/tui/view/palette.js";
+import type { ViewWorkflow } from "../../src/tui/view/types.js";
 import { drawWorkflowGraph, routeCells, wfClock, wfNodeVisual } from "../../src/tui/view/wf-draw.js";
+import { drawWorkflowsOverview } from "../../src/tui/view/wf-overview.js";
 import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
 import { fakeTheme } from "./_view-helpers.js";
 import { sampleWorkflow, wfEdge, wfNode } from "./_wf-fixtures.js";
@@ -545,5 +547,201 @@ describe("workflow graph drawing", () => {
 		for (const line of asciiLines) {
 			expect(line).toMatch(/^[\x20-\x7e]*$/);
 		}
+	});
+
+	it("renders running manager/member nodes in waiting state and waiting manager hubs with gray dashed 900ms blinking matching downstream waiting nodes", () => {
+		const waitingMgrNode = {
+			id: "step",
+			kind: "agent" as const,
+			state: "running" as const,
+			label: "ning",
+			executor: "ning",
+			role: "manager",
+			activations: 1,
+			startedAt: 0,
+			memberWaiting: true,
+			memberWaitSince: 0,
+			isEntry: true,
+			isOutput: true,
+		};
+		expect(wfNodeVisual(waitingMgrNode)).toEqual({ color: "muted", bold: false, dim: false, border: "dashed" });
+
+		const wf: ViewWorkflow = {
+			id: "wf-mgr",
+			name: "Dept work",
+			owner: "boss",
+			ownerLabel: "boss",
+			ownerDepartment: "",
+			status: "running",
+			live: true,
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			nodes: [waitingMgrNode],
+			edges: [],
+			hasTopology: true,
+			createdAt: 0,
+			updatedAt: 0,
+		};
+		const layout = layoutWorkflowGraph(wf, "card");
+		const palette = createPalette(fakeTheme(), false, "zh");
+		const drawAt = (now: number) => {
+			const c = new Canvas(layout.width + 2, layout.height + 2);
+			drawWorkflowGraph(c, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "zh",
+				now,
+				motion: true,
+			});
+			return c;
+		};
+		const c0 = drawAt(0);
+		const c900 = drawAt(900);
+		const plain0 = c0.toLines().map(strip).join("\n");
+		expect(plain0).toContain("○ step");
+		expect(plain0).toContain("等待");
+		expect(plain0).not.toContain("…");
+		expect(plain0).toContain("╭");
+		expect(plain0).toContain("┄");
+		// Border style is muted gray, blinking dim off at t=0 and dim on at t=900ms.
+		const box = layout.boxes.get("step")!;
+		expect(c0.getStyle(1 + box.x, 1 + box.y)?.fg).toBe(palette.style("muted").fg);
+		expect(c0.getStyle(1 + box.x, 1 + box.y)?.dim).toBeFalsy();
+		expect(c900.getStyle(1 + box.x, 1 + box.y)?.fg).toBe(palette.style("muted").fg);
+		expect(c900.getStyle(1 + box.x, 1 + box.y)?.dim).toBe(true);
+
+		// Global overview `manager_hub` (standalone manager-owned running workflow) also blinks in gray dashed when waiting,
+		// and switches back to active accent solid when the manager is actively running.
+		const subWf: ViewWorkflow = {
+			id: "wf-sub",
+			name: "Sub work",
+			owner: "yuan",
+			ownerLabel: "yuan",
+			ownerDepartment: "history",
+			status: "running",
+			live: true,
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			nodes: [
+				{
+					id: "work",
+					kind: "agent",
+					state: "running",
+					label: "kai",
+					executor: "kai",
+					role: "worker",
+					activations: 1,
+					startedAt: 0,
+					isEntry: true,
+					isOutput: true,
+				},
+			],
+			edges: [],
+			hasTopology: true,
+			createdAt: 0,
+			updatedAt: 0,
+		};
+		const renderOverview = (now: number, yuanState: "waiting" | "running") => {
+			const c = new Canvas(100, 14);
+			drawWorkflowsOverview(c, [subWf], { x: 0, y: 0, w: 100, h: 14 }, {
+				palette,
+				lang: "zh",
+				now,
+				motion: true,
+				state: { cursor: 0, focus: "graph", overview: true },
+				memberStates: new Map([["yuan", yuanState], ["kai", "running"]]),
+			});
+			return c;
+		};
+		const ovWait0 = renderOverview(0, "waiting");
+		const ovWait900 = renderOverview(900, "waiting");
+		const ovRun0 = renderOverview(0, "running");
+		expect(ovWait0.toLines().map(strip).join("\n")).toContain("○ yuan");
+		expect(ovRun0.toLines().map(strip).join("\n")).toContain("● yuan");
+		// Locate the `yuan` hub box top-left corner (`╭`) on the row containing `yuan`.
+		const findYuanBorder = (c: Canvas) => {
+			const lines = c.toLines().map(strip);
+			const y = lines.findIndex((l) => l.includes("yuan"));
+			const x = lines[y]!.indexOf("╭");
+			return c.getStyle(x, y);
+		};
+		expect(findYuanBorder(ovWait0)?.fg).toBe(palette.style("muted").fg);
+		expect(findYuanBorder(ovWait0)?.dim).toBeFalsy();
+		expect(findYuanBorder(ovWait900)?.fg).toBe(palette.style("muted").fg);
+		expect(findYuanBorder(ovWait900)?.dim).toBe(true);
+		expect(findYuanBorder(ovRun0)?.fg).toBe(palette.style("accent").fg);
+	});
+
+	it("highlights workflow exit nodes prominently on both external tails and inline mid-graph exits", () => {
+		const wf: ViewWorkflow = {
+			id: "wf-exits",
+			name: "Complex DAG",
+			owner: "boss",
+			ownerLabel: "boss",
+			ownerDepartment: "",
+			status: "running",
+			live: true,
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			nodes: [
+				{
+					id: "mid_exit_node",
+					kind: "agent",
+					state: "waiting",
+					label: "ada",
+					activations: 0,
+					isEntry: true,
+					isOutput: true,
+				},
+				{
+					id: "final_exit_node",
+					kind: "agent",
+					state: "waiting",
+					label: "bo",
+					activations: 0,
+					isOutput: true,
+				},
+			],
+			edges: [{ from: "mid_exit_node", to: "final_exit_node", when: "always", back: false, token: "none", runs: 0 }],
+			hasTopology: true,
+			createdAt: 0,
+			updatedAt: 0,
+		};
+		const palette = createPalette(fakeTheme(), false, "zh");
+		const layout = layoutWorkflowGraph(wf, "card");
+		const canvas = new Canvas(layout.width + 2, layout.height + 2);
+		drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette,
+			lang: "zh",
+			now: 0,
+			motion: false,
+		});
+		const rendered = canvas.toLines().map(strip).join("\n");
+		// Terminal exit draws green `─▶` + inverted bold green `⇥`, plus the localized exit word on the bottom border when room fits.
+		expect(rendered).toContain("─▶⇥");
+		expect(rendered).toContain("出口");
+		const finalBox = layout.boxes.get("final_exit_node")!;
+		const tailTipStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1);
+		expect(tailTipStyle?.fg).toBe(palette.style("success").fg);
+		expect(tailTipStyle?.bold).toBe(true);
+		expect(tailTipStyle?.inverse).toBe(true);
+		const tailArrowStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1);
+		expect(tailArrowStyle?.fg).toBe(palette.style("success").fg);
+
+		// Mid-graph exit (has outgoing forward edge, so `inlineExit = true`) renders an inverted bold green `⇥` badge on its bottom border.
+		const midBox = layout.boxes.get("mid_exit_node")!;
+		const midBottomY = 1 + midBox.y + midBox.h - 1;
+		let foundInlineInverse = false;
+		for (let cx = 1 + midBox.x; cx < 1 + midBox.x + midBox.w; cx += 1) {
+			if (canvas.getChar(cx, midBottomY) === "⇥") {
+				const st = canvas.getStyle(cx, midBottomY);
+				if (st && st.fg === palette.style("success").fg && st.bold && st.inverse) {
+					foundInlineInverse = true;
+				}
+			}
+		}
+		expect(foundInlineInverse, `mid-graph exit node must render an inverted bold green ⇥ badge:\n${rendered}`).toBe(true);
 	});
 });

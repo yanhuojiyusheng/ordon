@@ -87,6 +87,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 				if (node.poolQueued || node.handingOffTo) {
 					return { color: "warning", bold: true, dim: false, border: "double" };
 				}
+				if (node.memberWaiting) {
+					return { color: "muted", bold: false, dim: false, border: "double" };
+				}
 				return { color: "accent", bold: true, dim: false, border: "double" };
 			case "passed":
 			case "done":
@@ -111,6 +114,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 			if (node.handingOffTo) {
 				return { color: "warning", bold: true, dim: false, border: "heavy" };
 			}
+			if (node.memberWaiting) {
+				return { color: "muted", bold: false, dim: false, border: "dashed" };
+			}
 			return { color: "accent", bold: true, dim: false, border: "heavy" };
 		case "passed":
 		case "done":
@@ -133,7 +139,9 @@ export function wfStateWord(node: ViewWfNode, lang: OrdonLanguage): string {
 	const T = TXT.wfState;
 	switch (node.state) {
 		case "running":
-			return node.gateQueuePos !== undefined || node.poolQueued ? pickLang(lang, T.queued) : pickLang(lang, T.running);
+			if (node.gateQueuePos !== undefined || node.poolQueued) return pickLang(lang, T.queued);
+			if (node.memberWaiting) return pickLang(lang, T.waiting);
+			return pickLang(lang, T.running);
 		case "passed":
 			return pickLang(lang, T.passed);
 		case "failed":
@@ -190,7 +198,7 @@ const FLOW_PULSE_STRIDE = 24;
  * stay quiet so the visual flow matches the real propagation direction.
  */
 function isFlowEdgeActive(edge: ViewWfEdge, route: WfEdgeRoute, target: ViewWfNode | undefined): boolean {
-	if (!target || target.state !== "running" || target.gateQueuePos !== undefined || target.poolQueued) return false;
+	if (!target || target.state !== "running" || target.gateQueuePos !== undefined || target.poolQueued || target.memberWaiting) return false;
 	if (edge.token !== "fired") return false;
 	const viaEdgeIds = target.enteredViaEdgeIds;
 	const viaEdgeId = target.enteredViaEdgeId;
@@ -305,12 +313,13 @@ export function drawWorkflowGraph(
 			const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 			const isQueuedPool = node.state === "running" && node.poolQueued === true;
 			const isHandingOff = node.state === "running" && Boolean(node.handingOffTo);
+			const isMemberWaiting = node.state === "running" && node.memberWaiting === true;
 			const isQueued = isQueuedGate || isQueuedPool;
-			// Queued gates / pool tasks / handing-off nodes pulse at a distinct 900ms cadence in amber (`warning`), vs 600ms magenta (`accent`) for actively executing nodes.
+			// Queued gates / pool tasks / handing-off / waiting-member nodes pulse at a slower 900ms cadence (amber for queued/handoff, gray `muted` for waiting), vs 600ms magenta (`accent`) for actively executing nodes.
 			const breathe =
 				opts.motion &&
 				node.state === "running" &&
-				Math.floor(opts.now / (isQueued || isHandingOff ? 900 : 600)) % 2 === 1;
+				Math.floor(opts.now / (isQueued || isHandingOff || isMemberWaiting ? 900 : 600)) % 2 === 1;
 			const color: CellStyle = palette.style(vis.color, {
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
@@ -320,7 +329,16 @@ export function drawWorkflowGraph(
 				canvas.setCell(x - 1, oy + box.portY, ascii ? ">" : "▸", palette.style("dim"));
 			}
 			if (layout.density === "pill") {
-				canvas.drawText(x, y, wfPillText(node, ascii), selected ? { ...color, inverse: true } : color, box.w, true, ascii);
+				const pillText = wfPillText(node, ascii);
+				const pillStyle = selected ? { ...color, inverse: true } : color;
+				const used = canvas.drawText(x, y, pillText, pillStyle, box.w, true, ascii);
+				if (node.isOutput && used >= 2) {
+					const exitChar = ascii ? "#" : "⇥";
+					const exitX = x + used - 2;
+					if (canvas.getChar(exitX, y) === exitChar) {
+						canvas.setCell(exitX, y, exitChar, palette.style("success", { bold: true, inverse: !selected }));
+					}
+				}
 				continue;
 			}
 			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
@@ -331,7 +349,13 @@ export function drawWorkflowGraph(
 				canvas.setCell(x, y + box.h - 1, "╰", color);
 				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
 			}
-			const titleIcon = isQueued ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+			const titleIcon = isQueued
+				? ascii
+					? "~"
+					: "◌"
+				: isMemberWaiting
+					? wfStateIcon("waiting", ascii)
+					: wfStateIcon(node.state, ascii);
 			const title = ` ${titleIcon} ${node.id} `;
 			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 2, true, ascii);
 			// Middle row: executor / pool / command + write marker.
@@ -358,6 +382,7 @@ export function drawWorkflowGraph(
 			}
 			// Bottom border: state word / clock · ×N; terminal output nodes draw an external `─▶⇥` tail when room is free.
 			const runSince = node.state === "running" && !isQueued ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
+			const waitSince = isMemberWaiting ? (node.memberWaitSince ?? runSince) : undefined;
 			let status = isQueuedGate
 				? fill(lang, TXT.wf.gateQueuedCard, {
 						pos: node.gateQueuePos!,
@@ -369,9 +394,16 @@ export function drawWorkflowGraph(
 						})
 					: isHandingOff
 						? fill(lang, TXT.wf.handingOffCard, { to: node.handingOffTo! })
-						: runSince !== undefined
-							? wfClock(opts.now - runSince)
-							: wfStateWord(node, lang);
+						: isMemberWaiting
+							? (() => {
+									const waitWord = wfStateWord(node, lang);
+									if (waitSince === undefined) return waitWord;
+									const full = `${waitWord} ${wfClock(opts.now - waitSince)}`;
+									return visibleWidth(full) + 2 <= box.w - 3 ? full : waitWord;
+								})()
+							: runSince !== undefined
+								? wfClock(opts.now - runSince)
+								: wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
 			const tailFree =
 				Boolean(node.isOutput) &&
@@ -381,17 +413,37 @@ export function drawWorkflowGraph(
 				!grid.has(key(box.x + box.w + 1, box.portY)) &&
 				!grid.has(key(box.x + box.w + 2, box.portY));
 			const inlineExit = Boolean(node.isOutput) && !tailFree;
-			canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (inlineExit ? 4 : 3), true, ascii);
-			if (inlineExit) canvas.setCell(x + box.w - 2, y + box.h - 1, ascii ? "#" : "⇥", palette.style("success", { bold: true }));
+			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (inlineExit ? 4 : 3), true, ascii);
+			const exitGlyph = ascii ? "#" : "⇥";
+			const exitWord = pickLang(lang, TXT.wf.exitBadge);
+			const exitBadgeStyle = palette.style("success", { bold: true, inverse: true });
+			const spareRight = box.w - 2 - statusUsed;
+			if (inlineExit) {
+				const fullBadge = ` ${exitGlyph} ${exitWord} `;
+				const shortBadge = ` ${exitGlyph} `;
+				const fullW = visibleWidth(fullBadge);
+				if (spareRight >= fullW) {
+					canvas.drawText(x + box.w - 1 - fullW, y + box.h - 1, fullBadge, exitBadgeStyle, fullW, false, ascii);
+				} else if (spareRight >= 3) {
+					canvas.drawText(x + box.w - 4, y + box.h - 1, shortBadge, exitBadgeStyle, 3, false, ascii);
+				} else {
+					canvas.setCell(x + box.w - 2, y + box.h - 1, exitGlyph, exitBadgeStyle);
+				}
+			}
 			if (tailFree) {
 				const finished = node.state === "passed" || node.state === "done";
-				const tailStyle = finished ? palette.style("success", { bold: true }) : palette.style("muted");
+				const tailStyle = palette.style("success", { bold: finished });
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
 				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
 				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, color);
 				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
 				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
-				canvas.setCell(x + box.w + 2, y + 1, ascii ? "#" : "⇥", palette.style("success", { bold: finished }));
+				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, exitBadgeStyle);
+				const wordTag = ` ${exitWord} `;
+				const wordW = visibleWidth(wordTag);
+				if (spareRight >= wordW) {
+					canvas.drawText(x + box.w - 1 - wordW, y + box.h - 1, wordTag, palette.style("success", { bold: true }), wordW, false, ascii);
+				}
 			}
 		}
 

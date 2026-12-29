@@ -34,6 +34,8 @@ export interface OverviewPaneOpts {
 	now: number;
 	motion: boolean;
 	state: WfPaneState;
+	/** Optional live member states (`"running" | "waiting" | "idle" | ...`) so waiting managers render in gray-blinking waiting style. */
+	memberStates?: ReadonlyMap<string, string>;
 }
 
 interface BossTreeNode {
@@ -808,15 +810,38 @@ function drawTreeNodes(
 		const sx = vp.x + node.x - panX;
 		const sy = vp.y + node.y + node.selfY - panY;
 		canvas.withClip(vp, () => {
-			const border = palette.style("accent", { bold: true });
+			const hubState = opts.memberStates?.get(node.owner);
+			const isActiveRunning = hubState === "running";
+			const isStuck = hubState === "stuck";
+			const isDead = hubState === "dead";
+			const isWaiting = !isActiveRunning && !isStuck && !isDead;
+			const breathe =
+				motion &&
+				!isDead &&
+				Math.floor(now / (isActiveRunning ? 600 : 900)) % 2 === 1;
+			const border = isActiveRunning
+				? palette.style("accent", { bold: true, ...(breathe ? { dim: true } : {}) })
+				: isStuck
+					? palette.style("warning", { bold: true, ...(breathe ? { dim: true } : {}) })
+					: isDead
+						? palette.style("error", { bold: true })
+						: palette.style("muted", { ...(breathe ? { dim: true } : {}) });
+			const boxKind = isActiveRunning ? "rounded" : "dashed";
+			const icon = isActiveRunning ? (ascii ? "*" : "●") : wfStateIcon("waiting", ascii);
 			canvas.drawBox(sx, sy, node.selfW, node.selfH, border, {
-				kind: "rounded",
-				title: ` ${ascii ? "*" : "●"} ${node.ownerLabel} `,
+				kind: boxKind,
+				title: ` ${icon} ${node.ownerLabel} `,
 				fill: true,
 				ascii,
 			});
+			if (!ascii && boxKind === "dashed") {
+				canvas.setCell(sx, sy, "╭", border);
+				canvas.setCell(sx + node.selfW - 1, sy, "╮", border);
+				canvas.setCell(sx, sy + node.selfH - 1, "╰", border);
+				canvas.setCell(sx + node.selfW - 1, sy + node.selfH - 1, "╯", border);
+			}
 			const sub = `${node.department || node.owner} · ${fill(lang, TXT.wf.overviewRunningCount, { n: node.runningCount })}`;
-			canvas.drawText(sx + 2, sy + 1, sub, palette.style("muted"), node.selfW - 4, true, ascii);
+			canvas.drawText(sx + 2, sy + 1, sub, isWaiting ? palette.style("muted") : palette.style("text"), node.selfW - 4, true, ascii);
 		});
 		for (const child of node.children) drawTreeNodes(canvas, child, vp, panX, panY, opts, selected);
 		return;
@@ -833,9 +858,28 @@ function drawTreeNodes(
 				canvas.drawText(sx, sy + 1, pickLang(lang, TXT.wf.noTopology), palette.style("dim", { italic: true }), node.selfW, true, ascii);
 			}
 		});
+		// If a manager agent node already fanned out active child workflows and is not actively generating
+		// (`waiting` or `idle`), render it in gray-blinking waiting style consistently with downstream waiting nodes.
+		const delegatedNodeIds = new Set<string>();
+		for (const rc of node.rightChildren) if (rc.sourceNodeId) delegatedNodeIds.add(rc.sourceNodeId);
+		for (const bc of node.belowChildren) delegatedNodeIds.add(bc.sourceNodeId);
+		const wfForDraw =
+			delegatedNodeIds.size > 0
+				? {
+						...node.wf,
+						nodes: node.wf.nodes.map((n) => {
+							if (n.state !== "running" || n.kind !== "agent" || n.memberWaiting || !delegatedNodeIds.has(n.id)) return n;
+							const liveSt = n.executor ? opts.memberStates?.get(n.executor) : undefined;
+							if (liveSt === "waiting" || liveSt === "idle") {
+								return { ...n, memberWaiting: true };
+							}
+							return n;
+						}),
+					}
+				: node.wf;
 		drawWorkflowGraph(
 			canvas,
-			node.wf,
+			wfForDraw,
 			node.layout,
 			vp,
 			{ x: panX - node.x, y: panY - (node.y + node.selfY + node.graphOffsetY) },
@@ -868,8 +912,10 @@ function drawOverviewSelectedStrip(
 	const dot: Segment = [" · ", palette.style("dim")];
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 	const isQueuedPool = node.state === "running" && node.poolQueued === true;
+	const isMemberWaiting = node.state === "running" && node.memberWaiting === true;
 	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const waitSince = isMemberWaiting ? (node.memberWaitSince ?? runSince) : undefined;
+	const icon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : isMemberWaiting ? wfStateIcon("waiting", ascii) : wfStateIcon(node.state, ascii);
 	const stateLabel = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedInspector, {
 				pos: node.gateQueuePos!,
@@ -879,9 +925,13 @@ function drawOverviewSelectedStrip(
 			? fill(lang, TXT.wf.poolQueuedInspector, {
 					dur: wfClock(now - (node.poolQueuedAt ?? node.updatedAt ?? now)),
 				})
-			: runSince !== undefined
-				? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
-				: wfStateWord(node, lang);
+			: isMemberWaiting
+				? waitSince !== undefined
+					? `${wfStateWord(node, lang)} ${wfClock(now - waitSince)}`
+					: wfStateWord(node, lang)
+				: runSince !== undefined
+					? `${wfStateWord(node, lang)} ${wfClock(now - runSince)}`
+					: wfStateWord(node, lang);
 	const whoLabel = node.pool
 		? node.executor
 			? `${palette.icons.pool} ${node.pool} ${ascii ? "->" : "→"} ${node.label}`
@@ -894,6 +944,12 @@ function drawOverviewSelectedStrip(
 		[wf.id, palette.style("muted")],
 		dot,
 		[stateLabel, palette.style(vis.color)],
+		...(node.isOutput
+			? [
+					dot,
+					[` ${ascii ? "#" : "⇥"} ${pickLang(lang, TXT.wf.exitBadge)} `, palette.style("success", { bold: true, inverse: true })] as Segment,
+				]
+			: []),
 		dot,
 		[whoLabel, palette.style(node.pool ? "mdLink" : "text")],
 	];

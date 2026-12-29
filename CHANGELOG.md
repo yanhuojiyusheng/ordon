@@ -11,6 +11,7 @@
 ### Changed
 
 - Raised standing direct `pool` span weighting in `permanentDirectSpan` from `50%` to `80%` (`Math.max(1, Math.ceil(count * 0.8))`, temporary pools still exempt) so large direct pools surface department-organization reminders earlier.
+- Upgraded `/ordon view` workflow & global overview rendering (`src/tui/view/wf-draw.ts`, `src/tui/view/wf-overview.ts`, `src/tui/view/wf-pane.ts`, `src/tui/view/wf-snapshot.ts`): managers waiting on dispatched sub-workflows (both agent nodes and `manager_hub` cards) now render with gray dashed rounded borders, `○` waiting icons, and 900ms gray breathing animation consistent with downstream waiting nodes; workflow exit nodes (`isOutput`) now display high-contrast inverted green `⇥`/`EXIT` badges across terminal tails, mid-graph inline exits, pill view, and inspector/overview strips.
 
 ### Fixed
 

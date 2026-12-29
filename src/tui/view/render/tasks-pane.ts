@@ -180,12 +180,17 @@ export function drawTasksPane(
 	if (wfOverview) {
 		const overviewRows = Math.max(0, maxY - curY + 1);
 		if (overviewRows > 0) {
+			const memberStates = new Map<string, (typeof snapshot.departments)[number]["members"][number]["state"]>();
+			for (const dept of snapshot.departments) {
+				for (const m of dept.members) memberStates.set(m.name, m.state);
+			}
 			const geometry = drawWorkflowsOverview(canvas, workflows, { x: innerX, y: curY, w: innerW, h: overviewRows }, {
 				palette,
 				lang,
 				now: state.now,
 				motion: state.motion ?? true,
 				state: state.wf ?? { cursor: 0, focus: "list", overview: true },
+				memberStates,
 			});
 			if (state.wfOut) state.wfOut.geometry = geometry;
 		}

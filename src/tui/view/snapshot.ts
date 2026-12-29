@@ -412,7 +412,7 @@ export function buildViewSnapshot(
 			});
 	const taskHistory: ViewTaskHistoryItem[] = source.taskHistory?.() ?? [];
 	const rawWorkflows = source.workflows?.();
-	const workflows = rawWorkflows ? buildViewWorkflows(rawWorkflows, team, tasks, source.gateStates?.()) : [];
+	const workflows = rawWorkflows ? buildViewWorkflows(rawWorkflows, team, tasks, source.gateStates?.(), statuses) : [];
 
 	const bossPlan = planByTarget.get("boss");
 	const bossWithExtras = {

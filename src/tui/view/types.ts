@@ -399,6 +399,10 @@ export interface ViewWfNode {
 	pendingReentryFrom?: string[];
 	/** Epoch ms when the bound in-flight step task or running gate started (live running nodes only). */
 	startedAt?: number;
+	/** True when this running agent node's executor is currently in `waiting` state (e.g. a manager awaiting dispatched sub-workflows). */
+	memberWaiting?: boolean;
+	/** Epoch ms when the executor entered `waiting` state (for live waiting clock on the node card). */
+	memberWaitSince?: number;
 	/** 1-based FIFO position when a live `run` gate is waiting in the host GateQueue. */
 	gateQueuePos?: number;
 	/** Epoch ms when a live `run` gate entered the host GateQueue (for live queue-wait clock). */

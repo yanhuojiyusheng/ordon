@@ -306,6 +306,7 @@ export const TXT = {
 		pendingReentryInspector: { en: "waiting siblings ({from})", zh: "等待并行收尾（{from}）" },
 		write: { en: "write", zh: "写入" },
 		readOnly: { en: "read-only", zh: "只读" },
+		exitBadge: { en: "EXIT", zh: "出口" },
 		legend: {
 			en: "● run ○ wait ✓ ok ✗ fail ⊘ skip │ ─ always ─✓ pass ╌✗ fail ↺ loop │ $ run ⊞ pool ✎ write ⇥ exit",
 			zh: "● 运行 ○ 等待 ✓ 通过 ✗ 失败 ⊘ 跳过 │ ─ always ─✓ pass ╌✗ fail ↺ 回环 │ $ 命令 ⊞ 池 ✎ 写入 ⇥ 出口",

@@ -425,8 +425,10 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 	const isQueuedPool = node.state === "running" && node.poolQueued === true;
 	const isHandingOff = node.state === "running" && Boolean(node.handingOffTo);
+	const isMemberWaiting = node.state === "running" && node.memberWaiting === true;
 	const runSince = node.state === "running" && !isQueuedGate && !isQueuedPool ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
-	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : wfStateIcon(node.state, ascii);
+	const waitSince = isMemberWaiting ? (node.memberWaitSince ?? runSince) : undefined;
+	const stateIcon = isQueuedGate || isQueuedPool ? (ascii ? "~" : "◌") : isMemberWaiting ? wfStateIcon("waiting", ascii) : wfStateIcon(node.state, ascii);
 	const stateLabel = isQueuedGate
 		? fill(lang, TXT.wf.gateQueuedInspector, {
 				pos: node.gateQueuePos!,
@@ -438,14 +440,24 @@ function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: Pa
 				})
 			: isHandingOff
 				? fill(lang, TXT.wf.handingOffInspector, { to: node.handingOffTo! })
-				: runSince !== undefined
-					? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
-					: wfStateWord(node, lang);
+				: isMemberWaiting
+					? waitSince !== undefined
+						? `${wfStateWord(node, lang)} ${wfClock(opts.now - waitSince)}`
+						: wfStateWord(node, lang)
+					: runSince !== undefined
+						? `${wfStateWord(node, lang)} ${wfClock(opts.now - runSince)}`
+						: wfStateWord(node, lang);
 	const head: Segment[] = [
 		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
 		[`${stateIcon} ${node.id}`, palette.style(vis.color, { bold: true })],
 		dot,
 		[stateLabel, palette.style(vis.color)],
+		...(node.isOutput
+			? [
+					dot,
+					[` ${ascii ? "#" : "⇥"} ${pickLang(lang, TXT.wf.exitBadge)} `, palette.style("success", { bold: true, inverse: true })] as Segment,
+				]
+			: []),
 	];
 	if (node.pendingReentryFrom?.length) {
 		head.push(dot, [

@@ -8,7 +8,7 @@
  * - ordering: live running → blocked → awaiting settlement (newest first within each), then archived newest first.
  */
 
-import type { Team } from "../../team/types.js";
+import type { MemberStatus, Team } from "../../team/types.js";
 import type { WriteScopeEntry } from "../../workflow/brief.js";
 import type { GateQueueEntryInfo } from "../../workflow/gate-queue.js";
 import {
@@ -127,11 +127,14 @@ interface TaskTimingInfo {
 	waitingPool?: boolean;
 }
 
+type MemberWaitView = Pick<MemberStatus, "state" | "waitStartedAt">;
+
 function liveWorkflow(
 	wf: GraphWorkflowRecord,
 	L: Labeler,
 	taskTimings: ReadonlyMap<string, TaskTimingInfo>,
 	gateStates?: ReadonlyMap<string, GateQueueEntryInfo>,
+	memberStatuses?: ReadonlyMap<string, MemberWaitView>,
 ): ViewWorkflow {
 	const entry = new Set(wf.entryNodes);
 	const output = new Set(wf.outputNodes);
@@ -182,6 +185,10 @@ function liveWorkflow(
 		const gateQueued = gateInfo?.status === "queued";
 		const runStartedAt = n.kind === "run" && n.state === "running" && !gateQueued ? (gateInfo?.sinceAt ?? n.updatedAt) : undefined;
 		const effectiveStartedAt = n.kind === "run" ? runStartedAt : started;
+		const memberStatus =
+			n.kind === "agent" && n.state === "running" && concreteExecutor ? memberStatuses?.get(concreteExecutor) : undefined;
+		const memberWaiting = memberStatus?.state === "waiting";
+		const memberWaitSince = memberWaiting ? memberStatus?.waitStartedAt : undefined;
 		const agentLabel = poolInfo
 			? n.assignedMember
 				? (L.codename(n.assignedMember) ?? n.assignedMember)
@@ -263,6 +270,7 @@ function liveWorkflow(
 			...(n.enteredViaEdges?.length ? { enteredViaEdgeIds: [...n.enteredViaEdges] } : {}),
 			...(pendingFrom?.length ? { pendingReentryFrom: pendingFrom } : {}),
 			...(effectiveStartedAt !== undefined && n.state === "running" ? { startedAt: effectiveStartedAt } : {}),
+			...(memberWaiting ? { memberWaiting: true, ...(memberWaitSince !== undefined ? { memberWaitSince } : {}) } : {}),
 			...(gateQueued ? { gateQueuePos: gateInfo.position ?? 1, gateQueuedAt: gateInfo.sinceAt } : {}),
 			updatedAt: n.updatedAt,
 			...(entry.has(id) ? { isEntry: true } : {}),
@@ -404,6 +412,7 @@ interface CachedViewWorkflows {
 	labelsStamp: string;
 	startedStamp: string;
 	gateStamp: string;
+	memberWaitingStamp: string;
 	result: ViewWorkflow[];
 }
 
@@ -457,6 +466,25 @@ function runningGateStatesStamp(
 	return out;
 }
 
+function runningMemberWaitingStamp(
+	live: readonly GraphWorkflowRecord[],
+	memberStatuses?: ReadonlyMap<string, MemberWaitView>,
+): string {
+	if (live.length === 0 || !memberStatuses || memberStatuses.size === 0) return "";
+	let out = "";
+	for (const wf of live) {
+		for (const id of wf.nodeOrder) {
+			const n = wf.nodes[id];
+			if (!n || n.kind !== "agent" || n.state !== "running") continue;
+			const who = n.assignedMember ?? n.target;
+			if (!who) continue;
+			const st = memberStatuses.get(who);
+			if (st?.state === "waiting") out += `${wf.id}/${id}:${who}@${st.waitStartedAt ?? ""}\0`;
+		}
+	}
+	return out;
+}
+
 function cachedArchivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler, labelsStamp: string): ViewWorkflow {
 	const hit = archivedWorkflowCache.get(rec);
 	if (hit && hit.labelsStamp === labelsStamp) return hit.view;
@@ -471,6 +499,7 @@ export function buildViewWorkflows(
 	team: WorkflowTeamView,
 	tasks: readonly Pick<ViewTaskItem, "taskId" | "startedAt" | "createdAt" | "waitingPool" | "poolName">[],
 	gateStates?: ReadonlyMap<string, GateQueueEntryInfo>,
+	memberStatuses?: ReadonlyMap<string, MemberWaitView>,
 ): ViewWorkflow[] {
 	const labelsStamp = memberLabelsStamp(team);
 	const taskTimings = new Map<string, TaskTimingInfo>();
@@ -485,6 +514,7 @@ export function buildViewWorkflows(
 	}
 	const startedStamp = runningTaskStartsStamp(raw.live, taskTimings);
 	const gateStamp = runningGateStatesStamp(raw.live, gateStates);
+	const memberWaitingStamp = runningMemberWaitingStamp(raw.live, memberStatuses);
 	const cached = viewWorkflowsCache.get(raw.live);
 	if (
 		cached &&
@@ -493,13 +523,14 @@ export function buildViewWorkflows(
 		cached.historyLen === raw.history.length &&
 		cached.labelsStamp === labelsStamp &&
 		cached.startedStamp === startedStamp &&
-		cached.gateStamp === gateStamp
+		cached.gateStamp === gateStamp &&
+		cached.memberWaitingStamp === memberWaitingStamp
 	) {
 		return cached.result;
 	}
 	const L = makeLabeler(team);
 	const live = raw.live
-		.map((wf) => liveWorkflow(wf, L, taskTimings, gateStates))
+		.map((wf) => liveWorkflow(wf, L, taskTimings, gateStates, memberStatuses))
 		.sort((a, b) => (LIVE_RANK[a.status] ?? 3) - (LIVE_RANK[b.status] ?? 3) || b.updatedAt - a.updatedAt);
 	const liveIds = new Set(live.map((w) => w.id));
 	const seen = new Set<string>();
@@ -519,6 +550,7 @@ export function buildViewWorkflows(
 		labelsStamp,
 		startedStamp,
 		gateStamp,
+		memberWaitingStamp,
 		result,
 	});
 	return result;
