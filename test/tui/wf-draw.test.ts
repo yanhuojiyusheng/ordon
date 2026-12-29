@@ -828,4 +828,39 @@ describe("workflow graph drawing", () => {
 			expect(bottom.at(-2), lines.join("\n")).toBe(ascii ? "+" : "┬");
 		}
 	});
+
+	it("leads the eye with colour: live edge in accent, traversed edges muted, settled card frames dimmed with bright titles", () => {
+		const wf = sampleWorkflow();
+		const layout = layoutWorkflowGraph(wf, "card");
+		const canvas = new Canvas(layout.width, layout.height);
+		const palette = createPalette(fakeTheme(), false, "en");
+		drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+			palette,
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const arrowOf = (from: string, to: string) => {
+			const idx = wf.edges.findIndex((e) => e.from === from && e.to === to);
+			const r = layout.routes.find((x) => x.edge === idx)!;
+			return canvas.getStyle(r.arrow.x, r.arrow.y);
+		};
+		// plan → impl feeds the running node: accent + bold.
+		expect(arrowOf("plan", "impl")?.fg).toBe(palette.style("accent").fg);
+		expect(arrowOf("plan", "impl")?.bold).toBe(true);
+		// scan-a → plan already fired into a settled node: muted, no longer the brightest `text` colour.
+		expect(arrowOf("scan-a", "plan")?.fg).toBe(palette.style("muted").fg);
+		// impl → test is idle.
+		expect(arrowOf("impl", "test")?.fg).toBe(palette.style("borderMuted").fg);
+		// Done card: dim frame corner, full-colour `✓ plan` title.
+		const plan = layout.boxes.get("plan")!;
+		expect(canvas.getStyle(plan.x, plan.y)?.fg).toBe(palette.style("success").fg);
+		expect(canvas.getStyle(plan.x, plan.y)?.dim).toBe(true);
+		expect(canvas.getChar(plan.x + 2, plan.y)).toBe("✓");
+		expect(canvas.getStyle(plan.x + 2, plan.y)?.dim).toBeFalsy();
+		// Running card frame stays vivid.
+		const impl = layout.boxes.get("impl")!;
+		expect(canvas.getStyle(impl.x, impl.y)?.fg).toBe(palette.style("accent").fg);
+		expect(canvas.getStyle(impl.x, impl.y)?.dim).toBeFalsy();
+	});
 });

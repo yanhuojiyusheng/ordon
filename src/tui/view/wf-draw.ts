@@ -58,14 +58,20 @@ function edgeRank(edge: ViewWfEdge): number {
 	return 1;
 }
 
-export function wfEdgeStyle(edge: ViewWfEdge, palette: ViewPalette): CellStyle {
+/**
+ * Edge colour by priority: `active` (fired into a currently running node) wears the running-card accent so the live
+ * flow direction reads at a glance; already-traversed paths step back to `muted`; idle paths stay `borderMuted`.
+ * `pass` / `fail` / loop edges keep their semantic tint.
+ */
+export function wfEdgeStyle(edge: ViewWfEdge, palette: ViewPalette, active = false): CellStyle {
 	if (edge.pendingReentry) return palette.style("warning", { bold: true });
 	if (edge.token === "skipped") return palette.style("dim");
 	const fired = edge.token === "fired";
 	if (edge.when === "pass") return palette.style("success", fired ? { bold: true } : { dim: true });
 	if (edge.when === "fail") return palette.style("error", fired ? { bold: true } : { dim: true });
 	if (edge.back) return palette.style("warning", fired ? { bold: true } : { dim: true });
-	return fired ? palette.style("text") : palette.style("borderMuted");
+	if (active) return palette.style("accent", { bold: true });
+	return fired ? palette.style("muted") : palette.style("borderMuted");
 }
 
 function edgePattern(edge: ViewWfEdge): LinePattern {
@@ -78,6 +84,8 @@ export interface WfNodeVisual {
 	bold: boolean;
 	dim: boolean;
 	border: "rounded" | "single" | "heavy" | "double" | "dashed";
+	/** Successfully settled card: the frame steps back (dim) while the title keeps its full colour. */
+	settled?: boolean;
 }
 
 export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
@@ -93,7 +101,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 				return { color: "accent", bold: true, dim: false, border: "double" };
 			case "passed":
 			case "done":
-				return { color: node.verdict === "fail" ? "error" : "success", bold: false, dim: false, border: "double" };
+				return node.verdict === "fail"
+					? { color: "error", bold: false, dim: false, border: "double" }
+					: { color: "success", bold: false, dim: false, border: "double", settled: true };
 			case "failed":
 				return { color: "error", bold: false, dim: false, border: "double" };
 			case "blocked":
@@ -120,7 +130,9 @@ export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
 			return { color: "accent", bold: true, dim: false, border: "heavy" };
 		case "passed":
 		case "done":
-			return { color: node.verdict === "fail" ? "error" : "success", bold: false, dim: false, border: base };
+			return node.verdict === "fail"
+				? { color: "error", bold: false, dim: false, border: base }
+				: { color: "success", bold: false, dim: false, border: base, settled: true };
 		case "failed":
 			return { color: "error", bold: false, dim: false, border: base };
 		case "blocked":
@@ -327,9 +339,8 @@ export function drawWorkflowGraph(
 		// 1. Line mask.
 		const grid = new Map<number, LineCell>();
 		const key = (x: number, y: number) => y * 100_000 + x;
-		const touch = (x: number, y: number, bits: number, edge: ViewWfEdge, style: CellStyle) => {
+		const touch = (x: number, y: number, bits: number, edge: ViewWfEdge, style: CellStyle, rank: number) => {
 			const k = key(x, y);
-			const rank = edgeRank(edge);
 			const pattern = edgePattern(edge);
 			const cur = grid.get(k);
 			if (!cur) {
@@ -346,10 +357,17 @@ export function drawWorkflowGraph(
 				cur.pattern = edgePattern(edge);
 			}
 		};
-		const ordered = [...layout.routes].sort((a, b) => edgeRank(wf.edges[a.edge]!) - edgeRank(wf.edges[b.edge]!));
+		const activeRoutes = new Set(
+			layout.routes.filter((r) => isFlowEdgeActive(wf.edges[r.edge]!, r, nodeById.get(wf.edges[r.edge]!.to))),
+		);
+		// The live path outranks other fired edges so shared fan-out stubs consistently wear the accent.
+		const routeRank = (route: WfEdgeRoute): number => edgeRank(wf.edges[route.edge]!) + (activeRoutes.has(route) ? 1 : 0);
+		const ordered = [...layout.routes].sort((a, b) => routeRank(a) - routeRank(b));
+		const routeStyle = (route: WfEdgeRoute): CellStyle => wfEdgeStyle(wf.edges[route.edge]!, palette, activeRoutes.has(route));
 		for (const route of ordered) {
 			const edge = wf.edges[route.edge]!;
-			const style = wfEdgeStyle(edge, palette);
+			const style = routeStyle(route);
+			const rank = routeRank(route);
 			const cells = routeCells(route);
 			for (let i = 0; i < cells.length; i += 1) {
 				const c = cells[i]!;
@@ -367,7 +385,7 @@ export function drawWorkflowGraph(
 					else if (nb.y < c.y) bits |= N;
 					else if (nb.y > c.y) bits |= S;
 				}
-				touch(c.x, c.y, bits, edge, style);
+				touch(c.x, c.y, bits, edge, style, rank);
 			}
 		}
 		for (const [k, cell] of grid) {
@@ -399,6 +417,9 @@ export function drawWorkflowGraph(
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
 			});
+			// Settled (done / passed) cards dim their frame and state word so running and failed cards lead the eye;
+			// the `✓ id` title keeps full colour. Selection restores the full frame.
+			const frame: CellStyle = vis.settled && !selected ? palette.style(vis.color, { dim: true }) : color;
 			// Subtle entry marker left of layer-0 entry nodes when the cell is unoccupied.
 			if (node.isEntry && box.layer === 0 && box.x >= 1 && !grid.has(key(box.x - 1, box.portY))) {
 				canvas.setCell(x - 1, oy + box.portY, ascii ? ">" : "▸", palette.style("dim"));
@@ -416,13 +437,13 @@ export function drawWorkflowGraph(
 				}
 				continue;
 			}
-			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
+			canvas.drawBox(x, y, box.w, box.h, frame, { kind: vis.border, fill: true, ascii });
 			// Keep rounded corners on dashed single-agent/external cards so `agent` (rounded), `pool` (double), and `run` (square) hold in every state.
 			if (!ascii && vis.border === "dashed" && node.kind !== "run" && node.kind !== "join" && !node.pool) {
-				canvas.setCell(x, y, "╭", color);
-				canvas.setCell(x + box.w - 1, y, "╮", color);
-				canvas.setCell(x, y + box.h - 1, "╰", color);
-				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
+				canvas.setCell(x, y, "╭", frame);
+				canvas.setCell(x + box.w - 1, y, "╮", frame);
+				canvas.setCell(x, y + box.h - 1, "╰", frame);
+				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", frame);
 			}
 			const titleIcon = isQueued
 				? ascii
@@ -492,7 +513,7 @@ export function drawWorkflowGraph(
 			const outPort = bottomOutX.get(node.id);
 			const rightLimit = outPort !== undefined ? Math.max(2, outPort - box.x) : box.w - 1;
 			const statusW = outPort !== undefined ? rightLimit - (inlineExit ? 4 : 1) : box.w - (inlineExit ? 4 : 3);
-			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, Math.max(1, statusW), true, ascii);
+			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, frame, Math.max(1, statusW), true, ascii);
 			const exitGlyph = ascii ? "#" : "⇥";
 			const exitWord = pickLang(lang, TXT.wf.exitBadge);
 			const exitBadgeStyle = palette.style("success", { bold: true, inverse: true });
@@ -514,7 +535,7 @@ export function drawWorkflowGraph(
 				const tailStyle = palette.style("success", { bold: finished });
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
 				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
-				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, color);
+				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, frame);
 				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
 				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
 				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, exitBadgeStyle);
@@ -529,7 +550,7 @@ export function drawWorkflowGraph(
 		// 3. Joints on source borders, arrow heads, labels, flow dots.
 		for (const route of layout.routes) {
 			const edge = wf.edges[route.edge]!;
-			const style = wfEdgeStyle(edge, palette);
+			const style = routeStyle(route);
 			const src = layout.boxes.get(edge.from);
 			const start = route.points[0]!;
 			if (src && layout.density === "card") {
