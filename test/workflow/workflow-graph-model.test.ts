@@ -672,6 +672,36 @@ describe("v3 edge parser & connected component compiler", () => {
 			expect(gateFirst.outputNodes).toEqual(["check"]);
 			expect(gateFirst.edges.find((e) => e.from === "check" && e.to === "repair")?.back).toBe(false);
 			expect(gateFirst.edges.find((e) => e.from === "repair" && e.to === "check")?.back).toBe(true);
+
+			// 6) Regression (context-loom 1228 wf-749b0604): alphabetical JSON key sorting puts a 0-token `run` gate
+			//    (`check`) ahead of `work` when ONLY the downstream agent review node carries `review -> work (fail, max=2)`
+			//    (no `check -> work` fail edge). Every order starting with `check` or `work` must pick `work` as entry
+			//    and keep `work -> check` as a forward edge (`back: false`) and `review -> work` as the back-edge (`back: true`).
+			const wf749Defs: Record<string, GraphNodeInput> = {
+				check: { run: ["echo test"] },
+				review: { target: "r1", goal: "Review changes", readOnly: true },
+				work: { target: "w1", goal: "Implement changes", writeScope: ["a.ts"] },
+			};
+			for (const order of [
+				["check", "review", "work"],
+				["check", "work", "review"],
+				["work", "check", "review"],
+				["work", "review", "check"],
+			] as const) {
+				const orderedNodes = Object.fromEntries(order.map((id) => [id, wf749Defs[id]!]));
+				const compiled = compileWorkflowComponents(
+					{
+						nodes: orderedNodes,
+						edges: ["work -> check", "check -> review (pass)", "review -> work (fail, max=2)"],
+					},
+					compileOpts(),
+				)[0]!;
+				const label = `wf749:${order.join(",")}`;
+				expect(compiled.entryNodes, label).toEqual(["work"]);
+				expect(compiled.outputNodes, label).toEqual(["review"]);
+				expect(compiled.edges.find((e) => e.from === "work" && e.to === "check")?.back, label).toBe(false);
+				expect(compiled.edges.find((e) => e.from === "review" && e.to === "work")?.back, label).toBe(true);
+			}
 		}
 	});
 

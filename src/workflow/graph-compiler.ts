@@ -1062,19 +1062,19 @@ function sourceComponentEntryNodes(
 				const explicitRunFirst =
 					firstEdge !== undefined && firstEdge.from === head && firstEdge.when === "fail" && firstEdge.max !== undefined;
 				if (!explicitRunFirst) {
-					const isBoundedRunFail = (e: GraphEdge): boolean =>
-						nodes[e.from]?.kind === "run" && e.when === "fail" && e.max !== undefined;
-					const runFailBounded = inScc.filter(isBoundedRunFail);
-					if (runFailBounded.length > 0) {
-						const runFailQualifies = (root: string): boolean => {
+					const isBoundedFail = (e: GraphEdge): boolean =>
+						isVerdictNode(nodes[e.from]) && e.when === "fail" && e.max !== undefined;
+					const failBounded = inScc.filter(isBoundedFail);
+					if (failBounded.length > 0) {
+						const failQualifies = (root: string): boolean => {
 							const flags = classifyBackEdges(members, inScc, [root]);
-							return inScc.every((e, i) => !isBoundedRunFail(e) || flags[i] === true);
+							return inScc.every((e, i) => !isBoundedFail(e) || flags[i] === true);
 						};
-						const targets = [...new Set(runFailBounded.map((e) => e.to))]
+						const targets = [...new Set(failBounded.map((e) => e.to))]
 							.filter((id) => nodes[id]?.kind !== "run")
 							.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
 						for (const target of targets) {
-							if (runFailQualifies(target)) return target;
+							if (failQualifies(target)) return target;
 						}
 					}
 				}
