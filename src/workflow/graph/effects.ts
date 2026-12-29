@@ -38,7 +38,7 @@ import {
 import { sandboxAvailable, sandboxCommand, worktreeSandboxCommand } from "../readonly.js";
 import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
-import { clearPendingWorktreeMergeMarker } from "../task-history.js";
+import { clearPendingWorktreeMergeMarker, lookupTaskHistoryById } from "../task-history.js";
 import { recordWorkflowPoolRoute } from "../tasks/pool-scheduler.js";
 import { clearTaskVerification, recordTaskVerification } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
@@ -162,6 +162,11 @@ export function archiveWorkflow(
 	if (wf.worktreeId) {
 		clearPendingWorktreeMergeMarker(host.paths, wf.worktreeId);
 		verIdsToClear.add(wf.worktreeId);
+	}
+	const deptWsId = wf.workspace?.kind === "department" ? wf.workspace.worktreeId?.trim() : undefined;
+	if (deptWsId && !host.worktreeOf(deptWsId)) {
+		clearPendingWorktreeMergeMarker(host.paths, deptWsId);
+		verIdsToClear.add(deptWsId);
 	}
 	for (const n of Object.values(wf.nodes)) {
 		if (n.taskId) verIdsToClear.add(n.taskId);
@@ -408,6 +413,22 @@ function formatLateDrainFeedbackCard(
 	].join("\n");
 }
 
+function canActorAttachToParentTask(host: RuntimeHost, actor: string, parentTaskId: string | undefined): boolean {
+	const cleanParent = parentTaskId?.trim();
+	if (!cleanParent) return false;
+	const live = host.assignedTasks.get(cleanParent);
+	if (live) {
+		return actor === "boss" || live.target === actor;
+	}
+	try {
+		const hist = lookupTaskHistoryById(host.paths, cleanParent, true);
+		if (!hist) return false;
+		return actor === "boss" || hist.target === actor;
+	} catch {
+		return false;
+	}
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -560,8 +581,8 @@ async function dispatchAgent(
 						: {}),
 			...(node.contextMode ? { contextMode: node.contextMode } : {}),
 			...(node.independent ? { independent: true } : {}),
-			...(wf.parentWfId && (effectiveActor === wf.owner || effectiveActor === "boss")
-				? { parentTaskId: wf.parentWfId }
+			...(refreshedWf.parentWfId && canActorAttachToParentTask(host, effectiveActor, refreshedWf.parentWfId)
+				? { parentTaskId: refreshedWf.parentWfId }
 				: {}),
 			workflowId: wf.id,
 			workflowNodeId: node.id,

@@ -187,6 +187,7 @@ import {
 	inspectSnapshotDrift,
 	inspectWorkingTreeDirtiness,
 	isDepartmentWorktree,
+	isScratchWorktree,
 	isSnapshotWorktree,
 	pendingGitState,
 	resolveMergeTarget,
@@ -4191,7 +4192,9 @@ export class OrdonRuntime {
 				// ignore
 			}
 			if (!options?.deferMergedRecord) {
-				this.tasks.recordTaskWorktreeMerged(taskId, Date.now(), result.cleanupIncomplete ? { cleanupIncomplete: true } : {});
+				if (!isDepartmentWorktree(record) && !isSnapshotWorktree(record) && !isScratchWorktree(record)) {
+					this.tasks.recordTaskWorktreeMerged(taskId, Date.now(), result.cleanupIncomplete ? { cleanupIncomplete: true } : {});
+				}
 				if (!this.closing) {
 					this.onWorkflowTaskSettled(taskId, "done");
 				}

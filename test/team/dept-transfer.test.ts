@@ -9,6 +9,7 @@ import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { mutateWorkflowLedger, readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { inspectRuntimeStateForHost, reconcileRuntimeStateForHost } from "../../src/workflow/state-reconcile.js";
+import { readPendingWorktreeMergeMarker, writePendingWorktreeMergeMarker } from "../../src/workflow/task-history.js";
 import { freshTemplateRepo } from "../helpers/fixture.js";
 
 const tmpDirs: string[] = [];
@@ -747,4 +748,133 @@ it("transfer preview rework rebind hints match live create_wf rework dispatchabi
 	expect(blockedSelfPreview.message).toContain("Conflicts\n  None");
 	expect(blockedSelfPreview.message).toContain("Rework targets requiring rebind");
 	expect(blockedSelfPreview.message).toContain(`${wfBlockedSelf.wfId!}/step -> m1`);
+});
+
+it("regression (1228 wf-7e937c97): multi-node workflow created under Boss root advances to downstream review after dept transfer without parentWfId ownership failure, and dept-* merge leaks no pending-worktree-merges marker", async () => {
+	const dir = freshTemplateRepo("dept-transfer-boss-root-downstream");
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+
+	let releaseStep: (() => void) | undefined;
+	const stepGate = new Promise<void>((resolve) => {
+		releaseStep = resolve;
+	});
+
+	rt.pool.runTask = async (member) => {
+		if (member === "kai") {
+			await stepGate;
+			const active = rt.assignedTasksOf("kai").find((t) => t.state === "active");
+			if (active) {
+				const wt = rt.worktreeOf(active.workflowId!);
+				if (wt) writeFileSync(join(wt.path, "trash.ts"), "export const cleaned = true;\n", "utf8");
+				await rt.handleMemberRpc("kai", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields: { summary: "Fixed missing source trash row" },
+					body: "Done trash.ts",
+				});
+			}
+			return { status: "done", text: "done" };
+		}
+		if (member === "lan") {
+			const active = rt.assignedTasksOf("lan").find((t) => t.state === "active");
+			if (active) {
+				await rt.handleMemberRpc("lan", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields: { summary: "LGTM", verdict: "pass" },
+					body: "Verified trash.ts",
+				});
+			}
+			return { status: "done", text: "done" };
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const rootWf = await rt.createWf("boss", { target: "boss", goal: "Full sprint root goal" });
+	expect(rootWf.ok && rootWf.wfId, rootWf.message).toBeTruthy();
+
+	const hired = await rt.hire([
+		{ name: "kai", codename: "Kai", role: "worker", department: "" },
+		{ name: "lan", codename: "Lan", role: "reviewer", department: "" },
+		{ name: "yuan", codename: "Yuan", role: "manager", department: "history" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const multi = await rt.createWf("boss", {
+		name: "Clean missing-source trash",
+		nodes: {
+			step: { target: "kai", goal: "Implement trash fix", writeScope: ["trash.ts"] },
+			review: { target: "lan", goal: "Review trash fix", readOnly: true },
+		},
+		edges: "step -> review",
+	});
+	expect(multi.ok && multi.wfId, multi.message).toBeTruthy();
+	const wfId = multi.wfId!;
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.parentWfId).toBe(rootWf.wfId);
+
+	await waitUntil(
+		() => rt.assignedTasksOf("kai").some((t) => t.state === "active" && t.workflowId === wfId),
+		5_000,
+		"kai active on step",
+	);
+
+	// Transfer running multi-node workflow + kai + lan to department "history" (yuan has no open task of yuan's own).
+	const tr = await rt.transferToDepartment({
+		department: "history",
+		members: ["kai", "lan"],
+		workflows: [wfId],
+	});
+	expect(tr.ok, tr.message).toBe(true);
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.owner).toBe("yuan");
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.parentWfId).toBe(rootWf.wfId);
+
+	// Release kai: step finishes -> must cleanly dispatch downstream `review` (lan) under yuan instead of blocking on Boss root parentWfId!
+	releaseStep!();
+	await waitUntil(
+		() => readWorkflowLedgerStrict(paths).workflows[wfId]?.status === "awaiting_settlement",
+		5_000,
+		"transferred multi-node workflow reaches awaiting_settlement after downstream review pass",
+	);
+	const settledWf = readWorkflowLedgerStrict(paths).workflows[wfId]!;
+	expect(settledWf.nodes.review?.state).toBe("passed");
+	expect(settledWf.nodes.review?.verdict).toBe("pass");
+
+	// Manager yuan merges workflow into dept-history.
+	const mgrSettle = await rt.finishWf("yuan", { wfId, merge: true });
+	expect(mgrSettle.ok, mgrSettle.message).toBe(true);
+
+	// Boss merges dept-history into root main -> must NOT leak a `dept-history` entry in pending-worktree-merges.json!
+	const rootMerge = await rt.settleWorktree("dept-history", "merge");
+	expect(rootMerge.ok, rootMerge.message).toBe(true);
+	expect(readPendingWorktreeMergeMarker(paths, "dept-history")).toBeUndefined();
+	expect(readFileSync(join(dir, "trash.ts"), "utf8")).toContain("cleaned = true");
+
+	// Also verify legacy self-heal: if a stale `dept-history` marker existed before finishing a department-workspace workflow, archiving clears it.
+	const deptWf = await rt.createWf("boss", { target: "history", goal: "Dept task" });
+	expect(deptWf.ok && deptWf.wfId, deptWf.message).toBeTruthy();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const live = ledger.workflows[deptWf.wfId!]!;
+		live.status = "awaiting_settlement";
+		live.nodes.step!.state = "done";
+		live.workspace = {
+			kind: "department",
+			worktreeId: "dept-history",
+			path: join(paths.departments, "dept-history", "worktree"),
+			branch: "ordon/dept-history",
+		};
+		markDirty();
+	});
+	expect(writePendingWorktreeMergeMarker(paths, "dept-history", { mergedAt: Date.now() })).toBe(true);
+	const closeDeptWf = await rt.finishWf("boss", { wfId: deptWf.wfId! });
+	expect(closeDeptWf.ok, closeDeptWf.message).toBe(true);
+	expect(readPendingWorktreeMergeMarker(paths, "dept-history")).toBeUndefined();
 });

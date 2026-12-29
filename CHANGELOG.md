@@ -6,6 +6,12 @@
 
 - Raised standing direct `pool` span weighting in `permanentDirectSpan` from `50%` to `80%` (`Math.max(1, Math.ceil(count * 0.8))`, temporary pools still exempt) so large direct pools surface department-organization reminders earlier.
 
+### Fixed
+
+- Fixed downstream workflow node dispatch failing with a foreign `parentTaskId` ownership error after `dept({ action: "transfer" })` handed a Boss-root workflow to a department manager (`src/workflow/graph/effects.ts`).
+- Fixed cyclic workflow entry-node inference picking a `{ run }` gate or `reviewer` node ahead of the writer when `nodes` keys were sorted alphabetically and only an agent `review -> work (fail, max=N)` edge closed the loop (`src/workflow/graph-compiler.ts`).
+- Stopped recording department/snapshot/scratch worktree IDs into `pending-worktree-merges.json` on merge and auto-cleared any legacy `dept-*` merge markers when archiving department-workspace workflows (`src/workflow/runtime.ts`, `src/workflow/graph/effects.ts`).
+
 ## [0.9.0] - 2026-12-28
 
 ### New Features
