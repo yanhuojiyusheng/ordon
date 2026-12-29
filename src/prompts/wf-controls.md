@@ -1,6 +1,7 @@
-- **Plan → Graph → Adapt**: Plan first (`plan` ≥3 steps; `preview: true` for complex graphs). Default to `{ nodes, edges }` (no `owner`/`boss`) — auto-pipes on `wt/<wfId>` (0 wakeups); dispatch ready work on idle capacity before `wait()`:
-  1. **Check/eval**: `work -> check` (`{ run }`), `work -> eval`, `work -> check -> eval`.
-  2. **Fail-back**: `"{check, eval} -> work (fail, max=2, failFast|drain)"` (slow: `bg_task`).
-  3. **Parallel/join**: Disjoint subgraphs → parallel `wfId`s in one call (disjoint `writeScope`/depts); `"{a, b} -> synth"` / `{ join: "all"|"any"|K, cancelRest?, onFail? }`; `nodes` target `<dept>`/`<pool>` (`independent`).
-  4. **Shortcut**: `{ target, goal }` only for {{singleShortcutScope}}.
-- **Adapt mid-flight**: `update_wf` amends nodes/`refs`/`edges`/`extendCycles` or `target` (on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`); `wfId` reworks; `fromWfId` clones; `presets`+`use`; `<wfId>[/node|#id]` refs.
+- **Preparation & tracking**: Run brief read-only exploration to map structure and boundaries before staffing or dispatching; record shared facts and boundaries on `board`, and track multi-step orchestration with `plan`.
+- **Workflows**: Dispatch work via `create_wf` — when work needs sequential steps, checks, or review, put them in one workflow graph (`{ nodes, edges }`) so steps hand off automatically on a shared `wt/<wfId>` without waking you. Reserve single-node workflows for {{singleShortcutScope}} with no downstream check or review.
+  - **Checks & rework loops**: Chain execution into a `{ run }` gate and/or `reviewer`/`explorer` evaluation with a fail-back edge so failures self-heal inside the pipeline.
+  - **Parallel work**: Put independent workstreams in disjoint subgraphs (disjoint `writeScope` or departments) to run in parallel; fill idle capacity before calling `wait`.
+  - **Composite steps**: Route coupled or rework-heavy steps to a department so its `manager` can staff, run parallel sub-workflows, and integrate inside `wt/<wfId>`.
+- **Adapt mid-flight**: Amend a running graph or escalate a repeatedly failing step to a department with `update_wf` (keeping `wt/<wfId>`). Run slow standalone commands with `bg_task`.
+- **Acceptance**: Verify before merging — check/review steps and `worktree` inspect unmerged branches directly, so never merge unverified changes into your base branch just to test or review them. Send gaps back for rework (`create_wf`), or merge accepted changes into your base branch and settle (`finish_wf`).

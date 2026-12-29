@@ -208,11 +208,10 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("auto-resets");
 		expect(md).toContain("independent: true");
 		expect(md).toContain("{ run }");
-		expect(md).toContain("Plan → Graph → Adapt");
-		expect(md).toContain("auto-pipe");
-		expect(md).toContain("work -> check");
-		expect(md).toContain("<wfId>[/node|#id]");
-		expect(md).toContain("work -> check -> eval");
+		expect(md).toContain("{ nodes, edges }");
+		expect(md).toContain("hand off automatically on a shared `wt/<wfId>`");
+		expect(md).toContain("Checks & rework loops");
+		expect(md).toContain("Composite steps");
 		expect(md).toContain("Adapt mid-flight");
 		expect(md).toContain("context-aware");
 		expect(md).toContain("zero-bias");
@@ -230,7 +229,7 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		const d = docs.description;
 		const iCheck = d.indexOf('edges: "work -> check"');
 		const iEval = d.indexOf('target: "department-a"');
-		const iLoop = d.indexOf("evaluate -> produce (fail, max=2)");
+		const iLoop = d.indexOf("review -> produce (fail, max=2)");
 		const iParallel = d.indexOf("parallel & join");
 		const iShortcut = d.indexOf("1-node shortcut");
 		expect(iCheck).toBeGreaterThan(-1);
@@ -238,7 +237,7 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(iLoop).toBeGreaterThan(iEval);
 		expect(iParallel).toBeGreaterThan(iLoop);
 		expect(iShortcut).toBeGreaterThan(iParallel);
-		expect(d).toContain('target: "evaluation-pool"');
+		expect(d).toContain('target: "reviewer-a"');
 		expect(d).toContain("amend mid-flight via update_wf");
 	}
 	expect(nodeProps.goal?.description).toBeTruthy();

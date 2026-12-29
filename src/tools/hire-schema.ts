@@ -17,7 +17,7 @@ export const HIRE_ROLE_DESCRIPTION = 'Default "worker" (see Roles in system prom
 export const HIRE_POOLS_DESCRIPTION = "Create or expand homogeneous leaf pools in one call";
 
 export const HIRE_DEPARTMENTS_DESCRIPTION =
-	'Create or expand functional (sub-)departments in one call (e.g. [{ name: "delivery", manager: { name: "m1", cloneFrom: "boss" }, members: [{ name: "w1" }] }]; supports existingMembers and temporary: true)';
+	'Create or expand functional (sub-)departments in one call (e.g. [{ name: "delivery", manager: { name: "m1" }, members: [{ name: "w1" }] }]; supports existingMembers and temporary: true)';
 
 function makeBaseIdentityFields(describe: boolean, scope: HireToolScope) {
 	const d = (description: string) => (describe ? { description } : {});
@@ -162,7 +162,7 @@ export function hireToolDocs(scope: HireToolScope): { description: string; promp
 			? "direct members, departments, or homogeneous pools"
 			: "department staff, direct sub-departments, or homogeneous pools";
 	return {
-		description: `[model-only] Single recruiting tool: batch-hire ${targetPhrase} (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/ordon/config.json) join directly with no approval needed.`,
+		description: `[model-only] Single recruiting tool: batch-hire ${targetPhrase} (standing or temporary: true; hires within maxTeamSize in .pi/ordon/config.json join directly with no approval needed; reuse matching idle members first).`,
 		promptSnippet: `Batch-hire ${snippetTarget} (standing or temporary: true; supports cloneFrom).`,
 	};
 }
@@ -304,7 +304,7 @@ export function flattenHireParams(
 		if (scope === "boss" && m.role === "manager" && !dept?.trim()) {
 			return {
 				ok: false,
-				message: `Refused: role "manager" on "${m.name}" requires a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${m.name}", cloneFrom: "boss" }, members: [...] }] }).`,
+				message: `Refused: role "manager" on "${m.name}" requires a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${m.name}" }, members: [...] }] }).`,
 			};
 		}
 		inputs.push({

@@ -565,7 +565,7 @@ export const bossGetWfParametersSchema = Type.Object({
 	section: Type.Optional(
 		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
-				'Without wfId: assigned (default), changes (incremental diff since last overview/decisions/changes check; initializes baseline on first call), ready (settlement dossiers: diff, runtime vs reported checks, eval, drift & overlaps), decisions (one-shot objective dashboard: TEAM, REQUIRES ATTENTION, all-dept DELIVERY, VERIFICATION bg_tasks, ACTIVE members & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), templates (deduplicated recent reusable workflow topologies with flow, live target rebind checks & fromWfId override hints), plan, profiles, capabilities (live tool exposure & dynamic restrictions), or all',
+				'Without wfId: assigned (default), changes (incremental delta since last overview/decisions/changes read), ready (settlement dossiers: diff, checks, eval, drift & overlaps), decisions (one-shot triage dashboard: team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies for fromWfId), plan, profiles, capabilities, or all',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -615,7 +615,7 @@ export const memberGetWfParametersSchema = Type.Object({
 	section: Type.Optional(
 		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
-				'Without wfId: all (default), changes (incremental diff since last all/decisions/changes check; initializes baseline on first call), ready (managers: settlement dossiers), decisions (managers: one-shot objective dashboard covering TEAM, REQUIRES ATTENTION, sub-dept DELIVERY, VERIFICATION, ACTIVE & CHANGES SINCE LAST VIEW; pass detail="compact" for concise view), templates (deduplicated recent reusable workflow topologies in scope with live target rebind checks & fromWfId override hints), profiles, or capabilities (live tool exposure & dynamic restrictions)',
+				'Without wfId: all (default), changes (incremental delta since last all/decisions/changes read), ready (managers: settlement dossiers), decisions (managers: one-shot triage dashboard of team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies in scope for fromWfId), profiles, or capabilities',
 		}),
 	),
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
@@ -678,29 +678,26 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
 		description:
-			`[model-only] Launch ${noun} as a { nodes, edges?, output?, presets? } graph (default; no "owner"/"boss" nodes; connected nodes share one wt/<wfId> with 0 superior wake-ups; amend mid-flight via update_wf without rebuilding) or rework a returned wfId (round N+1 on wt/<wfId>). ` +
+			`[model-only] Launch ${noun} as a { nodes, edges?, output?, presets? } graph (default; no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups; amend mid-flight via update_wf) or rework a returned wfId (round N+1 on wt/<wfId>). ` +
 			`Patterns: ` +
-			`(1) work -> check ({ run } gate): { nodes: { work: { target: "A", goal: "..." }, check: { run: "..." } }, edges: "work -> check" }; ` +
-			`(2) work -> evaluate & (3) fail-back loop (any node target may be a member, pool, or whole department sub-orchestrating inside wt/<wfId>): { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, evaluate: { target: "evaluation-pool", goal: "Independently evaluate the result.", independent: true } }, edges: ["produce -> evaluate", "evaluate -> produce (fail, max=2)"] }; ` +
-			`(4) parallel & join: disjoint subgraphs run as parallel independent workflows (own wfId & lazy wt/<wfId>; use for parallel write departments), or fan-in via "{a, b} -> merge" / { join: "all"|"any"|K, cancelRest?, onFail? }; ` +
-			`(5) 1-node shortcut { target, goal, ... } only for ${shortcutNote}; ` +
-			`(6) advanced: bounded loops (max=1..5, failFast/drain), presets + nodes[id].use (works with fresh graphs, rework, and fromWfId clones without affecting { run }/{ join } or other nodes), refs ("wf-xxx#id"), and preview: true.`,
+			`(1) work -> check ({ run } gate): { nodes: { work: { target: "worker-a", goal: "..." }, check: { run: "..." } }, edges: "work -> check" }; ` +
+			`(2) work -> review & (3) fail-back loop (targets may be a member, pool, or department composite node sub-orchestrating inside wt/<wfId>): { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, review: { target: "reviewer-a", goal: "Evaluate against requirements and regressions." } }, edges: ["produce -> review", "review -> produce (fail, max=2)"] } (for clean-room blind acceptance instead, target an explorer with independent: true); ` +
+			`(4) parallel & join: disjoint subgraphs run as parallel independent workflows (own wfId & wt/<wfId>), or fan-in via "{a, b} -> merge" / { join: "all"|"any"|K }; ` +
+			`(5) 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
 		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (work->check { run }, work->eval, fail-back loops, parallel/join, composite depts, presets) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
 	};
 }
 
 export function updateWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
-	return scope === "boss"
-		? {
-				description:
-					'[model-only] Amend running workflow node(s) (or Boss root) in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), evolve/append graph topology on running or awaiting_settlement workflows via nodes/addEdges/removeEdges/edges/output/preview (preserving completed nodes, verifications, and wt/<wfId> without rewriting the whole graph; 1-node shortcuts use node id "step"), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles.",
-			}
-		: {
-				description:
-					'[model-only] Amend running workflow node(s) you own in-flight, rebind an agent node to a new executor (target + effective: "handoff" | "next_attempt" | "now", preserving worktree & attempt history), evolve/append graph topology on running or awaiting_settlement workflows via nodes/addEdges/removeEdges/edges/output/preview (preserving completed nodes, verifications, and wt/<wfId> without rewriting the whole graph; 1-node shortcuts use node id "step"), or extend bounded loop budgets via extendCycles (auto-resuming loop-blocked workflows). Pass wfId as a single id or array of ids (supporting "<wfId>/<nodeId>") to broadcast patches/refs/extendCycles; use create_wf({ wfId, ... }) for round N+1 rework.',
-				promptSnippet: "Amend running node(s), rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles you own.",
-			};
+	const targetOwner = scope === "boss" ? "running workflow node(s) or Boss root" : "running workflow node(s) you own";
+	return {
+		description:
+			`[model-only] Amend ${targetOwner} in-flight without rebuilding: patch node fields/refs, rebind an agent node to a new target (preserving wt/<wfId> & history), evolve topology on running or awaiting_settlement workflows (nodes/addEdges/removeEdges), or extend loop budgets via extendCycles. Supports a single wfId, "<wfId>/<nodeId>", or an array of wfIds for batch patches; use create_wf({ wfId, ... }) for round N+1 rework.`,
+		promptSnippet:
+			scope === "boss"
+				? "Amend running node(s)/Boss root, rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles."
+				: "Amend running node(s), rebind a node target (handoff/next_attempt/now), evolve running or awaiting_settlement topology, or extend loop cycles you own.",
+	};
 }
 
 export function finishWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {

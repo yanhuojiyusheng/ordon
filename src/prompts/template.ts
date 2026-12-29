@@ -29,6 +29,6 @@ export function composeOrgPrompt(
  */
 export function applyDirectSpanThreshold(text: string, threshold = DEFAULT_CONFIG.directSpanRemindThreshold): string {
 	const span = Math.floor(threshold);
-	if (span <= 0) return text.replace(/^- \*\*Before hiring or dispatching\*\*:[^\n]*\n?/m, "");
+	if (span <= 0) return text.replace(/^- \*\*Span of control\*\*:[^\n]*\n?/m, "");
 	return text.replace(/\d+\+ direct reports/, `${span}+ direct reports`);
 }

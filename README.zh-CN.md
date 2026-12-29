@@ -400,7 +400,7 @@ fire({ names: ["w1", "w2"] })
 | --- | --- | --- | --- | --- |
 | `wait({ targets?, events?, idleTimeoutMs?, mode? })` | 全员 | `model-only` | `events`: `delivery` \| `progress` \| `blocker` \| `stalled` \| `bg_complete` \| `bg_failed` \| `talk` \| `approval`; `mode`: `any` \| `all` | Suspend turn until tasks, bg_tasks, approvals, or matching events wake you. |
 | `pause({ reason? })` | boss | `model-only` | — | [model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members. |
-| `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause (clear the old state block and re-inject the latest [ORDON ACTIVE] state block); idle members stay idle. |
+| `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause; idle members stay idle. |
 | `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — | Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom). |
 | `fire({ names })` | boss, manager | `model-only` | — | [model-only] Suspend (fire) one or more members and archive their state (recallable via /ordon recall for 30 min). |
 | `dept({ action, name?, department?, manager?, members?, workflows?, preview?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` \| `transfer` | Organize seated members into departments or transfer live workflows/members to a manager (create/move/lead/dissolve/transfer). |

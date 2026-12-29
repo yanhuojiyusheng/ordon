@@ -13,7 +13,7 @@ export function createResumeTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"[model-only] Resume work paused by pause: wake only the members that were working before the pause (clear the old state block and re-inject the latest [ORDON ACTIVE] state block); idle members stay idle.",
+			"[model-only] Resume work paused by pause: wake only the members that were working before the pause; idle members stay idle.",
 		parameters,
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

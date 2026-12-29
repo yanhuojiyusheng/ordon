@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ROLE_PROMPTS, rolePrompt } from "../../src/prompts/roles.ts";
 import { createTalkTool } from "../../src/tools/member/talk.ts";
+import { createWfToolDocs, memberCreateWfParametersSchema } from "../../src/tools/wf-schema.ts";
 import { authorize } from "../../src/team/authz.ts";
 import type { Member, Team } from "../../src/team/types.ts";
 import { fixtureTeam } from "../helpers/team-factory.ts";
@@ -83,14 +84,19 @@ it("prompts: ordinary department member talkScope matches authorize() for sub-de
 	expect(memberPrompt).not.toContain("{{talkScope}}");
 });
 
-it("prompts: manager.md and talk tool document peer talk/create_wf scope and direct-superior talk reach", () => {
+it("prompts & tools: create_wf and talk tools own peer/superior reach under vertical SSOT while manager.md inherits org-axioms", () => {
 	const managerPrompt = ROLE_PROMPTS.manager;
 	expect(managerPrompt).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
-	expect(managerPrompt).toContain("**direct members, direct sub-managers, and peers**");
-	expect(managerPrompt).toContain("same-parent colleagues and sibling managers");
-	expect(managerPrompt).toContain("`create_wf`/`talk` reach");
-	expect(managerPrompt).toContain("`talk` also reaches your superior");
+	expect(managerPrompt).toContain("never skip a sitting `manager`");
 	expect(managerPrompt).not.toContain("`create_task`, `update_task`, `rework_task`, and `talk` target only");
+
+	const fullMgrPrompt = rolePrompt(peerTeam(), peerTeam().members["dm"]!);
+	expect(fullMgrPrompt).toContain("Allowed recipients are listed in the `talk` tool description");
+
+	const memberCreateWfDocs = createWfToolDocs("member");
+	expect(memberCreateWfDocs.description).toContain("direct report/department/peer/pool");
+	const targetDesc = (memberCreateWfParametersSchema.properties as Record<string, { description?: string }>).target?.description ?? "";
+	expect(targetDesc).toContain("Direct subordinate, dept, peer, or pool");
 
 	const subMgrTalk = createTalkTool(1, "manager", "unit", () => true, undefined, "docs");
 	expect(subMgrTalk.description).toContain('parent "docs" colleagues');
@@ -122,11 +128,10 @@ it("prompts & talk tool: manager vacant sub-department acting-down and sub-manag
 	actingUpTeam.departments.find((d) => d.name === "docs")!.manager = "";
 	expect(authorize(actingUpTeam, { from: "sm", action: "talk", target: "boss" }).ok, "sub-manager may talk to boss when parent manager post is vacant").toBe(true);
 
-	// `manager.md` and `member/talk.ts` must document both vacant acting-down and vacant acting-up permissions accurately.
-	const managerPrompt = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	expect(managerPrompt).toContain("vacant sub-department staff when acting down");
-	expect(managerPrompt).toContain("past a sitting sub-manager");
-	expect(managerPrompt).not.toContain("or to grandchildren");
+	// `member/talk.ts` owns dynamic vacant acting-down / acting-up recipient whitelists; `manager.md` stays free of hand-copied whitelists.
+	const rawManagerPrompt = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
+	expect(rawManagerPrompt).not.toContain("sibling managers");
+	expect(rawManagerPrompt).not.toContain("or to grandchildren");
 
 	const mgrTalk = createTalkTool(1, "manager", "docs", () => true);
 	expect(mgrTalk.description).toContain("acting superior up to boss while superior manager seats are vacant");

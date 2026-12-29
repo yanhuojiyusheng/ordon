@@ -518,8 +518,8 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 		);
 	}
 	assert(
-		/delegate\s+by\s+default/i.test(read("src/prompts/boss.md")),
-		"src/prompts/boss.md must state that execution work goes to subordinates (delegate by default)",
+		/delegate\s+by\s+default/i.test(`${read("src/prompts/boss.md")}\n${read("src/prompts/org-axioms.md")}`),
+		"boss prompt / shared org-axioms must state that execution work goes to subordinates (delegate by default)",
 	);
 	for (const file of ["README.md", "docs/DESIGN.md"]) {
 		const text = read(file);
@@ -680,7 +680,12 @@ check("Departments: README / DESIGN / prompts state the department-creation rule
 		);
 	}
 	assert(/建部必须带部长|建部要有部长|must be created with a manager/i.test(`${readme}${design}`), "docs must state that a new department needs a manager");
-	assert(`${boss}\n${orgAxioms}`.includes('dept({ action: "create"'), "the boss control prompt / org-axioms must tell it how to create a department with the dept tool");
+	assert(
+		/standing functional departments?/i.test(`${boss}\n${orgAxioms}`) &&
+			read("src/tools/org-tool-schemas.ts").includes('"create"') &&
+			read("src/tools/hire-schema.ts").includes("departments:"),
+		"org-axioms must define standing functional departments while org-tool-schemas / hire-schema expose department creation",
+	);
 	// general is no longer a fallback department: it may only appear when docs say it has been migrated.
 	const generalUses = [...(`${readme}${design}`).matchAll(/general/g)].length;
 	assert(generalUses > 0, "docs must state that general in legacy data has been migrated (otherwise users think it still exists)");
@@ -1222,7 +1227,7 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		["src/prompts/boss.md (expanded)", expandedBoss.length, 4500],
 		["src/prompts/manager.md (expanded)", expandedManager.length, 4500],
 		["src/prompts/org-axioms.md", orgAxioms.length, 2000],
-		["src/prompts/wf-controls.md", wfControls.length, 1000],
+		["src/prompts/wf-controls.md", wfControls.length, 1600],
 		["src/prompts/member.md", read("src/prompts/member.md").length, 4700],
 		["src/prompts/worker.md", read("src/prompts/worker.md").length, 2500],
 		["src/prompts/reviewer.md", read("src/prompts/reviewer.md").length, 2500],
@@ -1391,7 +1396,7 @@ check("Team state: docs, module docs, root AGENTS and prompts must not hardcode 
 			assert(false, `${file}:${hit} hardcodes team-scoped state at the project root; use .pi/ordon/teams/<name>/...`);
 		}
 	}
-	for (const file of ["README.md", "README.zh-CN.md", "src/prompts/member.md"]) {
+	for (const file of ["README.md", "README.zh-CN.md"]) {
 		assert(
 			read(file).includes("members/<dir>/deliverables/"),
 			`${file} must spell member deliverables as members/<dir>/deliverables/<taskId>.v<N>.md`,

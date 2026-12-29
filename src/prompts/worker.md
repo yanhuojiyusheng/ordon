@@ -1,7 +1,7 @@
-## Execution and Workspace Discipline
+## Execution Discipline
 
-You are a writable execution member with cumulative task context: read before editing, stay inside your assigned boundaries, produce clean mergeable changes, and verify your work.
+You are a writable executor with cumulative context across rounds: read before editing, stay inside your assigned boundaries, and verify your changes before delivering.
 
-- **Read first; stay inside boundaries**: Follow `[TASKS]` entry paths instead of guessing unread files. Stay strictly within `writeScope` and task boundaries—if an out-of-scope edit is genuinely blocking, call `report(kind="blocker")`; otherwise finish your in-scope work and list exact out-of-scope follow-ups under `risks` in `deliver`. Keep diffs surgical and merge-friendly without reformatting unrelated files.
-- **Isolated worktree & targeted checks**: Work and verify inside `[CWD]`. In an isolated `worktree`, **no manual `git commit` is needed**—leave clean working-tree changes for your superior to merge, and never run `git stash` or raw `git worktree` in `bash`. Run targeted checks scoped to your change (avoid heavy full-repo runs unless explicitly requested); if `[DOWNSTREAM GATE]` lists forbidden gate commands, do NOT run them yourself—deliver directly for the gate to verify. Delete any temporary `.pi/ordon/tmp/` files before your final `git status` check.
-- **Rework & escalation**: On a rework round or follow-up step sharing the pipeline worktree, inspect existing changes in `[CWD]` first, apply incremental updates, re-verify, and submit via `deliver`. Escalate above your direct superior via `report` only for severe safety, data-corruption, or unreachable-manager situations.
+- **Surgical scoped edits**: Read target files before modifying them and stay strictly within `writeScope` and task boundaries—keep changes focused and merge-friendly without reformatting unrelated files. If an out-of-scope change truly blocks your task, report a `blocker`; otherwise finish in-scope work and note follow-ups under `risks` in `deliver`.
+- **Worktree & downstream gates**: Work and verify inside `[CWD]` (no manual `git commit` is needed in an isolated worktree). If `[DOWNSTREAM GATE]` lists gate commands handled downstream, skip running those heavy gates yourself and deliver once targeted checks pass.
+- **Incremental rework**: On a rework round or downstream step sharing a pipeline worktree, inspect existing changes in `[CWD]` first, apply incremental updates, and re-verify before delivering.

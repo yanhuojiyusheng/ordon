@@ -93,7 +93,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonR
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"[model-only] Inspect worktrees/diffs or preview batch merge conflicts (list/show, show + integration=true), materialize clean disposable integration verification checkouts (snapshot -> snap-* for bg_task), sync idle wf-*/dept-* worktrees with their latest base branch (sync), prune stale/merged branches, merge standing dept-* branches or verified department snap-* snapshots atomically (merge), or drop snapshots/non-workflow worktrees (local-only, never git push). For settling/merging wf-* pipelines use finish_wf.",
+			"[model-only] Inspect worktree diffs or merge-conflict previews, create disposable integration snapshots (snap-* for bg_task), sync idle worktrees with base, merge standing dept-* branches or verified dept snapshots, and prune/drop non-workflow worktrees (local-only, never git push; use finish_wf to settle wf-* pipelines).",
 		promptSnippet:
 			"Inspect diffs / integration preview (list/show), materialize combined verification snapshot (snapshot), sync idle wf-*/dept-* against base (sync), prune stale branches, merge standing dept-* branches or verified dept snap-* snapshots, or drop non-workflow worktrees (use finish_wf to settle wf-*).",
 		parameters,

@@ -100,7 +100,7 @@ export function createMemberWorktreeTool(
 			exposure: "model-only",
 			executionMode: "sequential",
 			description:
-				"[model-only] Manage this department's main branch (init/commit/sync/sub-dept merge), inspect worktree diffs (list/show), materialize combined verification snapshots (snapshot -> snap-*), and clean snapshots/scratch/orphan worktrees (drop/prune; never drop valid unmerged changes). For wf-* pipelines use finish_wf.",
+				"[model-only] Manage this department's branch and subordinate worktrees: initialize/commit/sync dept-*, merge sub-department branches or verified snapshots, inspect diffs, create verification snapshots (snap-*), and drop/prune snapshots or stale worktrees (use finish_wf to settle wf-* pipelines).",
 			promptSnippet:
 				"Manage department branch (init/commit/sync/sub-dept merge), inspect diffs / build verification snapshot (list/show/snapshot), or clean snapshots/stale worktrees (use finish_wf for wf-*).",
 			parameters: managerParameters,

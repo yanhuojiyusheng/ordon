@@ -94,8 +94,8 @@ it("prompts: members use the unified role prompt, appending a supplement only wh
 	expect(mgrPrompt.startsWith('You are the manager of the "core" department, answering to your superior:'), `manager prompt should lead with manager identity:\n${mgrPrompt.slice(0, 160)}`).toBe(true);
 	expect(mgrPrompt, "manager prompt must not duplicate a generic member opening").not.toContain('You are a member of the "core" department.');
 	expect(mgrPrompt, "manager prompt must expand all template placeholders").not.toMatch(/\{\{(?:leadRolePrompt|rolePrompt|identity)\}\}/);
-	const authIdx = mgrPrompt.indexOf("## 1. Authority and Organization");
-	const isoIdx = mgrPrompt.indexOf("## 2. Isolation and Execution");
+	const authIdx = mgrPrompt.indexOf("## 1. Role and Organization");
+	const isoIdx = mgrPrompt.indexOf("## 2. Workflows and Execution");
 	const ctxIdx = mgrPrompt.indexOf("## Context Authority and Boundaries");
 	const collabIdx = mgrPrompt.indexOf("## Collaboration Tool Discipline");
 	expect(authIdx).toBeGreaterThan(0);
@@ -160,17 +160,16 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		const paths = ordonPaths(dir);
 		const boss = buildBossPrompt(paths);
 		expect(!/\{\{[^}]+\}\}/.test(boss), "boss prompt should contain no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["create_wf", "update_wf", "`plan`", "wait()", "worktree", "finish_wf", "get_wf"]) {
+		for (const keyword of ["create_wf", "update_wf", "`plan`", "`wait`", "wt/<wfId>", "finish_wf"]) {
 			expect(boss.includes(keyword), `boss control prompt should include key collaboration convention: ${keyword}`).toBeTruthy();
 		}
 
 		// Resident org axioms live directly in the boss and manager prompts (no separate one-shot staffing templates).
 		for (const keyword of [
-			"Role × Topology × Lifecycle",
-			"Before hiring or dispatching",
-			"Reuse capacity independently of topology",
-			"standing functional departments",
-			'dept({ action: "create"',
+			"Team structure",
+			"Span of control",
+			"Reuse seated capacity before adding headcount",
+			"standing functional department",
 		]) {
 			expect(boss.includes(keyword), `boss prompt should permanently include org axiom: ${keyword}`).toBeTruthy();
 		}
@@ -490,8 +489,8 @@ it("prompts: boss keeps stable resident org axioms across /ordon start, /ordon <
 		const idleRes = await beforeStart(idleEv, ctx);
 		expect(!idleRes?.message, `should not inject a separate staffing message: ${JSON.stringify(idleRes)}`).toBeTruthy();
 		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toBe(BOSS_PROMPT);
-		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Before hiring or dispatching");
-		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Reuse capacity independently of topology");
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Span of control");
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Reuse seated capacity before adding headcount");
 
 		// Empty-team state block includes [NOW] guidance even when entered via `/ordon start` (without an initial taskText)
 		const emptyStartState = buildOrdonState({ team: loadTeam(paths), statuses: [] });
@@ -692,15 +691,15 @@ it("M13: receipts, tracker and timeline.jsonl from failed task settlement are al
 it("resident boss and manager org axioms check the projected span before hiring and decouple capacity from topology", () => {
 	for (const template of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(template).toContain("8+ direct reports");
-		expect(template).toContain("Before hiring or dispatching");
-		expect(template).toContain("Reuse capacity independently of topology");
+		expect(template).toContain("Span of control");
+		expect(template).toContain("Reuse seated capacity before adding headcount");
 		expect(applyDirectSpanThreshold(template, 8)).toBe(template);
 		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("8+ direct reports", "4+ direct reports"));
 		const off = applyDirectSpanThreshold(template, 0);
 		expect(off).not.toContain("8+ direct reports");
-		expect(off).not.toContain("Before hiring or dispatching");
-		expect(off).toContain("Reuse capacity independently of topology");
-		expect(off).toContain("standing functional departments");
+		expect(off).not.toContain("Span of control");
+		expect(off).toContain("Reuse seated capacity before adding headcount");
+		expect(off).toContain("standing functional department");
 	}
 	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(prompt).not.toContain("Flat-first");
@@ -723,8 +722,8 @@ it("prompts & tools: context-aware evaluation goes to reviewers, standing explor
 		expect(text, `${label} must expand shared org-axioms and wf-controls with zero leftover placeholders`).not.toMatch(/\{\{(?:orgAxioms|wfControls|goalScope|singleShortcutScope)\}\}/);
 		expect(text, `${label} must define reviewer as context-aware`).toContain("context-aware");
 		expect(text, `${label} must define explorer as zero-bias`).toContain("zero-bias");
-		expect(text, `${label} must allow multiple standing explorers or explorer pools`).toContain("multiple standing `explorer`s or an explorer `pool`");
-		expect(text, `${label} must default to standing staffing for recurring work`).toContain("default to standing");
+		expect(text, `${label} must not keep the retired standing-explorer cap`).not.toContain("<=1 standing explorer");
+		expect(text, `${label} must default to standing staffing for recurring work`).toMatch(/default to standing/i);
 	}
 	for (const [label, text] of [
 		["boss hire tool", bossHire],
@@ -743,7 +742,11 @@ it("prompts & docs: deliver freeze wording names new round/settlement (never tal
 	expect(memberTemplate).toMatch(/freezes any isolated task worktree read-only[^.]*new round or settlement/);
 	expect(memberTemplate).toContain("does not move workflow/task state");
 	expect(memberTemplate).toContain("see the `deliver` schema for optional fields");
-	expect(BOSS_PROMPT).toContain("prefer `codemode` when available");
+	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
+		expect(prompt).toContain("before staffing or dispatching");
+		expect(prompt).toContain("shared facts and boundaries on `board`");
+	}
+	expect(BOSS_PROMPT).not.toContain("codemode");
 
 	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
 	const subcommands = design.split("\n").find((line) => line.includes("Subcommands:")) ?? "";
@@ -781,24 +784,24 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 		["BOSS_PROMPT", BOSS_PROMPT],
 		["ROLE_PROMPTS.manager", ROLE_PROMPTS.manager],
 	] as const) {
-		expect(text, `${label} must frame leaf worker vs department node granularity`).toContain('route that node to `target: "<dept>"`');
-		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("parallelize sub-workflows, and integrate inside `wt/<wfId>`");
-		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("dispatch ready work on idle capacity before `wait()`");
-		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("on repeated failure, split or escalate `target` to `<dept>` keeping `wt/<wfId>`");
+		expect(text, `${label} must frame leaf worker vs department node granularity`).toContain("Route coupled or rework-heavy steps to a department");
+		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("run parallel sub-workflows, and integrate inside `wt/<wfId>`");
+		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("fill idle capacity before calling `wait`");
+		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("escalate a repeatedly failing step to a department with `update_wf` (keeping `wt/<wfId>`)");
 	}
-	// Manager autonomous pipeline cognition + [CWD] vs [WORKFLOW WORKTREE] distinction
-	expect(ROLE_PROMPTS.manager).toContain("share boss's graph power");
-	expect(ROLE_PROMPTS.manager).toContain("never merge into `dept-*` just to verify");
-	expect(ROLE_PROMPTS.manager).toContain("[WORKFLOW WORKTREE]");
-	expect(ROLE_PROMPTS.manager).toContain("[PIPELINE WORKTREE]");
+	// Shared orchestrator verify-before-merge rule across Boss & Manager; read-only explorers still see [WORKFLOW WORKTREE] vs [CWD]
+	for (const text of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
+		expect(text).toContain("{ nodes, edges }");
+		expect(text).toContain("never merge unverified changes into your base branch just to test or review them");
+	}
 	expect(ROLE_PROMPTS.explorer).toContain("[WORKFLOW WORKTREE]");
 	expect(ROLE_PROMPTS.explorer).toContain("session `[CWD]`");
 
 	// wf-controls must not use function-call edge pseudocode; member.md guides finishing unblocked work before wait().
 	for (const text of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(text).not.toContain("produce(<dept>)");
-		expect(text).toContain("`nodes` target `<dept>`/`<pool>`");
-		expect(text).toContain("(0 wakeups)");
+		expect(text).toContain("Composite steps");
+		expect(text).toContain("without waking you");
 	}
 	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
 	expect(memberTemplate).toContain("Finish all unblocked work in your scope first");
