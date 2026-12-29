@@ -13,7 +13,7 @@ import { formatDuration } from "./messages.js";
 import type { ViewPalette } from "./palette.js";
 import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWorkflow } from "./types.js";
-import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { drawWfLegend, drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
 import {
@@ -1066,11 +1066,10 @@ export function drawWorkflowsOverview(
 
 	if (showLegend) {
 		const ly = area.y + area.h - 1;
-		const legendText = pickLang(lang, ascii ? TXT.wf.legendAscii : TXT.wf.legend);
 		const hintText = pickLang(lang, TXT.wf.hintOverview);
 		const hintW = visibleWidth(hintText);
 		const legendBudget = area.w > hintW + 10 ? area.w - hintW - 3 : area.w;
-		canvas.drawText(area.x, ly, legendText, palette.style("dim"), legendBudget, true, ascii);
+		drawWfLegend(canvas, area.x, ly, legendBudget, palette, lang);
 		if (area.w > hintW + 10) {
 			canvas.drawText(area.x + area.w - hintW, ly, hintText, palette.style("muted"), hintW, false, ascii);
 		}

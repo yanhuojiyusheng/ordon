@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { Canvas } from "../../src/tui/view/canvas.js";
 import { createPalette } from "../../src/tui/view/palette.js";
 import type { ViewWorkflow } from "../../src/tui/view/types.js";
-import { drawWorkflowGraph, routeCells, wfClock, wfNodeVisual } from "../../src/tui/view/wf-draw.js";
+import { drawWfLegend, drawWorkflowGraph, routeCells, wfClock, wfNodeVisual } from "../../src/tui/view/wf-draw.js";
 import { drawWorkflowsOverview } from "../../src/tui/view/wf-overview.js";
 import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
 import { fakeTheme } from "./_view-helpers.js";
@@ -862,5 +862,30 @@ describe("workflow graph drawing", () => {
 		const impl = layout.boxes.get("impl")!;
 		expect(canvas.getStyle(impl.x, impl.y)?.fg).toBe(palette.style("accent").fg);
 		expect(canvas.getStyle(impl.x, impl.y)?.dim).toBeFalsy();
+	});
+
+	it("draws a colour-keyed legend and drops whole trailing groups instead of clipping mid-item", () => {
+		for (const ascii of [false, true]) {
+			const palette = createPalette(fakeTheme(), ascii, "en");
+			const wide = new Canvas(140, 1);
+			const used = drawWfLegend(wide, 0, 0, 140, palette, "en");
+			const line = strip(wide.toLines()[0]!);
+			expect(line).toBe(
+				ascii
+					? "* run o wait v ok x fail - skip | - always -v pass .x fail @ loop | $ run [P] pool w write # exit"
+					: "● run ○ wait ✓ ok ✗ fail ⊘ skip │ ─ always ─✓ pass ╌✗ fail ↺ loop │ $ run ⊞ pool ✎ write ⇥ exit",
+			);
+			expect(used).toBe(line.length);
+			// Glyphs wear the graph colours; labels stay dim.
+			expect(wide.getStyle(0, 0)?.fg).toBe(palette.style("accent").fg);
+			expect(wide.getStyle(line.indexOf(ascii ? "v ok" : "✓ ok"), 0)?.fg).toBe(palette.style("success").fg);
+			expect(wide.getStyle(2, 0)?.fg).toBe(palette.style("dim").fg);
+			// Narrow: the kinds group is dropped whole, never `$ …`.
+			const narrow = new Canvas(80, 1);
+			drawWfLegend(narrow, 0, 0, 80, palette, "en");
+			const short = strip(narrow.toLines()[0]!);
+			expect(short.endsWith(ascii ? "@ loop" : "↺ loop"), short).toBe(true);
+			expect(short).not.toContain("…");
+		}
 	});
 });

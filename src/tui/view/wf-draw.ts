@@ -184,6 +184,58 @@ export function wfClock(ms: number): string {
 	return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
+/** Glyph colour per legend group position (states │ edges │ kinds), matching how the graph paints them. */
+const LEGEND_GLYPH_TOKENS: readonly (readonly string[])[] = [
+	["accent", "muted", "success", "error", "dim"],
+	["muted", "success", "error", "warning"],
+	["text", "mdLink", "warning", "success"],
+];
+
+/**
+ * Draw the graph legend as colour-keyed groups: each glyph wears the colour the graph uses for it, labels stay dim and
+ * groups are separated by a muted rule. When the row is too narrow, whole trailing groups are dropped instead of
+ * clipping mid-item (the first group still truncates if nothing else fits). Returns the columns used.
+ */
+export function drawWfLegend(canvas: Canvas, x: number, y: number, w: number, palette: ViewPalette, lang: OrdonLanguage): number {
+	if (w <= 0) return 0;
+	const ascii = palette.ascii;
+	const text = pickLang(lang, ascii ? TXT.wf.legendAscii : TXT.wf.legend);
+	const sepText = ascii ? " | " : " │ ";
+	const groups = text.split(sepText).map((group, gi) => {
+		const tokens = group.split(" ").filter(Boolean);
+		const segs: Array<[string, CellStyle]> = [];
+		for (let i = 0; i < tokens.length; i += 2) {
+			const glyph = tokens[i]!;
+			const label = tokens[i + 1];
+			const token = LEGEND_GLYPH_TOKENS[gi]?.[i / 2] ?? "dim";
+			if (segs.length > 0) segs.push([" ", palette.style("dim")]);
+			segs.push([glyph, palette.style(token, token === "success" && gi === 2 ? { bold: true } : {})]);
+			if (label !== undefined) segs.push([` ${label}`, palette.style("dim")]);
+		}
+		return { segs, width: segs.reduce((s, [t]) => s + visibleWidth(t), 0) };
+	});
+	const sepW = visibleWidth(sepText);
+	let keep = 0;
+	let total = 0;
+	for (const g of groups) {
+		const need = total + (keep > 0 ? sepW : 0) + g.width;
+		if (need > w) break;
+		total = need;
+		keep += 1;
+	}
+	if (keep === 0) keep = 1;
+	let cx = x;
+	const maxX = x + w;
+	for (let gi = 0; gi < keep; gi += 1) {
+		if (gi > 0) cx += canvas.drawText(cx, y, sepText, palette.style("borderMuted"), maxX - cx, false, ascii);
+		for (const [t, style] of groups[gi]!.segs) {
+			if (cx >= maxX) break;
+			cx += canvas.drawText(cx, y, t, style, maxX - cx, true, ascii);
+		}
+	}
+	return cx - x;
+}
+
 export interface WfDrawOptions {
 	palette: ViewPalette;
 	lang: OrdonLanguage;

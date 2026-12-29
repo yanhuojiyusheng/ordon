@@ -12,7 +12,7 @@ import type { ViewPalette } from "./palette.js";
 import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
 import { drawWorkflowCodePane } from "./wf-code.js";
-import { drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { drawWfLegend, drawWorkflowGraph, wfClock, wfNodeVisual, wfStateWord } from "./wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
 import { wfProgress } from "./wf-snapshot.js";
 
@@ -299,7 +299,7 @@ export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkfl
 		iy += inspectorRows;
 	}
 	if (showLegend) {
-		canvas.drawText(right.x, iy, pickLang(lang, ascii ? TXT.wf.legendAscii : TXT.wf.legend), palette.style("dim"), right.w, true, ascii);
+		drawWfLegend(canvas, right.x, iy, right.w, palette, lang);
 	}
 	return geometry;
 }
