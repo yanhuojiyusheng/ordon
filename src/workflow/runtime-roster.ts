@@ -100,7 +100,8 @@ import {
 	type QueuedFollowUp,
 } from "./followup-batch.js";
 import { readWorkflowLedgerStrict } from "./graph-store.js";
-import type { UnifiedTaskRecord } from "./task-store.js";
+import { readTaskLedger, type UnifiedTaskRecord } from "./task-store.js";
+import { assertPoolLastMemberGuard } from "./tasks/pool-scheduler.js";
 
 export type { StoppedAssigned, StoppedTargetIdentity };
 
@@ -384,6 +385,13 @@ export class RosterController {
 						vacatedDepartments.push({ department: managerVacatedOldDept.name, manager: resolvedManager.name });
 					}
 					revivedDissolvedDepartment = Boolean(disk.dissolvedDep && Object.hasOwn(disk.dissolvedDep, name.trim()));
+					const removedMembers = new Set<string>([
+						resolvedManager.name,
+						...extraMembers
+							.filter((m) => departmentOf(m) !== name.trim())
+							.map((m) => m.name),
+					]);
+					assertPoolLastMemberGuard(disk, removedMembers, () => readTaskLedger(paths));
 					const dept = createDepartmentEntry(disk, paths, {
 						name,
 						manager: resolvedManager.name,
@@ -652,6 +660,19 @@ export class RosterController {
 					}
 				}
 			}
+		}
+
+		// Preflight the pool last-member guard across the whole batch so a rejected existing-member move never
+		// leaves orphan hires behind; same-department moves are no-ops and never count as removals.
+		const removedMembers = new Set<string>();
+		for (const [memberName, targetDept] of assignedAcrossBatch) {
+			const member = disk.members[memberName];
+			if (member && departmentOf(member) !== targetDept) removedMembers.add(memberName);
+		}
+		try {
+			assertPoolLastMemberGuard(disk, removedMembers, () => readTaskLedger(this.host.paths));
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
 		}
 
 		return { ok: true };
@@ -1151,6 +1172,14 @@ export class RosterController {
 						seen.add(member.name);
 						targets.push(member);
 					}
+					const removedMembers = new Set<string>();
+					for (const member of targets) {
+						const curDept = departmentOf(member);
+						if (toDirect ? Boolean(curDept) : Boolean(targetDept && curDept !== targetDept.name)) {
+							removedMembers.add(member.name);
+						}
+					}
+					assertPoolLastMemberGuard(disk, removedMembers, () => readTaskLedger(this.host.paths));
 					for (const member of targets) {
 						const curDept = departmentOf(member);
 						const prevDeptRec = curDept ? departmentBy(disk, curDept) : undefined;
@@ -1355,6 +1384,7 @@ export class RosterController {
 							vacatedTempDepartments.add(sourceOldDept.name);
 						}
 					}
+					assertPoolLastMemberGuard(disk, new Set([resolvedManager]), () => readTaskLedger(paths));
 					const result = appointManager(disk, paths, department, resolvedManager);
 					deptName = result.dept.name;
 					deptManager = result.dept.manager;

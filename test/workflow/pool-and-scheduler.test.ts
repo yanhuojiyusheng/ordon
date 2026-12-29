@@ -659,6 +659,214 @@ it("pool remove refuses clearing the last member while waitingPool tasks remain"
 	for (const resolve of gates.values()) resolve();
 });
 
+it("dept move/create/lead refuse removing a pool's last member while waitingPool tasks remain", async () => {
+	const dir = initGitRepo("ordon-pool-dept-last-member-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "" },
+		{ name: "m2", codename: "M2", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "ops", manager: "m1" });
+	createDepartment(team, paths, { name: "other", manager: "m2" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "ops" },
+		{ name: "w2", codename: "W2", role: "worker", department: "ops" },
+	]);
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	const poolCreate = await rt.handlePoolAction("m1", {
+		action: "create",
+		name: "opspool",
+		role: "worker",
+		members: ["w1", "w2"],
+	});
+	expect(poolCreate.ok, poolCreate.message).toBe(true);
+	const busy1 = await rt.createTask("opspool", "Busy 1", "m1");
+	const busy2 = await rt.createTask("opspool", "Busy 2", "m1");
+	expect(
+		await waitUntil(
+			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+		),
+	).toBe(true);
+	const queued = await rt.createTask("opspool", "Queued", "m1");
+	expect(queued.waitingPool).toBe(true);
+	const clearQueued = () => {
+		const ledger = readTaskLedger(paths);
+		ledger.delete(queued.taskId);
+		writeTaskLedger(paths, ledger);
+	};
+
+	// Moving every pool member in one call would empty the pool: refused atomically.
+	const moveBoth = await rt.moveMembers("other", ["w1", "w2"]);
+	expect(moveBoth.ok).toBe(false);
+	expect(moveBoth.message).toContain("queued unclaimed task");
+	expect(loadTeam(paths).members.w1?.department).toBe("ops");
+	expect(loadTeam(paths).members.w2?.department).toBe("ops");
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual(["w1", "w2"]);
+
+	// Moving one while a peer remains is still allowed.
+	const moveOne = await rt.moveMembers("other", ["w1"]);
+	expect(moveOne.ok, moveOne.message).toBe(true);
+	expect(loadTeam(paths).members.w1?.department).toBe("other");
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual(["w2"]);
+
+	// Moving the last member (to another department or to boss direct) is refused.
+	const moveLast = await rt.moveMembers("other", ["w2"]);
+	expect(moveLast.ok).toBe(false);
+	expect(moveLast.message).toContain("queued unclaimed task");
+	const moveDirect = await rt.moveMembers("", ["w2"]);
+	expect(moveDirect.ok).toBe(false);
+	expect(loadTeam(paths).members.w2?.department).toBe("ops");
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual(["w2"]);
+
+	// A same-department move is a no-op and must not be rejected by the pool guard.
+	const sameDept = await rt.moveMembers("ops", ["w2"]);
+	expect(sameDept.ok, sameDept.message).toBe(true);
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual(["w2"]);
+
+	// Promoting the last pool member to manager removes them from the pool: refused with no role/manager changes.
+	const lead = await rt.appointManager("other", "w2");
+	expect(lead.ok).toBe(false);
+	expect(lead.message).toContain("queued unclaimed task");
+	expect(loadTeam(paths).members.w2?.role).toBe("worker");
+	expect(loadTeam(paths).members.w2?.department).toBe("ops");
+	expect(loadTeam(paths).members.m2?.role).toBe("manager");
+
+	// Creating a department that moves the last pool member out is refused with no department/role changes.
+	const createAsManager = await rt.createDepartment("newdept", "w2");
+	expect(createAsManager.ok).toBe(false);
+	expect(createAsManager.message).toContain("queued unclaimed task");
+	const createWithMember = await rt.createDepartment("newdept2", "m2", { members: ["w2"] });
+	expect(createWithMember.ok).toBe(false);
+	expect(createWithMember.message).toContain("queued unclaimed task");
+	const after = loadTeam(paths);
+	expect(after.departments.some((d) => d.name === "newdept" || d.name === "newdept2")).toBe(false);
+	expect(after.members.m2?.department).toBe("other");
+	expect(after.members.w2?.role).toBe("worker");
+	expect(poolBy(after, "opspool")?.members).toEqual(["w2"]);
+
+	// Without queued tasks, the same legitimate move is allowed.
+	clearQueued();
+	const allowed = await rt.moveMembers("other", ["w2"]);
+	expect(allowed.ok, allowed.message).toBe(true);
+	expect(loadTeam(paths).members.w2?.department).toBe("other");
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual([]);
+
+	for (const resolve of gates.values()) resolve();
+});
+
+it("hire({ departments }) mixed batch refuses emptying a pool in preflight without orphan hires", async () => {
+	const dir = initGitRepo("ordon-pool-hire-mixed-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "M1", role: "manager", department: "" },
+		{ name: "m2", codename: "M2", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "ops", manager: "m1" });
+	createDepartment(team, paths, { name: "other", manager: "m2" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "ops" },
+		{ name: "w2", codename: "W2", role: "worker", department: "ops" },
+	]);
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	const poolCreate = await rt.handlePoolAction("m1", {
+		action: "create",
+		name: "opspool",
+		role: "worker",
+		members: ["w1", "w2"],
+	});
+	expect(poolCreate.ok, poolCreate.message).toBe(true);
+	const busy1 = await rt.createTask("opspool", "Busy 1", "m1");
+	const busy2 = await rt.createTask("opspool", "Busy 2", "m1");
+	expect(
+		await waitUntil(
+			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+		),
+	).toBe(true);
+	const queued = await rt.createTask("opspool", "Queued", "m1");
+	expect(queued.waitingPool).toBe(true);
+	const moveOne = await rt.moveMembers("other", ["w1"]);
+	expect(moveOne.ok, moveOne.message).toBe(true);
+	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual(["w2"]);
+
+	const hireTool = createHireTool(() => rt);
+	const mixed = await hireTool.execute(
+		"h-mixed",
+		{
+			departments: [
+				{
+					name: "Quality",
+					manager: { name: "newmgr", codename: "NewMgr" },
+					members: [{ name: "neww", codename: "NewW", role: "worker" }],
+				},
+				{ name: "other", existingMembers: ["w2"] },
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mixed.isError).toBe(true);
+	expect(JSON.stringify(mixed.content)).toContain("queued unclaimed task");
+	const after = loadTeam(paths);
+	expect(after.members.newmgr).toBeUndefined();
+	expect(after.members.neww).toBeUndefined();
+	expect(after.departments.some((d) => d.name === "Quality")).toBe(false);
+	expect(after.members.w2?.department).toBe("ops");
+	expect(poolBy(after, "opspool")?.members).toEqual(["w2"]);
+
+	// Same-department existingMembers is a no-op, so the batch is allowed while the pool keeps its member.
+	const sameDeptHire = await hireTool.execute(
+		"h-same-dept",
+		{
+			departments: [
+				{ name: "Quality2", manager: { name: "okmgr", codename: "OkMgr" } },
+				{ name: "ops", existingMembers: ["w2"] },
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(sameDeptHire.isError).not.toBe(true);
+	const afterSameDept = loadTeam(paths);
+	expect(afterSameDept.members.okmgr?.department).toBe("Quality2");
+	expect(afterSameDept.members.w2?.department).toBe("ops");
+	expect(poolBy(afterSameDept, "opspool")?.members).toEqual(["w2"]);
+	for (const resolve of gates.values()) resolve();
+});
+
 it("pool dissolve and temporary sweep re-check waitingPool tasks inside the state lock", async () => {
 	const waitingRecord = (taskId: string, pool: string): UnifiedTaskRecord => ({
 		taskId,

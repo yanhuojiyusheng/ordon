@@ -345,6 +345,34 @@ export function countWaitingPoolTasks(tasks: ReadonlyMap<string, WaitingPoolTask
 	return count;
 }
 
+/**
+ * Refuse a roster mutation (department move / creation / manager appointment) that would remove every member of
+ * a pool while it still has queued unclaimed tasks, matching `pool remove`'s last-member guard. `loadTeam` has
+ * already aligned pools; the task ledger is read lazily only when a non-empty pool is actually emptied.
+ */
+export function assertPoolLastMemberGuard(
+	team: Pick<Team, "pools">,
+	removedMembers: ReadonlySet<string>,
+	getTasks: () => ReadonlyMap<string, WaitingPoolTaskRow>,
+): void {
+	if (removedMembers.size === 0) return;
+	const emptied = (team.pools ?? []).filter(
+		(pool) => pool.members.length > 0 && pool.members.every((name) => removedMembers.has(name)),
+	);
+	if (emptied.length === 0) return;
+	const tasks = getTasks();
+	const blocked: Array<{ pool: string; queued: number }> = [];
+	for (const pool of emptied) {
+		const queued = countWaitingPoolTasks(tasks, pool.name);
+		if (queued > 0) blocked.push({ pool: pool.name, queued });
+	}
+	if (blocked.length === 0) return;
+	const detail = blocked
+		.map((item) => `pool "${item.pool}" still has ${item.queued} queued unclaimed task(s)`)
+		.join("; ");
+	throw new Error(`Refused: ${detail}; cancel or transfer them before removing its last member.`);
+}
+
 export interface QueuedPoolTasksInDepartment {
 	pool: string;
 	count: number;
