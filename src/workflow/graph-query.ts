@@ -48,6 +48,7 @@ import {
 	readWorkflowLedgerStrict,
 } from "./graph-store.js";
 import { bossVisibleMembers } from "./inject.js";
+import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "./member-profile.js";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "./report.js";
 import type { RuntimeHost } from "./runtime-types.js";
 import {
@@ -1044,7 +1045,7 @@ function getWfJsonForHost(
 			scope,
 			now,
 			profileText,
-			errorPrefixes: ["Member profile", "Task ledger"],
+			errorPrefixes: [PROFILE_NOT_FOUND_PREFIX, PROFILE_DIRECT_CHAIN_PREFIX, "Task ledger"],
 			...(maxChars !== undefined ? { maxChars } : {}),
 		});
 	}

@@ -272,6 +272,18 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(bossHidden.isError).toBe(true);
 		expect(contentText(bossHidden)).toContain("Direct-chain boundary");
 
+		// JSON format must preserve the same error markers instead of wrapping the refusal as a successful envelope.
+		const bossHiddenJson = await bossGetWf.execute(
+			"b-4",
+			{ section: "profiles", member: "subw", format: "json" },
+			undefined,
+			undefined,
+			fakeToolCtx(dir),
+		);
+		expect(bossHiddenJson.isError).toBe(true);
+		expect((bossHiddenJson.details as { ok?: boolean }).ok).toBe(false);
+		expect(contentText(bossHiddenJson).startsWith("Direct-chain boundary: ")).toBe(true);
+
 		// Manager `lead` via member get_wf sees direct subordinate `subw` directly (disk read, zero RPC).
 		const mgrTool = createMemberGetWfTool((wfId, section, filter) =>
 			readMemberTasksFromDisk(rt.paths.root, "lead", "manager", wfId, 1, section, filter),
@@ -292,6 +304,16 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		const otherRes = await workerTool.execute("w-2", { section: "profiles", member: "lead" }, undefined, undefined, fakeToolCtx(dir));
 		expect(otherRes.isError).toBe(true);
 		expect(contentText(otherRes)).toContain("Direct-chain boundary");
+		const otherJson = await workerTool.execute(
+			"w-3",
+			{ section: "profiles", member: "lead", format: "json" },
+			undefined,
+			undefined,
+			fakeToolCtx(dir),
+		);
+		expect(otherJson.isError).toBe(true);
+		expect((otherJson.details as { ok?: boolean }).ok).toBe(false);
+		expect(contentText(otherJson).startsWith("Direct-chain boundary: ")).toBe(true);
 	});
 
 	it("backfills once from task-history.jsonl on cold start and lets CLI /ordon profile reset without deleting task-history.jsonl", async () => {
