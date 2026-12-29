@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
 ### New Features
 
 - **Unified One-Shot Department Acceptance & Merge + Dry-Run Preview (`finish_wf({ merge: true, preview? })`)**: Unified settlement and merge across ordinary isolated pipeline worktrees (`wt/<wfId>`), standing department main branches (`dept-*`), nested departments, and verified integration snapshots (`snap-*`) into a single `finish_wf` call (`src/workflow/graph/finish-merge-plan.ts`, `src/workflow/graph/finish-preview.ts`, `src/workflow/graph/finish-wf.ts`, `src/workflow/dept-delivery-units.ts`, `src/workflow/delivery/member-rpc.ts`, `src/tools/wf-schema.ts`, `src/tools/boss/finish-wf.ts`):
