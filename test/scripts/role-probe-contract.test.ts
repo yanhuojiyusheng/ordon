@@ -69,7 +69,6 @@ describe("role-probe v3 contract", () => {
 			"create_wf",
 			"update_wf",
 			"finish_wf",
-			"bg_task",
 			"note",
 		];
 		for (const tool of management) {
@@ -77,6 +76,7 @@ describe("role-probe v3 contract", () => {
 		}
 		for (const role of ["worker", "reviewer", "explorer"] as const) {
 			expect(ROLE_TOOLS[role], `${role} keeps the read-only task query get_wf`).toContain("get_wf");
+			expect(ROLE_TOOLS[role], `${role} owns tailored leaf bg_task`).toContain("bg_task");
 			for (const tool of [...management, ...(role === "worker" ? [] : ["worktree"])]) {
 				expect(ROLE_TOOLS[role], `${role} must not own ${tool}`).not.toContain(tool);
 			}

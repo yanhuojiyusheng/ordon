@@ -576,7 +576,7 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 	const bossTargetsDesc = (bossWait.parameters.properties.targets as { description?: string }).description ?? "";
 	const memberTargetsDesc = (memberWait.parameters.properties.targets as { description?: string }).description ?? "";
 	expect(!/only applies to managers/.test(bossTargetsDesc) && bossTargetsDesc.includes('mode="all"'), `the boss wait targets description should be accurate: ${bossTargetsDesc}`).toBeTruthy();
-	expect(/only applies to managers/.test(memberTargetsDesc) && memberTargetsDesc.includes('mode="all"'), `the member wait targets description should be accurate: ${memberTargetsDesc}`).toBeTruthy();
+	expect(/bg_task/.test(memberTargetsDesc) && /managers only/.test(memberTargetsDesc) && memberTargetsDesc.includes('mode="all"'), `the member wait targets description should be accurate: ${memberTargetsDesc}`).toBeTruthy();
 
 	// 2) note tool: core parameters are target/text/taskId on both sides, Boss prepends numbered tips by default instead of overwriting, and only replace overwrites the chosen scope
 	const dir = mkdtempSync(join(tmpdir(), "ordon-contracts-sym-"));

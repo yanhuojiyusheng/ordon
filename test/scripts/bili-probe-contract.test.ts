@@ -30,7 +30,6 @@ describe("bili-probe role tool contract", () => {
 				"create_wf",
 				"update_wf",
 				"finish_wf",
-				"bg_task",
 				"note",
 			]),
 		);

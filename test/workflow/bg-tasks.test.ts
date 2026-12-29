@@ -2112,9 +2112,15 @@ it("exposes tailored leaf bg_task to worker/reviewer/explorer with cap=1 wait re
 	});
 	expect(deliverOk.ok, deliverOk.text).toBe(true);
 
-	// 9) Reviewer / explorer remain strictly read-only when running bg_task (mutating write command refused when unsandboxed or sandboxed).
+	// 9) Reviewer / explorer remain strictly read-only when running bg_task (refused statically when unsandboxed, or blocked by read-only bwrap mount when sandboxed).
 	const revMutate = rt.runBgTask("rev1", { command: "rm -rf app.ts" }, 1);
-	expect(revMutate.ok).toBe(false);
+	if (revMutate.ok) {
+		await waitFor(() => !rt.bgTasks.hasRunning("rev1"), 4_000);
+		expect(rt.bgTasks.status("rev1", revMutate.task!.id).task?.status).toBe("failed");
+	} else {
+		expect(revMutate.ok).toBe(false);
+	}
+	expect(existsSync(join(dir, "app.ts")), "reviewer bg_task must never delete repo files").toBe(true);
 	const expReadOnly = rt.runBgTask("exp1", { command: "git status --short" }, 1);
 	expect(expReadOnly.ok, expReadOnly.text).toBe(true);
 	await waitFor(() => !rt.bgTasks.hasRunning("exp1"), 4_000);

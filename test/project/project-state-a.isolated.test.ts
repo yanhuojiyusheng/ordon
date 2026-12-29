@@ -183,7 +183,9 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	expect(!toolsForRole("worker").includes("create_wf"), "worker must not hold create_wf").toBeTruthy();
 	expect(!toolsForRole("worker").includes("update_wf"), "worker must not hold update_wf").toBeTruthy();
 	expect(!toolsForRole("worker").includes("finish_wf"), "worker must not hold finish_wf").toBeTruthy();
-	expect(!toolsForRole("worker").includes("bg_task"), "worker must not hold bg_task").toBeTruthy();
+	expect(toolsForRole("worker").includes("bg_task"), "worker should hold tailored leaf bg_task").toBeTruthy();
+	expect(toolsForRole("reviewer").includes("bg_task"), "reviewer should hold tailored leaf bg_task").toBeTruthy();
+	expect(toolsForRole("explorer").includes("bg_task"), "explorer should hold tailored leaf bg_task").toBeTruthy();
 
 	// Full two-sided exposure matrix: control flow / approval / org / destructive / state machine stay model-only, while the read-only get_wf opens to scripts for batch queries.
 	type ToolShape = {

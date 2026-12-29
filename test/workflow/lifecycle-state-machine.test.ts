@@ -362,16 +362,7 @@ describe("Cross-module lifecycle composite scenarios", () => {
 		expect(deptWt && existsSync(deptWt.path), "temporary department main-branch worktree should exist").toBe(true);
 		writeFileSync(join(workerWt!.path, "src/audit.ts"), "export const audited = true;\n", "utf8");
 
-		// 3) Start a real long-running background check owned by tf_mgr.
-		const bgStart = ctrl.rt.runBgTask("tf_mgr", {
-			action: "start",
-			command: "node -e 'setTimeout(() => console.log(\"done\"), 30000)'",
-			label: "audit-check",
-		});
-		expect(bgStart.ok, bgStart.text).toBe(true);
-		expect(ctrl.rt.bgTasks.hasRunning("tf_mgr")).toBe(true);
-
-		// 4) Worker delivers -> manager merges worker into department branch and settles worker task, then manager delivers v1.
+		// 3) Worker delivers -> manager merges worker into department branch and settles worker task, then manager delivers v1.
 		const wDel = await deliverTaskViaRpc(ctrl.rt, "tf_w", workerTask.taskId, "Worker audit patch complete");
 		expect(wDel.ok, wDel.text).toBe(true);
 		ctrl.releaseMember("tf_w");
@@ -385,6 +376,15 @@ describe("Cross-module lifecycle composite scenarios", () => {
 		expect(del.ok, del.text).toBe(true);
 		ctrl.releaseMember("tf_mgr");
 		await waitFor(() => ctrl.rt.assignedTasks.get(mgrTask.taskId)?.state === "pending_review", 3_000, "mgr pending_review");
+
+		// 4) Start a real long-running background check owned by tf_mgr before Boss settles (deliver() refuses while own bg_task is active).
+		const bgStart = ctrl.rt.runBgTask("tf_mgr", {
+			action: "start",
+			command: "node -e 'setTimeout(() => console.log(\"done\"), 30000)'",
+			label: "audit-check",
+		});
+		expect(bgStart.ok, bgStart.text).toBe(true);
+		expect(ctrl.rt.bgTasks.hasRunning("tf_mgr")).toBe(true);
 
 		// 5) Boss settles manager's task WITHOUT merging dept worktree yet -> temp department MUST be held (unmerged dept worktree + running bg_task)!
 		const settledNoMerge = await ctrl.rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
