@@ -807,6 +807,34 @@ describe("workflow graph drawing", () => {
 			// The three-way fan-in into `bench` still merges into a real junction.
 			expect(text, text).toMatch(/─┼─▶/);
 		}
+		// Two parallel back-edges sharing the same target also bridge cleanly where one's horizontal stub crosses the
+		// other's vertical drop (instead of rendering a false `┼`).
+		const tri = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", isEntry: true }),
+				wfNode("revA", { state: "passed", readOnly: true, isOutput: true }),
+				wfNode("revB", { state: "passed", readOnly: true, isOutput: true }),
+				wfNode("gate", { kind: "run", state: "passed", label: "$ check", run: ["check"], isOutput: true }),
+			],
+			edges: [
+				wfEdge("work", "revA", { token: "fired", runs: 1 }),
+				wfEdge("work", "revB", { token: "fired", runs: 1 }),
+				wfEdge("work", "gate", { token: "fired", runs: 1 }),
+				wfEdge("revA", "work", { when: "fail", back: true, max: 2 }),
+				wfEdge("revB", "work", { when: "fail", back: true, max: 2 }),
+				wfEdge("gate", "work", { when: "fail", back: true, max: 2 }),
+			],
+		});
+		const triLayout = layoutWorkflowGraph(tri, "card");
+		const triCanvas = new Canvas(triLayout.width, triLayout.height);
+		drawWorkflowGraph(triCanvas, tri, triLayout, { x: 0, y: 0, w: triLayout.width, h: triLayout.height }, { x: 0, y: 0 }, {
+			palette: createPalette(fakeTheme(), false, "en"),
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const triText = triCanvas.toLines().map(strip).join("\n");
+		expect(triText, triText).not.toContain("┼");
 	});
 
 	it("attaches bottom loop ports on a clean border cell with a joint and never overwrites the state text (Unicode + ASCII)", () => {

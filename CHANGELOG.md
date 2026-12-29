@@ -19,7 +19,7 @@
 
 ### Fixed
 
-- Fixed `/ordon view` workflow graphs drawing a misleading `┼` junction where two unrelated edges merely cross; only edges sharing a source or target now merge into junctions, and other crossings render as a bridge (`src/tui/view/wf-draw.ts`).
+- Fixed `/ordon view` workflow graphs drawing a misleading `┼` junction where edges cross orthogonally without turning, and stacked bottom-dropping loop lanes inside equal-span side-gutter loops so drops and `✗` labels never cut across another loop's horizontal lane (`src/tui/view/wf-draw.ts`, `src/tui/view/wf-layout.ts`).
 - Fixed `/ordon view` workflow cards attaching bottom loop edges in the middle of the state text (and overwriting it in ASCII mode, e.g. `wait+ng`); card loop ports now sit on the clear right end of the bottom border with a proper `┬` joint (`src/tui/view/wf-layout.ts`, `src/tui/view/wf-draw.ts`).
 - Fixed `/ordon view` global running-workflows overview connectors leaving the Boss root / parent cards without a border joint (`│──` now renders `├──`, bottom drops render `┬`) (`src/tui/view/wf-overview.ts`).
 - Fixed downstream workflow node dispatch failing with a foreign `parentTaskId` ownership error after `dept({ action: "transfer" })` handed a Boss-root workflow to a department manager (`src/workflow/graph/effects.ts`).

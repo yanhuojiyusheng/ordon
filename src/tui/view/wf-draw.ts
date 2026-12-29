@@ -265,47 +265,26 @@ const HORIZONTAL = E | W;
 const VERTICAL = N | S;
 
 /**
- * Resolve the glyph mask for one cell. Edges sharing a source (fan-out bus) or a target (fan-in bus) form one
- * net and merge into real junctions (`├ ┬ ┼`); two unrelated nets that merely pass through each other at right
- * angles draw a bridge instead — the higher-priority line stays continuous (horizontal wins ties) — so a crossing
- * never reads as a connection.
+ * Resolve the glyph mask for one cell. A real junction (`├ ┬ ┼`) always has at least one edge turning, starting or
+ * ending in the cell; when every contributing edge passes straight through and both orientations are present, the
+ * lines merely cross, so draw a bridge instead — the higher-priority line stays continuous (horizontal wins ties) —
+ * and a crossing never reads as a connection.
  */
 function resolveCell(cell: LineCell): { mask: number; style: CellStyle; pattern: LinePattern } {
 	const base = { mask: cell.mask, style: cell.style, pattern: cell.pattern };
 	if (cell.contribs.length < 2) return base;
-	const parent = cell.contribs.map((_, i) => i);
-	const find = (i: number): number => {
-		while (parent[i] !== i) i = parent[i] = parent[parent[i]!]!;
-		return i;
-	};
-	for (let i = 0; i < cell.contribs.length; i += 1) {
-		for (let j = i + 1; j < cell.contribs.length; j += 1) {
-			const a = cell.contribs[i]!.edge;
-			const b = cell.contribs[j]!.edge;
-			if (a.from === b.from || a.to === b.to) parent[find(i)] = find(j);
+	let horiz: LineContribution | undefined;
+	let vert: LineContribution | undefined;
+	for (const c of cell.contribs) {
+		if (c.bits === HORIZONTAL) {
+			if (!horiz || c.rank > horiz.rank) horiz = c;
+		} else if (c.bits === VERTICAL) {
+			if (!vert || c.rank > vert.rank) vert = c;
+		} else {
+			return base;
 		}
 	}
-	const nets = new Map<number, { bits: number; rank: number; style: CellStyle; pattern: LinePattern }>();
-	for (let i = 0; i < cell.contribs.length; i += 1) {
-		const c = cell.contribs[i]!;
-		const root = find(i);
-		const net = nets.get(root);
-		if (!net) nets.set(root, { bits: c.bits, rank: c.rank, style: c.style, pattern: c.pattern });
-		else {
-			net.bits |= c.bits;
-			if (c.rank > net.rank) Object.assign(net, { rank: c.rank, style: c.style, pattern: c.pattern });
-		}
-	}
-	if (nets.size !== 2) return base;
-	const [p, q] = [...nets.values()] as [
-		{ bits: number; rank: number; style: CellStyle; pattern: LinePattern },
-		{ bits: number; rank: number; style: CellStyle; pattern: LinePattern },
-	];
-	const straightCross =
-		(p.bits === HORIZONTAL && q.bits === VERTICAL) || (p.bits === VERTICAL && q.bits === HORIZONTAL);
-	if (!straightCross) return base;
-	const horiz = p.bits === HORIZONTAL ? p : q;
-	const vert = p.bits === HORIZONTAL ? q : p;
+	if (!horiz || !vert) return base;
 	const top = vert.rank > horiz.rank ? vert : horiz;
 	return { mask: top.bits, style: top.style, pattern: top.pattern };
 }

@@ -217,27 +217,28 @@ describe("workflow graph layout", () => {
 		const routeOf = (from: string, to: string) =>
 			layout.routes.find((r) => wf.edges[r.edge]!.from === from && wf.edges[r.edge]!.to === to)!;
 
-		// 1) Bottom incoming ports on `repair`: deeper `rows -> repair` sits strictly left of shallower `checks -> repair` (0 crossing)
+		// 1) Bottom incoming ports on `repair`: bottom-dropping `cost -> repair` (span 2) claims the inner lane and
+		// second bottom port ahead of upper `rows -> repair`, sitting strictly left of `checks -> repair` (0 crossing).
 		const checksBack = routeOf("checks", "repair");
-		const rowsBack = routeOf("rows", "repair");
-		expect(checksBack.arrow.dir).toBe("up");
-		expect(rowsBack.arrow.dir).toBe("up");
-		expect(rowsBack.loopLabel!.y).toBeGreaterThan(checksBack.loopLabel!.y);
-		expect(rowsBack.arrow.x).toBeLessThan(checksBack.arrow.x);
-
-		// 2) Overflowing left-side returns (`cost`, `listingFinal`, `costFinal` -> `repair`) share one single vertical trunk X
 		const costBack = routeOf("cost", "repair");
+		expect(checksBack.arrow.dir).toBe("up");
+		expect(costBack.arrow.dir).toBe("up");
+		expect(costBack.loopLabel!.y).toBeGreaterThan(checksBack.loopLabel!.y);
+		expect(costBack.arrow.x).toBeLessThan(checksBack.arrow.x);
+
+		// 2) Overflowing left-side returns (`rows`, `listingFinal`, `costFinal` -> `repair`) share one single vertical trunk X
+		const rowsBack = routeOf("rows", "repair");
 		const listingBack = routeOf("listingFinal", "repair");
 		const costFinalBack = routeOf("costFinal", "repair");
-		expect(costBack.arrow.dir).toBe("right");
+		expect(rowsBack.arrow.dir).toBe("right");
 		const leftTrunkXs = new Set([
-			costBack.points.find((p) => p.y === costBack.arrow.y)!.x,
-			listingBack.points.find((p) => p.y === listingBack.arrow.y)!.x,
-			costFinalBack.points.find((p) => p.y === costFinalBack.arrow.y)!.x,
+			rowsBack.points.at(-2)!.x,
+			listingBack.points.at(-2)!.x,
+			costFinalBack.points.at(-2)!.x,
 		]);
 		expect(leftTrunkXs.size).toBe(1);
 
-		// 3) `listingFinal -> repair` vertical drop clears `costFinal`'s 3-col external exit tail (`─▶⇥`)
+		// 3) `listingFinal -> repair` vertical drop clears `costFinal`'s 3-col external exit tail (`──⇥`)
 		const costFinalBox = layout.boxes.get("costFinal")!;
 		const listingDropX = listingBack.points[1]!.x;
 		expect(listingDropX).toBeGreaterThanOrEqual(costFinalBox.x + costFinalBox.w + 4);
@@ -248,5 +249,36 @@ describe("workflow graph layout", () => {
 		const maxFwdTrunkX = Math.max(fwdRowsToCostFinal.points[1]!.x, fwdCostToListingFinal.points[1]!.x);
 		const rowsDropX = rowsBack.points[1]!.x;
 		expect(rowsDropX - maxFwdTrunkX).toBeGreaterThanOrEqual(2);
+	});
+
+	it("stacks bottom-dropping loop lanes inside equal-span side-gutter loops so drops and ✗ labels never cross another lane", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("work", { state: "done", label: "kai", isEntry: true }),
+				wfNode("reviewQiu", { state: "passed", label: "qiu", readOnly: true, isOutput: true }),
+				wfNode("reviewLan", { state: "passed", label: "lan", readOnly: true, isOutput: true }),
+				wfNode("gate", { kind: "run", state: "passed", label: "$ node check.mjs", run: ["node check.mjs"], isOutput: true }),
+			],
+			edges: [
+				wfEdge("work", "reviewQiu", { token: "fired", runs: 1 }),
+				wfEdge("work", "reviewLan", { token: "fired", runs: 1 }),
+				wfEdge("work", "gate", { token: "fired", runs: 1 }),
+				wfEdge("reviewQiu", "work", { when: "fail", back: true, max: 2 }),
+				wfEdge("reviewLan", "work", { when: "fail", back: true, max: 2 }),
+				wfEdge("gate", "work", { when: "fail", back: true, max: 2 }),
+			],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		const routeOf = (from: string, to: string) =>
+			layout.routes.find((r) => wf.edges[r.edge]!.from === from && wf.edges[r.edge]!.to === to)!;
+		const gateBack = routeOf("gate", "work");
+		const qiuBack = routeOf("reviewQiu", "work");
+		const lanBack = routeOf("reviewLan", "work");
+		// Bottom-most `gate` drops directly from its bottom border into the innermost lane; `reviewQiu` and `reviewLan`
+		// stack strictly outward beneath it so none of their horizontal lanes cut across `gate`'s drop or `✗` label.
+		expect(gateBack.startDir).toBe("down");
+		expect(gateBack.loopLabel!.y).toBeLessThan(qiuBack.loopLabel!.y);
+		expect(qiuBack.loopLabel!.y).toBeLessThan(lanBack.loopLabel!.y);
+		expect(gateBack.label!.y).toBeLessThan(gateBack.loopLabel!.y);
 	});
 });

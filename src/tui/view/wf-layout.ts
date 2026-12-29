@@ -70,7 +70,7 @@ const CARD_PITCH = WF_CARD_H + 1;
 const PILL_PITCH = 2;
 /** Columns kept free in a gutter with vertical channels: 1 after the source exit. */
 const GUTTER_PAD_LEFT = 1;
-/** Width of the `─▶⇥` exit tail drawn right of terminal output cards in the last layer. */
+/** Width of the `──⇥` exit tail drawn right of terminal output cards in the last layer. */
 export const WF_EXIT_TAIL_W = 3;
 const SWEEPS = 4;
 
@@ -395,10 +395,14 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const layerBottom = layers.map((layer) => Math.max(0, ...layer.map((n) => n.y + n.h)));
 	const graphBottom = Math.max(0, ...layerBottom);
 	const bottomPorts = new Map<string, Array<{ edge: number; kind: "out" | "in" }>>();
-	const backSorted = [...back].sort((p, q) => {
-		const span = (x: { e: ViewWfEdge }) => Math.abs(lnodes.get(x.e.from)!.layer - lnodes.get(x.e.to)!.layer);
-		return span(p) - span(q) || p.i - q.i;
-	});
+	const backSpan = (x: { e: ViewWfEdge }) => Math.abs(lnodes.get(x.e.from)!.layer - lnodes.get(x.e.to)!.layer);
+	// Shortest spans first (inner lanes, first claim on the two bottom-border ports per card). Within equal spans, loops
+	// dropping straight out of a bottom-most card go first so their short drops (and `╎✗` labels) never cross another
+	// loop's lane.
+	const dropsFromBottom = (x: { e: ViewWfEdge }) => x.e.from !== x.e.to && isBottomMost(lnodes.get(x.e.from)!);
+	const backSorted = [...back].sort(
+		(p, q) => backSpan(p) - backSpan(q) || Number(!dropsFromBottom(p)) - Number(!dropsFromBottom(q)) || p.i - q.i,
+	);
 	interface BackPlan {
 		aBottom: boolean;
 		bBottom: boolean;
@@ -426,7 +430,11 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 		for (let l = lMin; l <= lMax; l += 1) spanBottom = Math.max(spanBottom, layerBottom[l] ?? 0);
 		// Leave at least one row below bottom-attached endpoints for `▲` and `╎✗`.
 		let lane = Math.max(spanBottom, aBottom ? a.y + a.h + 1 : backRow(a) + 1, bBottom ? b.y + b.h + 1 : backRow(b) + 1);
-		while ((laneSpans.get(lane) ?? []).some(([lo, hi]) => !(lMax < lo || lMin > hi))) lane += 1;
+		// Stack outward: a later (wider or non-bottom) loop never slips into a row between an earlier loop's lane and its
+		// card, where it would cut through that loop's drop and outcome label.
+		for (const [row, spans] of laneSpans) {
+			if (spans.some(([lo, hi]) => !(lMax < lo || lMin > hi))) lane = Math.max(lane, row + 1);
+		}
 		laneSpans.set(lane, [...(laneSpans.get(lane) ?? []), [lMin, lMax]]);
 
 		let outRun: Run | undefined;
@@ -501,7 +509,7 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const hasRightExitTail =
 		density === "card" &&
 		(layers[maxLayer] ?? []).some((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id));
-	// Reserve WF_EXIT_TAIL_W (`─▶⇥`) plus 1 column of clearance on the right edge before any back-edge drop channel
+	// Reserve WF_EXIT_TAIL_W (`──⇥`) plus 1 column of clearance on the right edge before any back-edge drop channel
 	// so upper output nodes' back-edges never slice across a lower output node's external exit tail.
 	const rightGutterPadLeft = hasRightExitTail ? WF_EXIT_TAIL_W + 1 : gutterPadLeft[gutterCount - 1]!;
 	const gutterW = channelsPerGutter.map((c, g) => {
