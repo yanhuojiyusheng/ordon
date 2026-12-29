@@ -744,4 +744,46 @@ describe("workflow graph drawing", () => {
 		}
 		expect(foundInlineInverse, `mid-graph exit node must render an inverted bold green ⇥ badge:\n${rendered}`).toBe(true);
 	});
+
+	it("draws unrelated crossings as bridges while same-net fan-out / fan-in buses keep real junctions", () => {
+		const wf = sampleWorkflow({
+			nodes: [
+				wfNode("plan", { state: "done", isEntry: true }),
+				wfNode("pa", { state: "running" }),
+				wfNode("pb", { state: "waiting" }),
+				wfNode("pc", { state: "waiting" }),
+				wfNode("bench", { kind: "run", state: "waiting", label: "$ bench", run: ["bench"] }),
+			],
+			edges: [
+				wfEdge("plan", "pa", { token: "fired", runs: 1 }),
+				wfEdge("plan", "pb", { token: "fired", runs: 1 }),
+				wfEdge("plan", "pc", { token: "fired", runs: 1 }),
+				wfEdge("pa", "bench"),
+				wfEdge("pb", "bench"),
+				wfEdge("pc", "bench"),
+				wfEdge("bench", "pa", { when: "fail", back: true, max: 2 }),
+			],
+		});
+		for (const density of ["card", "pill"] as const) {
+			const layout = layoutWorkflowGraph(wf, density);
+			const canvas = new Canvas(layout.width, layout.height);
+			const palette = createPalette(fakeTheme(), false, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			const text = canvas.toLines().map(strip).join("\n");
+			// The plan fan-out reaching `pb` / `pc` crosses the dashed loop-return trunk into `pa`: a bridge, not `┼`.
+			for (const id of ["pb", "pc"]) {
+				const box = layout.boxes.get(id)!;
+				const row = canvas.toLines().map(strip)[box.portY] ?? "";
+				const into = row.slice(0, box.x);
+				expect(into, `${density} ${id} row:\n${text}`).toMatch(/───▶$/);
+			}
+			// The three-way fan-in into `bench` still merges into a real junction.
+			expect(text, text).toMatch(/─┼─▶/);
+		}
+	});
 });

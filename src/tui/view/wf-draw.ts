@@ -181,11 +181,69 @@ export interface WfDrawOptions {
 	selectedId?: string;
 }
 
+interface LineContribution {
+	edge: ViewWfEdge;
+	bits: number;
+	rank: number;
+	style: CellStyle;
+	pattern: LinePattern;
+}
+
 interface LineCell {
 	mask: number;
 	rank: number;
 	style: CellStyle;
 	pattern: LinePattern;
+	contribs: LineContribution[];
+}
+
+const HORIZONTAL = E | W;
+const VERTICAL = N | S;
+
+/**
+ * Resolve the glyph mask for one cell. Edges sharing a source (fan-out bus) or a target (fan-in bus) form one
+ * net and merge into real junctions (`├ ┬ ┼`); two unrelated nets that merely pass through each other at right
+ * angles draw a bridge instead — the higher-priority line stays continuous (horizontal wins ties) — so a crossing
+ * never reads as a connection.
+ */
+function resolveCell(cell: LineCell): { mask: number; style: CellStyle; pattern: LinePattern } {
+	const base = { mask: cell.mask, style: cell.style, pattern: cell.pattern };
+	if (cell.contribs.length < 2) return base;
+	const parent = cell.contribs.map((_, i) => i);
+	const find = (i: number): number => {
+		while (parent[i] !== i) i = parent[i] = parent[parent[i]!]!;
+		return i;
+	};
+	for (let i = 0; i < cell.contribs.length; i += 1) {
+		for (let j = i + 1; j < cell.contribs.length; j += 1) {
+			const a = cell.contribs[i]!.edge;
+			const b = cell.contribs[j]!.edge;
+			if (a.from === b.from || a.to === b.to) parent[find(i)] = find(j);
+		}
+	}
+	const nets = new Map<number, { bits: number; rank: number; style: CellStyle; pattern: LinePattern }>();
+	for (let i = 0; i < cell.contribs.length; i += 1) {
+		const c = cell.contribs[i]!;
+		const root = find(i);
+		const net = nets.get(root);
+		if (!net) nets.set(root, { bits: c.bits, rank: c.rank, style: c.style, pattern: c.pattern });
+		else {
+			net.bits |= c.bits;
+			if (c.rank > net.rank) Object.assign(net, { rank: c.rank, style: c.style, pattern: c.pattern });
+		}
+	}
+	if (nets.size !== 2) return base;
+	const [p, q] = [...nets.values()] as [
+		{ bits: number; rank: number; style: CellStyle; pattern: LinePattern },
+		{ bits: number; rank: number; style: CellStyle; pattern: LinePattern },
+	];
+	const straightCross =
+		(p.bits === HORIZONTAL && q.bits === VERTICAL) || (p.bits === VERTICAL && q.bits === HORIZONTAL);
+	if (!straightCross) return base;
+	const horiz = p.bits === HORIZONTAL ? p : q;
+	const vert = p.bits === HORIZONTAL ? q : p;
+	const top = vert.rank > horiz.rank ? vert : horiz;
+	return { mask: top.bits, style: top.style, pattern: top.pattern };
 }
 
 /** Spacing between flow pulses on long routes (short routes <= stride keep a single pulse). */
@@ -260,11 +318,15 @@ export function drawWorkflowGraph(
 		const touch = (x: number, y: number, bits: number, edge: ViewWfEdge, style: CellStyle) => {
 			const k = key(x, y);
 			const rank = edgeRank(edge);
+			const pattern = edgePattern(edge);
 			const cur = grid.get(k);
 			if (!cur) {
-				grid.set(k, { mask: bits, rank, style, pattern: edgePattern(edge) });
+				grid.set(k, { mask: bits, rank, style, pattern, contribs: [{ edge, bits, rank, style, pattern }] });
 				return;
 			}
+			const same = cur.contribs.find((c) => c.edge === edge);
+			if (same) same.bits |= bits;
+			else cur.contribs.push({ edge, bits, rank, style, pattern });
 			cur.mask |= bits;
 			if (rank > cur.rank) {
 				cur.rank = rank;
@@ -299,7 +361,8 @@ export function drawWorkflowGraph(
 		for (const [k, cell] of grid) {
 			const y = Math.floor(k / 100_000);
 			const x = k - y * 100_000;
-			canvas.setCell(ox + x, oy + y, maskGlyph(cell.mask, cell.pattern, ascii), cell.style);
+			const resolved = resolveCell(cell);
+			canvas.setCell(ox + x, oy + y, maskGlyph(resolved.mask, resolved.pattern, ascii), resolved.style);
 		}
 
 		// 2. Nodes.
