@@ -10,7 +10,8 @@ import { createDepartment } from "../../src/team/department.ts";
 import { ensureDirs, hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
 import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
-import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
+import { AcceptanceRunner, computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
+import { GateQueue } from "../../src/workflow/gate-queue.ts";
 import {
 	BG_TASK_MAX_CONCURRENT_PER_OWNER,
 	BG_TASK_MAX_FAILURE_ITEMS,
@@ -1887,4 +1888,104 @@ it("notesHost and bgTaskExecHost read live team and pause state after host.reloa
 	const blockedByExternalPause = rt.runBgTask("boss", { action: "start", command: "echo should-block" });
 	expect(blockedByExternalPause.ok).toBe(false);
 	expect(blockedByExternalPause.text).toMatch(/paused/i);
+});
+
+it("shares one host GateQueue across { run } AcceptanceRunner and BgTaskManager: queues under load, runs on release, and cancels cleanly while queued", async () => {
+	const dir = freshGitRepo("bg-shared-gate-queue");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+
+	// High-CPU sampler so only 1 heavy task runs at a time (minConcurrency=1 floor; second must queue).
+	let cpuRatio = 0.95;
+	const queue = new GateQueue({
+		config: { maxConcurrency: 2, maxCpuRatio: 0.85, minFreeMemRatio: 0.15, warmupMs: 50, pollMs: 50 },
+		sampleLoad: () => ({
+			cpuRatio,
+			availableMemRatio: 0.5,
+			availableMemBytes: 4 * 1024 * 1024 * 1024,
+			totalMemBytes: 8 * 1024 * 1024 * 1024,
+			cpuCount: 4,
+		}),
+	});
+	const runner = new AcceptanceRunner({ gateQueue: queue });
+	const completed: string[] = [];
+	const manager = new BgTaskManager(paths, (ev) => completed.push(`${ev.task.id}:${ev.task.status}`), { gateQueue: queue });
+
+	const gateMarker = join(dir, "gate-go");
+	const bg2Ran = join(dir, "bg2-ran");
+	const cancelledMarker = join(dir, "bg3-must-not-run");
+
+	try {
+		// 1) Start a { run } gate that holds the single active slot until `gateMarker` appears.
+		const runPromise = runner.runChecks({
+			paths,
+			taskId: "wf-shared:gate",
+			version: 1,
+			owner: "boss",
+			cwd: dir,
+			checks: [`node -e 'const fs=require("node:fs"); const t=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(gateMarker)})){ clearInterval(t); process.exit(0); } }, 20);'`],
+			timeoutMs: 10_000,
+		});
+		await waitFor(() => queue.snapshot().runningCount === 1, 3_000);
+
+		// 2) Submit two bg_tasks while the { run } gate holds the queue under high CPU: both must enter `queued`.
+		const bg1 = manager.start({
+			owner: "boss",
+			command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(bg2Ran)}, "ok")'`,
+			dir,
+			dirLabel: "root",
+		});
+		expect(bg1.ok, bg1.text).toBe(true);
+		expect(bg1.task?.status).toBe("queued");
+		expect(bg1.task?.queuePosition).toBe(1);
+		expect(bg1.text).toContain("queued (#1 in host execution queue)");
+		expect(manager.hasRunning("boss")).toBe(true);
+		expect(manager.runningIdsOf("boss")).toEqual([bg1.task!.id]);
+		expect(readDiskRunningBgTaskIds(paths.root, "boss").has(bg1.task!.id)).toBe(true);
+		expect(countDiskRunningBgTasks(paths.root)).toBe(1);
+
+		const bg2 = manager.start({
+			owner: "m1",
+			command: `node -e 'require("node:fs").writeFileSync(${JSON.stringify(cancelledMarker)}, "bad")'`,
+			dir,
+			dirLabel: "dept:eng",
+		});
+		expect(bg2.ok, bg2.text).toBe(true);
+		expect(bg2.task?.status).toBe("queued");
+		expect(bg2.task?.queuePosition).toBe(2);
+
+		// 3) Cancel bg2 while still queued: immediately cancelled and NEVER spawns.
+		const cancelRes = manager.cancel("m1", bg2.task!.id, "no longer needed");
+		expect(cancelRes.ok, cancelRes.text).toBe(true);
+		expect(cancelRes.task?.status).toBe("cancelled");
+		expect(existsSync(cancelledMarker)).toBe(false);
+		expect(manager.hasRunning("m1")).toBe(false);
+
+		// 4) Release the { run } gate -> bg1 automatically advances from queued -> running -> passed.
+		writeFileSync(gateMarker, "go", "utf8");
+		const gateRes = await runPromise;
+		expect(gateRes.ok).toBe(true);
+		await waitFor(() => completed.includes(`${bg1.task!.id}:passed`), 5_000);
+		expect(existsSync(bg2Ran)).toBe(true);
+		expect(existsSync(cancelledMarker)).toBe(false);
+		expect(queue.snapshot().runningCount).toBe(0);
+		expect(queue.snapshot().queuedCount).toBe(0);
+
+		// 5) With low host load (headroom available), two bg_tasks run concurrently after warmup.
+		cpuRatio = 0.2;
+		const releaseAll = join(dir, "release-concurrent");
+		const holdCmd = `node -e 'const fs=require("node:fs"); const t=setInterval(()=>{ if(fs.existsSync(${JSON.stringify(releaseAll)})){ clearInterval(t); process.exit(0); } }, 20);'`;
+		const c1 = manager.start({ owner: "boss", command: holdCmd, dir, dirLabel: "root" });
+		const c2 = manager.start({ owner: "m1", command: holdCmd, dir, dirLabel: "dept:eng" });
+		expect(c1.ok && c2.ok).toBe(true);
+		await waitFor(() => queue.snapshot().runningCount === 2, 3_000);
+		expect(manager.status("boss", c1.task!.id).task?.status).toBe("running");
+		expect(manager.status("m1", c2.task!.id).task?.status).toBe("running");
+		writeFileSync(releaseAll, "go", "utf8");
+		await waitFor(() => completed.includes(`${c1.task!.id}:passed`) && completed.includes(`${c2.task!.id}:passed`), 5_000);
+	} finally {
+		runner.cancelAll();
+		manager.cancelAll("test cleanup");
+		queue.clear();
+	}
 });

@@ -265,6 +265,32 @@ export class GateQueue {
 	}
 
 	/**
+	 * Synchronous fast-path acquisition: returns a `GatePermit` immediately only when no FIFO waiters
+	 * are ahead and the queue's non-starving floor or staggered-warmup headroom allows immediate entry.
+	 * Otherwise returns `undefined` so callers can enqueue asynchronously via `acquire()`.
+	 */
+	tryAcquireImmediate(key: string): GatePermit | undefined {
+		if (this.queued.length > 0) return undefined;
+		if (this.running.size === 0) {
+			return this.createPermit(key);
+		}
+		if (this.running.size >= this.config.maxConcurrency) {
+			return undefined;
+		}
+		const elapsed = this.now() - this.lastAdmitAt;
+		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
+			return undefined;
+		}
+		const sample = this.sampleLoad();
+		this.lastSample = sample;
+		if (!this.hasHeadroom(sample)) {
+			this.throttled = true;
+			return undefined;
+		}
+		return this.createPermit(key);
+	}
+
+	/**
 	 * Enqueue a gate for execution in strict FIFO order.
 	 * Returns a `GatePermit` once admitted, or `null` if aborted/cleared while waiting.
 	 */
@@ -305,17 +331,10 @@ export class GateQueue {
 		);
 	}
 
-	private admitHead(): void {
-		const waiter = this.queued.shift();
-		if (!waiter) return;
-		this.detachAbort(waiter);
-		if (waiter.signal?.aborted) {
-			waiter.resolve(null);
-			return;
-		}
+	private createPermit(key: string): GatePermit {
 		let released = false;
 		const permit: GatePermit = {
-			key: waiter.key,
+			key,
 			release: () => {
 				if (released) return;
 				released = true;
@@ -329,7 +348,18 @@ export class GateQueue {
 		this.throttled = false;
 		// Reset CPU tick baseline on admission so the post-warmup probe captures the new gate's real load.
 		this.resetLoadBaseline();
-		waiter.resolve(permit);
+		return permit;
+	}
+
+	private admitHead(): void {
+		const waiter = this.queued.shift();
+		if (!waiter) return;
+		this.detachAbort(waiter);
+		if (waiter.signal?.aborted) {
+			waiter.resolve(null);
+			return;
+		}
+		waiter.resolve(this.createPermit(waiter.key));
 	}
 
 	/**

@@ -501,6 +501,11 @@ interface ActiveAcceptanceRun {
 	activePid?: number;
 }
 
+export interface AcceptanceRunnerOptions extends GateQueueOptions {
+	/** Optional shared host GateQueue so `{ run }` gates and `bg_task` share one load-aware execution queue. */
+	gateQueue?: GateQueue;
+}
+
 /**
  * Manages asynchronous acceptance check runs owned by `OrdonRuntime`.
  * Supports cancellation on rework / finish / pause / shutdown and exposes running state for `wait()`.
@@ -509,8 +514,8 @@ export class AcceptanceRunner {
 	private readonly active = new Map<string, ActiveAcceptanceRun>();
 	private readonly gateQueue: GateQueue;
 
-	constructor(options?: GateQueueOptions) {
-		this.gateQueue = new GateQueue(options);
+	constructor(options?: AcceptanceRunnerOptions) {
+		this.gateQueue = options?.gateQueue ?? new GateQueue(options);
 	}
 
 	updateGateQueueConfig(config?: GateQueueConfig): void {

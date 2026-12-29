@@ -87,6 +87,7 @@ const COPY = {
 	noOutput: { en: "(no output)", zh: "（无输出）" },
 	truncatedHint: { en: "… earlier output truncated (see log file)", zh: "… 较早输出已截断（完整内容见日志文件）" },
 	liveTag: { en: "live", zh: "实时" },
+	statusQueued: { en: "queued", zh: "排队中" },
 	statusRunning: { en: "running", zh: "运行中" },
 	statusPassed: { en: "passed", zh: "成功" },
 	statusFailed: { en: "failed", zh: "失败" },
@@ -143,6 +144,14 @@ function statusVisual(
 ): { icon: string; label: string; style: CellStyle } {
 	const ascii = palette.ascii;
 	switch (status) {
+		case "queued": {
+			const pulse = Math.floor(now / 700) % 2 === 0;
+			return {
+				icon: ascii ? "~" : pulse ? "◌" : "○",
+				label: pickLang(lang, COPY.statusQueued),
+				style: palette.style("warning", { bold: true }),
+			};
+		}
 		case "running": {
 			const pulse = Math.floor(now / 400) % 2 === 0;
 			return {

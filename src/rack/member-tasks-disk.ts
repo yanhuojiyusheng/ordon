@@ -888,7 +888,7 @@ export function readDiskRunningBgTaskIds(
 		for (const item of raw.tasks) {
 			if (!item || typeof item !== "object") continue;
 			const rec = item as { id?: unknown; status?: unknown; owner?: unknown; ownerGeneration?: unknown };
-			if (rec.status !== "running") continue;
+			if (rec.status !== "running" && rec.status !== "queued") continue;
 			if (typeof rec.id !== "string" || !rec.id.trim()) continue;
 			if (rec.owner !== ownerName) continue;
 			if (
@@ -922,7 +922,7 @@ export function readDiskRecentBgTasks(
 	try {
 		const raw = JSON.parse(text) as { tasks?: unknown };
 		if (!Array.isArray(raw?.tasks)) return [];
-		const validStatuses = new Set(["running", "passed", "failed", "cancelled", "timed_out"]);
+		const validStatuses = new Set(["queued", "running", "passed", "failed", "cancelled", "timed_out"]);
 		interface ParsedBg {
 			id: string;
 			status: GetWfJsonVerificationRun["status"];
@@ -977,9 +977,10 @@ export function readDiskRecentBgTasks(
 				...(rec.taintedByMerge === true ? { tainted: true } : {}),
 			});
 		}
-		const running = mine.filter((t) => t.status === "running").sort((a, b) => a.startedAt - b.startedAt);
+		const isActive = (s: GetWfJsonVerificationRun["status"]): boolean => s === "running" || s === "queued";
+		const running = mine.filter((t) => isActive(t.status)).sort((a, b) => a.startedAt - b.startedAt);
 		const finished = mine
-			.filter((t) => t.status !== "running")
+			.filter((t) => !isActive(t.status))
 			.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
 			.slice(0, Math.max(0, maxCompleted));
 		return [...running, ...finished].map((t) => {
@@ -988,7 +989,7 @@ export function readDiskRecentBgTasks(
 				const wtEntry = readDiskWorktreeIndexEntry(ordonRoot, t.taskId);
 				if (wtEntry?.snapshotTreeSha) tree = wtEntry.snapshotTreeSha;
 			}
-			const elapsedMs = Math.max(0, (t.status === "running" ? now : (t.finishedAt ?? now)) - t.startedAt);
+			const elapsedMs = Math.max(0, (isActive(t.status) ? now : (t.finishedAt ?? now)) - t.startedAt);
 			return {
 				id: t.id,
 				status: t.status,
@@ -1020,7 +1021,7 @@ export function countDiskRunningBgTasks(
 		for (const item of raw.tasks) {
 			if (!item || typeof item !== "object") continue;
 			const rec = item as { status?: unknown; owner?: unknown };
-			if (rec.status !== "running") continue;
+			if (rec.status !== "running" && rec.status !== "queued") continue;
 			if (visibleOwners && (typeof rec.owner !== "string" || !visibleOwners.has(rec.owner))) continue;
 			count += 1;
 		}

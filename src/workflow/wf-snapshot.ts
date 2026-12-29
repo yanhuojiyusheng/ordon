@@ -475,7 +475,7 @@ export interface GetWfJsonMissingWorkflow {
 
 export interface GetWfJsonVerificationRun {
 	id: string;
-	status: "running" | "passed" | "failed" | "cancelled" | "timed_out";
+	status: "queued" | "running" | "passed" | "failed" | "cancelled" | "timed_out";
 	label?: string;
 	command?: string;
 	/** Target identifier (`snap-*`, `wf-*`, or `dirLabel`). */

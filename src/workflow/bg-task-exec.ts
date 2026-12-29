@@ -291,7 +291,8 @@ export function runBgTaskForHost(
 		}
 	}
 
-	const startFingerprint = boundTaskId ? computeWorktreeContentFingerprint(targetDir) : undefined;
+	const computeFingerprint = boundTaskId ? () => computeWorktreeContentFingerprint(targetDir) : undefined;
+	const startFingerprint = computeFingerprint?.();
 	const started = host.bgTasks.start({
 		owner,
 		...(member?.department ? { ownerDepartment: member.department } : {}),
@@ -303,6 +304,7 @@ export function runBgTaskForHost(
 		dirLabel,
 		...(boundTaskId ? { taskId: boundTaskId } : {}),
 		...(startFingerprint ? { startFingerprint } : {}),
+		...(computeFingerprint ? { computeFingerprint } : {}),
 		...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 		...(sandboxArgv ? { sandboxArgv } : {}),
 	});

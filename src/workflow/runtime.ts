@@ -93,6 +93,7 @@ import {
 	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
+import { GateQueue } from "./gate-queue.js";
 import type { BossFault } from "./boss-fault.js";
 import {
 	BgTaskManager,
@@ -354,6 +355,7 @@ export class OrdonRuntime {
 	readonly configNotice: GlobalConfigNotice | undefined;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
+	readonly gateQueue: GateQueue;
 	readonly bgTasks: BgTaskManager;
 	private readonly acceptanceRunner: AcceptanceRunner;
 	private readonly host: RuntimeHost;
@@ -431,7 +433,8 @@ export class OrdonRuntime {
 		this.paths = ordonPaths(options.cwd, options.teamName);
 		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
-		this.acceptanceRunner = new AcceptanceRunner({ config: this.config.gateQueue });
+		this.gateQueue = new GateQueue({ config: this.config.gateQueue });
+		this.acceptanceRunner = new AcceptanceRunner({ gateQueue: this.gateQueue });
 		this.configNotice = options.recovery ? undefined : (loaded as { globalError?: GlobalConfigNotice }).globalError;
 		this.defaultModel = options.defaultModel;
 		// // A degraded directory layout (status/reports taken over by a regular file, etc.) is not fatal: each problem is handed to the foreground as a
@@ -469,7 +472,10 @@ export class OrdonRuntime {
 			refreshMemberAvailability: (member) => this.revalidateMemberSessionAvailability(member),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
-		this.bgTasks = new BgTaskManager(this.paths, (event) => this.handleBgTaskComplete(event));
+		this.bgTasks = new BgTaskManager(this.paths, (event) => this.handleBgTaskComplete(event), {
+			gateQueue: this.gateQueue,
+			onChange: () => this.options.onChange?.(),
+		});
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
 		this.tracker = new StatusTracker(
 			this.paths,
@@ -1426,6 +1432,7 @@ export class OrdonRuntime {
 		this.cancelTasks();
 		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("runtime stopped");
+		this.gateQueue.clear();
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
 	}
@@ -1602,7 +1609,7 @@ export class OrdonRuntime {
 		else delete this.config.rack;
 		if (next.gateQueue) this.config.gateQueue = { ...next.gateQueue };
 		else delete this.config.gateQueue;
-		this.acceptanceRunner.updateGateQueueConfig(this.config.gateQueue);
+		this.gateQueue.updateConfig(this.config.gateQueue);
 
 		this.pool.updateRuntimeSettings?.({
 			rackSize: this.config.rackSize,

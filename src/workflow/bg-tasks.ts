@@ -20,13 +20,16 @@ import {
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
 import { writeJsonAtomic } from "../team/team.js";
+import type { GatePermit, GateQueue, GateQueueSnapshot } from "./gate-queue.js";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
 import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.js";
 import { PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 
-/** Maximum concurrent running `bg_task`s allowed per owner (`boss` or one sitting manager). */
+/** Maximum concurrent active (`queued` + `running`) `bg_task`s allowed per dispatcher (`boss` or sitting manager). */
 export const BG_TASK_MAX_CONCURRENT_PER_OWNER = 2;
+/** Maximum concurrent active (`queued` + `running`) `bg_task`s allowed per leaf member (`worker` / `reviewer` / `explorer`). */
+export const BG_TASK_MAX_CONCURRENT_LEAF = 1;
 /** Default command timeout in seconds (10 minutes). */
 export const BG_TASK_DEFAULT_TIMEOUT_SEC = 600;
 /** Minimum configurable timeout in seconds. */
@@ -56,7 +59,16 @@ const BG_TASKS_STATE_FILE = "bg-tasks.json";
 const BG_ID_RE = /^bg-(\d+)$/;
 const RUNTIME_STOPPED_REASON = "runtime stopped";
 
-export type BgTaskStatus = "running" | "passed" | "failed" | "cancelled" | "timed_out";
+export type BgTaskStatus = "queued" | "running" | "passed" | "failed" | "cancelled" | "timed_out";
+
+/** True when a `bg_task` is still in flight (waiting in the host execution queue or actively running). */
+export function isBgTaskActiveStatus(status: BgTaskStatus): boolean {
+	return status === "queued" || status === "running";
+}
+
+export function bgGateQueueKey(id: string): string {
+	return `bg:${id}`;
+}
 
 export interface BgGitSnapshot {
 	isGit: boolean;
@@ -82,6 +94,10 @@ export interface BgTaskView {
 	dirLabel: string;
 	taskId?: string;
 	status: BgTaskStatus;
+	/** Epoch ms when the task was submitted to the host execution queue (set when queued before starting). */
+	enqueuedAt?: number;
+	/** 1-based FIFO position in the shared host execution queue while `status === "queued"`. */
+	queuePosition?: number;
 	startedAt: number;
 	/** Epoch ms of the latest stdout/stderr output chunk (initialized to `startedAt`). */
 	lastOutputAt: number;
@@ -125,6 +141,17 @@ export interface BgTaskStartInput {
 	sandboxArgv?: string[];
 	/** Worktree content fingerprint captured at start (computed by runtime.ts; rejecting verification writes after mid-run drift). */
 	startFingerprint?: string;
+	/** Optional lazy fingerprint callback re-evaluated right when a queued task obtains a GateQueue permit and spawns. */
+	computeFingerprint?: () => string | undefined;
+	/** Per-owner concurrency cap for this call (default `BG_TASK_MAX_CONCURRENT_PER_OWNER`; leaf roles pass `BG_TASK_MAX_CONCURRENT_LEAF`). */
+	maxConcurrent?: number;
+}
+
+export interface BgTaskManagerOptions {
+	/** Optional shared host GateQueue so `{ run }` gates and `bg_task` share one load-aware FIFO execution queue. */
+	gateQueue?: GateQueue;
+	/** Optional state-change notification hook invoked when a queued task transitions to running or cancels. */
+	onChange?: () => void;
 }
 
 export interface BgTaskActionResult {
@@ -144,6 +171,8 @@ interface InternalBgTask extends BgTaskView {
 	canonicalDir: string;
 	child?: ChildProcess;
 	pid?: number;
+	gatePermit?: GatePermit;
+	queueAbort?: AbortController;
 	timeoutTimer?: ReturnType<typeof setTimeout>;
 	killFallbackTimer?: ReturnType<typeof setTimeout>;
 	closeFallbackTimer?: ReturnType<typeof setTimeout>;
@@ -554,6 +583,10 @@ interface PersistedBgTaskRecord {
 	dirLabel: string;
 	taskId?: string;
 	status: BgTaskStatus;
+	/** Epoch ms when the task was submitted to the host execution queue (set when queued before starting). */
+	enqueuedAt?: number;
+	/** 1-based FIFO position in the shared host execution queue while `status === "queued"`. */
+	queuePosition?: number;
 	startedAt: number;
 	lastOutputAt: number;
 	finishedAt?: number;
@@ -742,7 +775,7 @@ function readPersistedBgLedger(file: string): { ok: true; ledger: PersistedBgTas
 		const nextSeq = typeof parsed.nextSeq === "number" && Number.isFinite(parsed.nextSeq) && parsed.nextSeq >= 0
 			? Math.floor(parsed.nextSeq)
 			: 0;
-		const validStatuses = new Set<BgTaskStatus>(["running", "passed", "failed", "cancelled", "timed_out"]);
+		const validStatuses = new Set<BgTaskStatus>(["queued", "running", "passed", "failed", "cancelled", "timed_out"]);
 		const tasks: PersistedBgTaskRecord[] = [];
 		for (const item of parsed.tasks) {
 			if (!item || typeof item !== "object") continue;
@@ -782,7 +815,7 @@ function prunePersistedBgTasks(tasks: readonly PersistedBgTaskRecord[]): Persist
 	const byOwner = new Map<string, PersistedBgTaskRecord[]>();
 	const keep: PersistedBgTaskRecord[] = [];
 	for (const rec of tasks) {
-		if (rec.status === "running" || rec.interruptedPending === true) {
+		if (isBgTaskActiveStatus(rec.status) || rec.interruptedPending === true) {
 			keep.push(rec);
 			continue;
 		}
@@ -832,7 +865,7 @@ function toPersistedRecord(task: InternalBgTask, finishedAtFallback?: number): P
 		logFile: task.logFile,
 		logTruncated: task.logTruncated,
 		...(task.sandboxed ? { sandboxed: true } : {}),
-		...(task.status === "running"
+		...(isBgTaskActiveStatus(task.status)
 			? {
 					runnerPid: process.pid,
 					...(procStartTicks(process.pid) !== null ? { runnerStartTicks: procStartTicks(process.pid)! } : {}),
@@ -1047,7 +1080,8 @@ function forceKillProcessGroup(pid: number | undefined, child: ChildProcess | un
 	}
 }
 
-function toView(task: InternalBgTask): BgTaskView {
+function toView(task: InternalBgTask, gateQueue?: GateQueue): BgTaskView {
+	const queuePosition = task.status === "queued" ? gateQueue?.queuePosition(bgGateQueueKey(task.id)) : undefined;
 	return {
 		id: task.id,
 		owner: task.owner,
@@ -1059,6 +1093,8 @@ function toView(task: InternalBgTask): BgTaskView {
 		dirLabel: task.dirLabel,
 		...(task.taskId ? { taskId: task.taskId } : {}),
 		status: task.status,
+		...(task.enqueuedAt !== undefined ? { enqueuedAt: task.enqueuedAt } : {}),
+		...(queuePosition !== undefined ? { queuePosition } : {}),
 		startedAt: task.startedAt,
 		lastOutputAt: task.lastOutputAt,
 		...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
@@ -1088,13 +1124,21 @@ function toView(task: InternalBgTask): BgTaskView {
 export class BgTaskManager {
 	private readonly paths: OrdonPaths;
 	private readonly onComplete: (event: BgTaskCompletionEvent) => void;
+	private readonly gateQueue?: GateQueue;
+	private readonly onChange?: () => void;
 	private readonly tasks = new Map<string, InternalBgTask>();
 	private seq = 0;
 
-	constructor(paths: OrdonPaths, onComplete: (event: BgTaskCompletionEvent) => void) {
+	constructor(paths: OrdonPaths, onComplete: (event: BgTaskCompletionEvent) => void, options?: BgTaskManagerOptions) {
 		this.paths = paths;
 		this.onComplete = onComplete;
+		this.gateQueue = options?.gateQueue;
+		this.onChange = options?.onChange;
 		this.hydrate();
+	}
+
+	gateQueueSnapshot(): GateQueueSnapshot | undefined {
+		return this.gateQueue?.snapshot();
 	}
 
 	private stateFile(): string {
@@ -1111,8 +1155,8 @@ export class BgTaskManager {
 		const nextTasks: PersistedBgTaskRecord[] = [];
 		for (const raw of loaded.ledger.tasks) {
 			maxSeq = Math.max(maxSeq, parseBgSeq(raw.id));
-			if (raw.status === "running") {
-				// Reconcile orphaned `running` rows only when the owning OS process is gone (or unknown),
+			if (isBgTaskActiveStatus(raw.status)) {
+				// Reconcile orphaned `running`/`queued` rows only when the owning OS process is gone (or unknown),
 				// keeping concurrent same-process `BgTaskManager` instances isolated.
 				if (
 					raw.runnerPid === undefined ||
@@ -1150,7 +1194,7 @@ export class BgTaskManager {
 					);
 					const merged = fresh.ledger.tasks.map((rec) => {
 						const rep = reconciledById.get(rec.id);
-						if (!rep || rec.status !== "running") return rec;
+						if (!rep || !isBgTaskActiveStatus(rec.status)) return rec;
 						return rep;
 					});
 					writeJsonAtomic(file, {
@@ -1303,33 +1347,44 @@ export class BgTaskManager {
 	private runningFor(owner: string): InternalBgTask[] {
 		const list: InternalBgTask[] = [];
 		for (const task of this.tasks.values()) {
-			if (task.owner === owner && task.status === "running") list.push(task);
+			if (task.owner === owner && isBgTaskActiveStatus(task.status)) list.push(task);
 		}
 		return list;
+	}
+
+	/** Return the most relevant bg_task ID for `owner` (active task first, otherwise most recent finished task). */
+	latestIdOf(owner: string): string | undefined {
+		const active = this.runningFor(owner).sort((a, b) => b.startedAt - a.startedAt);
+		if (active.length > 0) return active[0]!.id;
+		const mine = [...this.tasks.values()]
+			.filter((t) => t.owner === owner)
+			.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt));
+		return mine[0]?.id;
 	}
 
 	runningIdsOf(owner: string): string[] {
 		return this.runningFor(owner).map((t) => t.id);
 	}
 
-	/** Count of currently running background tasks across all owners (boss + sitting managers). */
+	/** Count of currently active (`queued` + `running`) background tasks across all owners. */
 	runningCountAll(): number {
 		let count = 0;
 		for (const task of this.tasks.values()) {
-			if (task.status === "running") count += 1;
+			if (isBgTaskActiveStatus(task.status)) count += 1;
 		}
 		return count;
 	}
 
-	/** Read-only views of all running and retained background tasks across all owners (running first, then newest first). */
+	/** Read-only views of all active and retained background tasks across all owners (running, queued, then newest finished). */
 	allTasks(): BgTaskView[] {
+		const rank = (s: BgTaskStatus): number => (s === "running" ? 0 : s === "queued" ? 1 : 2);
 		return [...this.tasks.values()]
 			.sort((a, b) => {
-				if (a.status === "running" && b.status !== "running") return -1;
-				if (a.status !== "running" && b.status === "running") return 1;
+				const dr = rank(a.status) - rank(b.status);
+				if (dr !== 0) return dr;
 				return b.startedAt - a.startedAt;
 			})
-			.map(toView);
+			.map((t) => toView(t, this.gateQueue));
 	}
 
 	/**
@@ -1414,23 +1469,37 @@ export class BgTaskManager {
 
 	hasRunning(owner: string): boolean {
 		for (const task of this.tasks.values()) {
-			if (task.owner === owner && task.status === "running") return true;
+			if (task.owner === owner && isBgTaskActiveStatus(task.status)) return true;
 		}
 		return false;
 	}
 
-	/** Compact read-only snapshots of running background tasks for `[Capacity]` rendering. */
+	/** Compact read-only snapshots of active (`running` + `queued`) background tasks for `[Capacity]` rendering. */
 	runningSummariesOf(
 		owner: string,
-	): Array<{ id: string; label?: string; command: string; startedAt: number; lastOutputAt: number; tainted: boolean }> {
-		return this.runningFor(owner).map((t) => ({
-			id: t.id,
-			...(t.label ? { label: t.label } : {}),
-			command: t.command,
-			startedAt: t.startedAt,
-			lastOutputAt: t.lastOutputAt,
-			tainted: t.taintedByMerge,
-		}));
+	): Array<{
+		id: string;
+		label?: string;
+		command: string;
+		status: BgTaskStatus;
+		queuePosition?: number;
+		startedAt: number;
+		lastOutputAt: number;
+		tainted: boolean;
+	}> {
+		return this.runningFor(owner).map((t) => {
+			const queuePosition = t.status === "queued" ? this.gateQueue?.queuePosition(bgGateQueueKey(t.id)) : undefined;
+			return {
+				id: t.id,
+				...(t.label ? { label: t.label } : {}),
+				command: t.command,
+				status: t.status,
+				...(queuePosition !== undefined ? { queuePosition } : {}),
+				startedAt: t.startedAt,
+				lastOutputAt: t.lastOutputAt,
+				tainted: t.taintedByMerge,
+			};
+		});
 	}
 
 	/** Mark any running `bg_task` executing inside `targetDir` as tainted by a concurrent merge/sync. */
@@ -1457,18 +1526,33 @@ export class BgTaskManager {
 		return tainted;
 	}
 
-	/** Start a new detached background task and return immediately with ID + Git baseline metadata. */
+	/** Start (or enqueue in the shared host GateQueue) a detached background task and return immediately with ID + metadata. */
 	start(input: BgTaskStartInput): BgTaskActionResult {
 		const validated = validateBgTaskCommand(input.command);
 		if (!validated.ok) return { ok: false, text: validated.reason };
 
+		const cap =
+			typeof input.maxConcurrent === "number" && Number.isFinite(input.maxConcurrent) && input.maxConcurrent >= 1
+				? Math.floor(input.maxConcurrent)
+				: BG_TASK_MAX_CONCURRENT_PER_OWNER;
 		const active = this.runningFor(input.owner);
-		if (active.length >= BG_TASK_MAX_CONCURRENT_PER_OWNER) {
-			const runningList = active.map((t) => `${t.id} (${clipText(t.label ?? t.command, 40, "…")})`).join(", ");
+		if (active.length >= cap) {
+			const activeList = active
+				.map((t) => {
+					const qPos = t.status === "queued" ? this.gateQueue?.queuePosition(bgGateQueueKey(t.id)) : undefined;
+					const stateTag = t.status === "queued" ? `queued${qPos !== undefined ? ` #${qPos}` : ""}` : "running";
+					return `${t.id} [${stateTag}] (${clipText(t.label ?? t.command, 40, "…")})`;
+				})
+				.join(", ");
+			const ids = active.map((t) => t.id);
+			const waitHint =
+				cap === 1
+					? `Wait for ${ids[0]} to finish with wait({ ids: [${JSON.stringify(ids[0])}] }) or cancel it with bg_task({ action: "cancel" }) before starting another.`
+					: `Wait for one to finish or cancel it with bg_task({ action: "cancel", id }) before starting another.`;
 			return {
 				ok: false,
-				text: `Refused: concurrency limit reached (${BG_TASK_MAX_CONCURRENT_PER_OWNER} running bg_task(s): ${runningList}). Wait for one to finish or cancel it with bg_task({ action: "cancel", id }) before starting another.`,
-				runningIds: active.map((t) => t.id),
+				text: `Refused: concurrency limit reached (${cap} active bg_task${cap === 1 ? "" : "s"}: ${activeList}). ${waitHint}`,
+				runningIds: ids,
 			};
 		}
 
@@ -1482,32 +1566,9 @@ export class BgTaskManager {
 			: BG_TASK_DEFAULT_TIMEOUT_SEC;
 
 		const id = this.allocateNextTaskId();
-		const startedAt = Date.now();
+		const now = Date.now();
 		const safeCommand = redactCommandSecrets(validated.command);
 		const safeLabel = input.label?.trim() ? clipText(redactCommandSecrets(input.label.trim()).replace(/\s+/g, " "), 48, "…") : undefined;
-		const snapshot = captureBgGitSnapshot(input.dir);
-		const allocatedLog = allocateBgTaskLogFile(this.logDir(), id);
-		const logFile = allocatedLog.logFile;
-		let logFd = allocatedLog.logFd;
-		if (logFd !== undefined) {
-			try {
-				const header =
-					`# bg_task ${id}\n` +
-					`# command: ${safeCommand}\n` +
-					`# dir: ${input.dirLabel}\n` +
-					(snapshot.isGit ? `# git: ${snapshot.branch ?? "HEAD"} @ ${snapshot.commit ?? "unknown"}${snapshot.dirty ? " (dirty)" : ""}\n` : "") +
-					`# started: ${new Date(startedAt).toISOString()}\n\n`;
-				writeSync(logFd, header, null, "utf8");
-			} catch {
-				try {
-					closeSync(logFd);
-				} catch {
-					// Ignore close error.
-				}
-				logFd = undefined;
-			}
-		}
-
 		const useSandbox = Boolean(input.sandboxArgv && input.sandboxArgv.length > 0);
 		const execCmd = input.execCommand?.trim() || validated.command;
 		const spawnCmd = useSandbox
@@ -1521,28 +1582,14 @@ export class BgTaskManager {
 				? ["/d", "/s", "/c", execCmd]
 				: ["-c", execCmd];
 
-		let child: ChildProcess;
-		try {
-			child = spawn(spawnCmd, spawnArgs, {
-				cwd: input.dir,
-				detached: process.platform !== "win32",
-				stdio: ["ignore", "pipe", "pipe"],
-				env: sanitizedGitEnv(process.env, {
-					GIT_EDITOR: "true",
-					GIT_SEQUENCE_EDITOR: "true",
-					GIT_TERMINAL_PROMPT: "0",
-				}),
-			});
-		} catch (error) {
-			if (logFd !== undefined) {
-				try {
-					closeSync(logFd);
-				} catch {
-					// Ignore close error.
-				}
-			}
-			return { ok: false, text: `Failed to start bg_task: ${(error as Error).message}` };
-		}
+		const allocatedLog = allocateBgTaskLogFile(this.logDir(), id);
+		const logFile = allocatedLog.logFile;
+		const logFd = allocatedLog.logFd;
+
+		// Check shared host GateQueue: fast-path synchronous permit when idle/headroom exists, otherwise enqueue FIFO.
+		const queueKey = bgGateQueueKey(id);
+		const immediatePermit = this.gateQueue ? this.gateQueue.tryAcquireImmediate(queueKey) : undefined;
+		const shouldQueue = Boolean(this.gateQueue && !immediatePermit);
 
 		const task: InternalBgTask = {
 			id,
@@ -1555,21 +1602,16 @@ export class BgTaskManager {
 			canonicalDir: canonicalPath(input.dir),
 			dirLabel: input.dirLabel,
 			...(input.taskId ? { taskId: input.taskId } : {}),
-			status: "running",
-			startedAt,
-			lastOutputAt: startedAt,
-			...(snapshot.branch ? { startBranch: snapshot.branch } : {}),
-			...(snapshot.commit ? { startCommit: snapshot.commit } : {}),
-			...(snapshot.fullCommit ? { startFullCommit: snapshot.fullCommit } : {}),
-			...(snapshot.dirty !== undefined ? { startDirty: snapshot.dirty } : {}),
-			...(input.startFingerprint ? { startFingerprint: input.startFingerprint } : {}),
+			status: shouldQueue ? "queued" : "running",
+			...(shouldQueue ? { enqueuedAt: now } : {}),
+			startedAt: now,
+			lastOutputAt: now,
 			taintedByMerge: false,
 			taintReasons: [],
 			logFile,
 			logTruncated: false,
 			...(useSandbox ? { sandboxed: true } : {}),
-			child,
-			pid: child.pid,
+			...(immediatePermit ? { gatePermit: immediatePermit } : {}),
 			logFd,
 			logBytes: 0,
 			partialStdout: "",
@@ -1581,73 +1623,199 @@ export class BgTaskManager {
 		};
 
 		this.tasks.set(id, task);
-		this.persistTaskRecord(task, { bumpSeq: this.seq });
 
-		const ingestChunk = (stream: "stdout" | "stderr", chunk: Buffer | string) => {
-			const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-			if (text.length > 0) task.lastOutputAt = Date.now();
-			const combined = (stream === "stdout" ? task.partialStdout : task.partialStderr) + text;
-			const parts = combined.split(/\r?\n/);
-			const remainder = parts.pop() ?? "";
-			if (stream === "stdout") task.partialStdout = remainder;
-			else task.partialStderr = remainder;
-			for (const line of parts) this.recordOutputLine(task, line);
+		const launchSpawnedProcess = (
+			permit: GatePermit | undefined,
+			initialFingerprint?: string,
+		): { ok: true; snapshot: BgGitSnapshot } | { ok: false; errorText: string } => {
+			const launchAt = Date.now();
+			const snapshot = captureBgGitSnapshot(task.dir);
+			task.status = "running";
+			task.startedAt = launchAt;
+			task.lastOutputAt = launchAt;
+			if (permit) task.gatePermit = permit;
+			if (snapshot.branch) task.startBranch = snapshot.branch;
+			if (snapshot.commit) task.startCommit = snapshot.commit;
+			if (snapshot.fullCommit) task.startFullCommit = snapshot.fullCommit;
+			if (snapshot.dirty !== undefined) task.startDirty = snapshot.dirty;
+			const fp = initialFingerprint ?? input.computeFingerprint?.();
+			if (fp) task.startFingerprint = fp;
+
+			if (task.logFd !== undefined) {
+				try {
+					const header =
+						`# bg_task ${id}\n` +
+						`# command: ${safeCommand}\n` +
+						`# dir: ${input.dirLabel}\n` +
+						(snapshot.isGit ? `# git: ${snapshot.branch ?? "HEAD"} @ ${snapshot.commit ?? "unknown"}${snapshot.dirty ? " (dirty)" : ""}\n` : "") +
+						`# started: ${new Date(launchAt).toISOString()}\n\n`;
+					writeSync(task.logFd, header, null, "utf8");
+				} catch {
+					try {
+						closeSync(task.logFd);
+					} catch {
+						// Ignore close error.
+					}
+					task.logFd = undefined;
+				}
+			}
+
+			let child: ChildProcess;
+			try {
+				child = spawn(spawnCmd, spawnArgs, {
+					cwd: input.dir,
+					detached: process.platform !== "win32",
+					stdio: ["ignore", "pipe", "pipe"],
+					env: sanitizedGitEnv(process.env, {
+						GIT_EDITOR: "true",
+						GIT_SEQUENCE_EDITOR: "true",
+						GIT_TERMINAL_PROMPT: "0",
+					}),
+				});
+			} catch (error) {
+				if (task.logFd !== undefined) {
+					try {
+						closeSync(task.logFd);
+					} catch {
+						// Ignore close error.
+					}
+					task.logFd = undefined;
+				}
+				if (task.gatePermit) {
+					task.gatePermit.release();
+					task.gatePermit = undefined;
+				}
+				return { ok: false, errorText: `Failed to start bg_task: ${(error as Error).message}` };
+			}
+
+			task.child = child;
+			task.pid = child.pid;
+			this.persistTaskRecord(task, { bumpSeq: this.seq });
+
+			const ingestChunk = (stream: "stdout" | "stderr", chunk: Buffer | string) => {
+				const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+				if (text.length > 0) task.lastOutputAt = Date.now();
+				const combined = (stream === "stdout" ? task.partialStdout : task.partialStderr) + text;
+				const parts = combined.split(/\r?\n/);
+				const remainder = parts.pop() ?? "";
+				if (stream === "stdout") task.partialStdout = remainder;
+				else task.partialStderr = remainder;
+				for (const line of parts) this.recordOutputLine(task, line);
+			};
+
+			child.stdout?.on("data", (chunk: Buffer) => ingestChunk("stdout", chunk));
+			child.stderr?.on("data", (chunk: Buffer) => ingestChunk("stderr", chunk));
+
+			child.on("error", (err) => {
+				if (task.settled) return;
+				this.recordOutputLine(task, `[spawn error] ${err.message}`);
+				this.finishTask(task, null, null, "failed");
+			});
+
+			child.on("exit", (code, signal) => {
+				if (task.settled) return;
+				task.observedExitCode = code;
+				task.observedExitSignal = signal;
+				if (task.timeoutTimer) {
+					clearTimeout(task.timeoutTimer);
+					task.timeoutTimer = undefined;
+				}
+				// `close` waits for stdio EOF, which an escaped descendant can hold forever. Give it a short grace period
+				// after exit, then destroy the pipes and settle deterministically.
+				this.scheduleCloseFallback(task);
+			});
+
+			child.on("close", (code, signal) => {
+				if (task.settled) return;
+				task.observedExitCode = code;
+				task.observedExitSignal = signal;
+				this.flushPartialOutput(task);
+				const nextStatus: BgTaskStatus =
+					task.status === "cancelled" || task.status === "timed_out"
+						? task.status
+						: code === 0
+							? "passed"
+							: "failed";
+				this.finishTask(task, code, signal, nextStatus);
+			});
+
+			// Timeout starts ONLY once the task is actually admitted and spawned (never during queue wait).
+			task.timeoutTimer = setTimeout(() => {
+				if (task.settled || task.status !== "running") return;
+				task.status = "timed_out";
+				this.recordOutputLine(task, `[ordon] bg_task timed out after ${timeoutSec}s — terminating process group.`);
+				const pid = task.pid;
+				const proc = task.child;
+				killProcessGroup(pid, proc);
+				// The 300ms stdio close fallback can settle the record while the process group is still alive (a child that
+				// ignores SIGTERM), so this escalation must outlive `finishTask()` and still SIGKILL the group after 2s.
+				task.killFallbackTimer = setTimeout(() => {
+					task.killFallbackTimer = undefined;
+					if (killTargetStillAlive(pid, proc)) forceKillProcessGroup(pid, proc);
+				}, 2_000);
+				task.killFallbackTimer.unref();
+				this.scheduleCloseFallback(task);
+			}, timeoutSec * 1_000);
+			task.timeoutTimer.unref();
+
+			return { ok: true, snapshot };
 		};
 
-		child.stdout?.on("data", (chunk: Buffer) => ingestChunk("stdout", chunk));
-		child.stderr?.on("data", (chunk: Buffer) => ingestChunk("stderr", chunk));
+		if (shouldQueue && this.gateQueue) {
+			const abort = new AbortController();
+			task.queueAbort = abort;
+			this.persistTaskRecord(task, { bumpSeq: this.seq });
+			const acquirePromise = this.gateQueue.acquire(queueKey, abort.signal);
+			const qPos = this.gateQueue.queuePosition(queueKey);
+			void acquirePromise.then((permit) => {
+				task.queueAbort = undefined;
+				if (!permit) {
+					if (!task.settled && task.status === "queued") {
+						this.cancelQueuedTask(task, "execution queue cleared");
+					}
+					return;
+				}
+				if (task.settled || task.status !== "queued") {
+					permit.release();
+					return;
+				}
+				if (!existsSync(task.dir)) {
+					permit.release();
+					this.recordOutputLine(task, `[ordon] working directory disappeared while queued: ${task.dir}`);
+					this.finishTask(task, null, null, "failed");
+					return;
+				}
+				const launched = launchSpawnedProcess(permit, undefined);
+				if (!launched.ok) {
+					this.recordOutputLine(task, `[spawn error] ${launched.errorText}`);
+					this.finishTask(task, null, null, "failed");
+					return;
+				}
+				this.onChange?.();
+			});
 
-		child.on("error", (err) => {
-			if (task.settled) return;
-			this.recordOutputLine(task, `[spawn error] ${err.message}`);
-			this.finishTask(task, null, null, "failed");
-		});
+			const queueLines = [
+				`Background task ${id} queued${qPos !== undefined ? ` (#${qPos} in host execution queue)` : ""}${safeLabel ? ` (${safeLabel})` : ""}`,
+				`Command: ${safeCommand}`,
+				`Dir: ${input.dirLabel}${useSandbox ? " (read-only sandbox)" : ""}`,
+				`Timeout: ${timeoutSec}s (starts when admitted to run)`,
+				`Log: ${this.displayPath(logFile)}`,
+				"(Host load or concurrency cap is currently active — your task will start automatically when headroom opens. Continue working or call wait().)",
+			];
+			return {
+				ok: true,
+				text: queueLines.join("\n"),
+				task: toView(task, this.gateQueue),
+				runningIds: this.runningIdsOf(input.owner),
+			};
+		}
 
-		child.on("exit", (code, signal) => {
-			if (task.settled) return;
-			task.observedExitCode = code;
-			task.observedExitSignal = signal;
-			if (task.timeoutTimer) {
-				clearTimeout(task.timeoutTimer);
-				task.timeoutTimer = undefined;
-			}
-			// `close` waits for stdio EOF, which an escaped descendant can hold forever. Give it a short grace period
-			// after exit, then destroy the pipes and settle deterministically.
-			this.scheduleCloseFallback(task);
-		});
-
-		child.on("close", (code, signal) => {
-			if (task.settled) return;
-			task.observedExitCode = code;
-			task.observedExitSignal = signal;
-			this.flushPartialOutput(task);
-			const nextStatus: BgTaskStatus =
-				task.status === "cancelled" || task.status === "timed_out"
-					? task.status
-					: code === 0
-						? "passed"
-						: "failed";
-			this.finishTask(task, code, signal, nextStatus);
-		});
-
-		task.timeoutTimer = setTimeout(() => {
-			if (task.settled || task.status !== "running") return;
-			task.status = "timed_out";
-			this.recordOutputLine(task, `[ordon] bg_task timed out after ${timeoutSec}s — terminating process group.`);
-			const pid = task.pid;
-			const child = task.child;
-			killProcessGroup(pid, child);
-			// The 300ms stdio close fallback can settle the record while the process group is still alive (a child that
-			// ignores SIGTERM), so this escalation must outlive `finishTask()` and still SIGKILL the group after 2s.
-			task.killFallbackTimer = setTimeout(() => {
-				task.killFallbackTimer = undefined;
-				if (killTargetStillAlive(pid, child)) forceKillProcessGroup(pid, child);
-			}, 2_000);
-			task.killFallbackTimer.unref();
-			this.scheduleCloseFallback(task);
-		}, timeoutSec * 1_000);
-		task.timeoutTimer.unref();
-
+		const launched = launchSpawnedProcess(immediatePermit, input.startFingerprint);
+		if (!launched.ok) {
+			this.tasks.delete(id);
+			return { ok: false, text: launched.errorText };
+		}
+		const snapshot = launched.snapshot;
 		const startLines = [
 			`Background task ${id} started${safeLabel ? ` (${safeLabel})` : ""}`,
 			`Command: ${safeCommand}`,
@@ -1666,7 +1834,7 @@ export class BgTaskManager {
 		return {
 			ok: true,
 			text: startLines.join("\n"),
-			task: toView(task),
+			task: toView(task, this.gateQueue),
 			runningIds: this.runningIdsOf(input.owner),
 		};
 	}
@@ -1771,6 +1939,14 @@ export class BgTaskManager {
 			clearTimeout(task.closeFallbackTimer);
 			task.closeFallbackTimer = undefined;
 		}
+		if (task.queueAbort) {
+			task.queueAbort.abort();
+			task.queueAbort = undefined;
+		}
+		if (task.gatePermit) {
+			task.gatePermit.release();
+			task.gatePermit = undefined;
+		}
 		const wasAlreadyCancelled = task.status === "cancelled";
 		task.status = wasAlreadyCancelled ? "cancelled" : finalStatus;
 		task.finishedAt = Date.now();
@@ -1817,7 +1993,7 @@ export class BgTaskManager {
 		// Explicitly cancelled tasks (by user/owner, pause, fire, or shutdown) do not push an unsolicited completion wake.
 		if (task.status === "cancelled") return;
 
-		const view = toView(task);
+		const view = toView(task, this.gateQueue);
 		const receiptText = this.formatCompletionReceipt(task, view);
 		this.onComplete({ task: view, receiptText });
 	}
@@ -1882,7 +2058,7 @@ export class BgTaskManager {
 	private pruneCompleted(): void {
 		const completed: InternalBgTask[] = [];
 		for (const task of this.tasks.values()) {
-			if (task.status !== "running") completed.push(task);
+			if (!isBgTaskActiveStatus(task.status)) completed.push(task);
 		}
 		if (completed.length <= BG_TASK_MAX_RETAINED_COMPLETED) return;
 		completed.sort((a, b) => (a.finishedAt ?? a.startedAt) - (b.finishedAt ?? b.startedAt));
@@ -1892,28 +2068,34 @@ export class BgTaskManager {
 		}
 	}
 
-	/** User-facing plain-text summary of all owners' background tasks (boss + managers). */
+	/** User-facing plain-text summary of all owners' background tasks across the team. */
 	listAllPlain(ownerLabel: (owner: string) => string = (o) => o): string {
 		const all = this.allTasks();
-		const runningCount = this.runningCountAll();
 		if (all.length === 0) {
 			return "[BG TASKS]\nNo running or recent background tasks.";
 		}
+		const runningOnly = all.filter((t) => t.status === "running").length;
+		const queuedOnly = all.filter((t) => t.status === "queued").length;
+		const activeSummary = queuedOnly > 0 ? `${runningOnly} running · ${queuedOnly} queued` : `${runningOnly} running`;
 		const now = Date.now();
-		const lines = [`[BG TASKS ${all.length} · ${runningCount} running]`];
+		const lines = [`[BG TASKS ${all.length} · ${activeSummary}]`];
 		for (const task of all) {
-			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - task.startedAt));
+			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - (task.enqueuedAt ?? task.startedAt)));
 			const who = ownerLabel(task.owner);
 			const name = task.label ? `${task.label} (${clipText(task.command, 44, "…")})` : clipText(task.command, 56, "…");
+			const statusPart =
+				task.status === "queued"
+					? `queued${task.queuePosition !== undefined ? ` #${task.queuePosition}` : ""}`
+					: task.status;
 			const exitPart =
-				task.status === "running"
+				isBgTaskActiveStatus(task.status)
 					? ""
 					: task.status === "cancelled" && task.cancelledReason
 						? ` · ${task.cancelledReason}`
 						: task.exitCode !== null && task.exitCode !== undefined
 							? ` exit=${task.exitCode}`
 							: "";
-			lines.push(`- ${task.id} [${task.status}${exitPart} · ${elapsed}] ${who} · ${task.dirLabel} · ${name}`);
+			lines.push(`- ${task.id} [${statusPart}${exitPart} · ${elapsed}] ${who} · ${task.dirLabel} · ${name}`);
 		}
 		return lines.join("\n");
 	}
@@ -1940,26 +2122,27 @@ export class BgTaskManager {
 		return { ...res, text: lines.join("\n") };
 	}
 
-	/** Return all running tasks plus up to `maxCompleted` most recent completed tasks owned by `owner` (read-only). */
+	/** Return all active (`running` + `queued`) tasks plus up to `maxCompleted` most recent completed tasks owned by `owner` (read-only). */
 	recentViewsOf(owner: string, maxCompleted = 5): BgTaskView[] {
 		const mine = [...this.tasks.values()].filter((t) => t.owner === owner);
 		const running = mine
-			.filter((t) => t.status === "running")
+			.filter((t) => isBgTaskActiveStatus(t.status))
 			.sort((a, b) => a.startedAt - b.startedAt);
 		const finished = mine
-			.filter((t) => t.status !== "running")
+			.filter((t) => !isBgTaskActiveStatus(t.status))
 			.sort((a, b) => (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt))
 			.slice(0, Math.max(0, maxCompleted));
-		return [...running, ...finished].map((t) => toView(t));
+		return [...running, ...finished].map((t) => toView(t, this.gateQueue));
 	}
 
-	/** List running and recent background tasks scoped strictly to `owner`, refreshing live HEAD drift. */
+	/** List active and recent background tasks scoped strictly to `owner`, refreshing live HEAD drift. */
 	list(owner: string): BgTaskActionResult {
+		const rank = (s: BgTaskStatus): number => (s === "running" ? 0 : s === "queued" ? 1 : 2);
 		const mine = [...this.tasks.values()]
 			.filter((t) => t.owner === owner)
 			.sort((a, b) => {
-				if (a.status === "running" && b.status !== "running") return -1;
-				if (a.status !== "running" && b.status === "running") return 1;
+				const dr = rank(a.status) - rank(b.status);
+				if (dr !== 0) return dr;
 				return b.startedAt - a.startedAt;
 			});
 		const runningIds = this.runningIdsOf(owner);
@@ -1967,13 +2150,16 @@ export class BgTaskManager {
 			return { ok: true, text: "[BG TASKS]\nNo running or recent background tasks.", runningIds };
 		}
 		const now = Date.now();
-		const lines = [`[BG TASKS ${mine.length} · ${runningIds.length} running]`];
+		const runningOnly = mine.filter((t) => t.status === "running").length;
+		const queuedOnly = mine.filter((t) => t.status === "queued").length;
+		const activeSummary = queuedOnly > 0 ? `${runningOnly} running · ${queuedOnly} queued` : `${runningOnly} running`;
+		const lines = [`[BG TASKS ${mine.length} · ${activeSummary}]`];
 		for (const task of mine) {
-			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - task.startedAt));
+			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - (task.enqueuedAt ?? task.startedAt)));
 			const name = task.label ? `${task.label} (${clipText(task.command, 44, "…")})` : clipText(task.command, 56, "…");
 			let gitNote = "";
 			if (task.startCommit) {
-				if (task.status === "running") {
+				if (isBgTaskActiveStatus(task.status)) {
 					gitNote = ` · @${task.startCommit}${task.taintedByMerge ? " (tainted)" : ""}`;
 				} else {
 					const live = captureBgGitSnapshot(task.dir);
@@ -1996,15 +2182,17 @@ export class BgTaskManager {
 					}
 				}
 			}
+			const qPos = task.status === "queued" ? this.gateQueue?.queuePosition(bgGateQueueKey(task.id)) : undefined;
+			const statusLabel = task.status === "queued" ? `queued${qPos !== undefined ? ` #${qPos}` : ""}` : task.status;
 			const exitPart =
-				task.status === "running"
+				isBgTaskActiveStatus(task.status)
 					? ""
 					: task.status === "cancelled" && task.cancelledReason
 						? ` · ${task.cancelledReason}`
 						: task.exitCode !== null && task.exitCode !== undefined
 							? ` exit=${task.exitCode}`
 							: "";
-			lines.push(`- ${task.id} [${task.status}${exitPart} · ${elapsed}] ${task.dirLabel} · ${name}${gitNote}`);
+			lines.push(`- ${task.id} [${statusLabel}${exitPart} · ${elapsed}] ${task.dirLabel} · ${name}${gitNote}`);
 		}
 		return { ok: true, text: lines.join("\n"), runningIds };
 	}
@@ -2025,11 +2213,13 @@ export class BgTaskManager {
 			typeof tailLinesRaw === "number" && Number.isFinite(tailLinesRaw)
 				? Math.min(BG_TASK_MAX_TAIL_LINES, Math.max(1, Math.floor(tailLinesRaw)))
 				: BG_TASK_DEFAULT_TAIL_LINES;
-		const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt));
-		const view = toView(task);
+		const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? Date.now()) - (task.enqueuedAt ?? task.startedAt)));
+		const view = toView(task, this.gateQueue);
 		const live = captureBgGitSnapshot(task.dir);
+		const queueSuffix =
+			view.status === "queued" && view.queuePosition !== undefined ? ` (#${view.queuePosition} in host execution queue)` : "";
 		const lines: string[] = [
-			`[BG TASK ${task.id}] status=${task.status}${task.exitCode !== undefined && task.exitCode !== null ? ` exit=${task.exitCode}` : ""} · ${elapsed}`,
+			`[BG TASK ${task.id}] status=${task.status}${queueSuffix}${task.exitCode !== undefined && task.exitCode !== null ? ` exit=${task.exitCode}` : ""} · ${elapsed}`,
 			`Command: ${task.command}`,
 			`Dir: ${task.dirLabel}${task.startBranch ? ` (${task.startBranch})` : ""}`,
 			...(task.status === "cancelled" && task.cancelledReason ? [`Reason: ${task.cancelledReason}`] : []),
@@ -2096,45 +2286,92 @@ export class BgTaskManager {
 				runningIds: this.runningIdsOf(owner),
 			};
 		}
-		if (task.status !== "running") {
+		if (!isBgTaskActiveStatus(task.status)) {
 			return {
 				ok: false,
 				text: `Background task ${id} is already ${task.status} (nothing to cancel).`,
-				task: toView(task),
+				task: toView(task, this.gateQueue),
 				runningIds: this.runningIdsOf(owner),
 			};
 		}
-		this.terminateTask(task, reason);
+		if (task.status === "queued") {
+			this.cancelQueuedTask(task, reason);
+		} else {
+			this.terminateTask(task, reason);
+		}
 		return {
 			ok: true,
 			text: `Cancelled background task ${id} (${clipText(task.label ?? task.command, 60, "…")}).`,
-			task: toView(task),
+			task: toView(task, this.gateQueue),
 			runningIds: this.runningIdsOf(owner),
 		};
 	}
 
-	/** Cancel all running background tasks belonging to `owner` (e.g. when a manager is fired/suspended). */
+	/** Cancel all active (`queued` + `running`) background tasks belonging to `owner` (e.g. when a member is fired/suspended or task cancelled). */
 	cancelOwner(owner: string, reason: string): number {
 		let count = 0;
 		for (const task of this.tasks.values()) {
-			if (task.owner === owner && task.status === "running") {
-				this.terminateTask(task, reason);
+			if (task.owner === owner && isBgTaskActiveStatus(task.status)) {
+				if (task.status === "queued") this.cancelQueuedTask(task, reason);
+				else this.terminateTask(task, reason);
 				count += 1;
 			}
 		}
 		return count;
 	}
 
-	/** Cancel all running background tasks across all owners (pause, shutdown, stop). */
+	/** Cancel all active (`queued` + `running`) background tasks across all owners (pause, shutdown, stop). */
 	cancelAll(reason: string): number {
 		let count = 0;
 		for (const task of this.tasks.values()) {
-			if (task.status === "running") {
-				this.terminateTask(task, reason);
+			if (isBgTaskActiveStatus(task.status)) {
+				if (task.status === "queued") this.cancelQueuedTask(task, reason);
+				else this.terminateTask(task, reason);
 				count += 1;
 			}
 		}
 		return count;
+	}
+
+	private cancelQueuedTask(task: InternalBgTask, reason: string): void {
+		if (task.settled) return;
+		const safeReason = redactCommandSecrets(reason);
+		task.settled = true;
+		task.status = "cancelled";
+		task.cancelledReason = safeReason;
+		task.finishedAt = Date.now();
+		if (safeReason === RUNTIME_STOPPED_REASON) {
+			task.interruptedPending = true;
+		}
+		if (task.queueAbort) {
+			task.queueAbort.abort();
+			task.queueAbort = undefined;
+		}
+		if (task.gatePermit) {
+			task.gatePermit.release();
+			task.gatePermit = undefined;
+		}
+		if (task.logFd !== undefined) {
+			try {
+				writeSync(
+					task.logFd,
+					`# bg_task ${task.id}\n# command: ${task.command}\n# cancelled while queued (${safeReason})\n`,
+					null,
+					"utf8",
+				);
+			} catch {
+				// Best-effort log footer.
+			}
+			try {
+				closeSync(task.logFd);
+			} catch {
+				// Ignore close error.
+			}
+			task.logFd = undefined;
+		}
+		this.pruneCompleted();
+		this.persistTaskRecord(task, { bumpSeq: this.seq, preserveTerminalIfAlreadyCancelled: true });
+		this.onChange?.();
 	}
 
 	private terminateTask(task: InternalBgTask, reason: string): void {
