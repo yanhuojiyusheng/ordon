@@ -1574,6 +1574,7 @@ export default function (pi: ExtensionAPI) {
 			const bridge: BgOverlayHostBridge = {
 				getCtx: () => lastCtx,
 				getTasks: () => runtime?.bgTasks.allTasks() ?? [],
+				getQueueSnapshot: () => runtime?.gateQueue.snapshot(),
 				readOutput: (id, maxLines) =>
 					runtime?.bgTasks.readOutputLines(id, maxLines) ?? { lines: [], totalLines: 0, truncated: false },
 				ownerLabel: (owner) => (owner === "boss" ? "boss" : runtime?.codenameOf(owner) ?? owner),

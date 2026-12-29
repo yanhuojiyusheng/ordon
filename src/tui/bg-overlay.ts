@@ -20,6 +20,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type BilingualText, pickLang, type OrdonLanguage } from "../i18n/index.js";
 import type { BgTaskView } from "../workflow/bg-tasks.js";
+import type { GateQueueSnapshot } from "../workflow/gate-queue.js";
 import { formatDuration } from "../workflow/metrics.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { errorScreenLines, summarizeTuiError } from "./fault.js";
@@ -42,6 +43,7 @@ export interface BgTaskOutputSlice {
 export interface BgOverlayHostBridge {
 	getCtx(): ExtensionContext | undefined;
 	getTasks(): BgTaskView[];
+	getQueueSnapshot?(): GateQueueSnapshot | undefined;
 	readOutput(id: string, maxLines?: number): BgTaskOutputSlice;
 	ownerLabel(owner: string): string;
 	getViewConfig(): ViewConfig | undefined;
@@ -51,6 +53,7 @@ export interface BgOverlayHostBridge {
 
 export interface BgOverlayRenderState {
 	tasks: readonly BgTaskView[];
+	queueSnapshot?: GateQueueSnapshot;
 	selectedId: string | undefined;
 	focus: BgOverlayFocus;
 	listScroll: number;
@@ -81,8 +84,10 @@ export interface BgOverlayMetrics {
 const COPY = {
 	title: { en: "Background Tasks", zh: "后台任务" },
 	running: { en: "{n} running", zh: "{n} 运行中" },
+	queued: { en: "{n} queued", zh: "{n} 排队中" },
 	total: { en: "{n} total", zh: "共 {n} 项" },
 	empty: { en: "No running or recent background tasks.", zh: "当前没有运行中或近期的后台任务。" },
+	waitingQueue: { en: "(queued in host execution queue — will start once headroom opens…)", zh: "（已在宿主执行队列中排队，系统负载允许后自动启动…）" },
 	waitingOutput: { en: "(waiting for output…)", zh: "（等待命令输出…）" },
 	noOutput: { en: "(no output)", zh: "（无输出）" },
 	truncatedHint: { en: "… earlier output truncated (see log file)", zh: "… 较早输出已截断（完整内容见日志文件）" },
@@ -274,6 +279,7 @@ export function renderBgOverlayLines(
 				);
 	const selected = selectedIdx >= 0 ? tasks[selectedIdx] : undefined;
 	const runningCount = tasks.filter((t) => t.status === "running").length;
+	const queuedCount = tasks.filter((t) => t.status === "queued").length;
 
 	const split = W >= SPLIT_MIN_WIDTH && tasks.length > 0;
 	const leftW = split ? Math.max(22, Math.min(34, Math.floor((W - 3) * 0.32))) : Math.max(1, W - 2);
@@ -303,10 +309,19 @@ export function renderBgOverlayLines(
 		canvas.setCell(splitX, H - 1, ascii ? "+" : "┴", borderMuted);
 	}
 
-	// Top bar title + counts (drawn after the column divider tee so the title is never cut by `┬`).
+	// Top bar title + counts + shared host execution queue pressure (drawn after `┬` so never clipped by divider).
 	const titleBits = [pickLang(lang, COPY.title)];
 	if (runningCount > 0) titleBits.push(fillCopy(lang, COPY.running, { n: runningCount }));
+	if (queuedCount > 0) titleBits.push(fillCopy(lang, COPY.queued, { n: queuedCount }));
 	titleBits.push(fillCopy(lang, COPY.total, { n: tasks.length }));
+	const qSnap = state.queueSnapshot;
+	if (qSnap && (qSnap.runningCount > 0 || qSnap.queuedCount > 0)) {
+		const cpuStr = qSnap.lastSample ? ` · CPU ${Math.round(qSnap.lastSample.cpuRatio * 100)}%` : "";
+		const memStr = qSnap.lastSample
+			? ` · Mem ${(qSnap.lastSample.availableMemBytes / (1024 * 1024 * 1024)).toFixed(1)}G`
+			: "";
+		titleBits.push(`Q ${qSnap.runningCount}/${qSnap.maxConcurrency}${qSnap.queuedCount > 0 ? `+${qSnap.queuedCount}q` : ""}${cpuStr}${memStr}`);
+	}
 	const titleText = ` ${titleBits.join(" · ")} `;
 	const rightTag = " /ordon bg ";
 	const rightTagW = visibleWidth(rightTag);
@@ -365,7 +380,7 @@ export function renderBgOverlayLines(
 				const y = bodyTop + slot * itemH;
 				const isSelected = idx === selectedIdx;
 				const vis = statusVisual(task.status, palette, state.now, lang);
-				const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? state.now) - task.startedAt));
+				const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? state.now) - (task.enqueuedAt ?? task.startedAt)));
 				const who = sanitizeCellText(state.ownerLabel(task.owner));
 				const pointer = isSelected ? (ascii ? ">" : "▸") : " ";
 
@@ -378,7 +393,8 @@ export function renderBgOverlayLines(
 					canvas.fillRect(listX, y, listW, 1, " ", row1Style);
 				}
 
-				const rightMeta = ` ${elapsed}`;
+				const rightMeta =
+					task.status === "queued" && task.queuePosition !== undefined ? ` #${task.queuePosition} ${elapsed}` : ` ${elapsed}`;
 				const rightMetaW = visibleWidth(rightMeta);
 				const leftLead = ` ${pointer} `;
 				const leadW = visibleWidth(leftLead);
@@ -460,12 +476,14 @@ export function renderBgOverlayLines(
 			canvas.setCell(W - 1, sepY, ascii ? "+" : "┤", borderMuted);
 
 			const vis = statusVisual(selected.status, palette, state.now, lang);
-			const elapsed = formatDuration(Math.max(0, (selected.finishedAt ?? state.now) - selected.startedAt));
+			const elapsed = formatDuration(Math.max(0, (selected.finishedAt ?? state.now) - (selected.enqueuedAt ?? selected.startedAt)));
+			const queueTag =
+				selected.status === "queued" && selected.queuePosition !== undefined ? ` #${selected.queuePosition}` : "";
 			const exitPart =
-				selected.status !== "running" && selected.exitCode !== undefined && selected.exitCode !== null
+				selected.status !== "running" && selected.status !== "queued" && selected.exitCode !== undefined && selected.exitCode !== null
 					? ` exit=${selected.exitCode}`
 					: "";
-			const metaLeft = ` ${vis.icon} ${vis.label}${exitPart} · ${elapsed} · ${selected.dirLabel} `;
+			const metaLeft = ` ${vis.icon} ${vis.label}${queueTag}${exitPart} · ${elapsed} · ${selected.dirLabel} `;
 			const scrollPos =
 				wrappedOut.length === 0
 					? ""
@@ -493,7 +511,11 @@ export function renderBgOverlayLines(
 			canvas.withClip({ x: innerX, y: outStartY, w: innerW, h: outH }, () => {
 				if (wrappedOut.length === 0) {
 					const placeholder =
-						selected.status === "running" ? pickLang(lang, COPY.waitingOutput) : pickLang(lang, COPY.noOutput);
+						selected.status === "queued"
+							? pickLang(lang, COPY.waitingQueue)
+							: selected.status === "running"
+								? pickLang(lang, COPY.waitingOutput)
+								: pickLang(lang, COPY.noOutput);
 					canvas.drawText(innerX, outStartY, placeholder, palette.style("dim"), innerW, true, ascii);
 					return;
 				}
@@ -623,8 +645,10 @@ export class BgOverlayComponent implements Component {
 			}
 			const palette = this.cachedPalette.palette;
 			const metricsOut = { ...this.lastMetrics };
+			const queueSnapshot = this.bridge.getQueueSnapshot?.();
 			const lines = renderBgOverlayLines(width, height, palette, {
 				tasks,
+				...(queueSnapshot ? { queueSnapshot } : {}),
 				selectedId: this.selectedId,
 				focus: this.focus,
 				listScroll: this.listScroll,
@@ -640,7 +664,7 @@ export class BgOverlayComponent implements Component {
 			this.listScroll = metricsOut.listScroll;
 			this.outputScroll = metricsOut.effectiveOutputScroll;
 
-			const hasRunning = tasks.some((t) => t.status === "running");
+			const hasRunning = tasks.some((t) => t.status === "running" || t.status === "queued");
 			if (hasRunning && !this.disposed && !this.timer) {
 				this.timer = setTimeout(() => {
 					this.timer = undefined;

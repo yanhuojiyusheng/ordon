@@ -513,4 +513,57 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 			mgr.cancelAll("test cleanup");
 		}
 	});
+
+	it("renders queued bg_task position (#N), queue-wait placeholder, and host GateQueue pressure in /ordon bg", () => {
+		const palette = createPalette(fakeTheme(), false, "en");
+		const now = 1_700_000_010_000;
+		const queuedTask: BgTaskView = {
+			id: "bg-2",
+			owner: "w1",
+			command: "pnpm check",
+			label: "full check",
+			dir: "/repo/.pi/ordon/worktrees/wf-1",
+			dirLabel: "wf:wf-1",
+			taskId: "wf-1",
+			status: "queued",
+			enqueuedAt: now - 8_000,
+			queuePosition: 2,
+			startedAt: now - 8_000,
+			lastOutputAt: now - 8_000,
+			taintedByMerge: false,
+			taintReasons: [],
+			logFile: "/repo/.pi/ordon/logs/bg-tasks/bg-2.log",
+			logTruncated: false,
+		};
+		const lines = renderBgOverlayLines(120, 14, palette, {
+			tasks: [queuedTask],
+			queueSnapshot: {
+				runningCount: 2,
+				queuedCount: 2,
+				maxConcurrency: 4,
+				throttled: true,
+				lastSample: {
+					cpuRatio: 0.88,
+					availableMemRatio: 0.5,
+					availableMemBytes: 4 * 1024 * 1024 * 1024,
+					totalMemBytes: 8 * 1024 * 1024 * 1024,
+					cpuCount: 8,
+				},
+			},
+			selectedId: "bg-2",
+			focus: "list",
+			listScroll: 0,
+			outputScroll: 0,
+			followBottom: true,
+			output: { lines: [], totalLines: 0, truncated: false },
+			ownerLabel: (o) => (o === "w1" ? "Kai" : o),
+			now,
+			lang: "en",
+		});
+		const plain = lines.map((l) => stripTerminalSequences(l)).join("\n");
+		expect(plain).toContain("1 queued");
+		expect(plain).toContain("Q 2/4+2q · CPU 88% · Mem 4.0G");
+		expect(plain).toContain("queued #2");
+		expect(plain).toContain("queued in host execution queue");
+	});
 });
