@@ -1,9 +1,9 @@
 name: Retry a flaky command
 description: >-
   Run a shell command, retrying on non-zero exit for network/registry flakes
-  (such as `pnpm install`). Passes the command through `env` instead of
-  interpolating `${{ inputs.command }}` into the script body so special
-  characters or quotes cannot inject into the runner shell.
+  (such as `pnpm install`). Passes the `command` input through `env` instead of
+  interpolating it into the script body so special characters or quotes cannot
+  inject into the runner shell.
 
 inputs:
   command:

@@ -141,6 +141,17 @@ describe("GitHub Actions workflow contracts", () => {
 		expect(osv).toContain("--lockfile=pnpm-lock.yaml");
 		expect(osv).toContain("fail-on-vuln: false");
 		expect(osv).not.toMatch(/^\s*pull_request:/m);
+
+		// Composite action metadata (everything before `runs:`) must never contain `${{ ... }}` expressions:
+		// GitHub Actions evaluates expressions inside `description:` where `inputs` is not in scope.
+		for (const actionFile of listActionFiles()) {
+			const rel = actionFile.slice(repoRoot.length + 1);
+			const body = readFileSync(actionFile, "utf8");
+			const runsIdx = body.search(/^runs:/m);
+			expect(runsIdx, `${rel} must declare runs:`).toBeGreaterThan(0);
+			const header = body.slice(0, runsIdx);
+			expect(header, `${rel} metadata before runs: must not contain \${{ ... }} expressions`).not.toContain("${{");
+		}
 	});
 
 	it("keeps the macOS OS portability suite list non-empty, unique, and pointing to real test files", () => {
