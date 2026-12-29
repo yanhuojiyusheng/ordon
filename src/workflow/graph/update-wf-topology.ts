@@ -802,7 +802,23 @@ export async function applyInFlightGraphPatchForHost(
 				return { ok: false, status: "error", wfId: cleanId, message: `Refused: ${(error as Error).message}` };
 			}
 			const existing = ownNode(wf, id);
-			if (patch === null) {
+			const isDeletePatch =
+				patch === null ||
+				(Boolean(patch) && typeof patch === "object" && (patch as { delete?: unknown }).delete === true);
+			if (isDeletePatch) {
+				if (patch !== null) {
+					const extraKeys = Object.keys(patch).filter(
+						(k) => k !== "delete" && (patch as Record<string, unknown>)[k] !== undefined,
+					);
+					if (extraKeys.length > 0) {
+						return {
+							ok: false,
+							status: "error",
+							wfId: cleanId,
+							message: `Refused: node "${id}" cannot combine delete: true with other node fields (${extraKeys.join(", ")}).`,
+						};
+					}
+				}
 				if (!existing) {
 					return { ok: false, status: "error", wfId: cleanId, message: `Node "${id}" not found in workflow "${cleanId}".` };
 				}
@@ -818,6 +834,11 @@ export async function applyInFlightGraphPatchForHost(
 				removedNodes.push(id);
 				continue;
 			}
+			const { delete: _ignoredDelete, ...rawCleanPatch } = patch as GraphNodeInput & { delete?: boolean };
+			const cleanPatch: GraphNodeInput =
+				typeof rawCleanPatch.run === "string"
+					? { ...rawCleanPatch, run: [rawCleanPatch.run] }
+					: rawCleanPatch;
 			if (existing) {
 				if (existing.state !== "waiting") {
 					return {
@@ -832,20 +853,20 @@ export async function applyInFlightGraphPatchForHost(
 				// partial update that must keep its target/goal/run (a brand-new join-only node still compiles as a
 				// pure 0-token join in the add branch below, matching partial-patch rework via mergePartialWorkflowNodes).
 				const switchesKind =
-					(patch.run !== undefined && existing.kind !== "run") ||
-					(patch.target !== undefined && existing.kind !== "agent");
+					(cleanPatch.run !== undefined && existing.kind !== "run") ||
+					(cleanPatch.target !== undefined && existing.kind !== "agent");
 				if (switchesKind) {
-					mergedNodeInputs[id] = { ...(patch as GraphNodeInput) };
+					mergedNodeInputs[id] = { ...cleanPatch };
 				} else {
 					const mergedSingle = mergePartialWorkflowNodes(
 						{ [id]: baseDef.nodes[id]! },
-						{ [id]: patch as GraphNodeInput },
+						{ [id]: cleanPatch },
 					);
 					mergedNodeInputs[id] = mergedSingle[id]!;
 				}
 				updatedNodes.push(id);
 			} else {
-				mergedNodeInputs[id] = { ...(patch as GraphNodeInput) };
+				mergedNodeInputs[id] = { ...cleanPatch };
 				addedNodes.push(id);
 			}
 		}

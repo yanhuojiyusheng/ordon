@@ -6,7 +6,12 @@ import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { appendMissingUpdateWfNotes } from "../../workflow/wf-warning-notes.js";
 import type { OrdonErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-import { bossUpdateWfParametersSchema, updateWfToolDocs } from "../wf-schema.js";
+import {
+	bossUpdateWfParametersSchema,
+	prepareUpdateWfArguments,
+	updateWfToolDocs,
+	type BossUpdateWfParams,
+} from "../wf-schema.js";
 
 type UpdateWfDetails = {
 	ok: boolean;
@@ -34,6 +39,7 @@ export function createUpdateWfTool(
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: bossUpdateWfParametersSchema,
+		prepareArguments: (args) => prepareUpdateWfArguments<BossUpdateWfParams>(args),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);

@@ -5,7 +5,7 @@
  * Zero heavy dependencies so strip-types rack modules can import it directly.
  */
 
-import { Type, type Static } from "typebox";
+import { Type, type Static, type TEnum, type TRecord, type TSchema } from "typebox";
 import type { ContextMode } from "../rack/rack-protocol.ts";
 import { parseWriteScopeShorthand } from "../workflow/brief.ts";
 import {
@@ -26,21 +26,63 @@ export { parseWriteScopeShorthand };
 export const MAX_GRAPH_PRESETS = 32;
 export const PRESET_NAME_RE = /^[A-Za-z0-9._-]{1,48}$/;
 
+/** Shared SSOT cross-workflow deliverable reference grammar (`create_wf` and `update_wf`). */
+export const WF_REF_GRAMMAR = '"<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|risks|full>]"';
+
+/** Shared SSOT Arrow DSL grammar for directed workflow edges. */
+export const EDGE_DSL_GRAMMAR =
+	'Arrow DSL: "a -> b -> c", "{a, b} -> c", "src#item -> fix (pass|fail|always, max=1..5, failFast|drain, pipe=summary|full|none, group=id)", or "<wfId> -> b"';
+
+/**
+ * Standard JSON Schema string enum (`{ type: "string", enum: [...] }`).
+ *
+ * TypeBox 1.x `Type.Enum([...])` omits `type: "string"`, which causes OpenAPI 3.0 sanitizers
+ * and Jinja tool-prompt templates that branch on `param.type` to drop or untype enum fields.
+ */
+function stringEnum<const T extends readonly string[]>(
+	values: T,
+	options?: { description?: string },
+): TEnum<[...T]> {
+	return {
+		...Type.Enum([...values], options),
+		type: "string",
+	} as unknown as TEnum<[...T]>;
+}
+
+/**
+ * Standard JSON Schema string-keyed map (`{ type: "object", additionalProperties: value }`).
+ *
+ * Avoids TypeBox `Type.Record(Type.String(), ...)` emitting `patternProperties: { "^.*$": ... }`,
+ * which many LLM providers and OpenAPI gateways fail to expand (collapsing `nodes`/`presets` to
+ * opaque `object`/`any`), while keeping identical `Static<TRecord<TString, T>>` typing and
+ * `pi-schema` / TypeBox runtime validation.
+ */
+function stringMapSchema<T extends TSchema>(
+	value: T,
+	options?: { description?: string },
+): TRecord<"^.*$", T> {
+	return {
+		type: "object",
+		additionalProperties: value,
+		...(options?.description ? { description: options.description } : {}),
+	} as unknown as TRecord<"^.*$", T>;
+}
+
 /** Compact string-shorthand writeScope schema shared by `create_wf` and `update_wf`. */
 export const writeScopeShorthandSchema = Type.Array(Type.String({ minLength: 1 }), {
-	description: 'Write scope (enforces edit boundary & overlap checks; set on parallel writers): "src/dir/", "src/a.ts#fnA,fnB", "file:.gitignore", or globs',
+	description: 'Write boundary (set on parallel writers): "src/dir/", "src/a.ts#fn1,fn2", "file:.gitignore", or globs',
 });
 const bareWriteScopeSchema = Type.Array(Type.String({ minLength: 1 }));
 
-const pipeSchema = Type.Enum(["summary", "full", "none"], {
+const pipeSchema = stringEnum(["summary", "full", "none"], {
 	description: 'Upstream output piping (default "summary")',
 });
-const barePipeSchema = Type.Enum(["summary", "full", "none"]);
+const barePipeSchema = stringEnum(["summary", "full", "none"]);
 
-const contextModeSchema = Type.Enum(["continue", "fresh", "distilled"], {
+const contextModeSchema = stringEnum(["continue", "fresh", "distilled"], {
 	description: "Session context policy at idle boundary",
 });
-const bareContextModeSchema = Type.Enum(["continue", "fresh", "distilled"]);
+const bareContextModeSchema = stringEnum(["continue", "fresh", "distilled"]);
 
 // Shared Agent fields (11 total, 100% isomorphic between `nodes[nodeId]` and top-level 1-node shortcut).
 // Documented once inside `wfNodeInputSchema` (`describe=true`) so graph mode carries primary schema weight;
@@ -64,137 +106,99 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 		files: Type.Optional(Type.Array(Type.String(), d("Read-only reference paths or file:line"))),
 		writeScope: Type.Optional(describe ? writeScopeShorthandSchema : bareWriteScopeSchema),
 		readOnly: Type.Optional(
-			Type.Boolean(d("Read-only step (no file writes; auto-true for reviewer/explorer/independent)")),
+			Type.Boolean(d("Read-only step (auto-true for reviewer/explorer/independent)")),
 		),
 		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
 		refs: Type.Optional(
 			Type.Array(
 				Type.String({ minLength: 1 }),
-				d('Cross-workflow deliverable refs: "<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|risks|full>]" (use #<itemId> to inject a single named deliverable fragment; default: brief; forbidden on independent nodes)'),
+				d(`Cross-wf deliverable refs: ${WF_REF_GRAMMAR} (default :brief; no independent)`),
 			),
 		),
 		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
 		snapshotId: Type.Optional(
 			Type.String({
 				minLength: 1,
-				...d(
-					'Bind an existing integration snapshot ("snap-*") directly to this read-only Agent or { run } step: mounts session [CWD] read-only on the snapshot, holds it against drop/eviction/merge until completion, verifies Git tree integrity before & after, and records verdict/check attestation into the snapshot\'s Tree Provenance',
-				),
+				...d('Bind existing "snap-*" snapshot to a read-only Agent or { run } step (mounts [CWD] & records provenance)'),
 			}),
 		),
 		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
 		independent: Type.Optional(
-			Type.Boolean(d('Explorer clean-room read-only run (forces pipe="none" and context reset)')),
+			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/[FACTS]/refs, forces pipe="none" & fresh context')),
 		),
 	};
 }
 
-const runCommandsSchema = Type.Union(
-	[
-		Type.String({ minLength: 1 }),
-		Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_RUN_COMMANDS }),
-	],
-	{
-		description:
-			"0-token shell command(s) in pipeline worktree (pass/fail; prefer one command per array item for per-step failure attribution; no git push)",
-	},
+const runCommandsSchema = Type.Unsafe<string | string[]>(
+	Type.Array(Type.String({ minLength: 1 }), {
+		minItems: 1,
+		maxItems: MAX_RUN_COMMANDS,
+		description: "0-token shell gate command(s) in wt/<wfId> (pass/fail; one command per item; no git push)",
+	}),
 );
 
 const joinPolicySchema = Type.Union(
 	[
-		Type.Enum(["all", "any"]),
+		stringEnum(["all", "any"]),
 		Type.Integer({ minimum: 1, maximum: MAX_GRAPH_NODES }),
 	],
 	{
-		description:
-			'Multi-input join policy: "all" (every incoming branch must fire), "any" (1-of-N), or integer K (K-of-N quorum). Omit target & run for a 0-token barrier/quorum gate.',
+		description: 'Join barrier policy: "all", "any", or integer K (K-of-N quorum); omit target & run for 0-token join',
 	},
 );
 
 const wfNodeInputProps = {
 	...makeAgentStepProps(
 		true,
-		'Member, in-scope pool, or department (first-class composite node: its manager can plan, run internal sub-workflows, and integrate inside shared wt/<wfId>; no "owner"/"boss")',
+		'Member, pool, or department (composite node: manager runs internal sub-workflows in wt/<wfId>; no "owner"/"boss")',
 	),
 	run: Type.Optional(runCommandsSchema),
 	integration: Type.Optional(
-		Type.Enum(["on-overlap", "always", "never"], {
+		stringEnum(["on-overlap", "always", "never"], {
 			description: "[run] Trial-merge check if base branch advanced",
 		}),
 	),
 	join: Type.Optional(joinPolicySchema),
 	cancelRest: Type.Optional(
 		Type.Boolean({
-			description:
-				"With join: cancel remaining in-flight upstream branches as soon as join passes (race/quorum) or fails (fail-fast)",
+			description: "With join: cancel remaining upstream branches once join passes/fails",
 		}),
 	),
 	onFail: Type.Optional(
-		Type.Enum(["collect", "cancel", "drain"], {
-			description:
-				'With join: failure handling while siblings are still running — "collect" (wait for all), "cancel" (abort remaining), or "drain" (re-enter rework immediately while remaining finish on pinned @cN snapshot and steer late findings)',
+		stringEnum(["collect", "cancel", "drain"], {
+			description: 'With join: sibling failure policy — "collect" (wait), "cancel", or "drain" (re-enter rework & steer late findings)',
 		}),
 	),
 	pipe: Type.Optional(pipeSchema),
 };
 
 export const wfNodeInputSchema = Type.Object(wfNodeInputProps, {
-	description:
-		'An Agent step ({ target, goal, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
+	description: 'Agent step ({ target, goal, ... }), 0-token shell gate ({ run }), or join gate ({ join }).',
 });
 
+// Preset fields inherit the exact same Agent step types as `nodes[id]` without repeating 10 field descriptions.
 export const wfPresetSchema = Type.Object(
 	{
-		target: Type.Optional(
-			Type.String({
-				minLength: 1,
-				description: 'Default executor (member, in-scope pool, or department; no "boss"/"owner")',
-			}),
-		),
+		target: Type.Optional(Type.String({ minLength: 1 })),
 		instructions: Type.Optional(
 			Type.String({
 				minLength: 1,
-				description:
-					"Static creation-time shared requirements prepended to referencing nodes' context as [SHARED REQUIREMENTS] (dispatcher-authored only; safe with independent: true, never pulls [BOARD]/[FACTS] or upstream outputs)",
+				description: "Shared requirements prepended as [SHARED REQUIREMENTS] (kept on independent=true)",
 			}),
 		),
-		context: Type.Optional(
-			Type.String({
-				description: "Additional static shared facts prepended before referencing nodes' own context",
-			}),
-		),
-		files: Type.Optional(
-			Type.Array(Type.String(), {
-				description:
-					"Shared read-only reference paths prepended and deduplicated before the node's effective files (in clones/rework, a non-empty node.files replaces template files before preset prepend; omit node.files to keep template files; pass [] to clear all)",
-			}),
-		),
-		refs: Type.Optional(
-			Type.Array(Type.String({ minLength: 1 }), {
-				maxItems: MAX_WORKFLOW_REFS,
-				description:
-					"Shared cross-workflow deliverable refs prepended and deduplicated before the node's effective refs (in clones/rework, a non-empty node.refs replaces template refs before preset prepend; omit node.refs to keep template refs; pass [] to clear all; forbidden if preset or referencing node has independent: true)",
-			}),
-		),
-		readOnly: Type.Optional(Type.Boolean({ description: "Default readOnly flag" })),
-		independent: Type.Optional(
-			Type.Boolean({
-				description: 'Default clean-room independent flag (forces pipe="none" and strips [BOARD]/[FACTS])',
-			}),
-		),
-		contextMode: Type.Optional(contextModeSchema),
-		pipe: Type.Optional(pipeSchema),
-		isolate: Type.Optional(Type.Boolean({ description: "Default worktree isolation flag" })),
-		snapshotId: Type.Optional(
-			Type.String({
-				minLength: 1,
-				description: 'Default integration snapshot ("snap-*") bound read-only to referencing Agent nodes',
-			}),
-		),
+		context: Type.Optional(Type.String()),
+		files: Type.Optional(Type.Array(Type.String())),
+		refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: MAX_WORKFLOW_REFS })),
+		readOnly: Type.Optional(Type.Boolean()),
+		independent: Type.Optional(Type.Boolean()),
+		contextMode: Type.Optional(bareContextModeSchema),
+		pipe: Type.Optional(barePipeSchema),
+		isolate: Type.Optional(Type.Boolean()),
+		snapshotId: Type.Optional(Type.String({ minLength: 1 })),
 	},
 	{
 		description:
-			'Named reusable Agent step preset referenced by nodes via use: "<presetName>". Compile-time expanded into each referencing node; never accepts writeScope, goal, title, run, join, or nested use.',
+			"Reusable Agent preset for nodes[id].use (defaults for target/context/files/refs/readOnly/independent/contextMode/pipe/isolate/snapshotId; no writeScope/run)",
 	},
 );
 
@@ -203,15 +207,27 @@ export const wfCreateNodeInputSchema = Type.Object(
 		use: Type.Optional(
 			Type.String({
 				minLength: 1,
-				description:
-					'Preset name from top-level presets to inherit Agent defaults, shared instructions, and files from (Agent steps only; scalars follow node > preset > cloned base; instructions prepend to node\'s effective context; preset files/refs prepend before node.files/refs — or cloned base when omitted — while non-empty node patches replace cloned base; context:"" clears inherited template context while keeping preset instructions/context, whereas files:[]/refs:[] clear both preset and inherited lists)',
+				description: "Preset name from presets{} (Agent only; node > preset > template; files/refs prepend, [] clears all)",
 			}),
 		),
 		...wfNodeInputProps,
 	},
 	{
-		description:
-			'An Agent step ({ target, goal, use?, ... }), a host 0-token shell gate ({ run: string | string[], integration? }), or a 0-token barrier/quorum/race gate ({ join: "all" | "any" | K, cancelRest? }).',
+		description: 'Agent step ({ target, goal, use?, ... }), 0-token shell gate ({ run }), or join gate ({ join }).',
+	},
+);
+
+export const wfUpdateNodeInputSchema = Type.Object(
+	{
+		delete: Type.Optional(
+			Type.Boolean({
+				description: "Set true to delete this waiting node from the workflow graph",
+			}),
+		),
+		...wfNodeInputProps,
+	},
+	{
+		description: 'Waiting node to add/patch ({ target, goal, ... } | { run } | { join }), or { delete: true } to remove.',
 	},
 );
 
@@ -219,7 +235,7 @@ export const wfEdgeObjectSchema = Type.Object({
 	from: Type.String({ minLength: 1 }),
 	to: Type.String({ minLength: 1 }),
 	when: Type.Optional(
-		Type.Enum(["always", "pass", "fail"], {
+		stringEnum(["always", "pass", "fail"], {
 			description: "Default: pass for verdict nodes, always for writers",
 		}),
 	),
@@ -227,26 +243,25 @@ export const wfEdgeObjectSchema = Type.Object({
 		Type.Integer({
 			minimum: 1,
 			maximum: MAX_LOOP_BOUND,
-			description: "Cycle bound",
+			description: "Cycle bound (1..5)",
 		}),
 	),
 	pipe: Type.Optional(barePipeSchema),
 	ref: Type.Optional(Type.String({ minLength: 1, description: "Source output slice label" })),
 	failFast: Type.Optional(
 		Type.Boolean({
-			description: "Cycle edge: cancel running parallel loop siblings and re-enter immediately on fail",
+			description: "Cycle edge: cancel parallel siblings and re-enter immediately on fail",
 		}),
 	),
 	drain: Type.Optional(
 		Type.Boolean({
-			description:
-				"Cycle edge: re-enter rework immediately on fail while running read-only siblings finish on a pinned @cN snapshot and steer late findings into the rework step",
+			description: "Cycle edge: re-enter rework on fail while read-only siblings finish and steer late findings",
 		}),
 	),
 	group: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Shared cycle budget group id across multiple loop edges (auto-shared on \"{a, b} -> fix (fail, max=N)\")",
+			description: "Shared cycle budget group id across loop edges",
 		}),
 	),
 });
@@ -254,48 +269,59 @@ export const wfEdgeObjectSchema = Type.Object({
 export const wfEdgeInputSchema = Type.Union([
 	Type.String({
 		minLength: 1,
-		description:
-			'Arrow DSL: "a -> b -> c", set fan-out/in "{a, b} -> {c, d}", or "{g1, g2} -> fix (fail, max=1..5, failFast|drain, pipe=summary|full|none)" (from = nodeId or upstream <wfId>[/<nodeId>]; grouped max=N shares one loop budget)',
+		description: EDGE_DSL_GRAMMAR,
 	}),
 	wfEdgeObjectSchema,
 ]);
 
-const outputSchema = Type.Union(
-	[Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
-	{ description: "[graph] Explicit exit node id(s) (auto-inferred when omitted)" },
+function flatEdgesSchema(description: string, describeItems = false) {
+	return Type.Unsafe<string | Static<typeof wfEdgeInputSchema>[]>(
+		Type.Array(
+			Type.String({
+				minLength: 1,
+				...(describeItems ? { description: EDGE_DSL_GRAMMAR } : {}),
+			}),
+			{ description },
+		),
+	);
+}
+
+const outputSchema = Type.Unsafe<string | string[]>(
+	Type.Array(Type.String({ minLength: 1 }), {
+		minItems: 1,
+		description: "[graph] Explicit exit node id(s) (auto-inferred when omitted)",
+	}),
 );
 
 const commonCreateWfProps = {
 	nodes: Type.Optional(
-		Type.Record(Type.String(), wfCreateNodeInputSchema, {
+		stringMapSchema(wfCreateNodeInputSchema, {
 			description:
-				"[graph] Map of nodeId -> Agent step | { run } gate. Disconnected subgraphs launch parallel independent workflows; connected read-only branches run in parallel, while connected writers share one wt/<wfId> serially or on opposite pass/fail branches.",
+				"[graph] nodeId -> Agent | { run } | { join }. Disjoint subgraphs launch parallel wfs; connected steps share wt/<wfId> (writers serial or pass/fail-exclusive).",
 		}),
 	),
 	edges: Type.Optional(
-		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
-			description:
-				'[graph] Directed edge(s) (string or array; no "owner"). Multiple incoming edges form a join barrier piping upstream outputs; default guard is pass from { run }/readOnly (including read-only upstream wfId/task; use (always) to join regardless of verdict) and always from writers; cycles require max=1..5.',
-		}),
+		flatEdgesSchema(
+			'[graph] Directed edges (no "owner"). Default guard: pass from { run }/readOnly (use (always) to override), always from writers; cycles need max=1..5.',
+			true,
+		),
 	),
 	output: Type.Optional(outputSchema),
 	presets: Type.Optional(
-		Type.Record(Type.String(), wfPresetSchema, {
-			description:
-				'[graph] Named reusable Agent step presets referenced explicitly via nodes[id].use (compile-time expanded; works in fresh graphs, rework, and fromWfId clones; skips unreferenced { run }/{ join }/other nodes cleanly; forbids writeScope/goal/title/run/join).',
+		stringMapSchema(wfPresetSchema, {
+			description: "[graph] Reusable Agent presets referenced via nodes[id].use.",
 		}),
 	),
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Returned/blocked wfId to run or reshape rework round N+1 on its existing wt/<wfId> (omit edges to partial-patch existing nodes and inherit edges)",
+			description: "Returned/blocked wfId for rework round N+1 on wt/<wfId> (omit edges to partial-patch)",
 		}),
 	),
 	fromWfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description:
-				'Existing live or archived wfId to clone as template into a new independent workflow (browse recent reusable topologies via get_wf({ section: "templates" }); mutually exclusive with wfId; inherits edges/output and unmentioned nodes)',
+			description: 'Clone live/archived wfId as template into a new workflow (see get_wf section="templates")',
 		}),
 	),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
@@ -304,8 +330,7 @@ const commonCreateWfProps = {
 	),
 	includeDeptChanges: Type.Optional(
 		Type.Boolean({
-			description:
-				"For department-owned write workflows: auto-checkpoint uncommitted changes on the department/parent worktree before branching so subordinate branches inherit them cleanly without merge conflicts (defaults to config.deptAutoCheckpoint, true; set false to branch from committed HEAD only)",
+			description: "Auto-checkpoint uncommitted dept worktree changes before branching (default: config.deptAutoCheckpoint)",
 		}),
 	),
 	preview: Type.Optional(
@@ -338,6 +363,7 @@ export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema>;
 export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema>;
 export type WfNodeInput = Static<typeof wfNodeInputSchema>;
 export type WfCreateNodeInput = Static<typeof wfCreateNodeInputSchema>;
+export type WfUpdateNodeInput = Static<typeof wfUpdateNodeInputSchema>;
 export type WfPresetInput = Static<typeof wfPresetSchema>;
 export type WfEdgeObjectInput = Static<typeof wfEdgeObjectSchema>;
 export type WfEdgeInput = Static<typeof wfEdgeInputSchema>;
@@ -368,25 +394,24 @@ const commonUpdateWfProps = {
 	nodeId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Agent node id to amend or rebind (auto-binds to sole node / sole running node / sole unlocked loop target)",
+			description: "Agent node id to amend or rebind (auto-binds when unambiguous)",
 		}),
 	),
 	target: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description:
-				"Rebind this agent node to a new executor (member id/codename, in-scope pool, or department) without rebuilding the workflow. Works on waiting, running, done, failed, or blocked nodes (non-loop failure recovery included).",
+			description: "Rebind agent node to a new executor (member, pool, or department) in place (waiting/running/failed/blocked/done)",
 		}),
 	),
 	effective: Type.Optional(
-		Type.Enum([...REBIND_EFFECTIVE_MODES], {
+		stringEnum([...REBIND_EFFECTIVE_MODES], {
 			description:
-				'When target rebinding takes effect on a running node (default "handoff"): "handoff" steers the current executor to wrap up and deliver partial progress then cuts over in place (auto-falls back to checkpoint cutover on failure); "next_attempt" lets the current attempt finish and switches on the next activation; "now" immediately stops the current attempt, checkpoints worktree edits, and transfers execution to the new target.',
+				'Rebind timing on running node: "handoff"=graceful wrap-up (default), "next_attempt"=after current run, "now"=immediate cutover',
 		}),
 	),
 	handoffNote: Type.Optional(
 		Type.String({
-			description: "Optional concise handoff note passed alongside target rebinding to guide the outgoing and incoming executors",
+			description: "Concise handoff note for outgoing and incoming executors on target rebind",
 		}),
 	),
 	title: Type.Optional(Type.String({ description: "New title <=20 chars (empty clears)" })),
@@ -397,53 +422,45 @@ const commonUpdateWfProps = {
 	refs: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			maxItems: MAX_WORKFLOW_REFS,
-			description:
-				'Cross-workflow deliverable refs to attach: "<wfId>[/<nodeId>][@<round>][:<brief|risks|full>]" ([] clears; forbidden on independent nodes)',
+			description: `Cross-wf deliverable refs: ${WF_REF_GRAMMAR} (default :brief; [] clears; no independent)`,
 		}),
 	),
 	extendCycles: Type.Optional(
 		Type.Union(
 			[
 				Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND }),
-				Type.Record(
-					Type.String({ minLength: 1 }),
-					Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND }),
-				),
+				stringMapSchema(Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND })),
 			],
 			{
-				description:
-					'Add 1..5 extra loop iterations (integer extends exhausted/sole loop edge(s); or map { "from -> to": 1..5 }). Auto-resumes loop-blocked workflows.',
+				description: 'Add 1..5 extra loop iterations (integer or { "from -> to": 1..5 }); auto-resumes loop-blocked wf',
 			},
 		),
 	),
 	nodes: Type.Optional(
-		Type.Record(Type.String(), Type.Union([wfNodeInputSchema, Type.Null()]), {
-			description:
-				'[graph edit, single wfId only] Merge/append topology nodes on a running or awaiting_settlement workflow (1-node shortcuts use node id "step"): new key adds a waiting node continuing from existing outputs/worktree; existing waiting node partial-patches/replaces it; null deletes a waiting node. Completed/running nodes stay intact without re-running.',
-		}),
+		Type.Unsafe<Record<string, WfUpdateNodeInput | null>>(
+			stringMapSchema(wfUpdateNodeInputSchema, {
+				description:
+					'[graph edit, single wfId] Add/patch waiting nodes or set { delete: true } to remove (1-node shortcut id is "step"; running/done stay intact)',
+			}),
+		),
 	),
 	edges: Type.Optional(
-		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
-			description:
-				"[graph edit, single wfId only] Full revised edge list (same DSL as create_wf; mutually exclusive with addEdges/removeEdges; omit to inherit existing edges when only patching waiting nodes). Already-fired/traversed edges may be removed or rewired as long as the workflow stays one connected component.",
-		}),
+		flatEdgesSchema(
+			"[graph edit, single wfId] Full revised Arrow DSL edge list (same grammar as create_wf.edges; mutually exclusive with addEdges/removeEdges)",
+		),
 	),
 	addEdges: Type.Optional(
-		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
-			description:
-				'[graph edit, single wfId only] Incrementally add edge(s) on a running or awaiting_settlement workflow (e.g. ["step -> check", "check -> inspect (pass)", "inspect -> step (fail, max=2)"]; mutually exclusive with full edges replacement).',
-		}),
+		flatEdgesSchema(
+			'[graph edit, single wfId] Incrementally add Arrow DSL edge(s) (e.g. ["step -> check", "check -> step (fail, max=2)"])',
+		),
 	),
 	removeEdges: Type.Optional(
-		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
-			description:
-				'[graph edit, single wfId only] Incrementally remove existing edge(s) matching "from -> to" or "{a, b} -> c [(when)]" (mutually exclusive with full edges replacement).',
-		}),
+		flatEdgesSchema('[graph edit, single wfId] Incrementally remove existing edge(s) matching "from -> to [(when)]"'),
 	),
 	output: Type.Optional(outputSchema),
 	preview: Type.Optional(
 		Type.Boolean({
-			description: "[graph edit] Dry-run validate and preview the revised graph (including preserved nodes and invalidated/superseded outputs or verifications) without mutating state or dispatching tasks",
+			description: "[graph edit] Dry-run validate & preview revised graph without mutating state",
 		}),
 	),
 };
@@ -455,7 +472,7 @@ const updateWfTargetSchema = (description: string) =>
 
 export const bossUpdateWfParametersSchema = Type.Object({
 	wfId: updateWfTargetSchema(
-		'Running, awaiting_settlement (for graph extension via nodes/addEdges), or loop-blocked wfId (or Boss root wfId), or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+		'Running, awaiting_settlement, or loop-blocked wfId (or Boss root / "<wfId>/<nodeId>" / array for batch patch)',
 	),
 	...commonUpdateWfProps,
 	overrideManager: Type.Optional(
@@ -465,7 +482,7 @@ export const bossUpdateWfParametersSchema = Type.Object({
 
 export const memberUpdateWfParametersSchema = Type.Object({
 	wfId: updateWfTargetSchema(
-		'Running, awaiting_settlement (for graph extension via nodes/addEdges), or loop-blocked wfId you own, or an array of wfIds to apply the same patch/refs/extendCycles in batch. Supports "<wfId>/<nodeId>" (or "#<nodeId>") to target a specific node per entry.',
+		'Running, awaiting_settlement, or loop-blocked wfId you own (or "<wfId>/<nodeId>" / array for batch patch)',
 	),
 	...commonUpdateWfProps,
 });
@@ -475,20 +492,20 @@ export type MemberUpdateWfParams = Static<typeof memberUpdateWfParametersSchema>
 const finishItemBossSchema = Type.Object({
 	wfId: Type.String({ minLength: 1 }),
 	outcome: Type.Optional(
-		Type.Enum(["done", "cancelled"], {
+		stringEnum(["done", "cancelled"], {
 			description: "Per-item outcome (overrides top-level outcome for this entry)",
 		}),
 	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
-	strategy: Type.Optional(Type.Enum(["squash", "no-ff", "linear"])),
+	strategy: Type.Optional(stringEnum(["squash", "no-ff", "linear"])),
 	message: Type.Optional(Type.String()),
 });
 
 const finishItemMemberSchema = Type.Object({
 	wfId: Type.String({ minLength: 1 }),
 	outcome: Type.Optional(
-		Type.Enum(["done", "cancelled"], {
+		stringEnum(["done", "cancelled"], {
 			description: "Per-item outcome (overrides top-level outcome for this entry)",
 		}),
 	),
@@ -505,7 +522,7 @@ export const bossFinishWfParametersSchema = Type.Object({
 		}),
 	),
 	outcome: Type.Optional(
-		Type.Enum(["done", "cancelled"], {
+		stringEnum(["done", "cancelled"], {
 			description: "done (default: accept/merge) or cancelled (abort and drop worktree)",
 		}),
 	),
@@ -516,7 +533,7 @@ export const bossFinishWfParametersSchema = Type.Object({
 		}),
 	),
 	strategy: Type.Optional(
-		Type.Enum(["squash", "no-ff", "linear"], {
+		stringEnum(["squash", "no-ff", "linear"], {
 			description: "merge: root defaults to squash (or linear to replay atomic commits linearly, or no-ff when no other dept units coexist); nested dept defaults to no-ff (or linear when other units coexist)",
 		}),
 	),
@@ -537,7 +554,7 @@ export const memberFinishWfParametersSchema = Type.Object({
 		}),
 	),
 	outcome: Type.Optional(
-		Type.Enum(["done", "cancelled"], {
+		stringEnum(["done", "cancelled"], {
 			description: "done (default) or cancelled (abort and drop worktree)",
 		}),
 	),
@@ -581,7 +598,7 @@ export const bossGetWfParametersSchema = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities", "templates"], {
+		stringEnum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
 				'Without wfId: assigned (default), changes (incremental delta since last overview/decisions/changes read), ready (settlement dossiers: diff, checks, eval, drift & overlaps), decisions (one-shot triage dashboard: team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies for fromWfId), plan, profiles, capabilities, or all',
 		}),
@@ -589,13 +606,13 @@ export const bossGetWfParametersSchema = Type.Object({
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 	format: Type.Optional(
-		Type.Enum(["text", "json", "definition"], {
+		stringEnum(["text", "json", "definition"], {
 			description:
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
 	detail: Type.Optional(
-		Type.Enum([...GET_WF_DETAIL_VALUES], {
+		stringEnum([...GET_WF_DETAIL_VALUES], {
 			description:
 				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
 		}),
@@ -609,7 +626,7 @@ export const bossGetWfParametersSchema = Type.Object({
 		}),
 	),
 	include: Type.Optional(
-		Type.Array(Type.Enum([...GET_WF_INCLUDE_VALUES]), {
+		Type.Array(stringEnum([...GET_WF_INCLUDE_VALUES]), {
 			description:
 				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
 		}),
@@ -631,7 +648,7 @@ export const memberGetWfParametersSchema = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "changes", "ready", "decisions", "profiles", "capabilities", "templates"], {
+		stringEnum(["all", "changes", "ready", "decisions", "profiles", "capabilities", "templates"], {
 			description:
 				'Without wfId: all (default), changes (incremental delta since last all/decisions/changes read), ready (managers: settlement dossiers), decisions (managers: one-shot triage dashboard of team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies in scope for fromWfId), profiles, or capabilities',
 		}),
@@ -639,13 +656,13 @@ export const memberGetWfParametersSchema = Type.Object({
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 	format: Type.Optional(
-		Type.Enum(["text", "json", "definition"], {
+		stringEnum(["text", "json", "definition"], {
 			description:
 				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
 		}),
 	),
 	detail: Type.Optional(
-		Type.Enum([...GET_WF_DETAIL_VALUES], {
+		stringEnum([...GET_WF_DETAIL_VALUES], {
 			description:
 				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
 		}),
@@ -659,7 +676,7 @@ export const memberGetWfParametersSchema = Type.Object({
 		}),
 	),
 	include: Type.Optional(
-		Type.Array(Type.Enum([...GET_WF_INCLUDE_VALUES]), {
+		Type.Array(stringEnum([...GET_WF_INCLUDE_VALUES]), {
 			description:
 				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
 		}),
@@ -677,7 +694,7 @@ export type MemberGetWfParams = Static<typeof memberGetWfParametersSchema>;
  */
 export const getWfOutputSchema = Type.Union([
 	Type.String(),
-	Type.Record(Type.String(), Type.Unknown()),
+	stringMapSchema(Type.Unknown()),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -690,20 +707,191 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const noun = scope === "boss" ? "one-shot workflow(s)" : "department workflow(s)";
 	const shortcutNote =
 		scope === "boss"
-			? 'root (target="boss") or standalone 1-hop dispatch'
+			? 'root goal (target="boss") or standalone 1-hop dispatch'
 			: "standalone 1-hop dispatch (direct report/department/peer/pool)";
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
 		description:
-			`[model-only] Launch ${noun} as a { nodes, edges?, output?, presets? } graph (default; no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups; amend mid-flight via update_wf) or rework a returned wfId (round N+1 on wt/<wfId>). ` +
-			`Patterns: ` +
-			`(1) work -> check ({ run } gate): { nodes: { work: { target: "worker-a", goal: "..." }, check: { run: "..." } }, edges: "work -> check" }; ` +
-			`(2) work -> review & (3) fail-back loop (targets may be a member, pool, or department composite node sub-orchestrating inside wt/<wfId>): { nodes: { produce: { target: "department-a", goal: "Produce and integrate the requested result." }, review: { target: "reviewer-a", goal: "Evaluate against requirements and regressions." } }, edges: ["produce -> review", "review -> produce (fail, max=2)"] } (for clean-room blind acceptance instead, target an explorer with independent: true); ` +
-			`(4) parallel & join: disjoint subgraphs run as parallel independent workflows (own wfId & wt/<wfId>), or fan-in via "{a, b} -> merge" / { join: "all"|"any"|K }; ` +
-			`(5) 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
+			`[model-only] Launch ${noun}: default { nodes, edges?, output?, presets? } graph (no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups, disjoint subgraphs launch parallel workflows; targets may be member, pool, or composite department; amend mid-flight via update_wf), rework a returned/blocked wfId on wt/<wfId>, clone a topology via fromWfId, or use the 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
 		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (work->check { run }, work->eval, fail-back loops, parallel/join, composite depts, presets) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
 	};
+}
+
+// ---------------------------------------------------------------------------
+// Pre-validation argument shims (`prepareArguments`) for flat array/object schemas
+// ---------------------------------------------------------------------------
+
+const ALLOWED_EDGE_OBJECT_KEYS = new Set([
+	"from",
+	"to",
+	"when",
+	"max",
+	"pipe",
+	"ref",
+	"failFast",
+	"drain",
+	"group",
+	"loopGroup",
+]);
+const VALID_EDGE_OUTCOMES = new Set(["always", "pass", "fail"]);
+
+function edgeObjectToArrowDsl(raw: Record<string, unknown>): string | undefined {
+	for (const k of Object.keys(raw)) {
+		if (!ALLOWED_EDGE_OBJECT_KEYS.has(k)) return undefined;
+	}
+	if (typeof raw.from !== "string" || !raw.from.trim()) return undefined;
+	if (typeof raw.to !== "string" || !raw.to.trim()) return undefined;
+	if (raw.when !== undefined && (typeof raw.when !== "string" || !VALID_EDGE_OUTCOMES.has(raw.when.trim()))) {
+		return undefined;
+	}
+	if (
+		raw.max !== undefined &&
+		(typeof raw.max !== "number" || !Number.isInteger(raw.max) || raw.max < 1 || raw.max > MAX_LOOP_BOUND)
+	) {
+		return undefined;
+	}
+	if (raw.pipe !== undefined && (typeof raw.pipe !== "string" || !VALID_PIPE_MODES.has(raw.pipe))) {
+		return undefined;
+	}
+	if (raw.ref !== undefined && (typeof raw.ref !== "string" || !raw.ref.trim())) return undefined;
+	if (raw.failFast !== undefined && typeof raw.failFast !== "boolean") return undefined;
+	if (raw.drain !== undefined && typeof raw.drain !== "boolean") return undefined;
+	if (raw.group !== undefined && raw.loopGroup !== undefined && raw.group !== raw.loopGroup) {
+		return undefined;
+	}
+	const rawGroup = raw.group ?? raw.loopGroup;
+	if (rawGroup !== undefined && (typeof rawGroup !== "string" || !rawGroup.trim())) return undefined;
+
+	let fromExpr = raw.from.trim();
+	const cleanRef = typeof raw.ref === "string" ? raw.ref.trim() : "";
+	if (cleanRef) {
+		if (fromExpr.startsWith("{") && fromExpr.endsWith("}")) {
+			const parts = fromExpr
+				.slice(1, -1)
+				.split(",")
+				.map((s) => s.trim())
+				.filter(Boolean)
+				.map((ep) => (ep.includes("#") || ep.includes("/") ? ep : `${ep}#${cleanRef}`));
+			fromExpr = `{${parts.join(", ")}}`;
+		} else if (!fromExpr.includes("#") && !fromExpr.includes("/")) {
+			fromExpr = `${fromExpr}#${cleanRef}`;
+		}
+	}
+
+	const mods: string[] = [];
+	if (typeof raw.when === "string" && raw.when.trim()) mods.push(raw.when.trim());
+	if (typeof raw.max === "number") mods.push(`max=${raw.max}`);
+	if (typeof raw.pipe === "string") mods.push(`pipe=${raw.pipe}`);
+	if (raw.failFast === true) mods.push("failFast");
+	else if (raw.failFast === false) mods.push("failFast=false");
+	if (raw.drain === true) mods.push("drain");
+	else if (raw.drain === false) mods.push("drain=false");
+	if (typeof rawGroup === "string" && rawGroup.trim()) mods.push(`group=${rawGroup.trim()}`);
+
+	const suffix = mods.length > 0 ? ` (${mods.join(", ")})` : "";
+	return `${fromExpr} -> ${raw.to.trim()}${suffix}`;
+}
+
+function normalizeEdgeInputForSchema(raw: unknown): unknown {
+	if (typeof raw === "string") {
+		return [raw];
+	}
+	if (!Array.isArray(raw)) return raw;
+	let changed = false;
+	const next = raw.map((item) => {
+		if (item && typeof item === "object" && !Array.isArray(item)) {
+			const dsl = edgeObjectToArrowDsl(item as Record<string, unknown>);
+			if (dsl !== undefined) {
+				changed = true;
+				return dsl;
+			}
+		}
+		return item;
+	});
+	return changed ? next : raw;
+}
+
+function normalizeNodeMapForSchema(rawNodes: unknown, convertNullToDelete: boolean): unknown {
+	if (!rawNodes || typeof rawNodes !== "object" || Array.isArray(rawNodes)) return rawNodes;
+	const rec = rawNodes as Record<string, unknown>;
+	let changed = false;
+	const next: Record<string, unknown> = {};
+	for (const [nodeId, def] of Object.entries(rec)) {
+		if (def === null && convertNullToDelete) {
+			changed = true;
+			next[nodeId] = { delete: true };
+			continue;
+		}
+		if (def && typeof def === "object" && !Array.isArray(def)) {
+			const nodeRec = def as Record<string, unknown>;
+			if (typeof nodeRec.run === "string" && nodeRec.run.length > 0) {
+				changed = true;
+				next[nodeId] = { ...nodeRec, run: [nodeRec.run] };
+				continue;
+			}
+		}
+		next[nodeId] = def;
+	}
+	return changed ? next : rawNodes;
+}
+
+/**
+ * Pre-validation shim for `create_wf` (`ToolDefinition.prepareArguments`):
+ * keeps the LLM-facing JSON Schema 100% flat (`string[]` for `edges`/`run`/`output`) while
+ * seamlessly accepting bare-string shorthands (`edges: "a -> b"`, `run: "cmd"`, `output: "end"`)
+ * and legacy edge objects (`{ from, to, ... }`).
+ */
+export function prepareCreateWfArguments<T = BossCreateWfParams>(args: unknown): T {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return args as T;
+	const rec = args as Record<string, unknown>;
+	const nodes = normalizeNodeMapForSchema(rec.nodes, false);
+	const edges = rec.edges !== undefined ? normalizeEdgeInputForSchema(rec.edges) : undefined;
+	const output =
+		typeof rec.output === "string" && rec.output.length > 0 ? [rec.output] : rec.output;
+	if (nodes === rec.nodes && (edges === undefined || edges === rec.edges) && output === rec.output) {
+		return args as T;
+	}
+	return {
+		...rec,
+		...(nodes !== rec.nodes ? { nodes } : {}),
+		...(edges !== undefined && edges !== rec.edges ? { edges } : {}),
+		...(output !== rec.output ? { output } : {}),
+	} as T;
+}
+
+/**
+ * Pre-validation shim for `update_wf` (`ToolDefinition.prepareArguments`):
+ * keeps the LLM-facing JSON Schema 100% flat (`string[]` for `edges`/`addEdges`/`removeEdges`/`output`
+ * and pure `object` for `nodes[id]`) while seamlessly accepting bare strings, legacy edge objects,
+ * and `nodes: { id: null }` deletions.
+ */
+export function prepareUpdateWfArguments<T = BossUpdateWfParams>(args: unknown): T {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return args as T;
+	const rec = args as Record<string, unknown>;
+	const nodes = normalizeNodeMapForSchema(rec.nodes, true);
+	const edges = rec.edges !== undefined ? normalizeEdgeInputForSchema(rec.edges) : undefined;
+	const addEdges = rec.addEdges !== undefined ? normalizeEdgeInputForSchema(rec.addEdges) : undefined;
+	const removeEdges = rec.removeEdges !== undefined ? normalizeEdgeInputForSchema(rec.removeEdges) : undefined;
+	const output =
+		typeof rec.output === "string" && rec.output.length > 0 ? [rec.output] : rec.output;
+	if (
+		nodes === rec.nodes &&
+		(edges === undefined || edges === rec.edges) &&
+		(addEdges === undefined || addEdges === rec.addEdges) &&
+		(removeEdges === undefined || removeEdges === rec.removeEdges) &&
+		output === rec.output
+	) {
+		return args as T;
+	}
+	return {
+		...rec,
+		...(nodes !== rec.nodes ? { nodes } : {}),
+		...(edges !== undefined && edges !== rec.edges ? { edges } : {}),
+		...(addEdges !== undefined && addEdges !== rec.addEdges ? { addEdges } : {}),
+		...(removeEdges !== undefined && removeEdges !== rec.removeEdges ? { removeEdges } : {}),
+		...(output !== rec.output ? { output } : {}),
+	} as T;
 }
 
 export function updateWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {

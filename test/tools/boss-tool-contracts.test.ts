@@ -1,11 +1,14 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Value } from "typebox/value";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
+import { ROLE_TOOLS } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
 import { createFinishWfTool } from "../../src/tools/boss/finish-wf.ts";
 import { createFireTool } from "../../src/tools/boss/fire.ts";
 import { createHireTool as createBossHireTool, createHireTool } from "../../src/tools/boss/hire.ts";
+import { registerBossTools } from "../../src/tools/boss/index.ts";
 import { createNoteTool } from "../../src/tools/boss/note.ts";
 import { createPlanTool } from "../../src/tools/boss/plan.ts";
 import { createPoolTool } from "../../src/tools/boss/pool.ts";
@@ -13,7 +16,22 @@ import { createTalkTool } from "../../src/tools/boss/talk.ts";
 import { createUpdateWfTool } from "../../src/tools/boss/update-wf.ts";
 import { setCardLang } from "../../src/tools/card-lang.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
+import { createMemberTools } from "../../src/tools/member/index.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "../../src/tools/member/plan.ts";
+import {
+	bossCreateWfParametersSchema,
+	bossFinishWfParametersSchema,
+	bossGetWfParametersSchema,
+	bossUpdateWfParametersSchema,
+	EDGE_DSL_GRAMMAR,
+	memberCreateWfParametersSchema,
+	memberFinishWfParametersSchema,
+	memberGetWfParametersSchema,
+	memberUpdateWfParametersSchema,
+	prepareCreateWfArguments,
+	prepareUpdateWfArguments,
+	WF_REF_GRAMMAR,
+} from "../../src/tools/wf-schema.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
@@ -255,6 +273,226 @@ describe("render-result-context-is-error", () => {
 				const collapsedNormal = render(tool, result, false, false);
 				expect(collapsedNormal, `${name}: collapsed context.isError=false must render the success badge`).toContain(`<success>${successLabel}</success>`);
 			}
+		});
+	});
+
+	describe("wf-* JSON Schema compatibility, SSOT contracts, and anti-truncation size guard", () => {
+		it("flattens nodes/edges/presets without patternProperties or nested object anyOfs, types string enums explicitly, and caps tool/field descriptions", () => {
+			const wfSchemas = [
+				["bossCreateWf", bossCreateWfParametersSchema],
+				["memberCreateWf", memberCreateWfParametersSchema],
+				["bossUpdateWf", bossUpdateWfParametersSchema],
+				["memberUpdateWf", memberUpdateWfParametersSchema],
+			] as const;
+
+			for (const [name, schema] of wfSchemas) {
+				const serialized = JSON.stringify(schema);
+				expect(serialized, `${name} must not emit patternProperties (collapsed by OpenAI/OpenAPI renderers)`).not.toContain(
+					'"patternProperties"',
+				);
+				expect(serialized.length, `${name} JSON Schema should stay compact (<= 6,500 chars)`).toBeLessThanOrEqual(6_500);
+
+				const props = schema.properties as Record<
+					string,
+					{
+						type?: string;
+						description?: string;
+						items?: { type?: string; description?: string };
+						additionalProperties?: { type?: string; properties?: Record<string, { type?: string; description?: string }> };
+					}
+				>;
+
+				// `nodes` must expand directly as `{ type: "object", additionalProperties: { type: "object", properties } }` (never wrapped in anyOf).
+				expect(props.nodes?.type, `${name}.nodes must be an object`).toBe("object");
+				expect(props.nodes?.additionalProperties?.type, `${name}.nodes.additionalProperties must be a direct object`).toBe(
+					"object",
+				);
+				expect(props.nodes?.additionalProperties?.properties, `${name}.nodes must expose step properties directly`).toBeTypeOf(
+					"object",
+				);
+
+				// `edges` (and `addEdges`/`removeEdges` on update_wf) must be flat `type: "array"` of `type: "string"` (zero nested anyOf).
+				expect(props.edges?.type, `${name}.edges must be a flat array`).toBe("array");
+				expect(props.edges?.items?.type, `${name}.edges.items must be string`).toBe("string");
+				if ("addEdges" in props) {
+					expect(props.addEdges?.type, `${name}.addEdges must be a flat array`).toBe("array");
+					expect(props.addEdges?.items?.type, `${name}.addEdges.items must be string`).toBe("string");
+					expect(props.removeEdges?.type, `${name}.removeEdges must be a flat array`).toBe("array");
+					expect(props.removeEdges?.items?.type, `${name}.removeEdges.items must be string`).toBe("string");
+				}
+				expect(props.output?.type, `${name}.output must be a flat array`).toBe("array");
+
+				let maxDescLen = 0;
+				const walk = (node: unknown, path: string = name): void => {
+					if (!node || typeof node !== "object") return;
+					const rec = node as Record<string, unknown>;
+					if (typeof rec.description === "string" && rec.description.length > maxDescLen) {
+						maxDescLen = rec.description.length;
+					}
+					if (Array.isArray(rec.enum) && rec.enum.every((v) => typeof v === "string")) {
+						expect(rec.type, `${path} string enum must carry explicit type: "string"`).toBe("string");
+					}
+					for (const [k, val] of Object.entries(rec)) walk(val, `${path}.${k}`);
+				};
+				walk(schema);
+				expect(maxDescLen, `${name} field descriptions should stay concise (<= 160 chars)`).toBeLessThanOrEqual(160);
+			}
+
+			// finish_wf and get_wf string enums must also carry explicit `type: "string"`.
+			for (const [name, schema] of [
+				["bossFinishWf", bossFinishWfParametersSchema],
+				["memberFinishWf", memberFinishWfParametersSchema],
+				["bossGetWf", bossGetWfParametersSchema],
+				["memberGetWf", memberGetWfParametersSchema],
+			] as const) {
+				const walkEnums = (node: unknown, path: string = name): void => {
+					if (!node || typeof node !== "object") return;
+					const rec = node as Record<string, unknown>;
+					if (Array.isArray(rec.enum) && rec.enum.every((v) => typeof v === "string")) {
+						expect(rec.type, `${path} string enum must carry explicit type: "string"`).toBe("string");
+					}
+					for (const [k, val] of Object.entries(rec)) walkEnums(val, `${path}.${k}`);
+				};
+				walkEnums(schema);
+			}
+
+			// Key SSOT grammar contracts must stay intact across create_wf and update_wf.
+			const createProps = bossCreateWfParametersSchema.properties as unknown as Record<string, Record<string, unknown>>;
+			const createNodeProps = (
+				(createProps.nodes?.additionalProperties as Record<string, unknown>)?.properties ?? {}
+			) as Record<string, { description?: string }>;
+			const updateProps = bossUpdateWfParametersSchema.properties as Record<string, { description?: string }>;
+			expect(createNodeProps.refs?.description).toContain(WF_REF_GRAMMAR);
+			expect(updateProps.refs?.description).toContain(WF_REF_GRAMMAR);
+			expect((createProps.edges?.items as { description?: string })?.description).toBe(EDGE_DSL_GRAMMAR);
+			expect(createNodeProps.writeScope?.description).toContain("#fn1,fn2");
+			expect(updateProps.nodes?.description).toContain('"step"');
+
+			// Every registered Boss and Member tool description must stay strictly below the 1,024-char provider cap (<= 600 chars).
+			const bossDefs: Array<{ name: string; description: string }> = [];
+			registerBossTools(
+				{ registerTool: (def: { name: string; description: string }) => bossDefs.push(def) } as never,
+				() => ({}) as never,
+				() => {},
+				() => undefined,
+			);
+			for (const def of bossDefs) {
+				expect(
+					def.description.length,
+					`boss tool "${def.name}" description (${def.description.length} chars) exceeds 600-char anti-truncation cap`,
+				).toBeLessThanOrEqual(600);
+			}
+			for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
+				const memberDefs = createMemberTools(
+					[...ROLE_TOOLS[role]],
+					1,
+					role,
+					"delivery",
+					() => true,
+					() => undefined,
+					() => "",
+					() => [],
+					"parent-dept",
+					async () => ({ ok: true, text: "" }),
+				);
+				for (const def of memberDefs) {
+					expect(
+						def.description.length,
+						`${role} tool "${def.name}" description (${def.description.length} chars) exceeds 600-char anti-truncation cap`,
+					).toBeLessThanOrEqual(600);
+				}
+			}
+		});
+
+		it("normalizes bare strings, legacy edge objects, and null/delete waiting-node removals via prepareArguments and runtime updateWf", async () => {
+			const preparedCreate = prepareCreateWfArguments({
+				nodes: {
+					work: { target: "w1", goal: "Fix bug" },
+					gate: { run: "node -e 'process.exit(0)'" },
+				},
+				edges: [{ from: "work", to: "gate", when: "always" }, { from: "gate", to: "work", when: "fail", max: 2, failFast: true, group: "g1" }],
+				output: "gate",
+			});
+			expect(preparedCreate.edges).toEqual(["work -> gate (always)", "gate -> work (fail, max=2, failFast, group=g1)"]);
+			expect(preparedCreate.output).toEqual(["gate"]);
+			expect(Value.Check(bossCreateWfParametersSchema, preparedCreate)).toBe(true);
+
+			// Conflicting group/loopGroup and empty/whitespace edge strings fail closed instead of silently coercing.
+			const conflictingGroup = prepareCreateWfArguments({
+				nodes: { a: { target: "w1", goal: "A" }, b: { target: "w1", goal: "B" } },
+				edges: [{ from: "a", to: "b", group: "g1", loopGroup: "g2" }],
+			});
+			expect(Value.Check(bossCreateWfParametersSchema, conflictingGroup)).toBe(false);
+			const emptyEdge = prepareCreateWfArguments({
+				nodes: { a: { target: "w1", goal: "A" } },
+				edges: "",
+			});
+			expect(emptyEdge.edges).toEqual([""]);
+			expect(Value.Check(bossCreateWfParametersSchema, emptyEdge)).toBe(false);
+			const blankEdge = prepareCreateWfArguments({
+				nodes: { a: { target: "w1", goal: "A" } },
+				edges: "   ",
+			});
+			expect(blankEdge.edges).toEqual(["   "]);
+
+			const preparedUpdate = prepareUpdateWfArguments({
+				wfId: "wf-1",
+				nodes: {
+					dropMe: null,
+					check: { run: "node -e 'process.exit(0)'" },
+				},
+				addEdges: "step -> check",
+				removeEdges: [{ from: "step", to: "dropMe" }],
+				output: "check",
+			});
+			expect(preparedUpdate.nodes).toEqual({
+				dropMe: { delete: true },
+				check: { run: ["node -e 'process.exit(0)'"] },
+			});
+			expect(preparedUpdate.addEdges).toEqual(["step -> check"]);
+			expect(preparedUpdate.removeEdges).toEqual(["step -> dropMe"]);
+			expect(preparedUpdate.output).toEqual(["check"]);
+			expect(Value.Check(bossUpdateWfParametersSchema, preparedUpdate)).toBe(true);
+
+			// Runtime updateWf supports `{ delete: true }` to remove a waiting node and rejects `{ delete: true, goal: ... }`.
+			const { dir, paths, team } = freshProject("update-wf-delete-flag");
+			hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+			saveTeam(paths, team);
+			const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+			trackRuntime(runtime);
+			runtime.pool.runTask = async () => ({ status: "done", text: "ok" });
+			await runtime.createWf("boss", { target: "boss", goal: "Root" });
+			let holdFirst: (() => void) | undefined;
+			runtime.pool.runTask = async () => {
+				await new Promise<void>((resolve) => {
+					holdFirst = resolve;
+				});
+				return { status: "done", text: "ok" };
+			};
+			const created = await runtime.createWf("boss", {
+				nodes: {
+					a: { target: "w1", goal: "Step A", readOnly: true },
+					b: { target: "w1", goal: "Step B", readOnly: true },
+				},
+				edges: ["a -> b"],
+			});
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+
+			const mixedDelete = await runtime.updateWf("boss", {
+				wfId,
+				nodes: { b: { delete: true, goal: "Conflict" } },
+			});
+			expect(mixedDelete.ok).toBe(false);
+			expect(mixedDelete.message).toContain("cannot combine delete: true with other node fields");
+
+			const cleanDelete = await runtime.updateWf("boss", {
+				wfId,
+				nodes: { b: { delete: true } },
+				removeEdges: ["a -> b"],
+			});
+			expect(cleanDelete.ok, cleanDelete.message).toBe(true);
+			holdFirst?.();
 		});
 	});
 });

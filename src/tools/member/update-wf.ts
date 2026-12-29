@@ -1,5 +1,11 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { memberUpdateWfParametersSchema, parseWriteScopeShorthand, updateWfToolDocs } from "../wf-schema.ts";
+import {
+	memberUpdateWfParametersSchema,
+	parseWriteScopeShorthand,
+	prepareUpdateWfArguments,
+	updateWfToolDocs,
+	type MemberUpdateWfParams,
+} from "../wf-schema.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -19,6 +25,7 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: memberUpdateWfParametersSchema,
+		prepareArguments: (args) => prepareUpdateWfArguments<MemberUpdateWfParams>(args),
 		async execute(_id, params) {
 			let normalizedWfId: string | string[];
 			if (Array.isArray(params.wfId)) {
@@ -34,6 +41,8 @@ export function createMemberUpdateWfTool(generation: number, emit: EmitMemberEve
 			const hasGraphEdit =
 				params.nodes !== undefined ||
 				params.edges !== undefined ||
+				params.addEdges !== undefined ||
+				params.removeEdges !== undefined ||
 				params.output !== undefined ||
 				params.preview === true;
 			if (hasGraphEdit && Array.isArray(normalizedWfId) && normalizedWfId.length > 1) {

@@ -1291,9 +1291,10 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 		!hireSchema.includes("context-aware") && !hireSchema.includes("zero-bias"),
 		"src/tools/hire-schema.ts must not duplicate org-axioms.md role-selection essays",
 	);
+	const wfSchemaSrc = read("src/tools/wf-schema.ts");
 	assert(
-		!read("src/tools/wf-schema.ts").includes("Building blocks:"),
-		"src/tools/wf-schema.ts must not duplicate wf-controls.md JSON building-block examples",
+		!wfSchemaSrc.includes("Building blocks:") && !/Patterns:\s*\(1\)/.test(wfSchemaSrc),
+		"src/tools/wf-schema.ts must not duplicate wf-controls.md JSON building-block examples (keeps tool descriptions below the 1,024-char provider truncation cap)",
 	);
 	assert(
 		!read("src/prompts/member.md").includes("{{talkScope}}") && !read("src/prompts/roles.ts").includes("talkScope"),

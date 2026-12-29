@@ -1,5 +1,11 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { createWfToolDocs, memberCreateWfParametersSchema, normalizeCreateWfRequest } from "../wf-schema.ts";
+import {
+	createWfToolDocs,
+	memberCreateWfParametersSchema,
+	normalizeCreateWfRequest,
+	prepareCreateWfArguments,
+	type MemberCreateWfParams,
+} from "../wf-schema.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -19,6 +25,7 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: memberCreateWfParametersSchema,
+		prepareArguments: (args) => prepareCreateWfArguments<MemberCreateWfParams>(args),
 		async execute(_id, params) {
 			try {
 				normalizeCreateWfRequest(params, { allowBossRoot: false });

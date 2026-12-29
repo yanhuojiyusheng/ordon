@@ -227,17 +227,18 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	for (const scope of ["boss", "member"] as const) {
 		const docs = createWfToolDocs(scope);
 		const d = docs.description;
-		const iCheck = d.indexOf('edges: "work -> check"');
-		const iEval = d.indexOf('target: "department-a"');
-		const iLoop = d.indexOf("review -> produce (fail, max=2)");
-		const iParallel = d.indexOf("parallel & join");
+		expect(d.length, `${scope} create_wf description must stay well under the 1,024-char provider cap`).toBeLessThanOrEqual(600);
+		expect(d).not.toContain("Patterns:");
+		expect(d).not.toContain("Building blocks:");
+		const iGraph = d.indexOf("{ nodes, edges?, output?, presets? }");
+		const iRework = d.indexOf("rework a returned/blocked wfId");
+		const iClone = d.indexOf("fromWfId");
 		const iShortcut = d.indexOf("1-node shortcut");
-		expect(iCheck).toBeGreaterThan(-1);
-		expect(iEval).toBeGreaterThan(iCheck);
-		expect(iLoop).toBeGreaterThan(iEval);
-		expect(iParallel).toBeGreaterThan(iLoop);
-		expect(iShortcut).toBeGreaterThan(iParallel);
-		expect(d).toContain('target: "reviewer-a"');
+		expect(iGraph).toBeGreaterThan(-1);
+		expect(iRework).toBeGreaterThan(iGraph);
+		expect(iClone).toBeGreaterThan(iRework);
+		expect(iShortcut).toBeGreaterThan(iClone);
+		expect(d).toContain("composite department");
 		expect(d).toContain("amend mid-flight via update_wf");
 	}
 	expect(nodeProps.goal?.description).toBeTruthy();

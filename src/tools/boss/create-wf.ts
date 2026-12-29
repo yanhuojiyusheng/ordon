@@ -5,7 +5,12 @@ import { appendCompactCapacityLine } from "../../workflow/capacity.js";
 import type { OrdonRuntime } from "../../workflow/runtime.js";
 import type { OrdonErrorCode } from "../../workflow/wf-snapshot.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-import { bossCreateWfParametersSchema, createWfToolDocs, type BossCreateWfParams } from "../wf-schema.js";
+import {
+	bossCreateWfParametersSchema,
+	createWfToolDocs,
+	prepareCreateWfArguments,
+	type BossCreateWfParams,
+} from "../wf-schema.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
 
@@ -44,6 +49,7 @@ export function createCreateWfTool(
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: bossCreateWfParametersSchema,
+		prepareArguments: (args) => prepareCreateWfArguments<BossCreateWfParams>(args),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);

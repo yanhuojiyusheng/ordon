@@ -12,6 +12,7 @@ import {
 	memberCreateWfParametersSchema,
 	normalizeCreateWfRequest,
 	parseWriteScopeShorthand,
+	prepareCreateWfArguments,
 } from "../../src/tools/wf-schema.ts";
 import {
 	compileWorkflowComponents,
@@ -169,7 +170,7 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		]);
 	});
 
-	it("coerces bare string run and edges inputs across TypeBox schema, normalizer, and graph compiler", () => {
+	it("coerces bare string run and edges inputs across prepareArguments, TypeBox schema, normalizer, and graph compiler", () => {
 		const payload = {
 			nodes: {
 				work: { target: "w1", goal: "Implement fix", writeScope: ["src/a.ts"] },
@@ -177,8 +178,11 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 			},
 			edges: "work -> gate",
 		};
-		expect(Value.Check(bossCreateWfParametersSchema, payload)).toBe(true);
-		expect(Value.Check(memberCreateWfParametersSchema, payload)).toBe(true);
+		const prepared = prepareCreateWfArguments(payload);
+		expect(prepared.edges).toEqual(["work -> gate"]);
+		expect(prepared.nodes?.gate?.run).toEqual(["pnpm vitest run test/a.test.ts"]);
+		expect(Value.Check(bossCreateWfParametersSchema, prepared)).toBe(true);
+		expect(Value.Check(memberCreateWfParametersSchema, prepared)).toBe(true);
 
 		const norm = normalizeCreateWfRequest(payload, { allowBossRoot: true });
 		expect(norm.mode).toBe("graph");
