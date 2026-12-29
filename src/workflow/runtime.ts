@@ -13,7 +13,7 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { type NotPromise, withStateLock } from "../project/lock.js";
-import { DEFAULT_TEAM, pauseStateFile, memberDeliverableFile, reportFile, ORDON_LOCK_DIR, ordonPaths, taskBodyHint, type OrdonPaths } from "../project/paths.js";
+import { DEFAULT_TEAM, pauseStateFile, memberDeliverableFile, projectTmpDirs, reportFile, ORDON_LOCK_DIR, ordonPaths, taskBodyHint, type OrdonPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -1358,8 +1358,12 @@ export class OrdonRuntime {
 				// // A background sweep never interferes with normal work.
 			}
 			try {
-				const swept = sweepProjectTmpDir(this.paths.tmp, { lockRoot: join(this.paths.projectRoot, ORDON_LOCK_DIR) });
-				if (swept.removed.some((p) => basename(p).startsWith("ordon-integration-"))) {
+				let removedIntegrationWorktree = false;
+				for (const tmpDir of projectTmpDirs(this.paths.projectRoot)) {
+					const swept = sweepProjectTmpDir(tmpDir, { lockRoot: join(this.paths.projectRoot, ORDON_LOCK_DIR) });
+					if (swept.removed.some((p) => basename(p).startsWith("ordon-integration-"))) removedIntegrationWorktree = true;
+				}
+				if (removedIntegrationWorktree) {
 					try {
 						execFileSync("git", ["worktree", "prune"], {
 							cwd: this.cwd,

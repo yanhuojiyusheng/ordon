@@ -17,7 +17,7 @@ import {
 	listTeamNames,
 	normalizeTeamName,
 	projectSandboxCacheDir,
-	projectTmpDir,
+	projectTmpDirs,
 	ordonPaths,
 	teamExists,
 	wipeOrdonState,
@@ -1339,26 +1339,38 @@ export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void
 			extra.push(arg);
 		}
 	}
+	const tmpDirs = projectTmpDirs(ctx.cwd);
+	const tmpDirLabel = tmpDirs.join(", ");
+	const tmpNoun = tmpDirs.length === 1 ? "directory" : "directories";
+	const tmpVerb = tmpDirs.length === 1 ? "is" : "are";
+	const cacheDir = projectSandboxCacheDir(ctx.cwd);
 	if (extra.length > 0) {
 		notify(ctx,
 			tr(
 				lang,
-				"/ordon clear only cleans .pi/ordon/tmp/ (default/--tmp) or .pi/ordon/sandbox-cache/ (--cache / --all), touching no team data; to wipe a team use /ordon team clear [name] [--force]",
-				"/ordon clear 仅用于清理 .pi/ordon/tmp/（默认/--tmp）或 .pi/ordon/sandbox-cache/（--cache / --all），不碰任何团队数据；如需清空团队请用 /ordon team clear [名称] [--force]",
+				`/ordon clear only cleans project temp ${tmpNoun} ${tmpDirLabel} (default/--tmp) or sandbox cache ${cacheDir} (--cache / --all), touching no team data; to wipe a team use /ordon team clear [name] [--force]`,
+				`/ordon clear 仅用于清理项目临时目录 ${tmpDirLabel}（默认/--tmp）或沙箱缓存 ${cacheDir}（--cache / --all），不碰任何团队数据；如需清空团队请用 /ordon team clear [名称] [--force]`,
 			),
 			"warning",
 		);
 		return;
 	}
 	if (!cleanTmp && !cleanCache) cleanTmp = true;
-
-	const tmpDir = projectTmpDir(ctx.cwd);
-	const cacheDir = projectSandboxCacheDir(ctx.cwd);
+	const clearTmpDirs = () => {
+		const out = { removed: 0, freedBytes: 0, errors: 0 };
+		for (const dir of tmpDirs) {
+			const result = clearProjectTmpDir(dir);
+			out.removed += result.removed.length;
+			out.freedBytes += result.freedBytes;
+			out.errors += result.errors;
+		}
+		return out;
+	};
 
 	if (cleanTmp && !cleanCache) {
-		const result = clearProjectTmpDir(tmpDir);
-		if (result.removed.length === 0 && result.errors === 0) {
-			notify(ctx, tr(lang, `Temp directory ${tmpDir} is already empty; nothing to clean`, `临时目录 ${tmpDir} 已是空的，无需清理`), "info");
+		const result = clearTmpDirs();
+		if (result.removed === 0 && result.errors === 0) {
+			notify(ctx, tr(lang, `Temp ${tmpNoun} ${tmpDirLabel} ${tmpVerb} already empty; nothing to clean`, `临时目录 ${tmpDirLabel} 已是空的，无需清理`), "info");
 			return;
 		}
 		const errNote = result.errors > 0
@@ -1367,8 +1379,8 @@ export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void
 		notify(ctx,
 			tr(
 				lang,
-				`Cleaned temp directory ${tmpDir}: removed ${result.removed.length} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
-				`已清理临时目录 ${tmpDir}：删除 ${result.removed.length} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
+				`Cleaned temp ${tmpNoun} ${tmpDirLabel}: removed ${result.removed} item(s), freed ${formatBytesCompact(result.freedBytes)}${errNote}`,
+				`已清理临时目录 ${tmpDirLabel}：删除 ${result.removed} 项，释放 ${formatBytesCompact(result.freedBytes)}${errNote}`,
 			),
 			result.errors > 0 ? "warning" : "info",
 		);
@@ -1395,9 +1407,9 @@ export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void
 		return;
 	}
 
-	const tmpRes = clearProjectTmpDir(tmpDir);
+	const tmpRes = clearTmpDirs();
 	const cacheRes = clearProjectSandboxCacheDir(cacheDir);
-	const totalRemoved = tmpRes.removed.length + cacheRes.removed.length;
+	const totalRemoved = tmpRes.removed + cacheRes.removed.length;
 	const totalFreed = tmpRes.freedBytes + cacheRes.freedBytes;
 	const totalErrors = tmpRes.errors + cacheRes.errors;
 	if (totalRemoved === 0 && totalErrors === 0) {
@@ -1405,8 +1417,8 @@ export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void
 			ctx,
 			tr(
 				lang,
-				`Temp directory ${tmpDir} and sandbox cache ${cacheDir} are already empty; nothing to clean`,
-				`临时目录 ${tmpDir} 与沙箱缓存 ${cacheDir} 均已是空的，无需清理`,
+				`Temp ${tmpNoun} ${tmpDirLabel} and sandbox cache ${cacheDir} are already empty; nothing to clean`,
+				`临时目录 ${tmpDirLabel} 与沙箱缓存 ${cacheDir} 均已是空的，无需清理`,
 			),
 			"info",
 		);
@@ -1419,8 +1431,8 @@ export function handleClearCommand(rest: string[], deps: OrdonCommandDeps): void
 		ctx,
 		tr(
 			lang,
-			`Cleaned temp (${tmpRes.removed.length} item(s), ${formatBytesCompact(tmpRes.freedBytes)}) and sandbox cache (${cacheRes.removed.length} item(s), ${formatBytesCompact(cacheRes.freedBytes)}): freed ${formatBytesCompact(totalFreed)} total${errNote}`,
-			`已清理临时目录（${tmpRes.removed.length} 项，${formatBytesCompact(tmpRes.freedBytes)}）与沙箱缓存（${cacheRes.removed.length} 项，${formatBytesCompact(cacheRes.freedBytes)}）：共释放 ${formatBytesCompact(totalFreed)}${errNote}`,
+			`Cleaned temp (${tmpRes.removed} item(s), ${formatBytesCompact(tmpRes.freedBytes)}) and sandbox cache (${cacheRes.removed.length} item(s), ${formatBytesCompact(cacheRes.freedBytes)}): freed ${formatBytesCompact(totalFreed)} total${errNote}`,
+			`已清理临时目录（${tmpRes.removed} 项，${formatBytesCompact(tmpRes.freedBytes)}）与沙箱缓存（${cacheRes.removed.length} 项，${formatBytesCompact(cacheRes.freedBytes)}）：共释放 ${formatBytesCompact(totalFreed)}${errNote}`,
 		),
 		totalErrors > 0 ? "warning" : "info",
 	);

@@ -556,7 +556,7 @@ const HELP_ENTRIES = {
 	},
 	clear: {
 		group: "cleanup",
-		summary: h("Clear the project temp directory .pi/ordon/tmp/ (pure temp-file cleanup, no team data touched)", "清空项目临时目录 .pi/ordon/tmp/（纯粹临时文件清理，不动任何团队数据）"),
+		summary: h("Clear the project temp directory .pi/ordon/tmp/ (legacy projects also clear .ordon/tmp/; pure temp-file cleanup, no team data touched)", "清空项目临时目录 .pi/ordon/tmp/（仍使用 legacy 项目状态目录的项目也清理 .ordon/tmp/；纯粹临时文件清理，不动任何团队数据）"),
 		usage: [
 			h("/ordon clear [--tmp]", "/ordon clear [--tmp]"),
 			h("/ordon clear --cache", "/ordon clear --cache"),
@@ -564,8 +564,8 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			h(
-				"Default (`/ordon clear` / `--tmp`): immediately deletes every temp log, verification script and intermediate artifact under `.pi/ordon/tmp/` (the empty `tmp/` directory itself is kept).",
-				"默认（`/ordon clear` / `--tmp`）：立刻删除 `.pi/ordon/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）。",
+				"Default (`/ordon clear` / `--tmp`): immediately deletes every temp log, verification script and intermediate artifact under `.pi/ordon/tmp/` (the empty `tmp/` directory itself is kept). Projects still using the legacy project state directory also clear `.ordon/tmp/`; projects using the new state layout never touch the old state directory.",
+				"默认（`/ordon clear` / `--tmp`）：立刻删除 `.pi/ordon/tmp/` 内的全部临时日志、验证脚本与中间产物（保留空 `tmp/` 目录本身）；仍使用 legacy 项目状态目录的项目也会清理 `.ordon/tmp/`，已使用新版状态目录的项目不会触碰旧状态目录。",
 			),
 			h(
 				"`--cache` (or `cache`): clears the per-team/per-member Linux sandbox toolchain caches under `.pi/ordon/sandbox-cache/` (Go, Cargo, Gradle, mypy, uv, pip, npm); `--all` (or `all`) clears both `tmp/` and `sandbox-cache/`. Departed temporary members and wiped/deleted teams also reclaim their own cache automatically.",

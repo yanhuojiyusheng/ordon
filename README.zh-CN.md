@@ -111,7 +111,7 @@ pi install ./ordon        # 或本地源码：pi -e ./ordon
 | `/ordon bg` | 观测与隔离 | 查看运行中及近期的后台任务与实时命令输出 |
 | `/ordon doctor` | 观测与隔离 | 检查本地环境就绪状态与跨账本状态一致性（支持预览与安全幂等修复） |
 | `/ordon team` | 多团队与清理 | 管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明） |
-| `/ordon clear` | 多团队与清理 | 清空项目临时目录 .pi/ordon/tmp/（纯粹临时文件清理，不动任何团队数据） |
+| `/ordon clear` | 多团队与清理 | 清空项目临时目录 .pi/ordon/tmp/（仍使用 legacy 项目状态目录的项目也清理 .ordon/tmp/；纯粹临时文件清理，不动任何团队数据） |
 <!-- AUTO-GENERATED:COMMANDS:END -->
 
 常用 CLI 说明：

@@ -436,6 +436,72 @@ it("/ordon clear (tmp cleanup only) and /ordon team clear (wipes a team) stay se
 	}
 });
 
+it("/ordon clear empties both legacy .ordon/tmp and sandbox .pi/ordon/tmp, while new projects never touch .ordon", () => {
+	const { handleClearCommand } = __load8;
+	const { projectTmpDirs } = __load11;
+	const notes: string[] = [];
+	const clearDeps = (cwd: string) =>
+		({
+			ctx: { cwd, ui: { notify: (text: string) => notes.push(text) } },
+			runtime: { config: { language: "en" } },
+		}) as unknown as CommandDeps;
+
+	const legacy = mkdtempSync(join(tmpdir(), "ordon-clear-legacy-tmp-"));
+	try {
+		mkdirSync(join(legacy, ".ordon", "teams", "default"), { recursive: true });
+		const legacyTmp = join(legacy, ".ordon", "tmp");
+		const sandboxTmp = join(legacy, ".pi", "ordon", "tmp");
+		expect(projectTmpDirs(legacy)).toEqual([legacyTmp, sandboxTmp]);
+		for (const args of [["--tmp"], ["--all"]]) {
+			mkdirSync(legacyTmp, { recursive: true });
+			mkdirSync(sandboxTmp, { recursive: true });
+			writeFileSync(join(legacyTmp, "legacy.log"), "legacy");
+			writeFileSync(join(sandboxTmp, "sandbox.log"), "sandbox");
+			writeFileSync(join(legacy, ".ordon", "teams", "default", "team.json"), "{}");
+
+			handleClearCommand(args, clearDeps(legacy));
+			expect(!existsSync(join(legacyTmp, "legacy.log")), `${args.join(" ")} must still clean legacy .ordon/tmp`).toBe(true);
+			expect(!existsSync(join(sandboxTmp, "sandbox.log")), `${args.join(" ")} must also clean .pi/ordon/tmp`).toBe(true);
+			expect(existsSync(join(legacy, ".ordon", "teams", "default", "team.json")), "clearing tmp must never touch legacy team data").toBe(true);
+		}
+		notes.length = 0;
+		handleClearCommand(["--tmp"], clearDeps(legacy));
+		expect(notes.at(-1)?.includes("already empty"), `an empty legacy pair must report empty: ${notes.at(-1)}`).toBe(true);
+		notes.length = 0;
+		handleClearCommand(["--bogus"], clearDeps(legacy));
+		const legacyHint = notes.at(-1) ?? "";
+		expect(
+			legacyHint.includes(legacyTmp) && legacyHint.includes(sandboxTmp),
+			`the invalid-arg hint must name both legacy tmp directories instead of only .pi/ordon/tmp: ${legacyHint}`,
+		).toBe(true);
+	} finally {
+		rmSync(legacy, { recursive: true, force: true });
+	}
+
+	const fresh = mkdtempSync(join(tmpdir(), "ordon-clear-new-tmp-"));
+	try {
+		mkdirSync(join(fresh, ".pi", "ordon", "teams", "default"), { recursive: true });
+		const freshTmp = join(fresh, ".pi", "ordon", "tmp");
+		const legacyDecoy = join(fresh, ".ordon", "tmp");
+		mkdirSync(freshTmp, { recursive: true });
+		mkdirSync(legacyDecoy, { recursive: true });
+		writeFileSync(join(freshTmp, "live.log"), "live");
+		writeFileSync(join(legacyDecoy, "keep.log"), "keep");
+		expect(projectTmpDirs(fresh)).toEqual([freshTmp]);
+
+		handleClearCommand(["--all"], clearDeps(fresh));
+		expect(!existsSync(join(freshTmp, "live.log")), "new projects must clear their .pi/ordon/tmp").toBe(true);
+		expect(existsSync(join(legacyDecoy, "keep.log")), "new projects must never touch .ordon/tmp").toBe(true);
+		notes.length = 0;
+		handleClearCommand(["--bogus"], clearDeps(fresh));
+		const freshHint = notes.at(-1) ?? "";
+		expect(freshHint.includes(freshTmp), `the new-project hint must name .pi/ordon/tmp: ${freshHint}`).toBe(true);
+		expect(!freshHint.includes(legacyDecoy), `the new-project hint must not mention an unused .ordon/tmp: ${freshHint}`).toBe(true);
+	} finally {
+		rmSync(fresh, { recursive: true, force: true });
+	}
+});
+
 it("/ordon team clear treats a team literally named force as the target name, not the --force flag", async () => {
 	const { createTeamDir, ordonPaths } = __load11;
 	const { ensureDirs } = __load10;

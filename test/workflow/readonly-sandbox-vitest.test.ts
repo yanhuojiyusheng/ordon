@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { projectOrdonRoot, projectSandboxCacheDir } from "../../src/project/paths.js";
+import { clearProjectSandboxCacheDir } from "../../src/project/tmp-cleanup.js";
 import { guardReadOnlyTaskBashCall } from "../../src/rack/worktree-guard.js";
 import { teamNameFromOrdonRoot } from "../../src/rack/member-cwd.js";
 import {
@@ -456,5 +458,27 @@ it("team-scopes sandbox-cache/<team>/<member>, extracts teamNameFromOrdonRoot, a
 	} finally {
 		rmSync(outside, { recursive: true, force: true });
 		rmSync(repo, { recursive: true, force: true });
+	}
+});
+
+it("legacy .ordon projects resolve and clear the real .pi/ordon/sandbox-cache written by the sandbox", async () => {
+	const legacyProject = mkdtempSync(join(tmpdir(), "ordon-legacy-sandbox-cache-"));
+	try {
+		// Precondition: a legacy project (.ordon/teams exists, .pi/ordon has no project-level state) keeps
+		// reading its legacy state from .ordon, so projectOrdonRoot points there.
+		mkdirSync(join(legacyProject, ".ordon", "teams", "default"), { recursive: true });
+		expect(projectOrdonRoot(legacyProject)).toBe(join(legacyProject, ".ordon"));
+
+		// The sandbox writer always targets <root>/.pi/ordon/sandbox-cache; the clear path must match it.
+		const leaf = resolveSafeOrdonCacheDir(legacyProject, "worker-1", "default")!;
+		expect(leaf).toBe(join(realpathSync(legacyProject), ".pi", "ordon", "sandbox-cache", "default", "worker-1"));
+		writeFileSync(join(leaf, "stamp"), "legacy");
+		expect(projectSandboxCacheDir(legacyProject)).toBe(join(legacyProject, ".pi", "ordon", "sandbox-cache"));
+
+		const result = clearProjectSandboxCacheDir(projectSandboxCacheDir(legacyProject));
+		expect(result.removed.length, "clear --cache must remove the real cache entries").toBeGreaterThan(0);
+		expect(existsSync(leaf)).toBe(false);
+	} finally {
+		rmSync(legacyProject, { recursive: true, force: true });
 	}
 });

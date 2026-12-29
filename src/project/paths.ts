@@ -161,14 +161,34 @@ function namedTeamDir(root: string, teamName: string): string | undefined {
 	return existingTeamDir(root, teamName);
 }
 
-/** Project-level shared tmp directory path (`.pi/ordon/tmp`). */
+/** Project-level shared tmp directory path (`.pi/ordon/tmp`, or legacy `.ordon/tmp` while the project still resolves to legacy state). */
 export function projectTmpDir(root: string): string {
 	return join(projectOrdonRoot(root), "tmp");
 }
 
-/** Project-level sandbox toolchain cache root (`.pi/ordon/sandbox-cache`). */
+/**
+ * Every valid project-shared tmp directory that manual `/ordon clear` must empty.
+ *
+ * New projects only use `<root>/.pi/ordon/tmp`. Legacy `.ordon` projects resolve `projectTmpDir` to
+ * `<root>/.ordon/tmp`, while the sandbox writer (`resolveSafeOrdonTmpDir`) always targets `.pi/ordon/tmp`, so
+ * artifacts may exist in both locations. The legacy path is included only when this project still resolves to
+ * `.ordon`; normal new projects never return or touch `.ordon`.
+ */
+export function projectTmpDirs(root: string): string[] {
+	const primary = projectTmpDir(root);
+	const sandboxTmp = join(root, ORDON_DIR, "tmp");
+	return primary === sandboxTmp ? [primary] : [primary, sandboxTmp];
+}
+
+/**
+ * Project-level sandbox toolchain cache root, always `<root>/.pi/ordon/sandbox-cache`.
+ *
+ * The sandbox writer (`resolveSafeOrdonCacheDir` / `reclaimTeamSandboxCache`) hardcodes the new `.pi/ordon` location
+ * regardless of legacy `.ordon` team state, so clearing must target the same directory; deriving it from
+ * `projectOrdonRoot` pointed `/ordon clear --cache` at a non-existent `.ordon/sandbox-cache` in legacy projects.
+ */
 export function projectSandboxCacheDir(root: string): string {
-	return join(projectOrdonRoot(root), "sandbox-cache");
+	return join(root, ORDON_DIR, "sandbox-cache");
 }
 
 /** Directory holding the per-team roster version stamps, at the project level (`.pi/ordon/roster-version/`). */

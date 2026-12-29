@@ -111,7 +111,7 @@ New to `ordon`? Follow these five steps to see a full multi-agent run end to end
 | `/ordon bg` | Insights & isolation | Inspect running and recent background commands and their live output |
 | `/ordon doctor` | Insights & isolation | Check local environment readiness and cross-ledger state consistency (preview/apply safe repairs) |
 | `/ordon team` | Teams & cleanup | Manage multiple independent teams (list, create, switch, clear, delete — transparent to boss) |
-| `/ordon clear` | Teams & cleanup | Clear the project temp directory .pi/ordon/tmp/ (pure temp-file cleanup, no team data touched) |
+| `/ordon clear` | Teams & cleanup | Clear the project temp directory .pi/ordon/tmp/ (legacy projects also clear .ordon/tmp/; pure temp-file cleanup, no team data touched) |
 <!-- AUTO-GENERATED:COMMANDS:END -->
 
 Key CLI notes:

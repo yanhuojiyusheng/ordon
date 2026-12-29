@@ -60,7 +60,7 @@ const ZH_OVERVIEW_LINES: readonly string[] = [
 	"",
 	"[多团队与清理]",
 	"  /ordon team       管理多个独立团队（列表、创建、切换、清空与删除，对 boss 透明）",
-	"  /ordon clear      清空项目临时目录 .pi/ordon/tmp/（纯粹临时文件清理，不动任何团队数据）",
+	"  /ordon clear      清空项目临时目录 .pi/ordon/tmp/（仍使用 legacy 项目状态目录的项目也清理 .ordon/tmp/；纯粹临时文件清理，不动任何团队数据）",
 	"",
 	"提示：任一子命令加 -h / --help 可查看详细用法与示例（如 /ordon team -h、/ordon worktree -h）。",
 ];
@@ -92,7 +92,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 	doctor: "05748477649f664ba86c15303a42bff6dbbbc512922e080595b7037078eaaf32",
 	reconcile: "12e459852180be07185e4f4005bcf9b0e17a71a9821e50650a7eee6adf202958",
 	team: "1934715b3a80dfa23396effa65d247eb42f672d5934274e106e175958318c95b",
-	clear: "09bcfebcd8e049e5fe75e09b8d539bc7fbffac49410d040c5281bd7b2ed91310",
+	clear: "44ab4ebe9cc1987d9a368e481a3e952fb557e9f5ed6785c56d816e53cfde302c",
 	wipe: "a9aa01c4314d47495d9457d839538f84985fcf840707a244491842f86a133e4b",
 	reset: "5f80859343cae30ac3e3b19bd7bea4dc38f1532bb8bdd7c642073049d3391dec",
 	settings: "138d2d2424b2553c9ea27ba634f3acca09978328e6567ce87d4f117e2a3f3a6f",
@@ -117,6 +117,16 @@ describe("command-help: bilingual help", () => {
 			const sha = createHash("sha256").update(actual).digest("hex");
 			expect(sha, `zh details changed (${name}):\n${actual}`).toBe(ZH_GOLDEN_SHA[name]);
 		}
+	});
+
+	it("clear help documents legacy .ordon/tmp cleanup without widening the new-project scope", () => {
+		const en = helpOf("clear");
+		const zh = helpOf("clear", "zh");
+		expect(en, "en clear help must mention legacy .ordon/tmp cleanup").toContain("legacy projects also clear .ordon/tmp/");
+		expect(en, "en clear help must state new-state projects never touch the old state directory").toContain("projects using the new state layout never touch the old state directory");
+		expect(zh, "zh clear help must mention legacy .ordon/tmp cleanup").toContain("仍使用 legacy 项目状态目录的项目也清理 .ordon/tmp/");
+		expect(zh, "zh clear help must state new-state projects never touch the old state directory").toContain("已使用新版状态目录的项目不会触碰旧状态目录");
+		expect(en + zh, "clear help must not claim legacy cleanup goes beyond .ordon/tmp and .pi/ordon/tmp").not.toContain(".ordon/sandbox-cache");
 	});
 
 	it("profile help points at get_wf rather than the removed get_task in both languages", () => {

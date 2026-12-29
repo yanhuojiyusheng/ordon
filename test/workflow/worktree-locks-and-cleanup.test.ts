@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { acquireProjectLock, WORKTREE_LOCK_REGISTRY_FILE } from "../../src/project/lock.ts";
 import { ORDON_LOCK_DIR, ordonPaths } from "../../src/project/paths.ts";
-import { DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir, sweepStaleTempDirs } from "../../src/project/tmp-cleanup.ts";
+import { DEFAULT_PROJECT_TMP_MAX_AGE_MS, DEFAULT_STALE_TMP_MS, MANAGED_TMP_MARKER, markManagedTempDir, sweepStaleTempDirs } from "../../src/project/tmp-cleanup.ts";
 import type { RackPool } from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
@@ -449,6 +449,96 @@ describe("worktree-prune-registry-lock", () => {
 		expect(removed.includes("worktree-t-stale.sqlite"), `stale per-task locks should still be pruned: ${JSON.stringify(removed)}`).toBe(true);
 		expect(!existsSync(stale), "the stale per-task lock should be removed").toBe(true);
 		expect(existsSync(registry) && statSync(registry).ino === beforeIno, "the resident registry must be neither deleted nor recreated").toBe(true);
+	});
+});
+
+describe("runtime-project-tmp-sweep", () => {
+	const seedTmpEntry = (tmpRoot: string, name: string, stale: boolean): string => {
+		const entry = join(tmpRoot, name);
+		mkdirSync(entry, { recursive: true });
+		const file = join(entry, "artifact.log");
+		writeFileSync(file, "payload");
+		if (stale) {
+			const staleAgeSec = (DEFAULT_PROJECT_TMP_MAX_AGE_MS + 2 * 60 * 60 * 1000) / 1000;
+			const old = Date.now() / 1000 - staleAgeSec;
+			utimesSync(file, old, old);
+			utimesSync(entry, old, old);
+		}
+		return entry;
+	};
+
+	const startRuntimeWithSweep = (dir: string): OrdonRuntime => {
+		delete process.env.PI_ORDON_DISABLE_TMP_CLEANUP;
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt.start();
+		vi.advanceTimersByTime(15_000);
+		return rt;
+	};
+
+	const finishRuntimeWithSweep = (rt: OrdonRuntime | undefined, dir: string, previousCleanupEnv: string | undefined, fakeTimers: boolean): void => {
+		rt?.stop();
+		if (fakeTimers) vi.useRealTimers();
+		if (previousCleanupEnv === undefined) delete process.env.PI_ORDON_DISABLE_TMP_CLEANUP;
+		else process.env.PI_ORDON_DISABLE_TMP_CLEANUP = previousCleanupEnv;
+		rmSync(dir, { recursive: true, force: true });
+	};
+
+	it("automatic sweep covers legacy .ordon/tmp and sandbox .pi/ordon/tmp with the same TTL protection, without wiping fresh entries", () => {
+		const dir = freshRepo("runtime-tmp-sweep-legacy");
+		mkdirSync(join(dir, ".ordon", "teams", "default"), { recursive: true });
+		const paths = ordonPaths(dir);
+		expect(paths.tmp, "precondition: this fixture must resolve to the legacy .ordon state root").toBe(join(dir, ".ordon", "tmp"));
+
+		const legacyTmp = paths.tmp;
+		const sandboxTmp = join(dir, ".pi", "ordon", "tmp");
+		mkdirSync(legacyTmp, { recursive: true });
+		mkdirSync(sandboxTmp, { recursive: true });
+		const staleLegacy = seedTmpEntry(legacyTmp, "old-legacy-26h", true);
+		const freshLegacy = seedTmpEntry(legacyTmp, "fresh-legacy", false);
+		const staleSandbox = seedTmpEntry(sandboxTmp, "old-sandbox-26h", true);
+		const freshSandbox = seedTmpEntry(sandboxTmp, "fresh-sandbox", false);
+
+		const previousCleanupEnv = process.env.PI_ORDON_DISABLE_TMP_CLEANUP;
+		let rt: OrdonRuntime | undefined;
+		let fakeTimers = false;
+		try {
+			fakeTimers = true;
+			rt = startRuntimeWithSweep(dir);
+			expect(!existsSync(staleLegacy), "the automatic sweep must TTL-clean legacy .ordon/tmp").toBe(true);
+			expect(!existsSync(staleSandbox), "the automatic sweep must also TTL-clean sandbox .pi/ordon/tmp").toBe(true);
+			expect(existsSync(freshLegacy), "fresh entries in legacy .ordon/tmp must survive the sweep").toBe(true);
+			expect(existsSync(freshSandbox), "fresh entries in sandbox .pi/ordon/tmp must survive the sweep").toBe(true);
+		} finally {
+			finishRuntimeWithSweep(rt, dir, previousCleanupEnv, fakeTimers);
+		}
+	});
+
+	it("automatic sweep in a new project cleans only .pi/ordon/tmp and leaves an unused legacy .ordon/tmp untouched", () => {
+		const dir = freshRepo("runtime-tmp-sweep-new");
+		const freshTmp = join(dir, ".pi", "ordon", "tmp");
+		const legacyDecoy = join(dir, ".ordon", "tmp");
+		mkdirSync(join(dir, ".pi", "ordon", "teams", "default"), { recursive: true });
+		mkdirSync(freshTmp, { recursive: true });
+		mkdirSync(legacyDecoy, { recursive: true });
+		const staleFresh = seedTmpEntry(freshTmp, "old-fresh-26h", true);
+		const liveFresh = seedTmpEntry(freshTmp, "fresh", false);
+		const staleDecoy = seedTmpEntry(legacyDecoy, "old-decoy-26h", true);
+		const paths = ordonPaths(dir);
+		expect(paths.tmp, "precondition: this fixture must resolve to the new .pi/ordon state root").toBe(freshTmp);
+
+		const previousCleanupEnv = process.env.PI_ORDON_DISABLE_TMP_CLEANUP;
+		let rt: OrdonRuntime | undefined;
+		let fakeTimers = false;
+		try {
+			fakeTimers = true;
+			rt = startRuntimeWithSweep(dir);
+			expect(!existsSync(staleFresh), "the automatic sweep must TTL-clean the active .pi/ordon/tmp").toBe(true);
+			expect(existsSync(liveFresh), "fresh entries in .pi/ordon/tmp must survive the sweep").toBe(true);
+			expect(existsSync(staleDecoy), "an unused legacy .ordon/tmp in a new project must stay untouched").toBe(true);
+		} finally {
+			finishRuntimeWithSweep(rt, dir, previousCleanupEnv, fakeTimers);
+		}
 	});
 });
 
