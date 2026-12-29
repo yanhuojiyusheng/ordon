@@ -477,6 +477,9 @@ export class OrdonRuntime {
 		this.bgTasks = new BgTaskManager(this.paths, (event) => this.handleBgTaskComplete(event), {
 			gateQueue: this.gateQueue,
 			onChange: () => this.options.onChange?.(),
+			// A queued task skipped tail-alert scheduling while queued; once admitted it becomes a silent running command
+			// candidate, so re-arm only its own owner's wake (Boss/sitting manager; leaf owners are filtered out).
+			onAdmit: (owner) => this.delivery.armTailAlertWake(owner),
 		});
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
 		this.tracker = new StatusTracker(

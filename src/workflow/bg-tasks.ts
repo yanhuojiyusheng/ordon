@@ -152,6 +152,8 @@ export interface BgTaskManagerOptions {
 	gateQueue?: GateQueue;
 	/** Optional state-change notification hook invoked when a queued task transitions to running or cancels. */
 	onChange?: () => void;
+	/** Optional hook invoked once a queued task is actually admitted and spawned (queue -> running), carrying its owner. */
+	onAdmit?: (owner: string) => void;
 }
 
 export interface BgTaskActionResult {
@@ -1126,6 +1128,7 @@ export class BgTaskManager {
 	private readonly onComplete: (event: BgTaskCompletionEvent) => void;
 	private readonly gateQueue?: GateQueue;
 	private readonly onChange?: () => void;
+	private readonly onAdmit?: (owner: string) => void;
 	private readonly tasks = new Map<string, InternalBgTask>();
 	private seq = 0;
 
@@ -1134,6 +1137,7 @@ export class BgTaskManager {
 		this.onComplete = onComplete;
 		this.gateQueue = options?.gateQueue;
 		this.onChange = options?.onChange;
+		this.onAdmit = options?.onAdmit;
 		this.hydrate();
 	}
 
@@ -1791,6 +1795,7 @@ export class BgTaskManager {
 					this.finishTask(task, null, null, "failed");
 					return;
 				}
+				this.onAdmit?.(task.owner);
 				this.onChange?.();
 			});
 

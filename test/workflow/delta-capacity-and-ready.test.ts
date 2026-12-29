@@ -65,6 +65,54 @@ function makeDirectTeam() {
 	return team;
 }
 
+it("delta footer: distinguishes queued bg tasks and re-emits capacity when queued becomes running", () => {
+	const team = makeDirectTeam();
+	const delta = new FooterDeltaTracker();
+	const t0 = 1_000_000;
+	const queuedBg: CapacityBgTaskView = {
+		id: "bg-1",
+		label: "pnpm check",
+		command: "pnpm check",
+		status: "queued",
+		queuePosition: 1,
+		startedAt: t0 - 30_000,
+		lastOutputAt: t0 - 30_000,
+	};
+
+	const wake1 = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		runningBgTasks: [queuedBg],
+		now: t0,
+		deltaTracker: delta,
+	});
+	expect(wake1).toContain("BG 1 queued (bg-1: pnpm check ");
+	expect(wake1).toContain("queued");
+
+	const wake2 = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		runningBgTasks: [queuedBg],
+		now: t0 + 15_000,
+		deltaTracker: delta,
+	});
+	expect(wake2).toBe("");
+
+	const wake3 = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		runningBgTasks: [{ ...queuedBg, status: "running" }],
+		now: t0 + 20_000,
+		deltaTracker: delta,
+	});
+	expect(wake3).toContain("[Capacity]");
+	expect(wake3).toContain("BG 1 (bg-1: pnpm check ");
+	expect(wake3).not.toContain("queued");
+});
+
 it("delta footer: omits unchanged [Capacity]/[READY], emits compact [READY delta] for changes, ignores ticking durations, and edge-dedupes [Hint]", () => {
 	const team = makeDirectTeam();
 	const delta = new FooterDeltaTracker();

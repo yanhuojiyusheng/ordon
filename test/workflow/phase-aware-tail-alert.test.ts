@@ -305,6 +305,38 @@ it("phase-aware Trigger R and Trigger BG: alerts on long/silent reviews and sile
 	expect(bgSilentFooter).toContain("[Tail-alert] Background command bg-1 (pnpm check) silent for 5m0s (running 8m0s)");
 });
 
+it("queued bg tasks beyond 5m are not treated as silent running commands", () => {
+	const { team } = buildTeamFixture("phase-queued-bg");
+	const now = 5_000_000;
+	const queuedBg = {
+		id: "bg-q",
+		label: "pnpm check",
+		command: "pnpm check",
+		status: "queued" as const,
+		queuePosition: 1,
+		startedAt: now - 8 * 60_000,
+		lastOutputAt: now - 8 * 60_000,
+	};
+
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [], runningBgTasks: [queuedBg], now })).toBeUndefined();
+	const queuedFooter = buildCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [],
+		runningBgTasks: [queuedBg],
+		now,
+	});
+	expect(queuedFooter).not.toContain("[Tail-alert]");
+	expect(queuedFooter).toContain("queued");
+
+	// Once admitted as running, the same age still triggers the silent-command alert.
+	const runningBg = { ...queuedBg, status: "running" as const };
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [], runningBgTasks: [runningBg], now })).toBe(now);
+	expect(
+		buildCapacityFooter({ owner: "boss", team, tasks: [], runningBgTasks: [runningBg], now }),
+	).toContain("[Tail-alert] Background command bg-q (pnpm check) silent for 8m0s (running 8m0s)");
+});
+
 it("runtime E2E: stamps phase timestamps across start, progress, deliver, reviewOf, get_task Timeline, and task-history", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "phase-rt-e2e-"));
 	tmpDirs.push(dir);

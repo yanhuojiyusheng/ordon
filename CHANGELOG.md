@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Queued `bg_task` no longer misreported as a silent running command**: Tail-alert and wake scheduling now skip `queued` background tasks until admission, re-arm the owning Boss/sitting-manager tail wake when a queued task actually starts (so queue -> running cannot lose the wake), the `[Capacity]` chip and in-flight/progress snapshots distinguish queued from running tasks, and the capacity delta signature tracks status transitions (`src/workflow/capacity.ts`, `src/workflow/bg-tasks.ts`, `src/workflow/runtime.ts`, `src/workflow/runtime-delivery.ts`, `src/workflow/delivery/wait-barriers.ts`, `src/workflow/wf-snapshot.ts`).
+
 ## [0.9.1] - 2026-12-29
 
 ### New Features

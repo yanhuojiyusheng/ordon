@@ -475,7 +475,8 @@ export function formatActiveProgressForHost(
 		const label = bg.label ? ` (${bg.label})` : "";
 		const cmd = clipText(bg.command.replace(/\s+/g, " ").trim(), 60, "…");
 		const tainted = bg.tainted ? " · tainted by merge" : "";
-		lines.push(`- bg_task ${bg.id}${label} · running · elapsed ${elapsed}${tainted} · cmd: ${cmd}`);
+		const state = bg.status === "queued" ? `queued${bg.queuePosition !== undefined ? ` #${bg.queuePosition}` : ""}` : "running";
+		lines.push(`- bg_task ${bg.id}${label} · ${state} · elapsed ${elapsed}${tainted} · cmd: ${cmd}`);
 	}
 	return lines.join("\n");
 }

@@ -12,7 +12,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
-import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
+import { formatPoolHeldBySummary, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
 import { createWorktree } from "../../src/workflow/worktree.js";
 import { copyTemplateRepoInto } from "../helpers/fixture.ts";
@@ -1541,5 +1541,18 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			expect(text).toContain("pool:qa-temp[temp]");
 			expect(text).toContain("temporary · reset/task · accepting · held by 1 live wf");
 		}
+	});
+
+	it("labels active (queued + running) bg_tasks as active in temporary pool release blockers", () => {
+		const held = formatPoolHeldBySummary({
+			scope: "drain",
+			armed: true,
+			acceptingWork: true,
+			liveWorkflowIds: [],
+			blockers: { queuedTasks: 0, openTasks: 0, liveWorkflows: 0, unmergedWorktrees: 0, runningBgTasks: 1 },
+			condition: "wait for active bg_task(s)",
+		});
+		expect(held).toBe("1 active bg_task");
+		expect(held).not.toContain("running bg_task");
 	});
 });

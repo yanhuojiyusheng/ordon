@@ -367,6 +367,7 @@ export interface GetWfJsonPoolReleaseBlockers {
 	openTasks: number;
 	liveWorkflows: number;
 	unmergedWorktrees: number;
+	/** Active (queued + running) bg_task count blocking release. */
 	runningBgTasks: number;
 }
 
@@ -2620,7 +2621,7 @@ export function formatPoolHeldBySummary(
 		parts.push(
 			compact
 				? `${b.runningBgTasks} bg`
-				: `${b.runningBgTasks} running ${b.runningBgTasks === 1 ? "bg_task" : "bg_tasks"}`,
+				: `${b.runningBgTasks} active ${b.runningBgTasks === 1 ? "bg_task" : "bg_tasks"}`,
 		);
 	}
 	return parts.length > 0 ? parts.join(", ") : undefined;

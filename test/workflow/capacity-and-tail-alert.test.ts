@@ -23,6 +23,7 @@ import {
 	TAIL_ALERT_OWNER_COOLDOWN_MS,
 	TAIL_ALERT_WAKE_MAX_RETRIES,
 	TAIL_ALERT_WAKE_RETRY_MS,
+	TAIL_BG_SILENT_MS,
 	TAIL_LONG_TASK_MS,
 	TAIL_LOW_CONCURRENCY_ALERT_MS,
 	TAIL_NO_PROGRESS_MS,
@@ -1501,6 +1502,164 @@ it("runtime tail-alert wake: a member run that ends on its own re-arms a spent r
 		await vi.advanceTimersByTimeAsync(TAIL_ALERT_COOLDOWN_MS * 2);
 		expect(fireTimes.length, "a fresh budget is spent again, still bounded").toBeGreaterThan(1 + TAIL_ALERT_WAKE_MAX_RETRIES);
 		expect(fireTimes.length).toBeLessThanOrEqual(2 * (1 + TAIL_ALERT_WAKE_MAX_RETRIES));
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+function queueBgTaskOnAdmission(rt: OrdonRuntime, owner: string, dir: string) {
+	rt.gateQueue.updateConfig({ maxConcurrency: 1 });
+	const hold = rt.gateQueue.tryAcquireImmediate("test-hold");
+	expect(hold, "test hold permit occupies the only gate slot").toBeDefined();
+	const started = rt.bgTasks.start({
+		owner,
+		command: 'node -e "setTimeout(() => {}, 600000)"',
+		dir,
+		dirLabel: "root",
+	});
+	expect(started.ok).toBe(true);
+	expect(rt.bgTasks.runningSummariesOf(owner)[0]?.status, "task starts queued behind the hold").toBe("queued");
+	return hold!;
+}
+
+it("runtime tail-alert wake: queued bg_task admission re-arms Boss wake for the newly silent running command", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bg-admit-boss-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "[REDACTED]",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		const delivery = (rt as unknown as {
+			delivery: { tailWake?: { dueAt: number }; armAllTailAlertWakes: () => void };
+		}).delivery;
+		const hold = queueBgTaskOnAdmission(rt, "boss", dir);
+		expect(delivery.tailWake, "no wake is armed while the only bg_task is still queued").toBeUndefined();
+		const queuedProgress = rt.formatActiveProgress("boss");
+		expect(queuedProgress, "in-flight progress labels the queued command truthfully").toContain("· queued #1 ·");
+		expect(queuedProgress).not.toContain("· running ·");
+
+		hold.release();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rt.bgTasks.runningSummariesOf("boss")[0]?.status).toBe("running");
+		expect(rt.formatActiveProgress("boss"), "admitted command is now labeled running").toContain("· running ·");
+		const admittedAt = Date.now();
+		expect(delivery.tailWake?.dueAt, "admission re-arms Boss wake for the running silent command").toBe(
+			admittedAt + TAIL_BG_SILENT_MS,
+		);
+
+		await vi.advanceTimersByTimeAsync(TAIL_BG_SILENT_MS);
+		const alerts = bossPayloads.filter((p) => p.includes("[Tail-alert] Background command bg-1"));
+		expect(alerts, "the re-armed wake fires a background-command tail alert").toHaveLength(1);
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: queued bg_task admission arms only the sitting manager owner, never Boss", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bg-admit-mgr-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const memberInserts: Array<{ member: string; text: string; mode?: string }> = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "[REDACTED]",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async (member: string, text: string, _deliveryId?: string, mode?: "steer" | "followUp") => {
+		memberInserts.push({ member, text, mode });
+		return "";
+	};
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		rt.tracker.observe("dev-lead", { kind: "waiting", deadlineAt: Date.now() + 3_600_000 });
+		const delivery = (rt as unknown as {
+			delivery: { tailWakes: Map<string, { dueAt: number }> };
+		}).delivery;
+		const hold = queueBgTaskOnAdmission(rt, "dev-lead", dir);
+		expect(delivery.tailWakes.has("dev-lead"), "manager has no wake while its bg_task is queued").toBe(false);
+
+		hold.release();
+		await vi.advanceTimersByTimeAsync(0);
+		const admittedAt = Date.now();
+		expect(delivery.tailWakes.get("dev-lead")?.dueAt, "admission arms the manager owner wake").toBe(
+			admittedAt + TAIL_BG_SILENT_MS,
+		);
+		expect(delivery.tailWakes.has("boss"), "manager admission does not arm or steal the Boss slot").toBe(false);
+
+		await vi.advanceTimersByTimeAsync(TAIL_BG_SILENT_MS);
+		const alerts = memberInserts.filter(
+			(m) => m.member === "dev-lead" && m.text.includes("[Tail-alert] Background command bg-1"),
+		);
+		expect(alerts, "the manager wake fires via steer to its own owner").toHaveLength(1);
+		expect(alerts[0]!.mode).toBe("steer");
+		expect(bossPayloads.filter((p) => p.includes("[Tail-alert]")), "Boss receives no alert").toHaveLength(0);
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});
+
+it("runtime tail-alert wake: leaf bg_task admission never arms a tail wake", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-bg-admit-leaf-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	tailWakeTestTeam(paths, false);
+	const bossPayloads: string[] = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "[REDACTED]",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		const delivery = (rt as unknown as {
+			delivery: { tailWake?: { dueAt: number }; tailWakes: Map<string, { dueAt: number }> };
+		}).delivery;
+		const hold = queueBgTaskOnAdmission(rt, "w1", dir);
+		hold.release();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(rt.bgTasks.runningSummariesOf("w1")[0]?.status).toBe("running");
+		expect(delivery.tailWakes.has("w1"), "leaf owners are ineligible for tail wakes").toBe(false);
+		expect(delivery.tailWake, "leaf admission does not arm the Boss wake").toBeUndefined();
+
+		await vi.advanceTimersByTimeAsync(TAIL_BG_SILENT_MS);
+		expect(bossPayloads.filter((p) => p.includes("[Tail-alert]")), "no tail alert for leaf-owned bg_task").toHaveLength(0);
 	} finally {
 		vi.useRealTimers();
 		await rt.stopAndWait();

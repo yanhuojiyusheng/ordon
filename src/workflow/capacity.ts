@@ -1495,6 +1495,11 @@ interface CapacitySummaryComputation {
 	renderCapacityLine: (showIdleNames: boolean) => string;
 }
 
+/** Snapshot entries without `status` predate the field and are treated as running. */
+function isRunningBgTask(bg: CapacityBgTaskView): boolean {
+	return bg.status === undefined || bg.status === "running";
+}
+
 function buildCapacitySignature(
 	directBuckets: RoleBuckets,
 	poolSummaries: ReadonlyArray<{ name: string; busy: number; total: number; queued: number }>,
@@ -1529,7 +1534,7 @@ function buildCapacitySignature(
 	const bgPart = runningBgTasks?.length
 		? [...runningBgTasks]
 				.sort((a, b) => a.id.localeCompare(b.id))
-				.map((bg) => `${bg.id}:${bg.tainted ? "1" : "0"}`)
+				.map((bg) => `${bg.id}:${bg.status ?? "running"}:${bg.tainted ? "1" : "0"}`)
 				.join(",")
 		: "";
 	const wfPart =
@@ -1660,16 +1665,26 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 	const nowMs = input.now ?? Date.now();
 	let bgChip = "";
 	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
-		const bgSummary = input.runningBgTasks
+		const bgTasks = input.runningBgTasks;
+		const runningCount = bgTasks.filter(isRunningBgTask).length;
+		const queuedCount = bgTasks.filter((entry) => entry.status === "queued").length;
+		const bgSummary = bgTasks
 			.slice(0, 2)
 			.map((entry) => {
 				const tag = cleanReadyLine(entry.label ?? entry.command, 28) ?? entry.id;
 				const dur = formatDuration(Math.max(0, nowMs - entry.startedAt));
-				return `${entry.id}: ${tag} · ${dur}${entry.tainted ? " · tainted" : ""}`;
+				const queued = entry.status === "queued" ? " \u00b7 queued" : "";
+				return `${entry.id}: ${tag} \u00b7 ${dur}${queued}${entry.tainted ? " \u00b7 tainted" : ""}`;
 			})
 			.join(", ");
-		const extra = input.runningBgTasks.length > 2 ? `, +${input.runningBgTasks.length - 2}` : "";
-		bgChip = `BG ${input.runningBgTasks.length} (${bgSummary}${extra})`;
+		const extra = bgTasks.length > 2 ? `, +${bgTasks.length - 2}` : "";
+		const countPart =
+			queuedCount > 0
+				? runningCount > 0
+					? `${runningCount} running, ${queuedCount} queued`
+					: `${queuedCount} queued`
+				: `${bgTasks.length}`;
+		bgChip = `BG ${countPart} (${bgSummary}${extra})`;
 	}
 
 	const awaitingWfs = Math.max(0, input.awaitingWorkflows ?? 0);
@@ -2677,6 +2692,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (ownerCanAlert && !alertLine && input.runningBgTasks && input.runningBgTasks.length > 0) {
 		let worstBg: { bg: CapacityBgTaskView; silentMs: number; runMs: number } | undefined;
 		for (const bg of input.runningBgTasks) {
+			if (!isRunningBgTask(bg)) continue;
 			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
 			const silentMs = Math.max(0, now - bg.lastOutputAt);
 			if (silentMs < TAIL_BG_SILENT_MS) continue;
@@ -3056,6 +3072,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	}
 	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
 		for (const bg of input.runningBgTasks) {
+			if (!isRunningBgTask(bg)) continue;
 			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
 			const bgKey = bgSilentKeyOf(owner, bg.id);
 			let due = Math.max(bg.lastOutputAt + TAIL_BG_SILENT_MS, now);
