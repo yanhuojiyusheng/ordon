@@ -6,16 +6,17 @@
  */
 
 import { Type, type Static } from "typebox";
+import { stringEnum } from "./string-enum.ts";
 
 export const poolParametersSchema = Type.Object({
-	action: Type.Enum(["create", "add", "remove", "dissolve", "list"], {
+	action: stringEnum(["create", "add", "remove", "dissolve", "list"], {
 		description:
 			"create=new pool from seated members, add=add seated members, remove=detach members, dissolve=disband empty queue, list=inspect pools (role, lifecycle, context policy, capacity, and temporary release refs/conditions; to hire new members into a pool, use hire({ pools }))",
 	}),
 	name: Type.Optional(
 		Type.String({ minLength: 1, description: "Pool name (1-32 ASCII chars; required for create/add/remove/dissolve; optional filter on list)" }),
 	),
-	role: Type.Optional(Type.Enum(["worker", "reviewer", "explorer"], { description: "create: homogeneous leaf role" })),
+	role: Type.Optional(stringEnum(["worker", "reviewer", "explorer"], { description: "create: homogeneous leaf role" })),
 	members: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), { description: "Existing in-scope member names/codenames (create/add/remove)" }),
 	),

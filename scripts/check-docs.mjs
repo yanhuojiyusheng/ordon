@@ -1174,7 +1174,7 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 		"DESIGN must document the unified create_wf and finish_wf primitives",
 	);
 	const reportSrc = read("src/tools/member/report.ts");
-	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker"\]/.test(reportSrc), "report.ts kind must be a required Type.Enum([\"progress\", \"blocker\"]) (never Type.Optional)");
+	assert(/kind:\s*stringEnum\(\["progress",\s*"blocker"\]/.test(reportSrc), "report.ts kind must be a required stringEnum([\"progress\", \"blocker\"]) (never Type.Optional)");
 	assert(!/params\.kind\s*\?\?\s*"blocker"/.test(reportSrc), "report.ts must not default back to blocker");
 	const deliverSrc = read("src/tools/member/deliver.ts");
 	assert(deliverSrc.includes('name: "deliver"') && /summary:\s*Type\.String/.test(deliverSrc), "deliver.ts must register the deliver tool with a required summary field");

@@ -6,9 +6,10 @@ import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockRe
 import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { inspectWorktreeDeliveryState, isDepartmentWorktree, isSnapshotWorktree } from "../../workflow/worktree.js";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.js";
+import { stringEnum } from "../string-enum.js";
 
 export const bossWorktreeParametersSchema = Type.Object({
-	action: Type.Enum(["list", "show", "snapshot", "merge", "sync", "drop", "prune"], {
+	action: stringEnum(["list", "show", "snapshot", "merge", "sync", "drop", "prune"], {
 		description:
 			"list=active worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined integration checkout (snap-*) for bg_task verification, merge=merge standing dept-* branch or verified dept snap-* snapshot into base (use finish_wf for wf-*), sync=pull latest base branch commits into idle wf-*/dept-* worktree, drop=discard snapshot/orphan/non-workflow worktree, prune=clean stale/merged/idle snapshots",
 	}),
@@ -28,7 +29,7 @@ export const bossWorktreeParametersSchema = Type.Object({
 		}),
 	),
 	strategy: Type.Optional(
-		Type.Enum(["squash", "no-ff", "linear"], {
+		stringEnum(["squash", "no-ff", "linear"], {
 			description:
 				"merge, snapshot, or show(integration): squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
 		}),
@@ -56,7 +57,7 @@ export const bossWorktreeParametersSchema = Type.Object({
 		}),
 	),
 	onConflict: Type.Optional(
-		Type.Enum(["abort", "keep"], {
+		stringEnum(["abort", "keep"], {
 			description:
 				"sync (single id only): abort=roll back cleanly on conflict (default for wf-* and always used for batch ids), keep=leave conflict markers in worktree for a rework round to resolve (Host completes merge commit on deliver)",
 		}),

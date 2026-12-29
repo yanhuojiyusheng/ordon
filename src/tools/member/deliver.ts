@@ -7,6 +7,7 @@ import {
 	validateDeliverable,
 	type DeliverableInput,
 } from "../../workflow/deliverable.ts";
+import { stringEnum } from "../string-enum.ts";
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
 
@@ -47,7 +48,7 @@ type DeliverDetails =
 
 const verificationItemSchema = Type.Object({
 	name: Type.String({ minLength: 1 }),
-	result: Type.Enum(["passed", "failed", "skipped"]),
+	result: stringEnum(["passed", "failed", "skipped"]),
 	reproducedBeforeFix: Type.Optional(Type.Boolean({ description: "Failed before fix and passed after" })),
 	detail: Type.Optional(Type.String()),
 });
@@ -64,7 +65,7 @@ const deliverableItemSchema = Type.Object({
 const parameters = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "Task ID (auto-binds when holding 1 open task)" })),
 	summary: Type.String({ minLength: 1, description: "1-3 concise sentences: core outcome or verdict upfront" }),
-	verdict: Type.Optional(Type.Enum(["pass", "fail"], { description: "Explicit pass/fail for evaluation/review tasks" })),
+	verdict: Type.Optional(stringEnum(["pass", "fail"], { description: "Explicit pass/fail for evaluation/review tasks" })),
 	rootCause: Type.Optional(Type.String({ description: "1-2 sentences on underlying cause (when diagnosing)" })),
 	reworkResponse: Type.Optional(Type.String({ description: "Required on v2+ rework: point-by-point response to feedback" })),
 	changes: Type.Optional(Type.String({ description: "Concise changes/locations (path:line) or inspected evidence" })),

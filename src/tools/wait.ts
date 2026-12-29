@@ -1,5 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { stringEnum } from "./string-enum.ts";
 import {
 	formatWaitFallbackWindow,
 	resolveWaitIdleTimeoutMs,
@@ -33,7 +34,7 @@ function makeWaitParameters(role: "boss" | "member") {
 			}),
 		),
 		events: Type.Optional(
-			Type.Array(Type.Enum([...WAIT_EVENT_TYPES]), {
+			Type.Array(stringEnum([...WAIT_EVENT_TYPES]), {
 				description: "Event filter; non-matching routine updates buffer without waking early",
 			}),
 		),
@@ -44,7 +45,7 @@ function makeWaitParameters(role: "boss" | "member") {
 			}),
 		),
 		mode: Type.Optional(
-			Type.Enum(["any", "all"], {
+			stringEnum(["any", "all"], {
 				description: "any (default: wake on first meaningful event) or all (converge all watched targets)",
 			}),
 		),

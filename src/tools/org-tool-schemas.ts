@@ -8,6 +8,7 @@
  */
 
 import { Type } from "typebox";
+import { stringEnum } from "./string-enum.ts";
 import { TALK_MAX_CHARS, WORKTREE_FILE_CATEGORIES } from "../rack/rack-protocol.ts";
 import { BOARD_PREVIEW_CHARS, BOARD_WRITE_MAX_CHARS, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "../workflow/board-edit.ts";
 import { PLAN_MAX_STEPS, PLAN_MIN_STEPS, PLAN_NOTE_MAX_CHARS, PLAN_STEP_TITLE_MAX_CHARS } from "../workflow/task-plan.ts";
@@ -21,7 +22,7 @@ export type ToolScope = "boss" | "member";
 function makeDeptBaseFields(scope: ToolScope) {
 	const isBoss = scope === "boss";
 	return {
-		action: Type.Enum(["create", "move", "lead", "dissolve", "transfer"], {
+		action: stringEnum(["create", "move", "lead", "dissolve", "transfer"], {
 			description: isBoss
 				? "create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only, transfer=hand live workflows (+ optional members & worktrees) to a dept manager with preview:true (live leave is CLI-only /ordon dept suspend)"
 				: "create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only, transfer=hand live workflows (+ optional members & worktrees) to a direct sub-dept manager with preview:true (live leave is CLI-only /ordon dept suspend)",
@@ -125,7 +126,7 @@ const sharedNoteFields = {
 export const bossNoteParametersSchema = Type.Object({
 	target: Type.String({ minLength: 1, description: "Member name or codename" }),
 	...sharedNoteFields,
-	mode: Type.Optional(Type.Enum(["prepend", "replace"], { description: "prepend (default, newest-first, 4k cap) or replace" })),
+	mode: Type.Optional(stringEnum(["prepend", "replace"], { description: "prepend (default, newest-first, 4k cap) or replace" })),
 });
 
 export const memberNoteParametersSchema = Type.Object({
@@ -149,7 +150,7 @@ export function noteToolDocs(scope: ToolScope): { description: string } {
 function makeBgTaskParametersSchema(scope: ToolScope) {
 	return Type.Object({
 		action: Type.Optional(
-			Type.Enum(["start", "list", "status", "cancel"], {
+			stringEnum(["start", "list", "status", "cancel"], {
 				description: "start=launch detached command (default with command), list=running/recent, status=tail log, cancel=kill",
 			}),
 		),
@@ -180,7 +181,7 @@ export const memberBgTaskParametersSchema = makeBgTaskParametersSchema("member")
 /** Tailored minimal `bg_task` schema for leaf roles (`worker` / `reviewer` / `explorer`): bound to own workspace, max 1 active, no `wfId`/`snapshotId`. */
 export const leafBgTaskParametersSchema = Type.Object({
 	action: Type.Optional(
-		Type.Enum(["start", "status", "cancel"], {
+		stringEnum(["start", "status", "cancel"], {
 			description: "start=queue/run heavy command in background (default with command), status=check state & tail log (default without command), cancel=abort/kill",
 		}),
 	),
@@ -284,7 +285,7 @@ export const planStepSchema = Type.Object({
 		maxLength: PLAN_STEP_TITLE_MAX_CHARS,
 		description: "Short verb-object phrase (no numbering or code)",
 	}),
-	status: Type.Enum(["pending", "in_progress", "done"], {
+	status: stringEnum(["pending", "in_progress", "done"], {
 		description: "At most 1 in_progress",
 	}),
 });
@@ -402,7 +403,7 @@ export function talkToolDocs(
 
 export const worktreeShowFields = {
 	detail: Type.Optional(
-		Type.Enum(["summary", "full"], {
+		stringEnum(["summary", "full"], {
 			description: "show: summary=file counts (batch default), full=paginated diff (single default)",
 		}),
 	),
@@ -413,7 +414,7 @@ export const worktreeShowFields = {
 		}),
 	),
 	include: Type.Optional(
-		Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
+		Type.Array(stringEnum([...WORKTREE_FILE_CATEGORIES]), {
 			minItems: 1,
 			description: "show: category filter (default: all, priority-ordered)",
 		}),

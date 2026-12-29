@@ -18,6 +18,7 @@ import { setCardLang } from "../../src/tools/card-lang.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberTools } from "../../src/tools/member/index.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "../../src/tools/member/plan.ts";
+import { stringEnum } from "../../src/tools/string-enum.ts";
 import {
 	bossCreateWfParametersSchema,
 	bossFinishWfParametersSchema,
@@ -402,6 +403,76 @@ describe("render-result-context-is-error", () => {
 					).toBeLessThanOrEqual(600);
 				}
 			}
+		});
+
+		it("types every string enum across all registered Boss and Member tool schemas and preserves accepted values", () => {
+			const enumPaths: string[] = [];
+			const walkStringEnums = (root: unknown, rootPath: string): void => {
+				const visit = (node: unknown, path: string): void => {
+					if (!node || typeof node !== "object") return;
+					if (Array.isArray(node)) {
+						node.forEach((item, index) => visit(item, `${path}[${index}]`));
+						return;
+					}
+					const rec = node as Record<string, unknown>;
+					if (Array.isArray(rec.enum)) {
+						enumPaths.push(path);
+						expect(rec.enum.length, `${path} enum must not be empty`).toBeGreaterThan(0);
+						expect(
+							rec.enum.every((value) => typeof value === "string"),
+							`${path} must remain a string enum`,
+						).toBe(true);
+						expect(rec.type, `${path} string enum must carry explicit type: "string"`).toBe("string");
+					}
+					for (const [key, value] of Object.entries(rec)) visit(value, `${path}.${key}`);
+				};
+				visit(root, rootPath);
+			};
+
+			const schemas: Array<{ name: string; parameters?: unknown }> = [];
+			registerBossTools(
+				{ registerTool: (def: { name: string; parameters?: unknown }) => schemas.push({ name: def.name, parameters: def.parameters }) } as never,
+				() => ({}) as never,
+				() => {},
+				() => undefined,
+			);
+			for (const role of ["manager", "worker", "reviewer", "explorer"] as const) {
+				for (const def of createMemberTools(
+					[...ROLE_TOOLS[role]],
+					1,
+					role,
+					"delivery",
+					() => true,
+					() => undefined,
+					() => "",
+					() => [],
+					"parent-dept",
+					async () => ({ ok: true, text: "" }),
+				)) {
+					schemas.push({ name: `${role}:${def.name}`, parameters: def.parameters });
+				}
+			}
+
+			for (const { name, parameters } of schemas) {
+				expect(parameters, `${name} must expose a parameter schema`).toBeTypeOf("object");
+				walkStringEnums(parameters, name);
+			}
+			for (const tool of ["pool", "wait", "worktree", "report", "deliver", "hire", "dept", "bg_task", "plan", "create_wf", "update_wf", "finish_wf", "get_wf"]) {
+				expect(
+					enumPaths.some((path) => path.startsWith(`${tool}.`) || path.includes(`:${tool}.`)),
+					`${tool} must expose at least one typed string enum (regression walk coverage)`,
+				).toBe(true);
+			}
+
+			const helperSchema = stringEnum(["alpha", "beta"], { description: "pick one" });
+			const actions: ["alpha", "beta"] = helperSchema.enum;
+			const helperRaw = helperSchema as unknown as { type?: string; description?: string };
+			expect(actions).toEqual(["alpha", "beta"]);
+			expect(helperRaw.type).toBe("string");
+			expect(helperRaw.description).toBe("pick one");
+			expect(Value.Check(helperSchema, "alpha")).toBe(true);
+			expect(Value.Check(helperSchema, "gamma")).toBe(false);
+			expect(Value.Check(helperSchema, 1)).toBe(false);
 		});
 
 		it("normalizes bare strings, legacy edge objects, and null/delete waiting-node removals via prepareArguments and runtime updateWf", async () => {

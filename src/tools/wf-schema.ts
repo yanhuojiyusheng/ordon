@@ -5,8 +5,9 @@
  * Zero heavy dependencies so strip-types rack modules can import it directly.
  */
 
-import { Type, type Static, type TEnum, type TRecord, type TSchema } from "typebox";
+import { Type, type Static, type TRecord, type TSchema } from "typebox";
 import type { ContextMode } from "../rack/rack-protocol.ts";
+import { stringEnum } from "./string-enum.ts";
 import { parseWriteScopeShorthand } from "../workflow/brief.ts";
 import {
 	MAX_GRAPH_NODES,
@@ -32,22 +33,6 @@ export const WF_REF_GRAMMAR = '"<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|r
 /** Shared SSOT Arrow DSL grammar for directed workflow edges. */
 export const EDGE_DSL_GRAMMAR =
 	'Arrow DSL: "a -> b -> c", "{a, b} -> c", "src#item -> fix (pass|fail|always, max=1..5, failFast|drain, pipe=summary|full|none, group=id)", or "<wfId> -> b"';
-
-/**
- * Standard JSON Schema string enum (`{ type: "string", enum: [...] }`).
- *
- * TypeBox 1.x `Type.Enum([...])` omits `type: "string"`, which causes OpenAPI 3.0 sanitizers
- * and Jinja tool-prompt templates that branch on `param.type` to drop or untype enum fields.
- */
-function stringEnum<const T extends readonly string[]>(
-	values: T,
-	options?: { description?: string },
-): TEnum<[...T]> {
-	return {
-		...Type.Enum([...values], options),
-		type: "string",
-	} as unknown as TEnum<[...T]>;
-}
 
 /**
  * Standard JSON Schema string-keyed map (`{ type: "object", additionalProperties: value }`).

@@ -7,6 +7,7 @@
  */
 
 import { Type, type Static } from "typebox";
+import { stringEnum } from "./string-enum.ts";
 import type { HireDepartmentExistingMove, HirePoolAttachment, RackEvent } from "../rack/rack-protocol.ts";
 import type { HireInput } from "../workflow/runtime-types.ts";
 
@@ -48,7 +49,7 @@ function makePersonFields(describe: boolean, scope: HireToolScope) {
 
 const barePoolPersonFields = makeBaseIdentityFields(false, "boss");
 const barePersonFields = makePersonFields(false, "boss");
-const bareStaffRoleField = Type.Optional(Type.Enum(["worker", "reviewer", "explorer"]));
+const bareStaffRoleField = Type.Optional(stringEnum(["worker", "reviewer", "explorer"]));
 const bareStaffSchema = Type.Object({ ...barePersonFields, role: bareStaffRoleField });
 
 function makePoolSchema(scope: HireToolScope) {
@@ -60,7 +61,7 @@ function makePoolSchema(scope: HireToolScope) {
 	return Type.Object({
 		name: Type.String({ minLength: 1, description: `Pool name (1-32 ASCII chars; ${where})` }),
 		role: Type.Optional(
-			Type.Enum(["worker", "reviewer", "explorer"], {
+			stringEnum(["worker", "reviewer", "explorer"], {
 				description: "Homogeneous leaf role (required when creating a new pool)",
 			}),
 		),
@@ -102,7 +103,7 @@ export const bossHireParametersSchema = Type.Object({
 			Type.Object({
 				...makePersonFields(true, "boss"),
 				role: Type.Optional(
-					Type.Enum(["manager", "worker", "reviewer", "explorer"], { description: HIRE_ROLE_DESCRIPTION }),
+					stringEnum(["manager", "worker", "reviewer", "explorer"], { description: HIRE_ROLE_DESCRIPTION }),
 				),
 				department: Type.Optional(
 					Type.String({
@@ -141,7 +142,7 @@ export const memberHireParametersSchema = Type.Object({
 		Type.Array(
 			Type.Object({
 				...makePersonFields(true, "member"),
-				role: Type.Optional(Type.Enum(["worker", "reviewer", "explorer"], { description: HIRE_ROLE_DESCRIPTION })),
+				role: Type.Optional(stringEnum(["worker", "reviewer", "explorer"], { description: HIRE_ROLE_DESCRIPTION })),
 			}),
 			{ description: "Direct department staff to hire" },
 		),

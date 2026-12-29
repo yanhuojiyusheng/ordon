@@ -1,5 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { stringEnum } from "../string-enum.ts";
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { refused, type EmitMemberEvent } from "./request.ts";
 
@@ -13,12 +14,12 @@ const parameters = Type.Object({
 		description: "Concise milestone update or blocker details (markdown; use deliver for finished work)",
 	}),
 	taskId: Type.Optional(Type.String({ description: "Related task ID from [TASKS] (routes to its assigner)" })),
-	kind: Type.Enum(["progress", "blocker"], {
+	kind: stringEnum(["progress", "blocker"], {
 		description: "progress=mid-task milestone/batch update, blocker=hard blocker needing superior involvement",
 	}),
-	to: Type.Optional(Type.Enum(["up", "boss"], { description: 'Default "up"; "boss" for escalation' })),
+	to: Type.Optional(stringEnum(["up", "boss"], { description: 'Default "up"; "boss" for escalation' })),
 	severity: Type.Optional(
-		Type.Enum(["normal", "critical"], {
+		stringEnum(["normal", "critical"], {
 			description: 'Default "normal"; department members/sub-managers must set "critical" + reason with to="boss"',
 		}),
 	),

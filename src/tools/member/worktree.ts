@@ -2,10 +2,11 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { WorktreeFileCategory } from "../../rack/rack-protocol.ts";
 import { dedupeWorktreeIds, worktreeShowFields } from "../org-tool-schemas.ts";
+import { stringEnum } from "../string-enum.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const managerParameters = Type.Object({
-	action: Type.Enum(["list", "show", "snapshot", "init", "commit", "merge", "sync", "drop", "prune"], {
+	action: stringEnum(["list", "show", "snapshot", "init", "commit", "merge", "sync", "drop", "prune"], {
 		description:
 			"list=dept worktrees, show=diffs or integration conflict preview, snapshot=materialize clean combined checkout (snap-*) for bg_task verification, init=create dept worktree, commit=create a host-proxied git commit on your own dept-* or bound wf-* worktree (sandboxes mount shared .git read-only), merge=merge sub-dept branch or verified sub-dept snap-* snapshot into dept branch (use finish_wf for wf-*), sync=pull latest baseline into own dept-* (omit id) or idle dept wf-* worktree(s), drop=remove snapshot/scratch/orphan, prune=clean stale/idle snapshots",
 	}),
@@ -31,7 +32,7 @@ const managerParameters = Type.Object({
 		}),
 	),
 	strategy: Type.Optional(
-		Type.Enum(["no-ff", "linear"], {
+		stringEnum(["no-ff", "linear"], {
 			description: "merge, snapshot, or show(integration) (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
 		}),
 	),
@@ -53,7 +54,7 @@ const managerParameters = Type.Object({
 		}),
 	),
 	onConflict: Type.Optional(
-		Type.Enum(["abort", "keep"], {
+		stringEnum(["abort", "keep"], {
 			description:
 				"sync (single target only): abort=roll back cleanly on conflict (default for wf-* and always used for batch ids), keep=leave conflict markers in worktree for resolution (default for dept-*)",
 		}),
@@ -66,7 +67,7 @@ const managerParameters = Type.Object({
 });
 
 const workerParameters = Type.Object({
-	action: Type.Enum(["list", "show", "create", "commit", "drop"], {
+	action: stringEnum(["list", "show", "create", "commit", "drop"], {
 		description:
 			"list=your worktrees, show=diffs, create=scratch worktree in own folder (max 2/task), commit=create a host-proxied git commit on your own active task or scratch worktree (sandboxes mount shared .git read-only; omit files to commit all project changes or pass files for atomic per-unit commits), drop=delete own scratch worktree",
 	}),
