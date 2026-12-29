@@ -16,6 +16,7 @@ import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
 import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.js";
 import { readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import type { DeliveryTreeProvenance } from "../../src/workflow/tree-provenance.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
@@ -3386,5 +3387,155 @@ describe("content-addressed delivery-to-verification tree provenance", () => {
 		expect(staleProv?.staleFrom?.verifiedTree).toBe(verifiedTree);
 		expect(staleProv?.staleFrom?.verificationIds).toContain(`${wfId}/review`);
 		for (const release of holdGates) release();
+	});
+});
+
+describe("selective department squash merge & manager commit Ordon-Unit auto-trailer", () => {
+	it("squashes selected units (including stacked edits to the same file) into one commit while leaving other units untouched, and rejects dirty dept worktrees", async () => {
+		const dir = freshTemplateRepo("dept-selective-squash", {
+			branch: "master",
+			files: { "editor.ts": "export const v = 0;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "m1", codename: "Lead", role: "manager", department: "web" }]);
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		const deptRes = rt.ensureDepartmentWorktree("web", { owner: "m1" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+
+		const addCommit = (file: string, content: string, msg: string): void => {
+			writeFileSync(join(deptWt!.path, file), content, "utf8");
+			git(deptWt!.path, ["add", file]);
+			git(deptWt!.path, ["commit", "-m", msg]);
+		};
+		// Two stacked commits touching the same file for wf-a, plus an unrelated wf-b commit.
+		addCommit("editor.ts", "export const v = 1;\nexport const a = 1;\n", "fix(editor): step 1\n\nOrdon-Unit: wf-a1");
+		addCommit("other.ts", "export const b = 99;\n", "feat(other): unrelated work\n\nOrdon-Unit: wf-b1");
+		addCommit("editor.ts", "export const v = 2;\nexport const a = 1;\nexport const a2 = 2;\n", "fix(editor): step 2\n\nOrdon-Unit: wf-a2");
+
+		// Dirty dept worktree must fail closed before modifying master.
+		writeFileSync(join(deptWt!.path, "uncommitted.txt"), "wip\n", "utf8");
+		const headBeforeDirty = git(dir, ["rev-parse", "HEAD"]);
+		const dirtyRes = await rt.linearMergeDepartmentWorktree(deptWt!.taskId, {
+			units: ["wf-a1", "wf-a2"],
+			mode: "squash",
+			message: "fix(editor): combined squash",
+			keepWorktree: true,
+		});
+		expect(dirtyRes.ok).toBe(false);
+		expect(dirtyRes.message).toContain("uncommitted changes");
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(headBeforeDirty);
+		rmSync(join(deptWt!.path, "uncommitted.txt"));
+
+		// Clean selective squash of wf-a1 + wf-a2 only.
+		const squashRes = await rt.linearMergeDepartmentWorktree(deptWt!.taskId, {
+			units: ["wf-a1", "wf-a2"],
+			mode: "squash",
+			message: "fix(editor): combined squash",
+			keepWorktree: true,
+		});
+		expect(squashRes.ok, squashRes.message).toBe(true);
+		expect(squashRes.keepWorktree).toBe(true);
+		expect(squashRes.heldBackUnits).toEqual(["wf-b1"]);
+		expect(squashRes.landedUnits.map((u) => u.unitId)).toEqual(["wf-a1", "wf-a2"]);
+		// Exactly ONE new commit on master!
+		expect(git(dir, ["rev-list", "--count", `${headBeforeDirty}..HEAD`])).toBe("1");
+		const commitBody = git(dir, ["log", "-1", "--format=%B"]);
+		expect(commitBody).toContain("fix(editor): combined squash");
+		expect(commitBody).toContain("Ordon-Unit: wf-a1");
+		expect(commitBody).toContain("Ordon-Unit: wf-a2");
+		// wf-a changes landed; wf-b did NOT land; dept worktree stayed open!
+		expect(readFileSync(join(dir, "editor.ts"), "utf8")).toContain("export const a2 = 2;");
+		expect(existsSync(join(dir, "other.ts"))).toBe(false);
+		expect(rt.worktreeOf(deptWt!.taskId)).toBeDefined();
+		expect(existsSync(deptWt!.path)).toBe(true);
+
+		// Subsequent inspection marks wf-a1 and wf-a2 as confirmed landed and leaves only wf-b1 ready.
+		const afterReport = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: rt.worktreeOf(deptWt!.taskId)!,
+			departmentName: "web",
+		});
+		expect(afterReport.ok, afterReport.error).toBe(true);
+		expect(afterReport.readyUnits.map((u) => u.unitId)).toEqual(["wf-b1"]);
+		expect(afterReport.landedUnits.map((u) => u.unitId)).toEqual(["wf-a1", "wf-a2"]);
+	});
+
+	it("auto-stamps Ordon-Unit trailer on direct manager worktree commits when a sole active incoming workflow task exists", async () => {
+		const dir = freshTemplateRepo("dept-commit-auto-trailer", {
+			branch: "master",
+			files: { "base.ts": "export const base = 1;\n" },
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "init",
+		});
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "mgr", codename: "Lead", role: "manager", department: "web" }]);
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		const deptRes = rt.ensureDepartmentWorktree("web", { owner: "mgr" });
+		expect(deptRes.ok, deptRes.message).toBe(true);
+		const deptWt = deptRes.ok ? deptRes.record : undefined;
+		expect(deptWt).toBeDefined();
+
+		// Seed a sole active incoming workflow task targeting `mgr`.
+		const now = Date.now();
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					"wf-112233-mgr",
+					{
+						taskId: "wf-112233-mgr",
+						workflowId: "wf-112233",
+						target: "mgr",
+						assigner: "boss",
+						assignerLabel: "Boss",
+						text: "Fix editor toolbar",
+						reportPath: join(paths.members, "mgr", "reports", "wf-112233-mgr.md"),
+						state: "active",
+						summary: "Fix editor toolbar",
+						createdAt: now,
+						updatedAt: now,
+					},
+				],
+			]),
+		);
+
+		writeFileSync(join(deptWt!.path, "toolbar.ts"), "export const toolbar = true;\n", "utf8");
+		const commitReply = await rt.handleMemberRpc("mgr", {
+			kind: "worktree",
+			requestId: "req-mgr-commit-1",
+			generation: 1,
+			action: "commit",
+			message: "fix(editor): add toolbar button",
+		});
+		expect(commitReply.ok, commitReply.text).toBe(true);
+		const msgBody = git(deptWt!.path, ["log", "-1", "--format=%B"]);
+		expect(msgBody).toContain("fix(editor): add toolbar button");
+		expect(msgBody).toContain("Ordon-Unit: wf-112233");
 	});
 });

@@ -8,6 +8,7 @@ import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs, MANAGER_OWN_BOARD_PREVIEW_CHARS } from "../board-edit.js";
 import { appendCompactCapacityLine } from "../capacity.js";
+import { extractUnitTrailers, ORDON_UNIT_TRAILER } from "../dept-unit-inspect.js";
 import { ownWorkflow, readWorkflowLedgerStrict, workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
@@ -949,7 +950,22 @@ export async function executeMemberWorktree(
 					}
 				: undefined;
 		const rebindTaskIds = [matchedTask?.taskId, matchedTask?.workflowId].filter((id): id is string => Boolean(id));
-		const committed = host.commitWorktree(targetRecord.taskId, commitMsg, {
+		let effectiveCommitMsg = commitMsg;
+		if (isDepartmentWorktree(targetRecord) && extractUnitTrailers(commitMsg).length === 0) {
+			const activeUnitIds = new Set(
+				ownOpen
+					.filter((t) => t.state === "active" && !t.reportedDone && !t.readOnly)
+					.map((t) => t.workflowId ?? t.taskId)
+					.filter((id): id is string => Boolean(id)),
+			);
+			if (activeUnitIds.size === 1) {
+				const [soleUnitId] = activeUnitIds;
+				if (soleUnitId) {
+					effectiveCommitMsg = `${commitMsg}\n\n${ORDON_UNIT_TRAILER}: ${soleUnitId}`;
+				}
+			}
+		}
+		const committed = host.commitWorktree(targetRecord.taskId, effectiveCommitMsg, {
 			...(event.files !== undefined ? { files: event.files } : {}),
 			...(validateFiles ? { validateFiles } : {}),
 			...(rebindTaskIds.length > 0 ? { rebindTaskIds } : {}),

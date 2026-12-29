@@ -3892,6 +3892,8 @@ export class OrdonRuntime {
 		options: {
 			targetDir?: string;
 			units?: readonly string[];
+			mode?: "linear" | "squash";
+			message?: string;
 			keepWorktree?: boolean;
 			requester?: string;
 			snapshotVerification?: SnapshotMergeVerification;

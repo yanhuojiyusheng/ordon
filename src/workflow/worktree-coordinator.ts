@@ -414,6 +414,8 @@ export class WorktreeCoordinator {
 		options: {
 			targetDir?: string;
 			units?: readonly string[];
+			mode?: "linear" | "squash";
+			message?: string;
 			keepWorktree?: boolean;
 			requester?: string;
 			mainWriter?: string;

@@ -101,6 +101,29 @@ function buildLinearCommitMessage(unit: DepartmentDeliveryUnit): string {
 	return bodyLines.length > 0 ? `${cleanSubject}\n\n${bodyLines.join("\n\n")}` : cleanSubject;
 }
 
+function buildSquashUnitsCommitMessage(
+	selected: readonly DepartmentDeliveryUnit[],
+	customMessage: string | undefined,
+	departmentName: string,
+): string {
+	const fallbackSubject =
+		selected.length === 1
+			? selected[0]!.title || selected[0]!.subject || `ordon: ${selected[0]!.unitId}`
+			: `ordon(${departmentName}): merge ${selected.map((u) => u.unitId).join(", ")}`;
+	const cleanBase = redactCommandSecrets(customMessage?.trim() || fallbackSubject).trim();
+	const existingTrailers = new Set(extractUnitTrailers(cleanBase));
+	const trailerLines: string[] = [];
+	for (const unit of selected) {
+		for (const id of [unit.unitId, ...(unit.wfId && unit.wfId !== unit.unitId ? [unit.wfId] : [])]) {
+			if (!existingTrailers.has(id)) {
+				existingTrailers.add(id);
+				trailerLines.push(`${ORDON_UNIT_TRAILER}: ${id}`);
+			}
+		}
+	}
+	return trailerLines.length > 0 ? `${cleanBase}\n\n${trailerLines.join("\n")}` : cleanBase;
+}
+
 /** Shared unit selection & validation used by both `previewDepartmentLinearUnits` and `linearMergeDepartmentUnits`. */
 function resolveSelectedDepartmentUnits(
 	report: DepartmentDeliveryReport,
@@ -355,6 +378,8 @@ export function linearMergeDepartmentUnits(options: {
 	deptRecord: WorktreeRecord;
 	departmentName: string;
 	units?: readonly string[];
+	mode?: "linear" | "squash";
+	message?: string;
 	keepWorktree?: boolean;
 	allowDirtyMain?: boolean;
 	teamName?: string;
@@ -362,6 +387,9 @@ export function linearMergeDepartmentUnits(options: {
 	snapshotVerification?: SnapshotMergeVerification;
 }): LinearDepartmentMergeResult {
 	const { targetDir, deptRecord, departmentName, wfHistory, snapshotVerification } = options;
+	const mergeMode: "linear" | "squash" = options.mode === "squash" ? "squash" : "linear";
+	const modeLabelEn = mergeMode === "squash" ? "selective squash merge" : "linear merge";
+	const modeLabelZh = mergeMode === "squash" ? "选择性 squash 合并" : "linear 合并";
 	const fail = (message: string, messageZh: string): LinearDepartmentMergeResult => ({
 		ok: false,
 		landedUnits: [],
@@ -375,8 +403,8 @@ export function linearMergeDepartmentUnits(options: {
 	const pending = pendingGitState(targetDir);
 	if (pending) {
 		return fail(
-			`Target directory ${targetDir} has an unfinished Git ${pending.kind}; resolve it before linear merge.`,
-			`目标目录 ${targetDir} 存在未完成的 Git ${pending.kind}，请先处理后再执行 linear 合并。`,
+			`Target directory ${targetDir} has an unfinished Git ${pending.kind}; resolve it before ${modeLabelEn}.`,
+			`目标目录 ${targetDir} 存在未完成的 Git ${pending.kind}，请先处理后再执行${modeLabelZh}。`,
 		);
 	}
 	const branchRefusal = checkMergeTargetBranch(
@@ -389,14 +417,14 @@ export function linearMergeDepartmentUnits(options: {
 		const dirty = dirtyProjectFiles(targetDir);
 		if (!dirty.ok) {
 			return fail(
-				`Cannot read working tree status of ${targetDir}; linear merge refused.`,
-				`无法读取 ${targetDir} 的工作区状态，已拒绝 linear 合并。`,
+				`Cannot read working tree status of ${targetDir}; ${modeLabelEn} refused.`,
+				`无法读取 ${targetDir} 的工作区状态，已拒绝${modeLabelZh}。`,
 			);
 		}
 		if (dirty.files.length > 0) {
 			return fail(
-				`Target directory ${targetDir} has uncommitted changes (${dirty.files.length + dirty.more} file(s)); commit or stash before linear merge.`,
-				`目标目录 ${targetDir} 存在未提交改动（共 ${dirty.files.length + dirty.more} 个文件），请先提交或暂存后再执行 linear 合并。`,
+				`Target directory ${targetDir} has uncommitted changes (${dirty.files.length + dirty.more} file(s)); commit or stash before ${modeLabelEn}.`,
+				`目标目录 ${targetDir} 存在未提交改动（共 ${dirty.files.length + dirty.more} 个文件），请先提交或暂存后再执行${modeLabelZh}。`,
 			);
 		}
 	}
@@ -406,15 +434,15 @@ export function linearMergeDepartmentUnits(options: {
 		const deptPending = pendingGitState(deptRecord.path);
 		if (deptPending) {
 			return fail(
-				`Refused: department worktree ${deptRecord.taskId} (${deptRecord.path}) has an unfinished Git ${deptPending.kind}; resolve it in the department branch or use a whole squash/no-ff merge.`,
-				`拒绝：部门工作树 ${deptRecord.taskId}（${deptRecord.path}）存在未完成的 Git ${deptPending.kind}；请先在部门分支内处理收口，或改用常规全量 squash/no-ff 合入。`,
+				`Refused: department worktree ${deptRecord.taskId} (${deptRecord.path}) has an unfinished Git ${deptPending.kind}; resolve it in the department branch before merging.`,
+				`拒绝：部门工作树 ${deptRecord.taskId}（${deptRecord.path}）存在未完成的 Git ${deptPending.kind}；请先在部门分支内处理收口后再合入。`,
 			);
 		}
 		const deptDirty = dirtyProjectFiles(deptRecord.path);
 		if (!deptDirty.ok) {
 			return fail(
-				`Refused: cannot read working tree status of department worktree ${deptRecord.taskId} (${deptRecord.path}); linear merge aborted to protect uncommitted work.`,
-				`拒绝：无法读取部门工作树 ${deptRecord.taskId}（${deptRecord.path}）的工作区状态；为保护未提交改动，已拒绝 linear 合入。`,
+				`Refused: cannot read working tree status of department worktree ${deptRecord.taskId} (${deptRecord.path}); ${modeLabelEn} aborted to protect uncommitted work.`,
+				`拒绝：无法读取部门工作树 ${deptRecord.taskId}（${deptRecord.path}）的工作区状态；为保护未提交改动，已拒绝${modeLabelZh}。`,
 			);
 		}
 		if (deptDirty.files.length > 0) {
@@ -422,8 +450,8 @@ export function linearMergeDepartmentUnits(options: {
 			const sample = deptDirty.files.slice(0, 5).join(", ");
 			const moreSuffix = deptDirty.more > 0 ? ` (+${deptDirty.more} more)` : "";
 			return fail(
-				`Refused: department worktree ${deptRecord.taskId} has uncommitted changes (${count} file(s): ${sample}${moreSuffix}). Linear merge only replays committed units; commit/settle them in the department branch or use a whole squash/no-ff merge.`,
-				`拒绝：部门工作树 ${deptRecord.taskId} 存在未提交改动（共 ${count} 个文件：${sample}${moreSuffix}）。linear 合并仅重放已提交单元；请先在部门分支提交/收口，或改用常规全量 squash/no-ff 合入。`,
+				`Refused: department worktree ${deptRecord.taskId} has uncommitted changes (${count} file(s): ${sample}${moreSuffix}). ${mergeMode === "squash" ? "Selective squash merge" : "Linear merge"} only replays committed units; commit/settle them in the department branch before merging.`,
+				`拒绝：部门工作树 ${deptRecord.taskId} 存在未提交改动（共 ${count} 个文件：${sample}${moreSuffix}）。${modeLabelZh}仅重放已提交单元；请先在部门分支提交或清理后再合入。`,
 			);
 		}
 		deptHasIgnoredArtifacts = shouldKeepWorktree(ignoredArtifacts(deptRecord.path));
@@ -548,65 +576,149 @@ export function linearMergeDepartmentUnits(options: {
 	const landed: Array<{ unitId: string; title: string; commit: string }> = [];
 	const landingRecords: WorktreeLandingRecord[] = [];
 	const landedAt = Date.now();
-	for (const unit of selected) {
-		const cpArgs = unit.isMergeCommit
-			? ["cherry-pick", "--no-commit", "-m", "1", unit.sha]
-			: ["cherry-pick", "--no-commit", unit.sha];
-		const cp = runGit(targetDir, cpArgs);
-		if (cp.status !== 0) {
-			rollback();
-			const detail = redactCommandSecrets((cp.stderr || cp.stdout || "cherry-pick failed").trim());
-			return fail(
-				`Linear merge failed while replaying unit ${unit.unitId} (${unit.shortSha}); rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
-				`重放单元 ${unit.unitId}（${unit.shortSha}）时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
-			);
+	let squashCommitShort = "";
+
+	if (mergeMode === "squash") {
+		// Replay every selected unit sequentially onto `headBefore` (so stacked edits across multiple units touch
+		// the same files cleanly without index conflicts), then collapse into ONE single squash commit carrying
+		// `Ordon-Unit:` trailers for every unit in `selected`.
+		let anyChange = false;
+		for (const unit of selected) {
+			const cpArgs = unit.isMergeCommit
+				? ["cherry-pick", "--no-commit", "-m", "1", unit.sha]
+				: ["cherry-pick", "--no-commit", unit.sha];
+			const cp = runGit(targetDir, cpArgs);
+			if (cp.status !== 0) {
+				rollback();
+				const detail = redactCommandSecrets((cp.stderr || cp.stdout || "cherry-pick failed").trim());
+				return fail(
+					`Selective squash merge failed while replaying unit ${unit.unitId} (${unit.shortSha}); rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+					`选择性 squash 合并在重放单元 ${unit.unitId}（${unit.shortSha}）时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+				);
+			}
+			const stagedDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
+			if (stagedDiff.status === 0) {
+				runGit(targetDir, ["reset", "--mixed", "HEAD"]);
+				continue;
+			}
+			anyChange = true;
+			const stepCommit = runGit(targetDir, ["commit", "--only", "-m", `ordon-replay: ${unit.unitId}`, "--", ...PROJECT_PATHS]);
+			if (stepCommit.status !== 0) {
+				rollback();
+				const detail = redactCommandSecrets((stepCommit.stderr || stepCommit.stdout || "intermediate commit failed").trim());
+				return fail(
+					`Selective squash merge failed while staging unit ${unit.unitId}; rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+					`选择性 squash 合并在暂存单元 ${unit.unitId} 时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+				);
+			}
 		}
-		const stagedDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
-		if (stagedDiff.status === 0) {
-			// Empty net delta (already equivalent on base); clear any CHERRY_PICK_HEAD cleanly and continue.
-			runGit(targetDir, ["reset", "--mixed", "HEAD"]);
-			const currentTargetHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+
+		if (anyChange) {
+			const resetSoft = runGit(targetDir, ["reset", "--soft", headBefore]);
+			if (resetSoft.status !== 0) {
+				rollback();
+				const detail = redactCommandSecrets((resetSoft.stderr || resetSoft.stdout || "git reset --soft failed").trim());
+				return fail(
+					`Selective squash merge failed while collapsing commits; rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+					`选择性 squash 合并在折叠提交时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+				);
+			}
+			const netDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
+			if (netDiff.status !== 0) {
+				const squashMsg = buildSquashUnitsCommitMessage(selected, options.message, departmentName);
+				const committed = runGit(targetDir, ["commit", "--only", "-m", squashMsg, "--", ...PROJECT_PATHS]);
+				if (committed.status !== 0) {
+					rollback();
+					const detail = redactCommandSecrets((committed.stderr || committed.stdout || "squash commit failed").trim());
+					return fail(
+						`Selective squash merge failed while committing onto ${report.baseBranch}; rolled back cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+						`选择性 squash 合并在提交到 ${report.baseBranch} 时失败，已干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+					);
+				}
+				squashCommitShort = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
+			}
+		}
+
+		const currentTargetHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+		const targetTree = headTreeOf(targetDir);
+		for (const unit of selected) {
 			if (currentTargetHead) {
-				const targetTree = headTreeOf(targetDir);
 				landingRecords.push({
 					unitId: unit.unitId,
 					sourceCommit: unit.sha,
 					targetBranch: report.baseBranch,
 					targetCommit: currentTargetHead,
 					...(targetTree ? { targetTree } : {}),
+					strategy: "squash",
+					scope: "unit",
+					at: landedAt,
+				});
+			}
+			if (squashCommitShort) {
+				landed.push({ unitId: unit.unitId, title: unit.title, commit: squashCommitShort });
+			}
+		}
+	} else {
+		for (const unit of selected) {
+			const cpArgs = unit.isMergeCommit
+				? ["cherry-pick", "--no-commit", "-m", "1", unit.sha]
+				: ["cherry-pick", "--no-commit", unit.sha];
+			const cp = runGit(targetDir, cpArgs);
+			if (cp.status !== 0) {
+				rollback();
+				const detail = redactCommandSecrets((cp.stderr || cp.stdout || "cherry-pick failed").trim());
+				return fail(
+					`Linear merge failed while replaying unit ${unit.unitId} (${unit.shortSha}); rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+					`重放单元 ${unit.unitId}（${unit.shortSha}）时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+				);
+			}
+			const stagedDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
+			if (stagedDiff.status === 0) {
+				// Empty net delta (already equivalent on base); clear any CHERRY_PICK_HEAD cleanly and continue.
+				runGit(targetDir, ["reset", "--mixed", "HEAD"]);
+				const currentTargetHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+				if (currentTargetHead) {
+					const targetTree = headTreeOf(targetDir);
+					landingRecords.push({
+						unitId: unit.unitId,
+						sourceCommit: unit.sha,
+						targetBranch: report.baseBranch,
+						targetCommit: currentTargetHead,
+						...(targetTree ? { targetTree } : {}),
+						strategy: "linear",
+						scope: "unit",
+						at: landedAt,
+					});
+				}
+				continue;
+			}
+			const msg = buildLinearCommitMessage(unit);
+			const committed = runGit(targetDir, ["commit", "--only", "-m", msg, "--", ...PROJECT_PATHS]);
+			if (committed.status !== 0) {
+				rollback();
+				const detail = redactCommandSecrets((committed.stderr || committed.stdout || "commit failed").trim());
+				return fail(
+					`Linear merge failed while committing unit ${unit.unitId}; rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
+					`提交单元 ${unit.unitId} 时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
+				);
+			}
+			const newSha = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
+			const fullSha = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+			if (fullSha) {
+				const targetTree = headTreeOf(targetDir);
+				landingRecords.push({
+					unitId: unit.unitId,
+					sourceCommit: unit.sha,
+					targetBranch: report.baseBranch,
+					targetCommit: fullSha,
+					...(targetTree ? { targetTree } : {}),
 					strategy: "linear",
 					scope: "unit",
 					at: landedAt,
 				});
 			}
-			continue;
+			landed.push({ unitId: unit.unitId, title: unit.title, commit: newSha });
 		}
-		const msg = buildLinearCommitMessage(unit);
-		const committed = runGit(targetDir, ["commit", "--only", "-m", msg, "--", ...PROJECT_PATHS]);
-		if (committed.status !== 0) {
-			rollback();
-			const detail = redactCommandSecrets((committed.stderr || committed.stdout || "commit failed").trim());
-			return fail(
-				`Linear merge failed while committing unit ${unit.unitId}; rolled back ${report.baseBranch} cleanly to ${headBefore.slice(0, 7)}:\n${detail}`,
-				`提交单元 ${unit.unitId} 时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
-			);
-		}
-		const newSha = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
-		const fullSha = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
-		if (fullSha) {
-			const targetTree = headTreeOf(targetDir);
-			landingRecords.push({
-				unitId: unit.unitId,
-				sourceCommit: unit.sha,
-				targetBranch: report.baseBranch,
-				targetCommit: fullSha,
-				...(targetTree ? { targetTree } : {}),
-				strategy: "linear",
-				scope: "unit",
-				at: landedAt,
-			});
-		}
-		landed.push({ unitId: unit.unitId, title: unit.title, commit: newSha });
 	}
 
 	const finalTree = headTreeOf(targetDir);
@@ -653,6 +765,19 @@ export function linearMergeDepartmentUnits(options: {
 					? ` 部门工作树 ${deptRecord.taskId} 保持开启。`
 					: "";
 
+	const summaryEn =
+		mergeMode === "squash"
+			? squashCommitShort
+				? `Squashed ${landed.length} unit(s) from ${departmentName} (${deptRecord.taskId}) onto ${report.baseBranch} (${squashCommitShort}): ${landed.map((l) => l.unitId).join(", ")}.${heldNote}`
+				: `Department ${departmentName} (${deptRecord.taskId}) selected unit(s) had no net diff on ${report.baseBranch}.${heldNote}`
+			: `Linearly merged ${landed.length} unit(s) from ${departmentName} (${deptRecord.taskId}) onto ${report.baseBranch}: ${landedSummary}.${heldNote}`;
+	const summaryZh =
+		mergeMode === "squash"
+			? squashCommitShort
+				? `已将部门 ${departmentName}（${deptRecord.taskId}）的 ${landed.length} 个交付单元压缩合入 ${report.baseBranch}（${squashCommitShort}）：${landed.map((l) => l.unitId).join("、")}。${heldNoteZh}`
+				: `部门 ${departmentName}（${deptRecord.taskId}）所选交付单元在 ${report.baseBranch} 上无净改动。${heldNoteZh}`
+			: `已将部门 ${departmentName}（${deptRecord.taskId}）的 ${landed.length} 个交付单元线性合入 ${report.baseBranch}：${landedSummary}。${heldNoteZh}`;
+
 	return {
 		ok: true,
 		landedUnits: landed,
@@ -661,7 +786,7 @@ export function linearMergeDepartmentUnits(options: {
 		diffEmptyAfterMerge,
 		baseHead: headBefore,
 		...(finalTree ? { resultTree: finalTree } : {}),
-		message: `Linearly merged ${landed.length} unit(s) from ${departmentName} (${deptRecord.taskId}) onto ${report.baseBranch}: ${landedSummary}.${heldNote}`,
-		messageZh: `已将部门 ${departmentName}（${deptRecord.taskId}）的 ${landed.length} 个交付单元线性合入 ${report.baseBranch}：${landedSummary}。${heldNoteZh}`,
+		message: summaryEn,
+		messageZh: summaryZh,
 	};
 }

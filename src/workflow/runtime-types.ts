@@ -639,7 +639,15 @@ export interface RuntimeHost {
 	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
 	linearMergeDepartmentWorktree(
 		taskId: string,
-		options?: { targetDir?: string; units?: readonly string[]; keepWorktree?: boolean; requester?: string },
+		options?: {
+			targetDir?: string;
+			units?: readonly string[];
+			mode?: "linear" | "squash";
+			message?: string;
+			keepWorktree?: boolean;
+			requester?: string;
+			snapshotVerification?: import("./worktree.js").SnapshotMergeVerification;
+		},
 	): Promise<{
 		ok: boolean;
 		landedUnits: Array<{ unitId: string; title: string; commit: string }>;

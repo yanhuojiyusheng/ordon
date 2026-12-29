@@ -429,6 +429,8 @@ export function linearMergeDepartmentWorktree(
 	options: {
 		targetDir?: string;
 		units?: readonly string[];
+		mode?: "linear" | "squash";
+		message?: string;
 		keepWorktree?: boolean;
 		requester?: string;
 		mainWriter?: string;
@@ -523,6 +525,8 @@ export function linearMergeDepartmentWorktree(
 			deptRecord: record,
 			departmentName: record.department,
 			...(options.units !== undefined ? { units: options.units } : {}),
+			...(options.mode ? { mode: options.mode } : {}),
+			...(options.message !== undefined ? { message: options.message } : {}),
 			...(options.keepWorktree === true ? { keepWorktree: true } : {}),
 			...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
 			teamName: state.paths.teamName,
