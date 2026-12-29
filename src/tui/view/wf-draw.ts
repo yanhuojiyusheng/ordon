@@ -354,8 +354,8 @@ export function drawWorkflowGraph(
 	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
 	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back && e.from !== e.to).map((e) => e.from));
 	const maxLayer = Math.max(0, layout.layers.length - 1);
-	// When the last layer has 2+ terminal output cards, converge them into one shared exit bus (`─╮`/`─┼─⇥`/`─╯`)
-	// to match the runtime AND-convergence semantics instead of drawing separate independent `──⇥` tails.
+	// When the last layer has 2+ terminal output cards, converge them into one shared exit bus (`─╮`/`─┼─▶┃`/`─╯`)
+	// to match the runtime AND-convergence semantics instead of drawing separate independent `─▶┃` tails.
 	const exitBusEntries: Array<{ node: ViewWfNode; box: NonNullable<ReturnType<typeof layout.boxes.get>> }> = [];
 	if (layout.density === "card") {
 		for (const node of wf.nodes) {
@@ -368,7 +368,7 @@ export function drawWorkflowGraph(
 	}
 	const useExitBus =
 		exitBusEntries.length >= 2 &&
-		exitBusEntries[0]!.box.x + exitBusEntries[0]!.box.w + 4 <= layout.width;
+		exitBusEntries[0]!.box.x + exitBusEntries[0]!.box.w + 5 <= layout.width;
 	const exitBusIds = new Set(useExitBus ? exitBusEntries.map((e) => e.node.id) : []);
 	const exitBusFrames = new Map<string, CellStyle>();
 	// Leftmost bottom-border column (graph coords) where a loop edge drops out of each card: state text and the
@@ -525,7 +525,7 @@ export function drawWorkflowGraph(
 				const ms = node.readOnly ? palette.style("dim") : palette.style("warning", { bold: true });
 				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
 			}
-			// Bottom border: state word / clock · ×N; terminal output nodes draw a quiet external `──⇥` tail when room is free.
+			// Bottom border: state word / clock · ×N; terminal output nodes draw a pixel-aligned `─▶┃` tail when room is free.
 			const runSince = node.state === "running" && !isQueued ? (node.startedAt ?? (node.kind === "run" ? node.updatedAt : undefined)) : undefined;
 			const waitSince = isMemberWaiting ? (node.memberWaitSince ?? runSince) : undefined;
 			let status = isQueuedGate
@@ -583,13 +583,15 @@ export function drawWorkflowGraph(
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
 				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
 				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, frame);
+				// Use `─▶┃` (box-drawing line + centered arrow + box-drawing stop bar) instead of `──⇥`: font arrow
+				// glyphs like `⇥` sit off the box-drawing centerline on many terminals, whereas `─▶┃` stays pixel-aligned.
 				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
-				canvas.setCell(x + box.w + 1, y + 1, ascii ? "-" : "─", tailStyle);
-				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, finished ? exitStyle : palette.style("success"));
+				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
+				canvas.setCell(x + box.w + 2, y + 1, ascii ? "|" : "┃", finished ? exitStyle : palette.style("success"));
 			}
 		}
 
-		// 2b. Shared converging exit bus for 2+ terminal output cards in the last layer (`─╮` / `─┼─⇥` / `─╯`).
+		// 2b. Shared converging exit bus for 2+ terminal output cards in the last layer (`─╮` / `─┼─▶┃` / `─╯`).
 		if (useExitBus) {
 			const busX0 = exitBusEntries[0]!.box.x + exitBusEntries[0]!.box.w;
 			const trunkX = busX0 + 1;
@@ -598,14 +600,14 @@ export function drawWorkflowGraph(
 			const isSettledPass = (n: ViewWfNode) => (n.state === "passed" || n.state === "done") && n.verdict !== "fail";
 			const allDone = exitBusEntries.every((e) => isSettledPass(e.node));
 			const busStyle = palette.style("success", allDone ? {} : { dim: true });
-			const exitGlyph = ascii ? "#" : "⇥";
 			const byPortY = new Map(exitBusEntries.map((e) => [e.box.portY, e]));
 
-			// Pick the vertical midpoint for the unified `─⇥` stem, nudging to the nearest clear row if a back-edge
+			// Pick the vertical midpoint for the unified `─▶┃` stem, nudging to the nearest clear row if a back-edge
 			// happens to occupy the stem cells.
 			const idealMidY = Math.floor((minY + maxY) / 2);
 			let midY = idealMidY;
-			const stemClear = (cy: number) => !grid.has(key(trunkX + 1, cy)) && !grid.has(key(trunkX + 2, cy));
+			const stemClear = (cy: number) =>
+				!grid.has(key(trunkX + 1, cy)) && !grid.has(key(trunkX + 2, cy)) && !grid.has(key(trunkX + 3, cy));
 			if (!stemClear(midY)) {
 				for (let d = 1; d <= maxY - minY; d += 1) {
 					if (idealMidY - d >= minY && stemClear(idealMidY - d)) {
@@ -648,12 +650,13 @@ export function drawWorkflowGraph(
 				canvas.setCell(ox + trunkX, oy + cy, maskGlyph(mask, "solid", ascii), cellStyle);
 			}
 
-			// Unified exit stem and `⇥` tip.
+			// Unified pixel-aligned exit stem (`─▶┃` / `->|`).
 			canvas.setCell(ox + trunkX + 1, oy + midY, ascii ? "-" : "─", busStyle);
+			canvas.setCell(ox + trunkX + 2, oy + midY, palette.icons.arrow.right, busStyle);
 			canvas.setCell(
-				ox + trunkX + 2,
+				ox + trunkX + 3,
 				oy + midY,
-				exitGlyph,
+				ascii ? "|" : "┃",
 				allDone ? palette.style("success", { bold: true }) : palette.style("success"),
 			);
 		}

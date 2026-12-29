@@ -70,10 +70,10 @@ const CARD_PITCH = WF_CARD_H + 1;
 const PILL_PITCH = 2;
 /** Columns kept free in a gutter with vertical channels: 1 after the source exit. */
 const GUTTER_PAD_LEFT = 1;
-/** Width of the `──⇥` exit tail drawn right of a single terminal output card in the last layer. */
+/** Width of the `─▶┃` exit tail drawn right of a single terminal output card in the last layer. */
 export const WF_EXIT_TAIL_W = 3;
-/** Width of the converging exit collector (`─╮` / `─┼─⇥` / `─╯`) when the last layer has 2+ terminal output cards. */
-export const WF_EXIT_BUS_W = 4;
+/** Width of the converging exit collector (`─╮` / `─┼─▶┃` / `─╯`) when the last layer has 2+ terminal output cards. */
+export const WF_EXIT_BUS_W = 5;
 const SWEEPS = 4;
 
 /** Glyph shown for a node's state in titles, pills and the list (Unicode; ASCII handled by the drawer). */

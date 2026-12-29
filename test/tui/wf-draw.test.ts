@@ -58,7 +58,7 @@ describe("workflow graph drawing", () => {
 		expect(text).toContain("↺ 1/3"); // loop counter on the lane
 		expect(text).toContain("▲"); // upward loop entry arrow under impl
 		expect(text).toContain("╎✗"); // fail label under review
-		expect(text).toContain("├──⇥"); // quiet external exit tail on terminal output node
+		expect(text).toContain("├─▶┃"); // pixel-aligned external exit tail on terminal output node
 		expect(text).toContain("▸│ xiaozhou"); // entry marker left of layer-0 entry node
 		expect(text).toMatch(/ro ├─╮/); // fork joint on the source border
 		expect(text).toMatch(/├─▶│ laoxu/); // fan-in joins into one arrow
@@ -413,7 +413,7 @@ describe("workflow graph drawing", () => {
 		expect(sawBackDot).toBe(true);
 	});
 
-	it("converges stacked terminal output nodes into one shared exit collector (─╮ / ├─⇥ / ─╯) clear of upper back-edges", () => {
+	it("converges stacked terminal output nodes into one shared exit collector (─╮ / ├─▶┃ / ─╯) clear of upper back-edges", () => {
 		const wf = sampleWorkflow({
 			nodes: [
 				wfNode("repair", { state: "running", label: "Min", isEntry: true }),
@@ -447,8 +447,8 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const rendered = canvas.toLines().map(strip).join("\n");
-		const tipMatches = rendered.match(/├─⇥/g) ?? [];
-		expect(tipMatches.length, `listingFinal and costFinal must converge into one shared ├─⇥ exit bus:\n${rendered}`).toBe(1);
+		const tipMatches = rendered.match(/├─▶┃/g) ?? [];
+		expect(tipMatches.length, `listingFinal and costFinal must converge into one shared ├─▶┃ exit bus:\n${rendered}`).toBe(1);
 		expect(rendered, rendered).toContain("├─╮");
 		expect(rendered, rendered).toContain("├─╯");
 		expect(rendered, rendered).not.toContain("──⇥");
@@ -512,7 +512,7 @@ describe("workflow graph drawing", () => {
 		expect(zhRendered).toContain("╝");
 		expect(zhRendered).toContain("║");
 		// Double-line right/bottom edge joints (`╟` on exit / forward edge, `╤` on bottom back-edge).
-		expect(zhRendered).toContain("╟──⇥");
+		expect(zhRendered).toContain("╟─▶┃");
 		expect(zhRendered).toContain("╤");
 		// Pool icon `⊞` appears on both unclaimed (`finalcheck`) and claimed (`Evan`) pool cards.
 		expect(zhRendered).toContain("⊞ finalcheck");
@@ -744,16 +744,17 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const rendered = canvas.toLines().map(strip).join("\n");
-		// Terminal exit draws a quiet green `──⇥` tail (no inverse block, no repeated exit word on the card border).
-		expect(rendered).toContain("──⇥");
+		// Terminal exit draws a pixel-aligned green `─▶┃` tail (no inverse block, no repeated exit word on the card border).
+		expect(rendered).toContain("─▶┃");
 		expect(rendered).not.toContain("出口");
 		const finalBox = layout.boxes.get("final_exit_node")!;
 		const tailTipStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1);
-		expect(canvas.getChar(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1)).toBe("⇥");
+		expect(canvas.getChar(1 + finalBox.x + finalBox.w + 2, 1 + finalBox.y + 1)).toBe("┃");
 		expect(tailTipStyle?.fg).toBe(palette.style("success").fg);
 		expect(tailTipStyle?.inverse).toBeFalsy();
-		const tailLineStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1);
-		expect(tailLineStyle?.fg).toBe(palette.style("success").fg);
+		const tailArrowStyle = canvas.getStyle(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1);
+		expect(canvas.getChar(1 + finalBox.x + finalBox.w + 1, 1 + finalBox.y + 1)).toBe("▶");
+		expect(tailArrowStyle?.fg).toBe(palette.style("success").fg);
 
 		// Mid-graph exit (has outgoing forward edge, so `inlineExit = true`) renders a plain bold green `⇥` on its bottom border.
 		const midBox = layout.boxes.get("mid_exit_node")!;
@@ -837,8 +838,8 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const triText = triCanvas.toLines().map(strip).join("\n");
-		// Back-edge stubs bridge cleanly (no false `┼` on dashed rows), while the 3-way exit collector draws one real `├─┼─⇥`.
-		expect(triText, triText).toContain("├─┼─⇥");
+		// Back-edge stubs bridge cleanly (no false `┼` on dashed rows), while the 3-way exit collector draws one real `├─┼─▶┃`.
+		expect(triText, triText).toContain("├─┼─▶┃");
 		for (const line of triCanvas.toLines().map(strip)) {
 			if (line.includes("╌")) expect(line, triText).not.toContain("┼");
 		}
@@ -885,12 +886,16 @@ describe("workflow graph drawing", () => {
 				motion: false,
 			});
 			const text = canvas.toLines().map(strip).join("\n");
-			expect(text, text).toContain(ascii ? "+-+-#" : "├─┼─⇥");
-			// Exactly one exit tip symbol (`⇥` / `#`) for all 3 terminal output cards.
-			const tips = text.match(ascii ? /#/g : /⇥/g) ?? [];
-			expect(tips.length, text).toBe(1);
+			expect(text, text).toContain(ascii ? "+-+->|" : "├─┼─▶┃");
+			// Exactly one exit stop bar on the middle exit row (not on the top/bottom exits).
+			const gate = layout.boxes.get("gate")!;
 			const lan = layout.boxes.get("reviewLan")!;
-			const tipStyle = canvas.getStyle(lan.x + lan.w + 3, lan.portY);
+			const qiu = layout.boxes.get("reviewQiu")!;
+			expect(canvas.getChar(lan.x + lan.w + 3, lan.portY)).toBe(ascii ? ">" : "▶");
+			expect(canvas.getChar(lan.x + lan.w + 4, lan.portY)).toBe(ascii ? "|" : "┃");
+			expect(canvas.getChar(gate.x + gate.w + 3, gate.portY)).not.toBe(ascii ? ">" : "▶");
+			expect(canvas.getChar(qiu.x + qiu.w + 3, qiu.portY)).not.toBe(ascii ? ">" : "▶");
+			const tipStyle = canvas.getStyle(lan.x + lan.w + 4, lan.portY);
 			expect(tipStyle?.fg).toBe(palette.style("success").fg);
 			expect(tipStyle?.bold).toBe(true);
 		}
@@ -911,6 +916,7 @@ describe("workflow graph drawing", () => {
 		expect(pCanvas.getStyle(gateBox.x + gateBox.w, gateBox.portY)?.dim).toBeFalsy();
 		expect(pCanvas.getStyle(lanBox.x + lanBox.w, lanBox.portY)?.dim).toBe(true);
 		expect(pCanvas.getStyle(lanBox.x + lanBox.w + 2, lanBox.portY)?.dim).toBe(true);
+		expect(pCanvas.getStyle(lanBox.x + lanBox.w + 3, lanBox.portY)?.dim).toBe(true);
 	});
 
 	it("attaches bottom loop ports on a clean border cell with a joint and never overwrites the state text (Unicode + ASCII)", () => {

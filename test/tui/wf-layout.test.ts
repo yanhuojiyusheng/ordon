@@ -238,10 +238,10 @@ describe("workflow graph layout", () => {
 		]);
 		expect(leftTrunkXs.size).toBe(1);
 
-		// 3) `listingFinal -> repair` vertical drop clears `costFinal`'s 3-col external exit tail (`──⇥`)
+		// 3) `listingFinal -> repair` vertical drop clears the 5-col converging exit collector (`─╮` / `├─▶┃` / `─╯`)
 		const costFinalBox = layout.boxes.get("costFinal")!;
 		const listingDropX = listingBack.points[1]!.x;
-		expect(listingDropX).toBeGreaterThanOrEqual(costFinalBox.x + costFinalBox.w + 4);
+		expect(listingDropX).toBeGreaterThanOrEqual(costFinalBox.x + costFinalBox.w + 6);
 
 		// 4) `rows -> repair` drop channel in the mixed gutter sits at least 2 columns right of the rightmost forward trunk
 		const fwdRowsToCostFinal = routeOf("rows", "costFinal");
