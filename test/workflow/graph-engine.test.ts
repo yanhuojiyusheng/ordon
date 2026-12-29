@@ -2774,15 +2774,19 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 			10_000,
 			"boss workflow settles after manager delivers",
 		);
-		// Manager workflow runs on standing dept-eng branch (no wf.worktreeId): finish_wf({ merge: true }) MUST refuse
-		// explicitly instead of silently archiving without merging the department branch!
-		const badMerge = await h.rt.finishWf("boss", { wfId: bossWfId, merge: true });
-		expect(badMerge.ok, "finish_wf(merge:true) on manager workflow without pipeline worktree must fail closed").toBe(false);
-		expect(badMerge.message).toContain('worktree({ action: "merge", id: "dept-eng" })');
-		expect(badMerge.message).not.toMatch(/worktree\(\{[^}]*\bdept\s*:/);
+		// Manager workflow runs on standing dept-eng branch: finish_wf({ merge: true, preview: true }) previews the
+		// exact department delivery without mutating root, and finish_wf({ merge: true }) lands it in one shot while
+		// keeping dept-eng open!
+		const deptPreview = await h.rt.finishWf("boss", { wfId: bossWfId, merge: true, preview: true });
+		expect(deptPreview.ok, deptPreview.message).toBe(true);
+		expect(deptPreview.preview).toBe(true);
 		expect(readWorkflowLedger(h.paths).workflows[bossWfId]?.status).toBe("awaiting_settlement");
-		// Settling without merge: true succeeds cleanly.
-		expect((await h.rt.finishWf("boss", { wfId: bossWfId })).ok).toBe(true);
+
+		const oneShotMerge = await h.rt.finishWf("boss", { wfId: bossWfId, merge: true });
+		expect(oneShotMerge.ok, oneShotMerge.message).toBe(true);
+		expect(oneShotMerge.results[0]?.merged).toBe(true);
+		expect(h.rt.departmentWorktreeOf("eng"), "standing dept worktree stays open after one-shot merge").toBeDefined();
+		expect(readWorkflowLedger(h.paths).workflows[bossWfId]).toBeUndefined();
 	});
 
 	it("cascade-cancels open child workflows (including awaiting_settlement and running { run } gates) when cancelling parent wf or Boss root", async () => {

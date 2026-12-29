@@ -1183,4 +1183,198 @@ describe("finish-wf-department-one-shot-merge", () => {
 		expect(rt.worktreeOf(snapId), "consumed verified snapshot must be cleaned up automatically").toBeUndefined();
 		expect(readFileSync(join(dir, "verified.ts"), "utf8")).toContain("export const ok = true;");
 	});
+
+	it("supports read-only finish_wf({ merge: true, preview: true }) for department deliveries (diff breakdown, checks, reviewer, snapshot, excluded siblings) with zero side effects", async () => {
+		const { dir, paths, rt, deptWt } = setupDeptRepo("dept-preview-ready");
+		const baseHeadBefore = runGit(dir, ["rev-parse", "HEAD"]);
+
+		seedDeptWorkflow(paths, {
+			wfId: "wf-prev01",
+			name: "Fix editor save",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+		seedDeptWorkflow(paths, {
+			wfId: "wf-prev02",
+			name: "Other pending work",
+			manager: "mweb",
+			deptWorktreeId: deptWt.taskId,
+			deptPath: deptWt.path,
+			deptBranch: deptWt.branch,
+		});
+
+		// Attach a reviewer pass verdict on an archived child workflow owned by wf-prev01.
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-prev01"]!.nodes.review = {
+				id: "review",
+				kind: "agent",
+				state: "passed",
+				verdict: "pass",
+				pipe: "summary",
+				target: "lu",
+				assignedMember: "lu",
+				activations: 1,
+				updatedAt: Date.now(),
+			};
+			ledger.workflows["wf-prev01"]!.nodeOrder.push("review");
+			markDirty();
+		});
+
+		// Source + test changes for wf-prev01, plus an unrelated sibling wf-prev02 commit.
+		mkdirSync(join(deptWt.path, "src"), { recursive: true });
+		mkdirSync(join(deptWt.path, "test"), { recursive: true });
+		writeFileSync(join(deptWt.path, "src", "save.ts"), "export function save() {\n  return true;\n}\n", "utf8");
+		writeFileSync(join(deptWt.path, "test", "save.test.ts"), "import { save } from '../src/save';\nconsole.log(save());\n", "utf8");
+		runGit(deptWt.path, ["add", "src/save.ts", "test/save.test.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "fix(editor): save handler\n\nOrdon-Unit: wf-prev01"]);
+
+		writeFileSync(join(deptWt.path, "src", "other.ts"), "export const other = 1;\n", "utf8");
+		runGit(deptWt.path, ["add", "src/other.ts"]);
+		runGit(deptWt.path, ["commit", "-m", "feat: unrelated\n\nOrdon-Unit: wf-prev02"]);
+
+		recordTaskVerification(paths, "wf-prev01", {
+			command: "pnpm check",
+			normalizedCommand: "pnpm check",
+			relCwd: ".",
+			ok: true,
+			exitCode: 0,
+			durationMs: 250,
+			source: "host",
+			fingerprint: "fp-prev01",
+			summary: [
+				{ name: "typecheck", status: "pass" },
+				{ name: "lint", status: "pass" },
+				{ name: "tests", status: "167 passed" },
+			],
+			at: Date.now(),
+		});
+
+		const prev = await rt.finishWf("boss", {
+			wfId: "wf-prev01",
+			merge: true,
+			preview: true,
+		});
+		expect(prev.ok, prev.message).toBe(true);
+		expect(prev.preview).toBe(true);
+		expect(prev.message).toContain("[FINISH PREVIEW]");
+		expect(prev.message).toContain("Modified files");
+		expect(prev.message).toContain("Source diff");
+		expect(prev.message).toContain("Tests diff");
+		expect(prev.message).toContain("✓ lu");
+		expect(prev.message).toContain("Typecheck");
+		expect(prev.message).toContain("Lint");
+		expect(prev.message).toContain("167 passed");
+		expect(prev.message).toContain("excluded (1 held on");
+		expect(prev.message).toContain("wf-prev02");
+		expect(prev.message).toContain("READY");
+		expect(prev.messageZh).toBeTruthy();
+		expect(prev.messageZh).toContain("web");
+		expect(prev.messageZh).toContain("wf-prev02");
+		expect(prev.messageZh).toMatch(/[\u4e00-\u9fff]/);
+
+		// Zero side effects: master HEAD, dept worktree, and workflow ledger remain untouched!
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
+		expect(readWorkflowLedger(paths).workflows["wf-prev01"]?.status).toBe("awaiting_settlement");
+		expect(readWorkflowHistory(paths).find((h) => h.id === "wf-prev01")).toBeUndefined();
+
+		// Conflict preview: advance master on conflicting src/save.ts -> preview reports BLOCKED + CONFLICT without mutating anything.
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "save.ts"), "export function save() {\n  return 'conflict';\n}\n", "utf8");
+		runGit(dir, ["add", "src/save.ts"]);
+		runGit(dir, ["commit", "-m", "main conflicting edit"]);
+		const headAfterConflictCommit = runGit(dir, ["rev-parse", "HEAD"]);
+
+		const conflictPrev = await rt.finishWf("boss", {
+			wfId: "wf-prev01",
+			merge: true,
+			preview: true,
+		});
+		expect(conflictPrev.ok).toBe(false);
+		expect(conflictPrev.preview).toBe(true);
+		expect(conflictPrev.message).toContain("CONFLICT");
+		expect(conflictPrev.message).toContain("src/save.ts");
+		expect(conflictPrev.message).toContain("BLOCKED");
+		expect(conflictPrev.messageZh).toMatch(/[\u4e00-\u9fff]/);
+		expect(conflictPrev.messageZh).toContain("src/save.ts");
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(headAfterConflictCommit);
+		expect(readWorkflowLedger(paths).workflows["wf-prev01"]?.status).toBe("awaiting_settlement");
+	});
+
+	it("supports read-only finish_wf({ merge: true, preview: true }) for ordinary isolated pipeline worktrees", async () => {
+		const dir = freshTemplateRepo("pipe-preview-ready", {
+			branch: "master",
+			files: { "app.ts": "export const app = 1;\n" },
+			userName: "Test",
+			userEmail: "test@example.com",
+			commitMessage: "init",
+		});
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "root" }]);
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-pipe-prev", deliverToBoss: () => {} });
+		trackRuntime(rt);
+		stubPool(rt);
+
+		const wtRes = rt.ensureWorkflowWorktree("wf-pipep1", { owner: "boss" });
+		expect(wtRes.ok, wtRes.ok ? undefined : wtRes.message).toBe(true);
+		const wt = wtRes.ok ? wtRes.record : undefined;
+		expect(wt).toBeDefined();
+		writeFileSync(join(wt!.path, "app.ts"), "export const app = 2;\nexport const extra = 3;\n", "utf8");
+		runGit(wt!.path, ["add", "app.ts"]);
+		runGit(wt!.path, ["commit", "-m", "feat: bump app"]);
+
+		const now = Date.now();
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows["wf-pipep1"] = {
+				version: 3,
+				id: "wf-pipep1",
+				owner: "boss",
+				ownerDepartment: "root",
+				worktreeId: "wf-pipep1",
+				round: 1,
+				reworkCount: 0,
+				contributors: ["w1"],
+				entryNodes: ["step"],
+				outputNodes: ["step"],
+				status: "awaiting_settlement",
+				nodes: {
+					step: {
+						id: "step",
+						kind: "agent",
+						state: "done",
+						pipe: "summary",
+						target: "w1",
+						assignedMember: "w1",
+						activations: 1,
+						updatedAt: now,
+					},
+				},
+				nodeOrder: ["step"],
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 1,
+				createdAt: now,
+				roundStartedAt: now,
+				updatedAt: now,
+			};
+			markDirty();
+		});
+
+		const baseBefore = runGit(dir, ["rev-parse", "HEAD"]);
+		const prev = await rt.finishWf("boss", { wfId: "wf-pipep1", merge: true, preview: true });
+		expect(prev.ok, prev.message).toBe(true);
+		expect(prev.preview).toBe(true);
+		expect(prev.message).toContain("Modified files");
+		expect(prev.message).toContain("Source diff");
+		expect(prev.message).toContain("READY");
+		expect(runGit(dir, ["rev-parse", "HEAD"])).toBe(baseBefore);
+		expect(rt.worktreeOf("wf-pipep1")).toBeDefined();
+		expect(readWorkflowLedger(paths).workflows["wf-pipep1"]?.status).toBe("awaiting_settlement");
+	});
 });

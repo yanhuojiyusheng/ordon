@@ -30,6 +30,7 @@ import {
 import { buildStaleSettlementAuditNote, resolveActorScope, staleWorkflowActor } from "./context.js";
 import { archiveWorkflow, finishArchivedWorkflowCloseout } from "./effects.js";
 import { buildFinishMergeCommitMessage, resolveFinishMergePlan } from "./finish-merge-plan.js";
+import { previewFinishWfForHost } from "./finish-preview.js";
 import { closeOrphanedWorkflowStepTasksForHost } from "./orphan-tasks.js";
 import {
 	collectDescendantOpenWorkflowIds,
@@ -138,6 +139,22 @@ export async function finishWfForHost(
 
 	if (entries.length === 0) {
 		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "finish_wf requires wfId or items." };
+	}
+
+	if (params.preview === true) {
+		return previewFinishWfForHost(
+			host,
+			actor,
+			outcome,
+			entries.map((entry) => ({
+				wfId: entry.wfId,
+				outcome: entry.outcome ?? outcome,
+				...(entry.merge !== undefined ? { merge: entry.merge } : {}),
+				...(entry.strategy ? { strategy: entry.strategy } : {}),
+				...(entry.message ? { message: entry.message } : {}),
+				...(entry.summary ? { summary: entry.summary } : {}),
+			})),
+		);
 	}
 
 	// Always settle subordinate workflows before Boss root so batch calls like `finish_wf({ items: [{ wfId: root }, { wfId: sub1 }, { wfId: sub2 }] })` work cleanly.

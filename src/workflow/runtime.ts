@@ -243,9 +243,10 @@ export const MEMBER_RPC_SHAPE_REPLAY_TTL_MS = 15_000;
 export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
 	switch (request.kind) {
 		case "delegate":
-		case "finish_wf":
 		case "dept":
 			return true;
+		case "finish_wf":
+			return request.preview !== true;
 		case "create_wf":
 			return request.preview !== true && typeof request.wfId === "string" && request.wfId.trim().length > 0;
 		case "update_wf":
@@ -276,12 +277,13 @@ function isMutatingMemberRpc(request: MemberRpcPayload): boolean {
 	switch (request.kind) {
 		case "delegate":
 		case "update_wf":
-		case "finish_wf":
 		case "dept":
 		case "plan":
 		case "deliver":
 		case "note":
 			return true;
+		case "finish_wf":
+			return request.preview !== true;
 		case "create_wf":
 			return request.preview !== true;
 		case "pool":

@@ -106,6 +106,7 @@ export interface ContentIdentityReport {
 export interface FinishWfResult {
 	ok: boolean;
 	outcome: "done" | "cancelled";
+	preview?: boolean;
 	results: FinishWfItemResult[];
 	succeeded: number;
 	failed: number;

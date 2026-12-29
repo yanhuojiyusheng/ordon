@@ -510,13 +510,22 @@ export const bossFinishWfParametersSchema = Type.Object({
 		}),
 	),
 	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
-	merge: Type.Optional(Type.Boolean({ description: "done: merge each worktree into base branch and clean up" })),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "done: merge pipeline worktree (wt/<wfId>) or exact department delivery units (dept-*, keeping dept worktree open)",
+		}),
+	),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff", "linear"], {
-			description: "merge: root defaults to squash (or linear to replay atomic commits linearly, or no-ff); nested dept is no-ff",
+			description: "merge: root defaults to squash (or linear to replay atomic commits linearly, or no-ff when no other dept units coexist); nested dept defaults to no-ff (or linear when other units coexist)",
 		}),
 	),
 	message: Type.Optional(Type.String({ description: "merge: custom commit message on root branch" })),
+	preview: Type.Optional(
+		Type.Boolean({
+			description: "Dry-run read-only settlement & merge preview (layered diff stats, verification/reviewer checks, base drift, conflict simulation, excluded dept deliveries) without mutating Git or workflow state",
+		}),
+	),
 });
 
 export const memberFinishWfParametersSchema = Type.Object({
@@ -533,7 +542,16 @@ export const memberFinishWfParametersSchema = Type.Object({
 		}),
 	),
 	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
-	merge: Type.Optional(Type.Boolean({ description: "done: merge each worktree into dept branch (--no-ff) and clean up" })),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "done: merge each pipeline worktree or nested child-department delivery into your dept branch",
+		}),
+	),
+	preview: Type.Optional(
+		Type.Boolean({
+			description: "Dry-run read-only settlement & merge preview without mutating Git or workflow state",
+		}),
+	),
 });
 
 export type BossFinishWfParams = Static<typeof bossFinishWfParametersSchema>;
@@ -703,12 +721,14 @@ export function updateWfToolDocs(scope: WfToolScope): { description: string; pro
 export function finishWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
 	return scope === "boss"
 		? {
-				description: "[model-only] Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
-				promptSnippet: "Settle/merge, cancel workflows, or close Boss root.",
+				description:
+					"[model-only] Settle/merge returned workflows (pipeline worktrees and standing department deliveries, auto-isolating only the target workflow's units), preview merges read-only (preview: true), cancel running/blocked workflows, or close Boss root.",
+				promptSnippet: "Settle/merge (or preview) workflows & dept deliveries, cancel workflows, or close Boss root.",
 			}
 		: {
-				description: "[model-only] Settle/merge returned workflows into your department branch, or cancel workflows you own.",
-				promptSnippet: "Settle/merge or cancel workflows you own.",
+				description:
+					"[model-only] Settle/merge returned workflows (including nested child-department deliveries) into your department branch, preview merges read-only (preview: true), or cancel workflows you own.",
+				promptSnippet: "Settle/merge (or preview) or cancel workflows you own.",
 			};
 }
 
