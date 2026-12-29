@@ -95,7 +95,7 @@ export function wfStateIcon(state: ViewWfNode["state"], ascii = false): string {
 	}
 }
 
-/** Pill text for a node (`[✓plan ×2⇥]`, `[◌$test #1]`, or `[○⊞final]`). */
+/** Pill text for a node (`⟨✓plan ×2⇥⟩`, `⟨◌$test #1⟩`, or `⟨○⊞final⟩`; ASCII keeps `[…]`). */
 export function wfPillText(node: ViewWfNode, ascii = false): string {
 	const isQueuedGate = node.state === "running" && node.gateQueuePos !== undefined;
 	const isQueuedPool = node.state === "running" && node.poolQueued === true;
@@ -113,7 +113,8 @@ export function wfPillText(node: ViewWfNode, ascii = false): string {
 	const queueTag = isQueuedGate ? ` #${node.gateQueuePos}` : "";
 	const times = node.activations > 1 ? ` ${ascii ? "x" : "×"}${node.activations}` : "";
 	const exit = node.isOutput ? (ascii ? "#" : "⇥") : "";
-	return `[${icon}${name}${queueTag}${times}${exit}]`;
+	const [open, close] = ascii ? ["[", "]"] : ["⟨", "⟩"];
+	return `${open}${icon}${name}${queueTag}${times}${exit}${close}`;
 }
 
 /** Tight natural card width for one node (per-layer clamping keeps columns aligned without bloating the whole graph). */

@@ -243,7 +243,7 @@ describe("k pane [5] Workflows tab", () => {
 		expect(internals.wfOut.geometry?.density).toBe("card");
 		comp.handleInput("z");
 		expect(internals.wfState.density).toBe("pill");
-		expect(plain(130)).toContain("[●impl ×2]");
+		expect(plain(130)).toContain("⟨●impl ×2⟩");
 		comp.handleInput("z");
 		expect(internals.wfState.density).toBe("card");
 

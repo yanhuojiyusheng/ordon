@@ -151,9 +151,9 @@ describe("workflow graph drawing", () => {
 	it("renders a one-row pill density", () => {
 		const { lines } = draw("pill");
 		const text = lines.join("\n");
-		expect(text).toContain("├─▶[✓plan]");
-		expect(text).toContain("[●impl ×2]");
-		expect(text).toContain("[○$test]─✓▶[○review⇥]");
+		expect(text).toContain("├─▶⟨✓plan⟩");
+		expect(text).toContain("⟨●impl ×2⟩");
+		expect(text).toContain("⟨○$test⟩─✓▶⟨○review⇥⟩");
 		expect(text).toContain("↺ 1/3");
 		expect(text).toContain("▲");
 	});
@@ -314,7 +314,7 @@ describe("workflow graph drawing", () => {
 			now: NOW,
 			motion: false,
 		});
-		expect(canvasPill.toLines().map(strip).join("\n")).toContain("[◌$test #1]");
+		expect(canvasPill.toLines().map(strip).join("\n")).toContain("⟨◌$test #1⟩");
 
 		// Actively running gate shows live mm:ss execution clock.
 		const runningGateWf = sampleWorkflow({
@@ -519,7 +519,7 @@ describe("workflow graph drawing", () => {
 		expect(zhRendered).toContain("排队 00:45");
 		expect(zhRendered).toContain("01:10");
 
-		// Pill density prefixes pool nodes with `⊞` (`[◌⊞queuedPool]`, `[●⊞claimedPool⇥]`, `[○⊞waitPool⇥]`).
+		// Pill density prefixes pool nodes with `⊞` (`⟨◌⊞queuedPool⟩`, `⟨●⊞claimedPool⇥⟩`, `⟨○⊞waitPool⇥⟩`).
 		const pillLayout = layoutWorkflowGraph(wf, "pill");
 		const pillCanvas = new Canvas(pillLayout.width + 2, pillLayout.height + 2);
 		drawWorkflowGraph(pillCanvas, wf, pillLayout, { x: 1, y: 1, w: pillLayout.width, h: pillLayout.height }, { x: 0, y: 0 }, {
@@ -529,9 +529,9 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const pillRendered = pillCanvas.toLines().map(strip).join("\n");
-		expect(pillRendered).toContain("[◌⊞queuedPool]");
-		expect(pillRendered).toContain("[●⊞claimedPool⇥]");
-		expect(pillRendered).toContain("[○⊞waitPool⇥]");
+		expect(pillRendered).toContain("⟨◌⊞queuedPool⟩");
+		expect(pillRendered).toContain("⟨●⊞claimedPool⇥⟩");
+		expect(pillRendered).toContain("⟨○⊞waitPool⇥⟩");
 
 		// ASCII mode stays strictly pure ASCII with `[P]` pool badge.
 		const asciiCanvas = new Canvas(layout.width + 2, layout.height + 2);
