@@ -69,6 +69,7 @@ import {
 } from "./finish-merge-plan.js";
 import { terminalArchiveBlockedBy } from "./reconcile.js";
 import type { FinishWfItemResult, FinishWfResult } from "./types.js";
+import { classifyOrphanWorkflowStepTask } from "./orphan-tasks.js";
 
 export interface FinishPreviewEntry {
 	wfId: string;
@@ -967,6 +968,9 @@ export function previewFinishWfForHost(
 	const team = host.reload();
 	const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
 	const ledger = readWorkflowLedgerStrict(host.paths);
+	let workflowHistory: ReturnType<typeof readWorkflowHistoryMap> | undefined;
+	const getWorkflowHistory = (): ReturnType<typeof readWorkflowHistoryMap> =>
+		(workflowHistory ??= readWorkflowHistoryMap(host.paths));
 	const results: FinishWfItemResult[] = [];
 
 	for (const entry of entries) {
@@ -985,7 +989,48 @@ export function previewFinishWfForHost(
 			results.push(previewSingleWorkflow(host, wf, entry));
 			continue;
 		}
+
 		const row = host.assignedTasks.get(entry.wfId);
+		if (row?.workflowId) {
+			const owningLive = Object.hasOwn(ledger.workflows, row.workflowId) ? ledger.workflows[row.workflowId] : undefined;
+			const owningArchived = owningLive ? undefined : getWorkflowHistory().get(row.workflowId);
+			const inScope = owningLive
+				? actorReadScope.canOwnWorkflow(owningLive)
+				: owningArchived
+					? actorReadScope.canViewArchivedWorkflow(owningArchived)
+					: actorReadScope.isBoss || row.target === actor || row.assigner === actor;
+			if (!inScope) {
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entry.outcome,
+					message: `Workflow "${entry.wfId}" not found.`,
+					messageZh: `未找到工作流 "${entry.wfId}"。`,
+				});
+				continue;
+			}
+			const cls = classifyOrphanWorkflowStepTask(host, row, ledger.workflows, getWorkflowHistory(), {
+				allowReportedInFlight: true,
+			});
+			if (cls && !("manualMissing" in cls)) {
+				results.push({
+					wfId: entry.wfId,
+					ok: true,
+					outcome: entry.outcome,
+					message: `[FINISH PREVIEW] Settle step task ${entry.wfId}\n\n${padEn("Readiness")}READY — reconcile orphaned step task "${row.taskId}" (${cls.reason} on ${row.workflowId}); close as ${cls.outcome} (dry-run; no state modified)`,
+					messageZh: `[合入预览] 即将收尾步骤任务 ${entry.wfId}\n\n${padZh("建议操作")}可直接收尾 — 协调关闭滞留步骤任务 "${row.taskId}"（${cls.reason}，所属 ${row.workflowId}），以 ${cls.outcome} 关闭（预览模式，未修改任何状态）`,
+				});
+			} else {
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entry.outcome,
+					message: `[FINISH PREVIEW] Settle step task ${entry.wfId}\n\n${padEn("Readiness")}BLOCKED — "${entry.wfId}" is a step task of workflow "${row.workflowId}". Call finish_wf({ wfId: "${row.workflowId}", ... }) to settle the workflow instead. (dry-run; no state modified)`,
+					messageZh: `[合入预览] 即将收尾步骤任务 ${entry.wfId}\n\n${padZh("建议操作")}暂不可直接收尾 — "${entry.wfId}" 是工作流 "${row.workflowId}" 的步骤任务，请改为对工作流调用 finish_wf({ wfId: "${row.workflowId}", ... })。（预览模式，未修改任何状态）`,
+				});
+			}
+			continue;
+		}
 		if (row && row.target === "boss") {
 			const openWfs = Object.values(ledger.workflows).filter(
 				(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
@@ -1004,6 +1049,68 @@ export function previewFinishWfForHost(
 			});
 			continue;
 		}
+		if (row) {
+			const assignerDept = (row.assignerDepartment ?? "").trim();
+			const canSeeDirectTask =
+				actorReadScope.isBoss ||
+				row.target === actor ||
+				row.assigner === actor ||
+				(assignerDept !== "" &&
+					(assignerDept === actorReadScope.ownerDept || actorReadScope.actingVacantDepts.has(assignerDept)));
+			results.push({
+				wfId: entry.wfId,
+				ok: false,
+				outcome: entry.outcome,
+				message: canSeeDirectTask
+					? `[FINISH PREVIEW] Direct task ${entry.wfId}\n\n${padEn("Readiness")}UNSUPPORTED — direct task settlement preview is not supported (legacy API); run finish_wf without preview or inspect the task directly. (dry-run; no state modified)`
+					: `Workflow "${entry.wfId}" not found.`,
+				messageZh: canSeeDirectTask
+					? `[合入预览] 直接任务 ${entry.wfId}\n\n${padZh("建议操作")}不支持直接任务预览（旧 API），请直接调用 finish_wf 或查看任务详情。（预览模式，未修改任何状态）`
+					: `未找到工作流 "${entry.wfId}"。`,
+			});
+			continue;
+		}
+
+		const archived = getWorkflowHistory().get(entry.wfId);
+		if (archived) {
+			if (!actorReadScope.canViewArchivedWorkflow(archived)) {
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entry.outcome,
+					message: `Refused: workflow "${entry.wfId}" belongs to ${archived.owner}.`,
+					messageZh: `拒绝：工作流 "${entry.wfId}" 归属 ${archived.owner}。`,
+				});
+				continue;
+			}
+			const orphanTaskIds: string[] = [];
+			for (const rec of host.assignedTasks.values()) {
+				if (rec.workflowId !== entry.wfId) continue;
+				const cls = classifyOrphanWorkflowStepTask(host, rec, ledger.workflows, getWorkflowHistory(), {
+					allowReportedInFlight: true,
+				});
+				if (cls && !("manualMissing" in cls)) orphanTaskIds.push(rec.taskId);
+			}
+			if (orphanTaskIds.length > 0) {
+				results.push({
+					wfId: entry.wfId,
+					ok: true,
+					outcome: entry.outcome,
+					message: `[FINISH PREVIEW] Settle workflow ${entry.wfId}\n\n${padEn("Readiness")}READY — workflow is already ${archived.status} and archived; reconcile and close ${orphanTaskIds.length} orphaned step task(s): ${orphanTaskIds.join(", ")} (dry-run; no state modified)`,
+					messageZh: `[合入预览] 即将结算工作流 ${entry.wfId}\n\n${padZh("建议操作")}可直接收尾 — 工作流已 ${archived.status} 并归档，协调关闭 ${orphanTaskIds.length} 个滞留步骤任务：${orphanTaskIds.join("、")}（预览模式，未修改任何状态）`,
+				});
+			} else {
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entry.outcome,
+					message: `[FINISH PREVIEW] Settle workflow ${entry.wfId}\n\n${padEn("Readiness")}BLOCKED — workflow "${entry.wfId}" is already ${archived.status} and archived (no finish_wf needed). (dry-run; no state modified)`,
+					messageZh: `[合入预览] 即将结算工作流 ${entry.wfId}\n\n${padZh("建议操作")}暂不可收尾 — 工作流 "${entry.wfId}" 已 ${archived.status} 并归档，无需再次 finish_wf。（预览模式，未修改任何状态）`,
+				});
+			}
+			continue;
+		}
+
 		results.push({
 			wfId: entry.wfId,
 			ok: false,

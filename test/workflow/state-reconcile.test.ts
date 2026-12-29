@@ -212,6 +212,116 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(readTaskLedger(paths).has("t-step-b")).toBe(false);
 	});
 
+	it("previews archived-workflow orphan reconciliation without side effects for wfId and step-task paths", async () => {
+		const { paths, rt } = makeRuntime("reconcile-finish-preview-archived");
+		seedBossRootAndOrphanStep(rt, paths, {
+			wfId: "wf-arch-prev",
+			stepTaskId: "t-prev-step",
+			wfStatus: "completed",
+		});
+		const taskHistoryBefore = readTaskHistory(paths).length;
+		const wfHistoryBefore = readWorkflowHistoryMap(paths).size;
+
+		const wfPrev = await rt.finishWf("boss", { wfId: "wf-arch-prev", preview: true });
+		expect(wfPrev.preview).toBe(true);
+		expect(wfPrev.ok, wfPrev.message).toBe(true);
+		expect(wfPrev.message).toContain("[FINISH PREVIEW]");
+		expect(wfPrev.message).toContain("READY");
+		expect(wfPrev.message).toContain("orphaned step task");
+		expect(wfPrev.message).toContain("t-prev-step");
+		expect(wfPrev.messageZh).toContain("wf-arch-prev");
+		expect(wfPrev.messageZh).not.toBe(wfPrev.message);
+		expect(readTaskLedger(paths).has("t-prev-step")).toBe(true);
+		expect(readTaskHistory(paths)).toHaveLength(taskHistoryBefore);
+		expect(readWorkflowHistoryMap(paths).size).toBe(wfHistoryBefore);
+
+		const stepPrev = await rt.finishWf("boss", { wfId: "t-prev-step", preview: true });
+		expect(stepPrev.preview).toBe(true);
+		expect(stepPrev.ok, stepPrev.message).toBe(true);
+		expect(stepPrev.message).toContain("READY");
+		expect(stepPrev.message).toContain("orphaned step task");
+		expect(stepPrev.message).toContain("t-prev-step");
+		expect(stepPrev.messageZh).toContain("t-prev-step");
+		expect(stepPrev.messageZh).not.toBe(stepPrev.message);
+		expect(readTaskLedger(paths).has("t-prev-step")).toBe(true);
+		expect(readTaskHistory(paths)).toHaveLength(taskHistoryBefore);
+
+		const settled = await rt.finishWf("boss", { wfId: "wf-arch-prev" });
+		expect(settled.ok, settled.message).toBe(true);
+		expect(settled.message).toContain("t-prev-step");
+		expect(readTaskLedger(paths).has("t-prev-step")).toBe(false);
+	});
+
+	it("previews an already-archived workflow with no lingering steps as not settleable", async () => {
+		const { paths, rt } = makeRuntime("reconcile-finish-preview-clean");
+		const now = Date.now();
+		archiveWorkflowRecord(paths, {
+			version: 3,
+			id: "wf-arch-clean",
+			name: "archived-clean",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: now - 60_000,
+			finishedAt: now - 10_000,
+			nodeSummary: [{ id: "step", kind: "agent", state: "passed", assignedMember: "r1", activations: 1 }],
+		});
+		rt.reload();
+
+		const prev = await rt.finishWf("boss", { wfId: "wf-arch-clean", preview: true });
+		expect(prev.preview).toBe(true);
+		expect(prev.ok).toBe(false);
+		expect(prev.message).toContain("already completed and archived");
+		expect(prev.message).not.toContain("not found");
+		expect(prev.messageZh).toContain("wf-arch-clean");
+		expect(prev.messageZh).not.toBe(prev.message);
+	});
+
+	it("reports direct non-boss task settlement preview as unsupported without side effects", async () => {
+		const { paths, rt } = makeRuntime("reconcile-finish-preview-direct");
+		const now = Date.now();
+		(
+			rt as unknown as {
+				tasks: {
+					mutateAssignedTasks: (
+						fn: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+					) => void;
+				};
+			}
+		).tasks.mutateAssignedTasks((tasks, markDirty) => {
+			tasks.set("t-direct", {
+				taskId: "t-direct",
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				text: "Direct task",
+				state: "pending_review",
+				reportedDone: true,
+				stateRevision: 1,
+				reportPath: `${paths.root}/direct.md`,
+				createdAt: now - 1_000,
+				generation: 1,
+			});
+			markDirty();
+		});
+		rt.reload();
+
+		const prev = await rt.finishWf("boss", { wfId: "t-direct", preview: true });
+		expect(prev.preview).toBe(true);
+		expect(prev.ok).toBe(false);
+		expect(prev.message).toContain("Direct task");
+		expect(prev.message).toContain("not supported");
+		expect(prev.message).not.toContain("READY");
+		expect(prev.messageZh).toContain("t-direct");
+		expect(prev.messageZh).not.toBe(prev.message);
+		expect(readTaskLedger(paths).has("t-direct")).toBe(true);
+	});
+
 	it("auto-reconciles orphaned archived-workflow step tasks on runtime.start() restart", async () => {
 		const { paths, rt, warnings } = makeRuntime("reconcile-startup");
 		seedBossRootAndOrphanStep(rt, paths, {
