@@ -353,6 +353,24 @@ export function drawWorkflowGraph(
 	const oy = viewport.y - offset.y;
 	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
 	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back && e.from !== e.to).map((e) => e.from));
+	const maxLayer = Math.max(0, layout.layers.length - 1);
+	// When the last layer has 2+ terminal output cards, converge them into one shared exit bus (`─╮`/`─┼─⇥`/`─╯`)
+	// to match the runtime AND-convergence semantics instead of drawing separate independent `──⇥` tails.
+	const exitBusEntries: Array<{ node: ViewWfNode; box: NonNullable<ReturnType<typeof layout.boxes.get>> }> = [];
+	if (layout.density === "card") {
+		for (const node of wf.nodes) {
+			if (!node.isOutput || hasForwardOut.has(node.id)) continue;
+			const box = layout.boxes.get(node.id);
+			if (!box || box.layer !== maxLayer) continue;
+			exitBusEntries.push({ node, box });
+		}
+		exitBusEntries.sort((a, b) => a.box.portY - b.box.portY);
+	}
+	const useExitBus =
+		exitBusEntries.length >= 2 &&
+		exitBusEntries[0]!.box.x + exitBusEntries[0]!.box.w + 4 <= layout.width;
+	const exitBusIds = new Set(useExitBus ? exitBusEntries.map((e) => e.node.id) : []);
+	const exitBusFrames = new Map<string, CellStyle>();
 	// Leftmost bottom-border column (graph coords) where a loop edge drops out of each card: state text and the
 	// inline exit badge must stay left of it so the `┬` joint lands on a clean border cell.
 	const bottomOutX = new Map<string, number>();
@@ -532,14 +550,17 @@ export function drawWorkflowGraph(
 								? wfClock(opts.now - runSince)
 								: wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
+			const inExitBus = exitBusIds.has(node.id);
+			if (inExitBus) exitBusFrames.set(node.id, frame);
 			const tailFree =
 				Boolean(node.isOutput) &&
+				!inExitBus &&
 				!hasForwardOut.has(node.id) &&
 				box.x + box.w + 3 <= layout.width &&
 				!grid.has(key(box.x + box.w, box.portY)) &&
 				!grid.has(key(box.x + box.w + 1, box.portY)) &&
 				!grid.has(key(box.x + box.w + 2, box.portY));
-			const inlineExit = Boolean(node.isOutput) && !tailFree;
+			const inlineExit = Boolean(node.isOutput) && !inExitBus && !tailFree;
 			// First unavailable bottom-border column on the right (relative): the corner, or a loop port dropping out.
 			const outPort = bottomOutX.get(node.id);
 			const rightLimit = outPort !== undefined ? Math.max(2, outPort - box.x) : box.w - 1;
@@ -557,7 +578,7 @@ export function drawWorkflowGraph(
 				}
 			}
 			if (tailFree) {
-				const finished = node.state === "passed" || node.state === "done";
+				const finished = (node.state === "passed" || node.state === "done") && node.verdict !== "fail";
 				const tailStyle = palette.style("success", finished ? {} : { dim: true });
 				const rj = canvas.getChar(x + box.w - 1, y + 1);
 				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
@@ -566,6 +587,75 @@ export function drawWorkflowGraph(
 				canvas.setCell(x + box.w + 1, y + 1, ascii ? "-" : "─", tailStyle);
 				canvas.setCell(x + box.w + 2, y + 1, exitGlyph, finished ? exitStyle : palette.style("success"));
 			}
+		}
+
+		// 2b. Shared converging exit bus for 2+ terminal output cards in the last layer (`─╮` / `─┼─⇥` / `─╯`).
+		if (useExitBus) {
+			const busX0 = exitBusEntries[0]!.box.x + exitBusEntries[0]!.box.w;
+			const trunkX = busX0 + 1;
+			const minY = exitBusEntries[0]!.box.portY;
+			const maxY = exitBusEntries[exitBusEntries.length - 1]!.box.portY;
+			const isSettledPass = (n: ViewWfNode) => (n.state === "passed" || n.state === "done") && n.verdict !== "fail";
+			const allDone = exitBusEntries.every((e) => isSettledPass(e.node));
+			const busStyle = palette.style("success", allDone ? {} : { dim: true });
+			const exitGlyph = ascii ? "#" : "⇥";
+			const byPortY = new Map(exitBusEntries.map((e) => [e.box.portY, e]));
+
+			// Pick the vertical midpoint for the unified `─⇥` stem, nudging to the nearest clear row if a back-edge
+			// happens to occupy the stem cells.
+			const idealMidY = Math.floor((minY + maxY) / 2);
+			let midY = idealMidY;
+			const stemClear = (cy: number) => !grid.has(key(trunkX + 1, cy)) && !grid.has(key(trunkX + 2, cy));
+			if (!stemClear(midY)) {
+				for (let d = 1; d <= maxY - minY; d += 1) {
+					if (idealMidY - d >= minY && stemClear(idealMidY - d)) {
+						midY = idealMidY - d;
+						break;
+					}
+					if (idealMidY + d <= maxY && stemClear(idealMidY + d)) {
+						midY = idealMidY + d;
+						break;
+					}
+				}
+			}
+
+			// Branch stubs and card right-border joints.
+			for (const { node, box } of exitBusEntries) {
+				const bx = ox + box.x;
+				const by = oy + box.portY;
+				const rj = canvas.getChar(bx + box.w - 1, by);
+				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "║" ? "╟" : rj === "│" || rj === "┆" ? "├" : undefined;
+				if (rightJoint) canvas.setCell(bx + box.w - 1, by, rightJoint, exitBusFrames.get(node.id) ?? busStyle);
+				const branchStyle = palette.style("success", isSettledPass(node) ? {} : { dim: true });
+				canvas.setCell(ox + busX0, by, ascii ? "-" : "─", branchStyle);
+			}
+
+			// Vertical collector trunk (`╮` / `│` / `┤` / `├` / `┼` / `╯`); horizontal back-edges bridge over it cleanly.
+			for (let cy = minY; cy <= maxY; cy += 1) {
+				const entryAtY = byPortY.get(cy);
+				const isMid = cy === midY;
+				const existing = grid.get(key(trunkX, cy));
+				if (existing && !entryAtY && !isMid && (existing.mask & HORIZONTAL) !== 0) continue;
+				let mask = 0;
+				if (cy > minY) mask |= N;
+				if (cy < maxY) mask |= S;
+				if (entryAtY) mask |= W;
+				if (isMid) mask |= E;
+				const cellStyle =
+					allDone || (entryAtY && isSettledPass(entryAtY.node) && !isMid)
+						? palette.style("success")
+						: palette.style("success", { dim: true });
+				canvas.setCell(ox + trunkX, oy + cy, maskGlyph(mask, "solid", ascii), cellStyle);
+			}
+
+			// Unified exit stem and `⇥` tip.
+			canvas.setCell(ox + trunkX + 1, oy + midY, ascii ? "-" : "─", busStyle);
+			canvas.setCell(
+				ox + trunkX + 2,
+				oy + midY,
+				exitGlyph,
+				allDone ? palette.style("success", { bold: true }) : palette.style("success"),
+			);
 		}
 
 		// 3. Joints on source borders, arrow heads, labels, flow dots.

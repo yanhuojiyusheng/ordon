@@ -413,7 +413,7 @@ describe("workflow graph drawing", () => {
 		expect(sawBackDot).toBe(true);
 	});
 
-	it("renders aligned external exit tails (──⇥) on both stacked terminal output nodes even when the upper output has a back-edge", () => {
+	it("converges stacked terminal output nodes into one shared exit collector (─╮ / ├─⇥ / ─╯) clear of upper back-edges", () => {
 		const wf = sampleWorkflow({
 			nodes: [
 				wfNode("repair", { state: "running", label: "Min", isEntry: true }),
@@ -447,8 +447,11 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const rendered = canvas.toLines().map(strip).join("\n");
-		const tailMatches = rendered.match(/──⇥/g) ?? [];
-		expect(tailMatches.length, `both listingFinal and costFinal must render external ──⇥ exit tails:\n${rendered}`).toBe(2);
+		const tipMatches = rendered.match(/├─⇥/g) ?? [];
+		expect(tipMatches.length, `listingFinal and costFinal must converge into one shared ├─⇥ exit bus:\n${rendered}`).toBe(1);
+		expect(rendered, rendered).toContain("├─╮");
+		expect(rendered, rendered).toContain("├─╯");
+		expect(rendered, rendered).not.toContain("──⇥");
 	});
 
 	it("renders pool nodes with distinct double-line frames (╔═╗/║/╚═╝), ⊞ pool badges, double-border edge joints, queued timers, and pill markers", () => {
@@ -834,7 +837,80 @@ describe("workflow graph drawing", () => {
 			motion: false,
 		});
 		const triText = triCanvas.toLines().map(strip).join("\n");
-		expect(triText, triText).not.toContain("┼");
+		// Back-edge stubs bridge cleanly (no false `┼` on dashed rows), while the 3-way exit collector draws one real `├─┼─⇥`.
+		expect(triText, triText).toContain("├─┼─⇥");
+		for (const line of triCanvas.toLines().map(strip)) {
+			if (line.includes("╌")) expect(line, triText).not.toContain("┼");
+		}
+	});
+
+	it("converges 3 terminal exits into a single bus (Unicode + ASCII) and highlights the shared exit only once all branches pass", () => {
+		const makeTri = (allPassed: boolean) =>
+			sampleWorkflow({
+				nodes: [
+					wfNode("fix", { state: "done", label: "kai", isEntry: true }),
+					wfNode("gate", { kind: "run", state: "passed", label: "$ check", run: ["check"], isOutput: true }),
+					wfNode("reviewLan", {
+						state: allPassed ? "passed" : "running",
+						label: "lan",
+						readOnly: true,
+						isOutput: true,
+					}),
+					wfNode("reviewQiu", {
+						state: allPassed ? "passed" : "waiting",
+						label: "qiu",
+						readOnly: true,
+						isOutput: true,
+					}),
+				],
+				edges: [
+					wfEdge("fix", "gate", { token: "fired", runs: 1 }),
+					wfEdge("fix", "reviewLan", { token: "fired", runs: 1 }),
+					wfEdge("fix", "reviewQiu", { token: "fired", runs: 1 }),
+					wfEdge("gate", "fix", { when: "fail", back: true, max: 2 }),
+					wfEdge("reviewLan", "fix", { when: "fail", back: true, max: 2 }),
+					wfEdge("reviewQiu", "fix", { when: "fail", back: true, max: 2 }),
+				],
+			});
+
+		for (const ascii of [false, true]) {
+			const wf = makeTri(true);
+			const layout = layoutWorkflowGraph(wf, "card");
+			const canvas = new Canvas(layout.width, layout.height);
+			const palette = createPalette(fakeTheme(), ascii, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			const text = canvas.toLines().map(strip).join("\n");
+			expect(text, text).toContain(ascii ? "+-+-#" : "├─┼─⇥");
+			// Exactly one exit tip symbol (`⇥` / `#`) for all 3 terminal output cards.
+			const tips = text.match(ascii ? /#/g : /⇥/g) ?? [];
+			expect(tips.length, text).toBe(1);
+			const lan = layout.boxes.get("reviewLan")!;
+			const tipStyle = canvas.getStyle(lan.x + lan.w + 3, lan.portY);
+			expect(tipStyle?.fg).toBe(palette.style("success").fg);
+			expect(tipStyle?.bold).toBe(true);
+		}
+
+		// Partial completion: `gate` passed (bright green stub), while the converged stem stays dimmed until all 3 pass.
+		const partial = makeTri(false);
+		const pLayout = layoutWorkflowGraph(partial, "card");
+		const pCanvas = new Canvas(pLayout.width, pLayout.height);
+		const pPalette = createPalette(fakeTheme(), false, "en");
+		drawWorkflowGraph(pCanvas, partial, pLayout, { x: 0, y: 0, w: pLayout.width, h: pLayout.height }, { x: 0, y: 0 }, {
+			palette: pPalette,
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const gateBox = pLayout.boxes.get("gate")!;
+		const lanBox = pLayout.boxes.get("reviewLan")!;
+		expect(pCanvas.getStyle(gateBox.x + gateBox.w, gateBox.portY)?.dim).toBeFalsy();
+		expect(pCanvas.getStyle(lanBox.x + lanBox.w, lanBox.portY)?.dim).toBe(true);
+		expect(pCanvas.getStyle(lanBox.x + lanBox.w + 2, lanBox.portY)?.dim).toBe(true);
 	});
 
 	it("attaches bottom loop ports on a clean border cell with a joint and never overwrites the state text (Unicode + ASCII)", () => {

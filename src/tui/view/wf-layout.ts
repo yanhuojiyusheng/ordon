@@ -70,8 +70,10 @@ const CARD_PITCH = WF_CARD_H + 1;
 const PILL_PITCH = 2;
 /** Columns kept free in a gutter with vertical channels: 1 after the source exit. */
 const GUTTER_PAD_LEFT = 1;
-/** Width of the `──⇥` exit tail drawn right of terminal output cards in the last layer. */
+/** Width of the `──⇥` exit tail drawn right of a single terminal output card in the last layer. */
 export const WF_EXIT_TAIL_W = 3;
+/** Width of the converging exit collector (`─╮` / `─┼─⇥` / `─╯`) when the last layer has 2+ terminal output cards. */
+export const WF_EXIT_BUS_W = 4;
 const SWEEPS = 4;
 
 /** Glyph shown for a node's state in titles, pills and the list (Unicode; ASCII handled by the drawer). */
@@ -506,15 +508,17 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 
 	// 5c. Horizontal positions.
 	const hasLeftEntry = (layers[0] ?? []).some((n) => n.real && byId.get(n.id)?.isEntry);
-	const hasRightExitTail =
-		density === "card" &&
-		(layers[maxLayer] ?? []).some((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id));
-	// Reserve WF_EXIT_TAIL_W (`──⇥`) plus 1 column of clearance on the right edge before any back-edge drop channel
-	// so upper output nodes' back-edges never slice across a lower output node's external exit tail.
-	const rightGutterPadLeft = hasRightExitTail ? WF_EXIT_TAIL_W + 1 : gutterPadLeft[gutterCount - 1]!;
+	const lastLayerExits =
+		density === "card"
+			? (layers[maxLayer] ?? []).filter((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id))
+			: [];
+	const rightExitW = lastLayerExits.length >= 2 ? WF_EXIT_BUS_W : lastLayerExits.length === 1 ? WF_EXIT_TAIL_W : 0;
+	// Reserve exit tail/collector width plus 1 column of clearance on the right edge before any back-edge drop channel
+	// so upper output nodes' back-edges never slice across the exit tail or collector tip.
+	const rightGutterPadLeft = rightExitW > 0 ? rightExitW + 1 : gutterPadLeft[gutterCount - 1]!;
 	const gutterW = channelsPerGutter.map((c, g) => {
 		if (g === 0) return Math.max(hasLeftEntry ? 1 : 0, c > 0 ? c + 2 : 0);
-		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? rightGutterPadLeft + c + 1 : 0);
+		if (g === gutterCount - 1) return Math.max(rightExitW, c > 0 ? rightGutterPadLeft + c + 1 : 0);
 		if (c === 0) return gutterStraightMinW[g]!; // straight `──▶`, `─✓▶`, or `─ 0/3 ─✗▶`
 		const rightPad = Math.max(gutterHasLabel[g] ? 3 : 2, gutterPadRight[g]!);
 		return gutterPadLeft[g]! + c + rightPad; // `─╮` + channel(s) + (`─✓▶` or `─▶`)
