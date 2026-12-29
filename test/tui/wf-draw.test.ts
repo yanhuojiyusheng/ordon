@@ -786,4 +786,24 @@ describe("workflow graph drawing", () => {
 			expect(text, text).toMatch(/─┼─▶/);
 		}
 	});
+
+	it("attaches bottom loop ports on a clean border cell with a joint and never overwrites the state text (Unicode + ASCII)", () => {
+		for (const ascii of [false, true]) {
+			const wf = sampleWorkflow();
+			const layout = layoutWorkflowGraph(wf, "card");
+			const canvas = new Canvas(layout.width, layout.height);
+			const palette = createPalette(fakeTheme(), ascii, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			const lines = canvas.toLines().map(strip);
+			const review = layout.boxes.get("review")!;
+			const bottom = lines[review.y + review.h - 1]!.slice(review.x, review.x + review.w);
+			expect(bottom, lines.join("\n")).toContain("waiting");
+			expect(bottom.at(-2), lines.join("\n")).toBe(ascii ? "+" : "┬");
+		}
+	});
 });

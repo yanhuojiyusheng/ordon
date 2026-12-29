@@ -535,6 +535,12 @@ function computeWorkflowGraphLayout(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 		const list = bottomPorts.get(n.id) ?? [];
 		const pos = list.findIndex((p) => p.edge === edgeIdx);
 		const x0 = layerX[n.layer]!;
+		if (density === "card" && n.w >= 8) {
+			// Card bottom borders carry the left-aligned state text (`╰ waiting ┄┄╯`, clipped at `w-3`), so attach loop
+			// ports on the clear right end of the border: one port at `w-2`, two ports at `w-4` / `w-2`.
+			if (list.length <= 1) return x0 + n.w - 2;
+			return pos === 0 ? x0 + n.w - 4 : x0 + n.w - 2;
+		}
 		if (list.length <= 1 || n.w < 6) return x0 + Math.floor(n.w / 2);
 		// Two bottom ports on the same node: place the first on the left third and the second on the right third.
 		return pos === 0 ? x0 + Math.max(1, Math.floor(n.w / 3)) : x0 + Math.min(n.w - 2, Math.floor((n.w * 2) / 3));

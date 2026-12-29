@@ -310,6 +310,18 @@ export function drawWorkflowGraph(
 	const oy = viewport.y - offset.y;
 	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
 	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back && e.from !== e.to).map((e) => e.from));
+	// Leftmost bottom-border column (graph coords) where a loop edge drops out of each card: state text and the
+	// inline exit badge must stay left of it so the `┬` joint lands on a clean border cell.
+	const bottomOutX = new Map<string, number>();
+	if (layout.density === "card") {
+		for (const route of layout.routes) {
+			if (route.startDir !== "down") continue;
+			const from = wf.edges[route.edge]?.from;
+			if (from === undefined) continue;
+			const px = route.points[0]!.x;
+			bottomOutX.set(from, Math.min(bottomOutX.get(from) ?? px, px));
+		}
+	}
 
 	canvas.withClip(viewport, () => {
 		// 1. Line mask.
@@ -476,21 +488,25 @@ export function drawWorkflowGraph(
 				!grid.has(key(box.x + box.w + 1, box.portY)) &&
 				!grid.has(key(box.x + box.w + 2, box.portY));
 			const inlineExit = Boolean(node.isOutput) && !tailFree;
-			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (inlineExit ? 4 : 3), true, ascii);
+			// First unavailable bottom-border column on the right (relative): the corner, or a loop port dropping out.
+			const outPort = bottomOutX.get(node.id);
+			const rightLimit = outPort !== undefined ? Math.max(2, outPort - box.x) : box.w - 1;
+			const statusW = outPort !== undefined ? rightLimit - (inlineExit ? 4 : 1) : box.w - (inlineExit ? 4 : 3);
+			const statusUsed = canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, Math.max(1, statusW), true, ascii);
 			const exitGlyph = ascii ? "#" : "⇥";
 			const exitWord = pickLang(lang, TXT.wf.exitBadge);
 			const exitBadgeStyle = palette.style("success", { bold: true, inverse: true });
-			const spareRight = box.w - 2 - statusUsed;
+			const spareRight = rightLimit - 1 - statusUsed;
 			if (inlineExit) {
 				const fullBadge = ` ${exitGlyph} ${exitWord} `;
 				const shortBadge = ` ${exitGlyph} `;
 				const fullW = visibleWidth(fullBadge);
 				if (spareRight >= fullW) {
-					canvas.drawText(x + box.w - 1 - fullW, y + box.h - 1, fullBadge, exitBadgeStyle, fullW, false, ascii);
+					canvas.drawText(x + rightLimit - fullW, y + box.h - 1, fullBadge, exitBadgeStyle, fullW, false, ascii);
 				} else if (spareRight >= 3) {
-					canvas.drawText(x + box.w - 4, y + box.h - 1, shortBadge, exitBadgeStyle, 3, false, ascii);
+					canvas.drawText(x + rightLimit - 3, y + box.h - 1, shortBadge, exitBadgeStyle, 3, false, ascii);
 				} else {
-					canvas.setCell(x + box.w - 2, y + box.h - 1, exitGlyph, exitBadgeStyle);
+					canvas.setCell(x + rightLimit - 1, y + box.h - 1, exitGlyph, exitBadgeStyle);
 				}
 			}
 			if (tailFree) {
@@ -505,7 +521,7 @@ export function drawWorkflowGraph(
 				const wordTag = ` ${exitWord} `;
 				const wordW = visibleWidth(wordTag);
 				if (spareRight >= wordW) {
-					canvas.drawText(x + box.w - 1 - wordW, y + box.h - 1, wordTag, palette.style("success", { bold: true }), wordW, false, ascii);
+					canvas.drawText(x + rightLimit - wordW, y + box.h - 1, wordTag, palette.style("success", { bold: true }), wordW, false, ascii);
 				}
 			}
 		}
@@ -521,14 +537,26 @@ export function drawWorkflowGraph(
 					const jx = ox + start.x;
 					const jy = oy + start.y - 1;
 					const cur = canvas.getChar(jx, jy);
-					const joint = ascii ? "+" : cur === "━" ? "┳" : cur === "═" ? "╤" : cur === "─" || cur === "┄" ? "┬" : undefined;
+					const joint = ascii
+						? cur === "-"
+							? "+"
+							: undefined
+						: cur === "━"
+							? "┳"
+							: cur === "═"
+								? "╤"
+								: cur === "─" || cur === "┄"
+									? "┬"
+									: undefined;
 					if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
 				} else {
 					const jx = ox + start.x - 1;
 					const jy = oy + start.y;
 					const cur = canvas.getChar(jx, jy);
 					const joint = ascii
-						? "+"
+						? cur === "|" || cur === "+"
+							? "+"
+							: undefined
 						: cur === "┃"
 							? "┣"
 							: cur === "║"

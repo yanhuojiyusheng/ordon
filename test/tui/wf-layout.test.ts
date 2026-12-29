@@ -57,10 +57,17 @@ describe("workflow graph layout", () => {
 		const impl = layout.boxes.get("impl")!;
 		const review = layout.boxes.get("review")!;
 		// Both impl and review are bottom-most in their layers, so the loop drops under them and points up into impl.
+		// Card ports sit on the clear right end of the bottom border (`w-2`), never inside the left-aligned state text.
 		expect(loop.startDir).toBe("down");
-		expect(loop.arrow).toEqual({ x: impl.x + Math.floor(impl.w / 2), y: impl.y + impl.h, dir: "up" });
+		expect(loop.points[0]).toEqual({ x: review.x + review.w - 2, y: review.y + review.h });
+		expect(loop.arrow).toEqual({ x: impl.x + impl.w - 2, y: impl.y + impl.h, dir: "up" });
 		expect(loop.loopLabel?.y).toBe(impl.y + impl.h + 1);
-		expect(loop.label).toEqual({ x: review.x + Math.floor(review.w / 2) + 1, y: review.y + review.h });
+		expect(loop.label).toEqual({ x: review.x + review.w - 1, y: review.y + review.h });
+		// Pill density keeps centred bottom ports.
+		const pill = layoutWorkflowGraph(wf, "pill");
+		const pillLoop = pill.routes.find((r) => r.back)!;
+		const pillImpl = pill.boxes.get("impl")!;
+		expect(pillLoop.arrow.x).toBe(pillImpl.x + Math.floor(pillImpl.w / 2));
 		const passRoute = layout.routes.find((r) => wf.edges[r.edge]!.when === "pass")!;
 		expect(passRoute.label).toEqual({ x: passRoute.arrow.x - 1, y: passRoute.arrow.y });
 		expect(layout.routes.find((r) => wf.edges[r.edge]!.when === "always")!.label).toBeUndefined();

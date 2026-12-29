@@ -16,6 +16,7 @@
 ### Fixed
 
 - Fixed `/ordon view` workflow graphs drawing a misleading `┼` junction where two unrelated edges merely cross; only edges sharing a source or target now merge into junctions, and other crossings render as a bridge (`src/tui/view/wf-draw.ts`).
+- Fixed `/ordon view` workflow cards attaching bottom loop edges in the middle of the state text (and overwriting it in ASCII mode, e.g. `wait+ng`); card loop ports now sit on the clear right end of the bottom border with a proper `┬` joint (`src/tui/view/wf-layout.ts`, `src/tui/view/wf-draw.ts`).
 - Fixed downstream workflow node dispatch failing with a foreign `parentTaskId` ownership error after `dept({ action: "transfer" })` handed a Boss-root workflow to a department manager (`src/workflow/graph/effects.ts`).
 - Fixed cyclic workflow entry-node inference picking a `{ run }` gate or `reviewer` node ahead of the writer when `nodes` keys were sorted alphabetically and only an agent `review -> work (fail, max=N)` edge closed the loop (`src/workflow/graph-compiler.ts`).
 - Stopped recording department/snapshot/scratch worktree IDs into `pending-worktree-merges.json` on merge and auto-cleared any legacy `dept-*` merge markers when archiving department-workspace workflows (`src/workflow/runtime.ts`, `src/workflow/graph/effects.ts`).
