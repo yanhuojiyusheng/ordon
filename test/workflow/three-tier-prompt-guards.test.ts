@@ -232,12 +232,11 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(d).not.toContain("Building blocks:");
 		const iGraph = d.indexOf("{ nodes, edges?, output?, presets? }");
 		const iRework = d.indexOf("rework a returned/blocked wfId");
-		const iClone = d.indexOf("fromWfId");
 		const iShortcut = d.indexOf("1-node shortcut");
 		expect(iGraph).toBeGreaterThan(-1);
 		expect(iRework).toBeGreaterThan(iGraph);
-		expect(iClone).toBeGreaterThan(iRework);
-		expect(iShortcut).toBeGreaterThan(iClone);
+		expect(iShortcut).toBeGreaterThan(iRework);
+		expect(d).not.toContain("fromWfId");
 		expect(d).toContain("composite department");
 		expect(d).toContain("amend mid-flight via update_wf");
 	}
@@ -247,6 +246,7 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	for (const schema of [bossCreateWfParametersSchema, memberCreateWfParametersSchema]) {
 		const keys = Object.keys(schema.properties);
 		expect(keys.slice(0, 3)).toEqual(["nodes", "edges", "output"]);
+		expect(keys).not.toContain("fromWfId");
 		const props = schema.properties as Record<string, { description?: string }>;
 		expect(props.target?.description).toContain("[single]");
 		expect(props.goal?.description).toBeUndefined();

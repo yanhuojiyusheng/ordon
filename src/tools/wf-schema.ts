@@ -303,12 +303,14 @@ const commonCreateWfProps = {
 			description: "Returned/blocked wfId for rework round N+1 on wt/<wfId> (omit edges to partial-patch)",
 		}),
 	),
-	fromWfId: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: 'Clone live/archived wfId as template into a new workflow (see get_wf section="templates")',
-		}),
-	),
+	// TODO(evaluate): Mode 5 (`fromWfId` template cloning) is temporarily commented out from the model-facing schema
+	// while we evaluate whether to re-introduce or remove it (0 uses observed in full runs).
+	// fromWfId: Type.Optional(
+	// 	Type.String({
+	// 		minLength: 1,
+	// 		description: 'Clone live/archived wfId as template into a new workflow (see get_wf section="templates")',
+	// 	}),
+	// ),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
 	parentWfId: Type.Optional(
 		Type.String({ minLength: 1, description: "Explicit parent wfId (required if multiple active parents)" }),
@@ -344,8 +346,14 @@ export const memberCreateWfParametersSchema = Type.Object({
 	),
 });
 
-export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema>;
-export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema>;
+export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema> & {
+	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
+	fromWfId?: string;
+};
+export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema> & {
+	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
+	fromWfId?: string;
+};
 export type WfNodeInput = Static<typeof wfNodeInputSchema>;
 export type WfCreateNodeInput = Static<typeof wfCreateNodeInputSchema>;
 export type WfUpdateNodeInput = Static<typeof wfUpdateNodeInputSchema>;
@@ -698,7 +706,7 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
 		description:
-			`[model-only] Launch ${noun}: default { nodes, edges?, output?, presets? } graph (no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups, disjoint subgraphs launch parallel workflows; targets may be member, pool, or composite department; amend mid-flight via update_wf), rework a returned/blocked wfId on wt/<wfId>, clone a topology via fromWfId, or use the 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
+			`[model-only] Launch ${noun}: default { nodes, edges?, output?, presets? } graph (no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups, disjoint subgraphs launch parallel workflows; targets may be member, pool, or composite department; amend mid-flight via update_wf), rework a returned/blocked wfId on wt/<wfId>, or use the 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
 		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (work->check { run }, work->eval, fail-back loops, parallel/join, composite depts, presets) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
 	};
 }
