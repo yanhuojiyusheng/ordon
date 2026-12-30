@@ -251,24 +251,35 @@ function addInto(target: UsageSnapshot, usage: MemberUsage, cost: number): void 
 	target.cost += Math.max(0, cost);
 }
 
-function splitInt(total: number, count: number, index: number): number {
+function splitInt(total: number, count: number, index: number, offset = 0): number {
 	const base = Math.floor(total / count);
 	const rem = total % count;
-	return base + (index < rem ? 1 : 0);
+	const pos = (index - offset + count) % count;
+	return base + (pos < rem ? 1 : 0);
 }
 
 function distributeDelta(buckets: readonly TaskBucket[], deltaUsage: MemberUsage, deltaCost: number): void {
 	const n = buckets.length;
 	if (n === 0) return;
 	let costAssigned = 0;
+	// Roll each column's remainder to the next task so rounding extras do not all pile onto the first bucket.
+	const outputOffset = deltaUsage.input % n;
+	const cacheReadOffset = (outputOffset + (deltaUsage.output % n)) % n;
+	const cacheWriteOffset = (cacheReadOffset + (deltaUsage.cacheRead % n)) % n;
+	const columnsMatchTotal =
+		deltaUsage.total === deltaUsage.input + deltaUsage.output + deltaUsage.cacheRead + deltaUsage.cacheWrite;
 	for (let i = 0; i < n; i += 1) {
 		const bucket = buckets[i]!;
+		const input = splitInt(deltaUsage.input, n, i);
+		const output = splitInt(deltaUsage.output, n, i, outputOffset);
+		const cacheRead = splitInt(deltaUsage.cacheRead, n, i, cacheReadOffset);
+		const cacheWrite = splitInt(deltaUsage.cacheWrite, n, i, cacheWriteOffset);
 		const sliceUsage: MemberUsage = {
-			input: splitInt(deltaUsage.input, n, i),
-			output: splitInt(deltaUsage.output, n, i),
-			cacheRead: splitInt(deltaUsage.cacheRead, n, i),
-			cacheWrite: splitInt(deltaUsage.cacheWrite, n, i),
-			total: splitInt(deltaUsage.total, n, i),
+			input,
+			output,
+			cacheRead,
+			cacheWrite,
+			total: columnsMatchTotal ? input + output + cacheRead + cacheWrite : splitInt(deltaUsage.total, n, i),
 		};
 		const sliceCost = i === n - 1 ? Math.max(0, deltaCost - costAssigned) : Math.max(0, deltaCost / n);
 		costAssigned += sliceCost;

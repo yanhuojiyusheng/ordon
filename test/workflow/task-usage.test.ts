@@ -263,3 +263,88 @@ describe("task-usage-reported-tail", () => {
 		expect(tracker.consumeTask("w1", 1, "t2", current, 3_500)?.usage.total, "the tail is booked on the active sibling").toBe(2_200);
 	});
 });
+
+describe("task-usage-split", () => {
+	function snap(usage: Partial<UsageSnapshot["usage"]>, cost = 0): UsageSnapshot {
+		const input = usage.input ?? 0;
+		const output = usage.output ?? 0;
+		const cacheRead = usage.cacheRead ?? 0;
+		const cacheWrite = usage.cacheWrite ?? 0;
+		return {
+			usage: { input, output, cacheRead, cacheWrite, total: usage.total ?? input + output + cacheRead + cacheWrite },
+			cost,
+		};
+	}
+
+	const T0 = 1_796_720_000_000;
+	const META: TaskMetricMeta = {
+		member: "w1",
+		generation: 1,
+		role: "worker",
+		department: "",
+		worktree: false,
+		startedAt: T0,
+	};
+
+	it("keeps each split task's total equal to its detail columns when total matches the column sum", () => {
+		const tracker = new TaskUsageTracker();
+		const zero = snap({});
+		tracker.activatePrimary("A", META, zero, T0);
+		tracker.activateConcurrent("B", { ...META, startedAt: T0 }, zero, T0);
+		const current = snap({ input: 101, output: 11, total: 112 });
+		tracker.observeUsage("w1", 1, current, T0 + 1_000);
+
+		const a = tracker.consumeTask("w1", 1, "A", current, T0 + 2_000)!;
+		const b = tracker.consumeTask("w1", 1, "B", current, T0 + 3_000)!;
+		expect(a.usage).toEqual({ input: 51, output: 5, cacheRead: 0, cacheWrite: 0, total: 56 });
+		expect(b.usage).toEqual({ input: 50, output: 6, cacheRead: 0, cacheWrite: 0, total: 56 });
+		expect(a.usage.total + b.usage.total, "team token total stays conserved").toBe(112);
+	});
+
+	it("rolls column remainders across tasks instead of stacking them on the first task", () => {
+		const tracker = new TaskUsageTracker();
+		const zero = snap({});
+		tracker.activatePrimary("A", META, zero, T0);
+		tracker.activateConcurrent("B", { ...META, startedAt: T0 }, zero, T0);
+		const current = snap({ input: 1, output: 1, cacheRead: 1, cacheWrite: 1, total: 4 });
+		tracker.observeUsage("w1", 1, current, T0 + 1_000);
+
+		const a = tracker.consumeTask("w1", 1, "A", current, T0 + 2_000)!;
+		const b = tracker.consumeTask("w1", 1, "B", current, T0 + 3_000)!;
+		expect(a.usage).toEqual({ input: 1, output: 0, cacheRead: 1, cacheWrite: 0, total: 2 });
+		expect(b.usage).toEqual({ input: 0, output: 1, cacheRead: 0, cacheWrite: 1, total: 2 });
+	});
+
+	it("splits an independent total evenly when it differs from the detail column sum", () => {
+		const tracker = new TaskUsageTracker();
+		const zero = snap({});
+		tracker.activatePrimary("A", META, zero, T0);
+		tracker.activateConcurrent("B", { ...META, startedAt: T0 }, zero, T0);
+		// Detail columns add up to 200 while the independent total source reports 100.
+		const current = snap({ input: 100, cacheRead: 100, total: 100 });
+		tracker.observeUsage("w1", 1, current, T0 + 1_000);
+
+		const a = tracker.consumeTask("w1", 1, "A", current, T0 + 2_000)!;
+		const b = tracker.consumeTask("w1", 1, "B", current, T0 + 3_000)!;
+		expect(a.usage).toEqual({ input: 50, output: 0, cacheRead: 50, cacheWrite: 0, total: 50 });
+		expect(b.usage).toEqual({ input: 50, output: 0, cacheRead: 50, cacheWrite: 0, total: 50 });
+	});
+
+	it("preserves an independent total source gap and conserves every column", () => {
+		const tracker = new TaskUsageTracker();
+		const zero = snap({});
+		tracker.activatePrimary("A", META, zero, T0);
+		tracker.activateConcurrent("B", { ...META, startedAt: T0 }, zero, T0);
+		// Independent total source reports 20 tokens while detail columns add up to 14.
+		const current = snap({ input: 10, output: 4, total: 20 });
+		tracker.observeUsage("w1", 1, current, T0 + 1_000);
+
+		const a = tracker.consumeTask("w1", 1, "A", current, T0 + 2_000)!;
+		const b = tracker.consumeTask("w1", 1, "B", current, T0 + 3_000)!;
+		expect(a.usage.input + b.usage.input).toBe(10);
+		expect(a.usage.output + b.usage.output).toBe(4);
+		expect(a.usage.total + b.usage.total).toBe(20);
+		expect(a.usage.total - (a.usage.input + a.usage.output)).toBe(3);
+		expect(b.usage.total - (b.usage.input + b.usage.output)).toBe(3);
+	});
+});
