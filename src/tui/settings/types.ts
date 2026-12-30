@@ -39,7 +39,7 @@ export interface SettingsApplyResult {
 }
 
 export interface OrdonSettingsBridge {
-	getConfig(): OrdonConfig;
+	getConfig(scope?: ConfigScope): OrdonConfig;
 	getAvailableScopes(): readonly ConfigScope[];
 	getInitialScope(): ConfigScope;
 	describeScope(scope: ConfigScope, lang?: OrdonLanguage): string;

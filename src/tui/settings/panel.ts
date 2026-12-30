@@ -110,10 +110,18 @@ export class OrdonSettingsComponent extends Container {
 		this.statusText.setText(paint(this.theme, color, `  ${icon} ${text}`));
 	}
 
+	private getScopeConfig(): OrdonConfig {
+		return this.bridge.getConfig(this.scope);
+	}
+
 	private applyAndSync(patch: ConfigPatch, preserveId?: string): void {
 		const prevLang = this.lang;
 		const result = this.bridge.applyPatch(patch, this.scope);
-		const nextLang = this.bridge.getConfig().language ?? "en";
+		const scopedCfg = this.getScopeConfig();
+		const nextLang =
+			patch.language !== undefined
+				? (scopedCfg.language ?? patch.language)
+				: (this.bridge.getConfig().language ?? prevLang);
 		this.lang = nextLang;
 		if (nextLang !== prevLang) {
 			this.headerText.setText(this.renderHeader());
@@ -127,7 +135,7 @@ export class OrdonSettingsComponent extends Container {
 	private handleNumericStep(id: string, delta: -1 | 1): boolean {
 		const spec = NUMERIC_SPEC_BY_ID.get(id);
 		if (!spec) return false;
-		const cfg = this.bridge.getConfig();
+		const cfg = this.getScopeConfig();
 		if (spec.duration) {
 			const currentMs = spec.duration.getMs(cfg);
 			const nextMs = stepDurationMs(currentMs, spec.duration, delta);
@@ -151,12 +159,12 @@ export class OrdonSettingsComponent extends Container {
 			submenu: (_cur, done) =>
 				new NumericInputSubmenu(
 					spec,
-					this.bridge.getConfig(),
+					this.getScopeConfig(),
 					this.lang,
 					this.theme,
 					(patch) => {
 						this.applyAndSync(patch, spec.id);
-						done(spec.formatDisplay(this.bridge.getConfig(), this.lang));
+						done(spec.formatDisplay(this.getScopeConfig(), this.lang));
 					},
 					() => done(),
 				),
@@ -164,7 +172,7 @@ export class OrdonSettingsComponent extends Container {
 	}
 
 	private buildItems(): SettingItem[] {
-		const cfg = this.bridge.getConfig();
+		const cfg = this.getScopeConfig();
 		const lang = this.lang;
 		const scopeValues = this.scopes.map((s) => scopeDisplayLabel(s, lang));
 		const numeric = (id: string): SettingItem => this.buildNumericItem(NUMERIC_SPEC_BY_ID.get(id)!, cfg);
@@ -261,7 +269,7 @@ export class OrdonSettingsComponent extends Container {
 				currentValue: summarizeModelOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleModelsSubmenu(
-						() => this.bridge.getConfig(),
+						() => this.getScopeConfig(),
 						this.bridge.getAvailableModels(),
 						this.lang,
 						this.theme,
@@ -271,7 +279,7 @@ export class OrdonSettingsComponent extends Container {
 								managerModels: { [String(level)]: spec },
 								...(level === 1 && spec === null ? { roleModels: { manager: null } } : {}),
 							}),
-						() => done(summarizeModelOverrides(this.bridge.getConfig(), this.lang)),
+						() => done(summarizeModelOverrides(this.getScopeConfig(), this.lang)),
 					),
 			},
 			{
@@ -285,7 +293,7 @@ export class OrdonSettingsComponent extends Container {
 				currentValue: summarizeThinkingOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleThinkingSubmenu(
-						() => this.bridge.getConfig(),
+						() => this.getScopeConfig(),
 						this.lang,
 						this.theme,
 						(role, level) => this.applyAndSync({ roleThinking: { [role]: level } }),
@@ -294,7 +302,7 @@ export class OrdonSettingsComponent extends Container {
 								managerThinking: { [String(level)]: thinking },
 								...(level === 1 && thinking === null ? { roleThinking: { manager: null } } : {}),
 							}),
-						() => done(summarizeThinkingOverrides(this.bridge.getConfig(), this.lang)),
+						() => done(summarizeThinkingOverrides(this.getScopeConfig(), this.lang)),
 					),
 			},
 			{
@@ -308,7 +316,7 @@ export class OrdonSettingsComponent extends Container {
 				currentValue: summarizeSkillOverrides(cfg, lang),
 				submenu: (_cur, done) =>
 					new RoleSkillsSubmenu(
-						() => this.bridge.getConfig(),
+						() => this.getScopeConfig(),
 						this.bridge.getAvailableSkills?.() ?? [],
 						this.lang,
 						this.theme,
@@ -318,7 +326,7 @@ export class OrdonSettingsComponent extends Container {
 								managerSkills: { [String(level)]: skills },
 								...(level === 1 && skills === null ? { roleSkills: { manager: null } } : {}),
 							}),
-						() => done(summarizeSkillOverrides(this.bridge.getConfig(), this.lang)),
+						() => done(summarizeSkillOverrides(this.getScopeConfig(), this.lang)),
 					),
 			},
 			numeric("maxTeamSize"),
@@ -358,7 +366,7 @@ export class OrdonSettingsComponent extends Container {
 	}
 
 	private syncAllValues(): void {
-		const cfg = this.bridge.getConfig();
+		const cfg = this.getScopeConfig();
 		const lang = this.lang;
 		this.settingsList.updateValue("scope", scopeDisplayLabel(this.scope, lang));
 		this.settingsList.updateValue("language", languageDisplayLabel(cfg.language));
@@ -384,6 +392,7 @@ export class OrdonSettingsComponent extends Container {
 				if (matched) {
 					this.scope = matched;
 					this.headerText.setText(this.renderHeader());
+					this.syncAllValues();
 					this.setStatus(
 						true,
 						pickLang(this.lang, {

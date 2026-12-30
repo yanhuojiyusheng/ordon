@@ -3,8 +3,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
-import { loadConfig, patchConfigFile, type ConfigPatch, type ConfigScope } from "../../src/project/config.ts";
-import { ordonPaths } from "../../src/project/paths.ts";
+import { handleSettingsCommand } from "../../src/extension/commands.ts";
+import type { OrdonCommandDeps } from "../../src/extension/ordon.ts";
+import {
+	loadConfig,
+	loadConfigForScope,
+	patchConfigFile,
+	seedNewTeamConfig,
+	type ConfigPatch,
+	type ConfigScope,
+} from "../../src/project/config.ts";
+import { createTeamDir, ordonPaths } from "../../src/project/paths.ts";
 import { memberWaitTimeoutMsOf } from "../../src/rack/rack-protocol.ts";
 import { DEFAULT_CONFIG, type OrdonConfig } from "../../src/team/types.ts";
 import { createWaitTool, type WaitRequest } from "../../src/tools/wait.ts";
@@ -14,6 +23,7 @@ import {
 	OrdonSettingsComponent,
 	type OrdonSettingsBridge,
 } from "../../src/tui/settings.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { resolveWaitSeconds } from "../../src/workflow/wait-barrier.ts";
 
 /** Read only the duration field from the patch value (there is no patch when `ok:false`). */
@@ -458,4 +468,132 @@ it("settings/long-tail reminders: lowConcurrencyAlertMs (default 30m) and member
 	for (const ch of "45m") h.panel.handleInput(ch);
 	h.panel.handleInput("\r");
 	expect(h.getConfig().memberLongTaskAlertMs).toBe(45 * 60_000);
+});
+
+it("settings/scope isolation: switching Save Scope to Global or Project inside a snapshot team displays and edits that layer without snapping back to the team snapshot", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-settings-scope-snap-"));
+	const globalDir = join(dir, "global");
+	mkdirSync(globalDir, { recursive: true });
+	const globalFile = join(globalDir, "config.json");
+	const prevGlobal = process.env.PI_ORDON_GLOBAL_CONFIG;
+	process.env.PI_ORDON_GLOBAL_CONFIG = globalFile;
+
+	try {
+		// Seed global config (maxTeamSize=20, codemode=true, worker model=openai/gpt-5-mini) and project override (maxTeamSize=25)
+		patchConfigFile(globalFile, {
+			maxTeamSize: 20,
+			codemode: true,
+			roleModels: { worker: "openai/gpt-5-mini" },
+		});
+		const defaultPaths = ordonPaths(dir);
+		mkdirSync(join(dir, ".pi", "ordon"), { recursive: true });
+		patchConfigFile(defaultPaths.projectConfig, { maxTeamSize: 25 });
+
+		// Create a new named team ("alpha"): seeds a self-contained snapshot (maxTeamSize=25, codemode=true, worker=openai/gpt-5-mini)
+		const alphaPaths = createTeamDir(dir, "alpha");
+		seedNewTeamConfig(alphaPaths, globalFile);
+
+		const rt = new OrdonRuntime({ cwd: dir, teamName: "alpha", deliverToBoss: () => {} });
+		try {
+			let capturedPanel: OrdonSettingsComponent | undefined;
+			const notices: string[] = [];
+			const deps = {
+				runtime: rt,
+				ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+				ctx: {
+					cwd: dir,
+					hasUI: true,
+					modelRegistry: {
+						getAvailable: () => [
+							{ provider: "openai", id: "gpt-5-mini" },
+							{ provider: "anthropic", id: "claude-sonnet-4-5" },
+						],
+					},
+					ui: {
+						notify: (msg: string) => notices.push(msg),
+						custom: async (factory: (tui: { requestRender(): void }, theme: undefined, kb: undefined, done: () => void) => OrdonSettingsComponent) => {
+							capturedPanel = factory({ requestRender() {} }, undefined, undefined, () => {});
+						},
+					},
+				},
+				resetAll() {},
+				reviewPendingHire: async () => {},
+			};
+
+			await handleSettingsCommand([], deps as unknown as OrdonCommandDeps);
+			expect(capturedPanel).toBeDefined();
+			const panel = capturedPanel!;
+			const renderPlain = () => panel.render(160).join("\n");
+
+			// Initial scope is Team ("alpha"): maxTeamSize row displays 25
+			expect(renderPlain()).toContain(`Team (${alphaPaths.config})`);
+			expect(loadConfigForScope(rt.paths, "team", globalFile).config.maxTeamSize).toBe(25);
+
+			// Row 0 is Config Save Scope: press Right twice (`team` -> `project` -> `global`)
+			panel.handleInput("\x1b[C"); // -> Project (maxTeamSize=25)
+			expect(renderPlain()).toContain(`Project (${defaultPaths.projectConfig})`);
+			panel.handleInput("\x1b[C"); // -> Global (maxTeamSize=20)
+			expect(renderPlain()).toContain(`Global (${globalFile})`);
+
+			// Move down to Codemode Sandbox (row 0 -> 1 language -> 2 bili -> 3 ratio -> 4 maxTokens -> 5 clone -> 6 bossDelivery -> 7 codemode)
+			for (let i = 0; i < 7; i += 1) panel.handleInput("\x1b[B");
+			expect(renderPlain()).toContain("Codemode Sandbox");
+			panel.handleInput("\x1b[C"); // toggle true -> false in Global
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.codemode).toBe(false);
+			// Active snapshot team stays isolated at codemode=true, while UI row in Global stays "false" (does NOT snap back to "true")!
+			expect(rt.config.codemode).toBe(true);
+			const codemodeLine = panel.render(160).find((ln) => ln.includes("Codemode Sandbox")) ?? "";
+			expect(codemodeLine).toContain("false");
+			// Toggling a second time flips false -> true cleanly (proving UI state was not snapped back)
+			panel.handleInput("\x1b[C");
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.codemode).toBe(true);
+			panel.handleInput("\x1b[C"); // leave Global codemode=false
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.codemode).toBe(false);
+
+			// Move down to Role & Manager Models (7 -> 8 readonlySandbox -> 9 deptAutoCheckpoint -> 10 roleModels)
+			for (let i = 0; i < 3; i += 1) panel.handleInput("\x1b[B");
+			panel.handleInput("\r"); // enter RoleModelsSubmenu
+			// L1 manager (0), L2 manager (1), Worker (2)
+			panel.handleInput("\x1b[B");
+			panel.handleInput("\x1b[B");
+			panel.handleInput("\r"); // open Worker model picker (cursor starts on current "openai/gpt-5-mini" at index 1)
+			// Options: 0=Clear override, 1=openai/gpt-5-mini (selected), 2=anthropic/claude-sonnet-4-5
+			panel.handleInput("\x1b[B");
+			panel.handleInput("\r"); // pick anthropic/claude-sonnet-4-5
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.roleModels?.worker).toBe("anthropic/claude-sonnet-4-5");
+			expect(renderPlain()).toContain("anthropic/claude-sonnet-4-5");
+			expect(rt.config.roleModels?.worker).toBe("openai/gpt-5-mini");
+			// Re-open Worker model picker (cursor starts on index 2) -> Down wraps to index 0 (Clear override)
+			panel.handleInput("\r");
+			panel.handleInput("\x1b[B");
+			panel.handleInput("\r");
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.roleModels?.worker).toBeUndefined();
+			expect(rt.config.roleModels?.worker).toBe("openai/gpt-5-mini");
+			panel.handleInput("\x1b"); // exit RoleModelsSubmenu
+
+			// Move down to Max Team Size (10 -> 11 roleThinking -> 12 roleSkills -> 13 maxTeamSize)
+			for (let i = 0; i < 3; i += 1) panel.handleInput("\x1b[B");
+			const beforeStepLine = panel.render(160).find((ln) => ln.includes("Max Team Size")) ?? "";
+			expect(beforeStepLine).toContain("20");
+			// Step Right twice: 20 -> 25 -> 30 (previously stuck because syncAllValues snapped back to team's 25!)
+			panel.handleInput("\x1b[C");
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.maxTeamSize).toBe(25);
+			panel.handleInput("\x1b[C");
+			expect(loadConfigForScope(rt.paths, "global", globalFile).config.maxTeamSize).toBe(30);
+			const afterStepLine = panel.render(160).find((ln) => ln.includes("Max Team Size")) ?? "";
+			expect(afterStepLine).toContain("30");
+			expect(rt.config.maxTeamSize).toBe(25);
+
+			// Also verify `--plain --global` shows the Global config (30 / false) rather than the team snapshot (25 / true)
+			await handleSettingsCommand(["--plain", "--global"], deps as unknown as OrdonCommandDeps);
+			expect(notices.at(-1)).toMatch(/maxTeamSize\s+30/);
+			expect(notices.at(-1)).toMatch(/codemode\s+false/);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		if (prevGlobal === undefined) delete process.env.PI_ORDON_GLOBAL_CONFIG;
+		else process.env.PI_ORDON_GLOBAL_CONFIG = prevGlobal;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -2,6 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
 	configLockPath,
+	loadConfigForScope,
 	resolveConfigScopePath,
 	resolveNewTeamSeedConfig,
 	seedNewTeamConfig,
@@ -1231,10 +1232,25 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 		}
 	};
 
+	const scopeConfigOf = (scope?: ConfigScope): OrdonConfig => {
+		if (!scope) return fullConfigOf(runtime.config);
+		try {
+			return fullConfigOf(loadConfigForScope(runtime.paths, scope).config);
+		} catch {
+			return fullConfigOf(runtime.config);
+		}
+	};
+
 	const head = (rest[0] ?? "").toLowerCase();
 	if (head === "--plain" || head === "plain" || head === "list" || head === "show") {
-		const path = resolveConfigScopePath(runtime.paths, defaultScope);
-		const text = formatSettingsSummary(fullConfigOf(runtime.config), path);
+		let scope: ConfigScope = defaultScope;
+		for (const token of rest.slice(1)) {
+			if (token === "--global" || token === "-g") scope = "global";
+			else if (token === "--project" || token === "-p") scope = "project";
+			else if (token === "--team" || token === "-t") scope = "team";
+		}
+		const path = resolveConfigScopePath(runtime.paths, scope);
+		const text = formatSettingsSummary(scopeConfigOf(scope), path);
 		notify(ctx, text, "info");
 		if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 		return;
@@ -1280,7 +1296,7 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 	}
 
 	const bridge: OrdonSettingsBridge = {
-		getConfig: () => fullConfigOf(runtime.config),
+		getConfig: (scope) => scopeConfigOf(scope),
 		getAvailableScopes: () => availableScopes,
 		getInitialScope: () => defaultScope,
 		describeScope: (scope, lang) => {
@@ -1296,7 +1312,7 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 		getAvailableSkills: () => deps.getAvailableSkills?.() ?? [],
 		applyPatch: (patch, scope) => {
 			const res = applyHotPatch(patch, scope);
-			return { ...res, config: fullConfigOf(runtime.config) };
+			return { ...res, config: scopeConfigOf(scope) };
 		},
 	};
 

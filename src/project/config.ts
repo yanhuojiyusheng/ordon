@@ -474,7 +474,7 @@ function withoutPath(message: string, path: string): string {
  * global file is read only once per startup.
  */
 export function loadConfigForHost(
-	paths: OrdonPaths,
+	paths: Pick<OrdonPaths, "config"> & { projectConfig?: string },
 	globalPath: string | undefined = globalConfigPath(),
 ): { config: OrdonConfig; globalError?: GlobalConfigNotice } {
 	try {
@@ -614,7 +614,10 @@ export function seedNewTeamConfig(
  * `DEFAULT_CONFIG` immediately, before the global/project layers are read (so corrupt lower-layer files cannot fail a
  * snapshot team load). Hand-written/legacy team configs without the marker keep the incremental three-layer merge.
  */
-export function loadConfig(paths: OrdonPaths, globalPath: string | undefined = globalConfigPath()): OrdonConfig {
+export function loadConfig(
+	paths: Pick<OrdonPaths, "config"> & { projectConfig?: string },
+	globalPath: string | undefined = globalConfigPath(),
+): OrdonConfig {
 	const projectConfigPath = paths.projectConfig ?? paths.config;
 	const hasTeamConfig = resolve(paths.config) !== resolve(projectConfigPath);
 	const teamRaw = hasTeamConfig ? readRawConfigFile(paths.config) : undefined;
@@ -645,6 +648,47 @@ export function loadConfig(paths: OrdonPaths, globalPath: string | undefined = g
 
 /** Config write layer: project-shared, user global or named-team specific. */
 export type ConfigScope = "project" | "global" | "team";
+
+/**
+ * Load the effective config view for a specific settings layer (`global`, `project`, or `team`):
+ * - `"team"`: full active-team view (`loadConfigForHost`, honoring `configSnapshot` when present);
+ * - `"project"`: `DEFAULT_CONFIG → global → project`, ignoring any dedicated named-team `config.json` / snapshot;
+ * - `"global"`: `DEFAULT_CONFIG → global` only, ignoring both project and team layers.
+ *
+ * Corrupt user-level global config degrades gracefully (returning `globalError`) just like [`loadConfigForHost`].
+ */
+export function loadConfigForScope(
+	paths: Pick<OrdonPaths, "config"> & { projectConfig?: string },
+	scope: ConfigScope,
+	globalPath: string | undefined = globalConfigPath(),
+): { config: OrdonConfig; globalError?: GlobalConfigNotice } {
+	if (scope === "team") {
+		return loadConfigForHost(paths, globalPath);
+	}
+	if (scope === "project") {
+		const projectConfig = paths.projectConfig ?? paths.config;
+		return loadConfigForHost({ config: projectConfig, projectConfig }, globalPath);
+	}
+	if (!globalPath) {
+		return { config: { ...DEFAULT_CONFIG } };
+	}
+	try {
+		const globalRaw = readRawConfigFile(globalPath);
+		return {
+			config: globalRaw ? pickConfig(globalRaw, globalPath, { ...DEFAULT_CONFIG }) : { ...DEFAULT_CONFIG },
+		};
+	} catch (error) {
+		if (!(error instanceof ConfigError)) throw error;
+		return {
+			config: { ...DEFAULT_CONFIG },
+			globalError: {
+				path: globalPath,
+				kind: noticeKindOf(error.message),
+				message: withoutPath(error.message, globalPath),
+			},
+		};
+	}
+}
 
 /** Local config patch for `/ordon settings` and hot reload (`null` means explicitly clear the override). */
 export interface ConfigPatch {
