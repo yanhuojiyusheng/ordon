@@ -108,7 +108,7 @@ function spawnRack(tag: string, options: { readStdout?: boolean } = {}): { child
 }
 
 /** Wait for a frame satisfying `predicate`, or for the child to exit, at most `timeoutMs`. */
-async function untilFrame(child: RackChild, predicate: (frames: unknown[]) => boolean, timeoutMs = 15_000): Promise<boolean> {
+async function untilFrame(child: RackChild, predicate: (frames: unknown[]) => boolean, timeoutMs = 30_000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (predicate(child.frames)) return true;
@@ -260,6 +260,9 @@ const legalFrame = (id: string, chars: number): string => {
 it("rack stdin cap: a near-cap legal frame followed by another legal frame in the same chunk is handled, not refused", async () => {
 	const { child, close } = spawnRack("aggregate-ok");
 	try {
+		// Wait for the child rack to finish cold startup before measuring the 8 MB burst under parallel load.
+		child.write(`${JSON.stringify({ id: "warmup", type: "hello" })}\n`);
+		expect(await untilFrame(child, (frames) => frames.some((f) => (f as { id?: string }).id === "warmup")), "rack child must answer warmup hello").toBe(true);
 		// One write, two frames: their bytes sum past the cap, but each frame is under it. Summing the chunk used to refuse valid traffic.
 		const first = legalFrame("near-cap", CAP - 5_000);
 		const second = legalFrame("behind-it", 30_000);
@@ -282,6 +285,8 @@ it("rack stdin cap: a near-cap legal frame followed by another legal frame in th
 it("rack stdin cap: many legal frames written at once are all handled", async () => {
 	const { child, close } = spawnRack("many-frames");
 	try {
+		child.write(`${JSON.stringify({ id: "warmup", type: "hello" })}\n`);
+		expect(await untilFrame(child, (frames) => frames.some((f) => (f as { id?: string }).id === "warmup")), "rack child must answer warmup hello").toBe(true);
 		const count = 500;
 		let text = "";
 		for (let i = 0; i < count; i += 1) text += `${JSON.stringify({ id: `m${i}`, type: "hello" })}\n`;

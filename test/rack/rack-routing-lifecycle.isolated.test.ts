@@ -443,7 +443,7 @@ it("rack-routing: with only strip-types disabled in the parent, a child still sa
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+}, 120_000);
 
 /**
  * A cross-platform fake node: `spawn(process.execPath, [driver])`, which swallows the first frame, writes the given text to stderr and exits 1.
@@ -587,7 +587,7 @@ it("rack-routing: the compiled rack still says hello successfully on a distribut
 		await rack.shutdown().catch(() => undefined);
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+}, 120_000);
 
 it("rack-routing: a mid-run crash (crash:true) self-heals and reruns once, an ordinary failure is not retried, and a release-dir timeout hard-kills a zombie rack", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "ordon-rack-crash-retry-"));

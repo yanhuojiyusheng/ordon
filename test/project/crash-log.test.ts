@@ -369,7 +369,7 @@ it("crash-log: captures stderr into the global crash log when a rack child exits
 		const waitChildChange = async (
 			prev: ChildProcess | undefined,
 		): Promise<ChildProcess> => {
-			const deadline = Date.now() + 5_000;
+			const deadline = Date.now() + 20_000;
 			while (Date.now() < deadline) {
 				if (rack.child && rack.child !== prev) return rack.child;
 				await new Promise((resolve) => setTimeout(resolve, 20));

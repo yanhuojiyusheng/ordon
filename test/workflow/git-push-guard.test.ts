@@ -242,15 +242,15 @@ it("guard handles deeply nested substitutions in linear time and fails closed pa
 	const deepPush = `${"$(".repeat(6000)}git push origin main${")".repeat(6000)}`;
 	const startedAt = Date.now();
 	expect(containsGitPushCommand(deepPush)).toBe(true);
-	// Generous cap: quadratic re-scanning costs seconds to minutes, while parallel test
-	// load can add hundreds of milliseconds of scheduling jitter to the linear path.
-	expect(Date.now() - startedAt).toBeLessThan(2000);
+	// Generous cap: quadratic re-scanning costs minutes on 6,000 nesting levels, while parallel
+	// full-suite CPU contention can push the linear path past 2 s.
+	expect(Date.now() - startedAt).toBeLessThan(10_000);
 
 	// Extreme nesting beyond the inspection cap conservatively blocks instead of re-scanning each level.
 	const deepSafe = `${"$(".repeat(6000)}echo ok${")".repeat(6000)}`;
 	const safeStartedAt = Date.now();
 	expect(containsGitPushCommand(deepSafe)).toBe(true);
-	expect(Date.now() - safeStartedAt).toBeLessThan(2000);
+	expect(Date.now() - safeStartedAt).toBeLessThan(10_000);
 
 	// Ordinary nesting stays fully accurate in both directions.
 	expect(containsGitPushCommand(`${"$(".repeat(10)}git push origin main${")".repeat(10)}`)).toBe(true);

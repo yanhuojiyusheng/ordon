@@ -74,6 +74,8 @@ describe("Authorization: who may do what to whom", () => {
 		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 		// This case only exercises the authorization/approval state machine and never really starts a rack.
 		runtime.pool.insert = async () => "";
+		runtime.pool.say = async () => {};
+		runtime.pool.setContext = async () => {};
 		const request = async (sender: string, members: DelegateHire, tag: string, generation = 1) => {
 			const event: RackEvent = { kind: "delegate", generation, requestId: `hire-${tag}`, target: "", task: "", hire: members };
 			for (const handler of runtime.pool.eventHandlers) handler(sender, event);
@@ -115,6 +117,9 @@ describe("Authorization: who may do what to whom", () => {
 			expect((await runtime.fire(["m1"])).ok, "the original manager is suspended while the request is pending").toBe(true);
 			runtime.stop();
 			const reopened = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+			reopened.pool.insert = async () => "";
+			reopened.pool.say = async () => {};
+			reopened.pool.setContext = async () => {};
 			trackRuntime(reopened);
 			try {
 				expect((await reopened.appointManager("docs", "m2")).ok, "replace the manager").toBe(true);
