@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import {
 	ARRAY_SUBSCRIPT_BUILTINS,
@@ -1149,10 +1149,18 @@ function collectCandidateProjectDirs(target: string, command: string): string[] 
 export function ephemeralNodeModulesMounts(
 	target: string,
 	command: string,
-	options: { tmpfsCoversTmp: boolean; useTmpOverlay: boolean },
+	options: { tmpfsCoversTmp: boolean; useTmpOverlay: boolean; writableRoots?: readonly string[] },
 ): string[] {
 	const args: string[] = [];
 	const mounted = new Set<string>();
+	const writableCanonRoots = (options.writableRoots ?? [])
+		.filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0)
+		.map((dir) => canonicalPath(resolve(dir)));
+	const isInsideWritableRoot = (absPath: string): boolean => {
+		if (writableCanonRoots.length === 0) return false;
+		const canon = canonicalPath(absPath);
+		return writableCanonRoots.some((root) => canon === root || canon.startsWith(`${root}${sep}`));
+	};
 	for (const dir of collectCandidateProjectDirs(target, command)) {
 		if (mounted.size >= MAX_NODE_MODULES_MOUNTS) break;
 		const nm = join(dir, "node_modules");
@@ -1170,6 +1178,11 @@ export function ephemeralNodeModulesMounts(
 		}
 		if (!mountPath) continue;
 		if (options.tmpfsCoversTmp && isCoveredByTmpfs(mountPath)) continue;
+		// Skip real node_modules directories already inside a writable scratch mount (e.g. `.pi/ordon/tmp/`):
+		// mounting `--tmp-overlay` or `--tmpfs` over them is unnecessary and causes `rm -rf .pi/ordon/tmp/<dir>`
+		// inside the same bash command to fail with EBUSY. Symlinks pointing to read-only repo `node_modules`
+		// canonicalize outside `writableRoots` and continue to receive their ephemeral overlay.
+		if (isInsideWritableRoot(mountPath)) continue;
 		const key = canonicalPath(mountPath);
 		if (mounted.has(key)) continue;
 		mounted.add(key);
@@ -1641,15 +1654,16 @@ export function sandboxCommand(
 	if (!bwrap) return undefined;
 	const target = cwd ?? process.cwd();
 	const { mountTmpfs, rebindMounts, reboundProjectRoot, reboundTarget } = buildTmpAndRebindMounts(target, options?.projectRoot);
+	const tmpMounts = target === "/" ? [] : ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const nmMounts =
 		target === "/"
 			? []
 			: ephemeralNodeModulesMounts(target, command, {
 					tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 					useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
+					...(ordonTmpDir ? { writableRoots: [ordonTmpDir] } : {}),
 				});
-	const tmpMounts = target === "/" ? [] : ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
-	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir =
 		target !== "/" && options?.projectRoot
 			? resolveSafeOrdonCacheDir(options.projectRoot, options.cacheKey, options.teamName)
@@ -2002,12 +2016,13 @@ export function worktreeSandboxCommand(
 	if (!realOwn || realOwn === "/") return undefined;
 
 	const { mountTmpfs, rebindMounts, reboundProjectRoot, reboundTarget } = buildTmpAndRebindMounts(realOwn, options?.projectRoot);
+	const tmpMounts = ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
+	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const nmMounts = ephemeralNodeModulesMounts(realOwn, command, {
 		tmpfsCoversTmp: mountTmpfs && !reboundTarget,
 		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
+		...(ordonTmpDir ? { writableRoots: [ordonTmpDir] } : {}),
 	});
-	const tmpMounts = ordonTmpMount(options?.projectRoot, { tmpfsCoversTmp: mountTmpfs && !reboundProjectRoot });
-	const ordonTmpDir = tmpMounts.length >= 2 ? tmpMounts[1] : undefined;
 	const rawCacheDir = options?.projectRoot
 		? resolveSafeOrdonCacheDir(options.projectRoot, options.cacheKey, options.teamName)
 		: undefined;

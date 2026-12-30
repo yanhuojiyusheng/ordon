@@ -59,6 +59,49 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 			useTmpOverlay: true,
 		});
 		expect(skippedInTmp).toEqual([]);
+
+		// 4) Real node_modules directories inside writable `.pi/ordon/tmp/` must be skipped so in-command `rm -rf .pi/ordon/tmp/<dir>`
+		// never fails with EBUSY on a live overlay mountpoint; symlinks pointing back to read-only repo `node_modules` still get overlaid.
+		const ordonTmp = join(root, ".pi", "ordon", "tmp");
+		const scratchReal = join(ordonTmp, "probe-real");
+		const scratchRealNm = join(scratchReal, "node_modules");
+		mkdirSync(scratchRealNm, { recursive: true });
+		const scratchLink = join(ordonTmp, "probe-link");
+		mkdirSync(scratchLink, { recursive: true });
+		symlinkSync(nm, join(scratchLink, "node_modules"));
+
+		const withWritableTmp = ephemeralNodeModulesMounts(
+			root,
+			`cd ${scratchReal} && rm -rf ${scratchReal} && cd ${scratchLink}`,
+			{
+				tmpfsCoversTmp: false,
+				useTmpOverlay: true,
+				writableRoots: [ordonTmp],
+			},
+		);
+		expect(withWritableTmp).toEqual(["--overlay-src", nm, "--tmp-overlay", nm]);
+		expect(withWritableTmp).not.toContain(scratchRealNm);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("inside the read-only bwrap sandbox: a scratch dir in .pi/ordon/tmp with real node_modules can be deleted with rm -rf in the same command without EBUSY", (ctx) => {
+	const root = mkdtempSync(join(tmpdir(), "ordon-ro-bwrap-tmp-rm-"));
+	try {
+		if (!sandboxAvailable(root)) {
+			ctx.skip("Linux bwrap userns is unavailable in this environment, skipping the live sandbox check");
+		}
+		const scratch = join(root, ".pi", "ordon", "tmp", "probe-ebusy");
+		mkdirSync(join(scratch, "node_modules", ".vite-temp"), { recursive: true });
+		writeFileSync(join(scratch, "node_modules", ".vite-temp", "probe.mjs"), "export default 1;\n");
+
+		const cmd = `test -d ${scratch}/node_modules && rm -rf ${scratch}`;
+		const argv = sandboxCommand(cmd, root, { projectRoot: root });
+		expect(argv, "a bwrap command must be produced").toBeTruthy();
+		expect(argv).not.toContain(join(scratch, "node_modules"));
+		execFileSync(argv![0]!, argv!.slice(1), { cwd: root, stdio: "pipe" });
+		expect(existsSync(scratch), "rm -rf on a .pi/ordon/tmp/<dir> holding node_modules must succeed without EBUSY").toBe(false);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
