@@ -1714,4 +1714,88 @@ describe("cost view & plain-text scheduling integration", () => {
 		});
 		expect(snap.scheduling.orchestration?.repeatedQueries).toBe(1);
 	});
+
+	it("prefers complete settled metrics over partial traces without double counting and keeps trace-only tasks", () => {
+		const t0 = 1_700_000_000_000;
+		const workflow = (id: string, taskId: string): GraphWorkflowRecord => ({
+			version: 3,
+			id,
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			status: "awaiting_settlement",
+			nodeOrder: ["work"],
+			entryNodes: ["work"],
+			outputNodes: ["work"],
+			contributors: ["w1"],
+			nodes: {
+				work: {
+					id: "work",
+					kind: "agent",
+					state: "done",
+					pipe: "summary",
+					target: "w1",
+					assignedMember: "w1",
+					taskId,
+					activations: 1,
+					updatedAt: t0 + 10_000,
+				},
+			},
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 0,
+			createdAt: t0,
+			roundStartedAt: t0,
+			updatedAt: t0 + 10_000,
+		});
+		const metric = (taskId: string, tokens: number, cost: number): TaskMetricRecord => ({
+			version: 1,
+			taskId,
+			member: "w1",
+			codename: "Yan",
+			role: "worker",
+			department: "",
+			status: "done",
+			startedAt: t0,
+			finishedAt: t0 + 10_000,
+			durationMs: 10_000,
+			usage: { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, total: tokens },
+			cost,
+			worktree: false,
+			retries: 0,
+		});
+		const trace = (taskId: string, tokens: number, cost: number, durationMs: number): TokenTraceRecord => ({
+			...makeTurn({
+				ts: t0 + 1_000,
+				agent: { name: "w1", codename: "Yan", role: "worker", department: "" },
+				usage: { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, total: tokens, cost },
+			}),
+			taskId,
+			durationMs,
+		});
+
+		const result = analyzeSchedulingCost({
+			traces: [
+				trace("t-partial", 100, 0.1, 1_000),
+				trace("t-trace-only", 250, 0.25, 2_000),
+				trace("t-equal", 1000, 1, 3_000),
+			],
+			metrics: [metric("t-partial", 1000, 1), metric("t-equal", 1000, 1)],
+			workflows: [
+				workflow("wf-partial", "t-partial"),
+				workflow("wf-trace-only", "t-trace-only"),
+				workflow("wf-equal", "t-equal"),
+			],
+			now: t0 + 20_000,
+		});
+		const byId = new Map(result.orchestration!.workflows.map((row) => [row.wfId, row]));
+		// Partial trace must not shadow the complete settled metrics.
+		expect(byId.get("wf-partial")).toMatchObject({ tokens: 1000, cost: 1 });
+		// Trace-only tasks still contribute their trace usage.
+		expect(byId.get("wf-trace-only")).toMatchObject({ tokens: 250, cost: 0.25 });
+		// Overlapping trace + metrics are not double-billed.
+		expect(byId.get("wf-equal")).toMatchObject({ tokens: 1000, cost: 1 });
+	});
 });

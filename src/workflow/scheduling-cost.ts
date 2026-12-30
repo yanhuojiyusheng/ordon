@@ -1104,18 +1104,16 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		for (const tid of ids) {
 			const tr = traceByTask.get(tid);
 			const met = metricByTask.get(tid);
+			// Traces and settled metrics describe the same task usage, and traces may be partial after rotation,
+			// so take the larger side as the most complete view instead of replacing or adding them.
+			tokens += Math.max(met?.tokens ?? 0, tr?.tokens ?? 0);
+			cost += Math.max(met?.cost ?? 0, tr?.cost ?? 0);
 			if (tr) {
-				tokens += tr.tokens;
-				cost += tr.cost;
 				llmMs += tr.llmMs;
 				toolMs += tr.toolMs;
-				const activeSpan = tr.llmMs + tr.toolMs;
-				workMs += Math.max(met?.durationMs ?? 0, tr.durationMs, activeSpan);
-			} else if (met) {
-				tokens += met.tokens;
-				cost += met.cost;
-				workMs += met.durationMs;
 			}
+			const activeSpan = tr ? tr.llmMs + tr.toolMs : 0;
+			workMs += Math.max(met?.durationMs ?? 0, tr?.durationMs ?? 0, activeSpan);
 			const t = taskById.get(tid);
 			if (t && t.createdAt > 0) {
 				let waitEnd: number | undefined;
