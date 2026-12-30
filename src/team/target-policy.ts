@@ -63,7 +63,7 @@ function buildDeptMap(team: TeamLike): Map<string, CanonicalDept> {
 	return new Map(normalizeDepts(team).map((d) => [d.name, d] as const));
 }
 
-/** Locate a member in any `TeamLike` roster by exact ID, case-insensitive ID, or case-insensitive codename. */
+/** Locate a member in any `TeamLike` roster by exact ID/codename, falling back to unique case-insensitive ID/codename. */
 export function locateMemberLike(
 	team: TeamLike,
 	raw: string,
@@ -74,17 +74,17 @@ export function locateMemberLike(
 	if (Object.hasOwn(members, trimmed) && members[trimmed]) {
 		return { name: trimmed, member: members[trimmed]! };
 	}
+	const entries = Object.entries(members).filter(([id, m]) => Object.hasOwn(members, id) && Boolean(m)) as Array<[string, MemberLike]>;
+	const exactCodename = entries.find(([, m]) => typeof m.codename === "string" && m.codename === trimmed);
+	if (exactCodename) return { name: exactCodename[0], member: exactCodename[1] };
+
 	const lowered = trimmed.toLowerCase();
-	for (const [id, m] of Object.entries(members)) {
-		if (!Object.hasOwn(members, id) || !m) continue;
-		if (id.trim().toLowerCase() === lowered) return { name: id, member: m };
-	}
-	for (const [id, m] of Object.entries(members)) {
-		if (!Object.hasOwn(members, id) || !m) continue;
-		if (typeof m.codename === "string" && m.codename.trim().toLowerCase() === lowered) {
-			return { name: id, member: m };
-		}
-	}
+	const ciById = entries.filter(([id]) => id.trim().toLowerCase() === lowered);
+	if (ciById.length === 1) return { name: ciById[0]![0], member: ciById[0]![1] };
+	if (ciById.length > 1) return undefined;
+
+	const ciByCodename = entries.filter(([, m]) => typeof m.codename === "string" && m.codename.trim().toLowerCase() === lowered);
+	if (ciByCodename.length === 1) return { name: ciByCodename[0]![0], member: ciByCodename[0]![1] };
 	return undefined;
 }
 
@@ -95,8 +95,25 @@ function findPoolLike(
 	const { name, explicitPrefix } = stripPoolPrefix(raw);
 	if (!name) return { name: "", explicitPrefix };
 	const pools = Array.isArray(team.pools) ? team.pools : [];
-	const pool = pools.find((p) => typeof p?.name === "string" && p.name.trim() === name);
-	return { pool, name, explicitPrefix };
+	const exact = pools.find((p) => typeof p?.name === "string" && p.name.trim() === name);
+	if (exact) return { pool: exact, name: exact.name!.trim(), explicitPrefix };
+	const lowered = name.toLowerCase();
+	const ciMatches = pools.filter((p) => typeof p?.name === "string" && p.name.trim().toLowerCase() === lowered);
+	if (ciMatches.length === 1) return { pool: ciMatches[0], name: ciMatches[0]!.name!.trim(), explicitPrefix };
+	return { pool: undefined, name, explicitPrefix };
+}
+
+function findDeptLike(deptMap: ReadonlyMap<string, CanonicalDept>, rawName: string): CanonicalDept | undefined {
+	const name = rawName.trim();
+	if (!name) return undefined;
+	const exact = deptMap.get(name);
+	if (exact) return exact;
+	const lowered = name.toLowerCase();
+	const matches: CanonicalDept[] = [];
+	for (const rec of deptMap.values()) {
+		if (rec.name.trim().toLowerCase() === lowered) matches.push(rec);
+	}
+	return matches.length === 1 ? matches[0] : undefined;
 }
 
 function isSittingManagerLike(
@@ -344,10 +361,11 @@ export function evaluateDispatchTargetPolicy(
 	}
 
 	// 2) Department target (`dept:<name>` or bare department name).
-	const explicitDept = DEPT_TARGET_PREFIX_RE.test(trimmed);
-	const deptName = explicitDept ? trimmed.replace(DEPT_TARGET_PREFIX_RE, "").trim() : trimmed;
 	const deptMap = buildDeptMap(team);
-	const deptRec = deptName ? deptMap.get(deptName) : undefined;
+	const bareDept = findDeptLike(deptMap, trimmed);
+	const explicitDept = !bareDept && DEPT_TARGET_PREFIX_RE.test(trimmed);
+	const deptName = explicitDept ? trimmed.replace(DEPT_TARGET_PREFIX_RE, "").trim() : trimmed;
+	const deptRec = bareDept ?? (deptName ? findDeptLike(deptMap, deptName) : undefined);
 	if (explicitDept || deptRec) {
 		if (!deptRec) {
 			return { ok: false, code: "dept_vacant", message: `Department "${deptName}" does not exist.` };

@@ -454,6 +454,17 @@ export function resolveTargetInScope(
 		};
 	}
 	if (!member) {
+		const lowered = trimmed.toLowerCase();
+		const ambiguous = Object.values(team.members).filter(
+			(m) => m.name.trim().toLowerCase() === lowered || m.codename.trim().toLowerCase() === lowered,
+		);
+		if (ambiguous.length > 1) {
+			const choices = ambiguous.map((m) => (m.codename === m.name ? m.name : `${m.codename}(${m.name})`)).join(", ");
+			return {
+				ok: false,
+				message: `Refused: workflow target "${trimmed}" is ambiguous (case-insensitive match: ${choices}); pass the exact member name.`,
+			};
+		}
 		const known = Object.keys(team.members).join(", ") || "(none)";
 		return {
 			ok: false,

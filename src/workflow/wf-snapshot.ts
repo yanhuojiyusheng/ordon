@@ -1937,11 +1937,12 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 		if (n.kind === "run") {
 			nodes[id] = {
 				run: (n.run ?? []).map((cmd) => redactCommandSecrets(cmd)),
+				...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
 				...(n.integration ? { integration: n.integration } : {}),
 				...(n.snapshotId ? { snapshotId: n.snapshotId } : {}),
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
-			...(n.onFail ? { onFail: n.onFail } : {}),
+				...(n.onFail ? { onFail: n.onFail } : {}),
 			};
 			continue;
 		}

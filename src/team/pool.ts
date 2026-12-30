@@ -20,11 +20,15 @@ export function stripPoolPrefix(raw: string): { name: string; explicitPrefix: bo
 	return { name: trimmed, explicitPrefix: false };
 }
 
-/** Find a pool by exact name (accepting optional `"pool:"` prefix). */
+/** Find a pool by exact name first, falling back to a unique case-insensitive match (accepting optional `"pool:"` prefix). */
 export function poolBy(team: Team, rawName: string): MemberPool | undefined {
 	const { name } = stripPoolPrefix(rawName);
 	if (!name) return undefined;
-	return team.pools?.find((p) => p.name === name);
+	const exact = team.pools?.find((p) => p.name === name);
+	if (exact) return exact;
+	const lowered = name.toLowerCase();
+	const ciMatches = (team.pools ?? []).filter((p) => p.name.trim().toLowerCase() === lowered);
+	return ciMatches.length === 1 ? ciMatches[0] : undefined;
 }
 
 /** List all pools belonging to a tier (`""` = boss direct tier; non-empty = department name). */

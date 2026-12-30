@@ -122,10 +122,21 @@ export function numberedRoster<T extends Pick<Member, "department">>(
 	]));
 }
 
-/** Find a department. */
+/** Find a department by exact name. */
 export function departmentBy(team: Team, name: string): Department | undefined {
 	if (!name) return undefined;
 	return team.departments.find((d) => d.name === name);
+}
+
+/** Find a department by exact name first, falling back to a unique case-insensitive match (fail-closed on ambiguity). */
+export function locateDepartment(team: Team, rawName: string): Department | undefined {
+	const name = rawName.trim();
+	if (!name) return undefined;
+	const exact = team.departments.find((d) => d.name === name);
+	if (exact) return exact;
+	const lowered = name.toLowerCase();
+	const ciMatches = team.departments.filter((d) => d.name.trim().toLowerCase() === lowered);
+	return ciMatches.length === 1 ? ciMatches[0] : undefined;
 }
 
 /** Return a department's effective parent name (undefined for a first-level department or when the parent does not exist). */
@@ -443,7 +454,7 @@ export function resolveDepartmentManagerTarget(
 	rawTarget: string,
 ): ResolvedDepartmentTarget | undefined {
 	const trimmed = rawTarget.trim();
-	const { name, explicitPrefix } = departmentBy(team, trimmed)
+	const { name, explicitPrefix } = locateDepartment(team, trimmed)
 		? { name: trimmed, explicitPrefix: false }
 		: stripDepartmentPrefix(rawTarget);
 	if (!name) {
@@ -451,7 +462,7 @@ export function resolveDepartmentManagerTarget(
 			? { ok: false, department: "", explicitPrefix: true, reason: "Refused: department target name cannot be empty." }
 			: undefined;
 	}
-	const dept = departmentBy(team, name);
+	const dept = locateDepartment(team, name);
 	if (!dept) {
 		return explicitPrefix
 			? { ok: false, department: name, explicitPrefix: true, reason: `Department "${name}" not found.` }
@@ -559,7 +570,7 @@ export function assertDepartmentName(raw: string | undefined): string {
 	return name;
 }
 
-/** Find a person by name or codename. */
+/** Find a person by exact name/codename, falling back to a unique case-insensitive match (fail-closed on ambiguity). */
 export function locateMember(team: Team, who: string): Member | undefined {
 	// `Object.hasOwn` must be asked first: `team.members` is a plain object, `team.members["constructor"]`
 	// yields the function on the prototype and `team.members["__proto__"]` the prototype object — used as a Member it
@@ -568,7 +579,25 @@ export function locateMember(team: Team, who: string): Member | undefined {
 		const own = team.members[who];
 		if (own) return own;
 	}
-	return Object.values(team.members).find((m) => m.codename === who);
+	const trimmed = who.trim();
+	if (!trimmed) return undefined;
+	if (trimmed !== who && Object.hasOwn(team.members, trimmed)) {
+		const own = team.members[trimmed];
+		if (own) return own;
+	}
+	const allMembers = Object.values(team.members);
+	const exactCodename = allMembers.find((m) => m.codename === trimmed);
+	if (exactCodename) return exactCodename;
+
+	const lowered = trimmed.toLowerCase();
+	const ciById = Object.entries(team.members)
+		.filter(([id, m]) => Object.hasOwn(team.members, id) && Boolean(m) && id.trim().toLowerCase() === lowered)
+		.map(([, m]) => m);
+	if (ciById.length === 1) return ciById[0];
+	if (ciById.length > 1) return undefined;
+
+	const ciByCodename = allMembers.filter((m) => m.codename.trim().toLowerCase() === lowered);
+	return ciByCodename.length === 1 ? ciByCodename[0] : undefined;
 }
 
 /**

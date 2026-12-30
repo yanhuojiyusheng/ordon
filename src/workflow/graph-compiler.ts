@@ -554,7 +554,6 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		const stray = ([
 			"writeScope",
 			"files",
-			"readOnly",
 			"isolate",
 			"independent",
 			"contextMode",
@@ -562,11 +561,11 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			"pipe",
 			"refs",
 			"goal",
-			"title",
 		] as const).filter((k) => input[k] !== undefined);
-		if (stray.length) {
+		const strayWithReadOnly = input.readOnly === false ? [...stray, "readOnly"] : stray;
+		if (strayWithReadOnly.length) {
 			throw new Error(
-				`Run node "${id}" only accepts run, integration, and snapshotId (got ${stray.join(", ")}); put agent fields on a separate target node and link them via edges.`,
+				`Run node "${id}" only accepts run, integration, snapshotId, and title (got ${strayWithReadOnly.join(", ")}); put agent fields on a separate target node and link them via edges.`,
 			);
 		}
 		let snapshotId: string | undefined;
@@ -576,6 +575,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			}
 			snapshotId = input.snapshotId.trim();
 		}
+		const title = input.title?.trim() || undefined;
 		const rawRun = typeof input.run === "string" ? [input.run] : Array.isArray(input.run) ? input.run : [];
 		const run = validateRunCommands(id, rawRun);
 		return {
@@ -583,6 +583,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			kind: "run",
 			pipe: "none",
 			run,
+			...(title ? { title } : {}),
 			...(input.integration ? { integration: input.integration } : {}),
 			...(snapshotId ? { snapshotId } : {}),
 			...(joinPolicy !== undefined ? { join: joinPolicy } : {}),

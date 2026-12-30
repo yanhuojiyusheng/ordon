@@ -242,20 +242,21 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		).toThrow(/add a back-edge like "rev -> work \(fail, max=2\)"/);
 	});
 
-	it("rejects agent-only context/pipe on run nodes while keeping valid run and agent nodes compatible", () => {
-		for (const stray of [{ context: "extra facts" }, { pipe: "full" as const }]) {
+	it("allows optional title and harmless readOnly: true on run nodes while rejecting readOnly: false and agent-only fields", () => {
+		for (const stray of [{ context: "extra facts" }, { pipe: "full" as const }, { readOnly: false }]) {
 			expect(() =>
 				compileWorkflowComponents({ nodes: { gate: { run: ["echo ok"], ...stray } } }, compileOpts()),
-			).toThrow(/Run node "gate" only accepts run, integration, and snapshotId \(got (context|pipe)\)/);
+			).toThrow(/Run node "gate" only accepts run, integration, snapshotId, and title \(got (context|pipe|readOnly)\)/);
 		}
 
-		// Valid run nodes (bare string or array run + integration) keep compiling.
+		// Valid run nodes (bare string or array run + integration + optional title + harmless readOnly: true) compile cleanly.
 		const [gate] = compileWorkflowComponents(
-			{ nodes: { gate: { run: "pnpm test", integration: "always" } } },
+			{ nodes: { gate: { run: "pnpm test", integration: "always", title: "Unit test gate", readOnly: true } } },
 			compileOpts(),
 		);
 		expect(gate?.nodes.gate?.kind).toBe("run");
 		expect(gate?.nodes.gate?.integration).toBe("always");
+		expect(gate?.nodes.gate?.title).toBe("Unit test gate");
 		expect(gate?.nodes.gate?.pipe).toBe("none");
 
 		// Agent nodes keep accepting context and pipe.

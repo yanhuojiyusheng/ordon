@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.ts";
-import { validateNewPoolName } from "../../src/team/pool.ts";
+import { createDepartment, locateMember, resolveDepartmentManagerTarget } from "../../src/team/department.ts";
+import { poolBy, validateNewPoolName } from "../../src/team/pool.ts";
+import { evaluateDispatchTargetPolicy, locateMemberLike } from "../../src/team/target-policy.ts";
+import { resolveTargetInScope } from "../../src/workflow/graph/context.ts";
 import {
 	addRecall,
 	ensureDirs,
@@ -193,4 +196,61 @@ it("namespace: a legacy roster holding both a member and a same-named pool fails
 	);
 	const explicit = await rt.createTask("pool:docs", "Explicit pool target", "boss");
 	expect(explicit.target, "the explicit pool: prefix still resolves to the pool's claimed member").toBe("w1");
+});
+
+it("target lookup: resolves unique case-insensitive member, pool, and department names while failing closed on case ambiguity", () => {
+	const { paths, team } = freshTeam("ci-target-lookup-");
+	hireMembers(team, paths, [
+		{ name: "Leon", codename: "Leon", role: "reviewer", department: "" },
+		{ name: "zoe", codename: "Zoe", role: "worker", department: "" },
+		{ name: "lead", codename: "Lead", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "Eng", manager: "lead" });
+	seedPool(team, "Reviewers", "zoe");
+	team.pools![0]!.role = "reviewer";
+
+	// 1) Unique case-insensitive member ID & codename matches across host and policy helpers.
+	expect(locateMember(team, "leon")?.name).toBe("Leon");
+	expect(locateMember(team, "LEON")?.name).toBe("Leon");
+	expect(locateMember(team, "ZOE")?.name).toBe("zoe");
+	expect(locateMemberLike(team, "leon")?.name).toBe("Leon");
+	expect(locateMemberLike(team, "ZOE")?.name).toBe("zoe");
+
+	const resolvedMember = resolveTargetInScope(team, "boss", "", "leon");
+	expect(resolvedMember).toMatchObject({ ok: true, canonical: "Leon", readOnlyRole: true });
+	const policyMember = evaluateDispatchTargetPolicy(team, { actor: "boss", ownerDepartment: "", rawTarget: "leon" });
+	expect(policyMember).toMatchObject({ ok: true, kind: "member", canonical: "Leon" });
+
+	// 2) Unique case-insensitive pool and department target matches canonicalize to the stored name.
+	expect(poolBy(team, "reviewers")?.name).toBe("Reviewers");
+	expect(poolBy(team, "pool:REVIEWERS")?.name).toBe("Reviewers");
+	const resolvedPool = resolveTargetInScope(team, "boss", "", "pool:reviewers");
+	expect(resolvedPool).toMatchObject({ ok: true, canonical: "pool:Reviewers" });
+	const policyPool = evaluateDispatchTargetPolicy(team, { actor: "boss", ownerDepartment: "", rawTarget: "pool:reviewers" });
+	expect(policyPool).toMatchObject({ ok: true, kind: "pool", canonical: "pool:Reviewers" });
+
+	expect(resolveDepartmentManagerTarget(team, "eng")).toMatchObject({ ok: true, department: "Eng" });
+	expect(resolveDepartmentManagerTarget(team, "dept:ENG")).toMatchObject({ ok: true, department: "Eng" });
+	const resolvedDept = resolveTargetInScope(team, "boss", "", "dept:eng");
+	expect(resolvedDept).toMatchObject({ ok: true, canonical: "lead" });
+	const policyDept = evaluateDispatchTargetPolicy(team, { actor: "boss", ownerDepartment: "", rawTarget: "dept:eng" });
+	expect(policyDept).toMatchObject({ ok: true, kind: "department", canonical: "lead", department: "Eng" });
+
+	// 3) Legacy roster holding two case-distinct member IDs fails closed on ambiguous case while keeping exact matches intact.
+	team.members.leon = {
+		name: "leon",
+		codename: "Leon2",
+		role: "worker",
+		department: "",
+		hiredAt: new Date().toISOString(),
+		generation: 1,
+		sessionFile: "leon.md",
+	};
+	expect(locateMember(team, "Leon")?.name).toBe("Leon");
+	expect(locateMember(team, "leon")?.name).toBe("leon");
+	expect(locateMember(team, "LEON")).toBeUndefined();
+	expect(locateMemberLike(team, "LEON")).toBeUndefined();
+	const ambiguous = resolveTargetInScope(team, "boss", "", "LEON");
+	expect(ambiguous.ok).toBe(false);
+	if (!ambiguous.ok) expect(ambiguous.message).toMatch(/ambiguous/i);
 });
