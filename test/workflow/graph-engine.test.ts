@@ -4802,4 +4802,56 @@ describe("blocked round-ceiling unlock guards", () => {
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("allows flat update_wf({ wfId, nodeId, ... }) to amend a waiting downstream agent node without waking the idle member", async () => {
+		const h = makeHarness("ordon-flat-update-waiting-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			name: "Amend waiting node",
+			nodes: {
+				step1: { target: "w1", goal: "First stage", readOnly: true },
+				step2: { target: "w2", goal: "Initial downstream goal", readOnly: true },
+			},
+			edges: ["step1 -> step2 (always)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const promptsForBob: string[] = [];
+		const origRunTask = h.rt.pool.runTask.bind(h.rt.pool);
+		h.rt.pool.runTask = async (member, prompt, timeoutMs, signal) => {
+			if (member === "w2") promptsForBob.push(prompt);
+			return origRunTask(member, prompt, timeoutMs, signal);
+		};
+
+		const amended = await h.rt.updateWf("boss", {
+			wfId,
+			nodeId: "step2",
+			goal: "Updated downstream goal with extra checks",
+			context: "Include edge case B before delivering",
+		});
+		expect(amended.ok, amended.message).toBe(true);
+		expect(amended.message).toContain("queued for next activation");
+
+		const wfBefore = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wfBefore.nodes.step2?.state).toBe("waiting");
+		expect(wfBefore.nodes.step2?.goal).toBe("Updated downstream goal with extra checks");
+		expect(wfBefore.nodes.step2?.context).toBe("Include edge case B before delivering");
+		expect(promptsForBob, "amending a waiting node must not wake the idle member early").toEqual([]);
+
+		// Completing step1 activates step2 with the amended goal & context.
+		const step1TaskId = wfBefore.nodes.step1!.taskId!;
+		expect(h.deliverAs("w1", step1TaskId, "stage 1 done", { verdict: "pass" }).ok).toBe(true);
+		await h.waitForMemberRunning("w2");
+		expect(promptsForBob.length).toBe(1);
+		const step2TaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step2!.taskId!;
+		const step2Row = h.rt.assignedTasks.get(step2TaskId);
+		expect(step2Row?.text).toContain("Updated downstream goal with extra checks");
+		expect(step2Row?.brief?.context).toContain("Include edge case B before delivering");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

@@ -687,15 +687,18 @@ async function updateSingleWfForHost(
 		return {
 			ok: false,
 			status: "blocked",
-			message: `Node "${targetNode.id}" in workflow "${cleanId}" is "${targetNode.state}" (only running agent nodes can be amended via update_wf).`,
+			message: `Node "${targetNode.id}" in workflow "${cleanId}" is "${targetNode.state}" (only running or waiting agent nodes can be amended via flat update_wf).`,
 		};
 	}
 	const isRunningAgent = targetNode.state === "running" && Boolean(targetNode.taskId);
-	if (!isRunningAgent && !extendPlan) {
+	const isWaitingAgent =
+		targetNode.state === "waiting" ||
+		(targetNode.state === "running" && !targetNode.taskId && Boolean(targetNode.pausedDispatch));
+	if (!isRunningAgent && !isWaitingAgent && !extendPlan) {
 		return {
 			ok: false,
 			status: "blocked",
-			message: `Node "${targetNode.id}" in workflow "${cleanId}" is "${targetNode.state}" (only running agent nodes can be amended via update_wf).`,
+			message: `Node "${targetNode.id}" in workflow "${cleanId}" is "${targetNode.state}" (only running or waiting agent nodes can be amended via update_wf).`,
 		};
 	}
 	if (params.refs !== undefined && params.refs.some((r) => r.trim()) && targetNode.independent === true) {
@@ -721,8 +724,9 @@ async function updateSingleWfForHost(
 		}
 	}
 
-	// Non-running agent node pre-patch alongside `extendCycles` (takes effect on its next loop activation)
-	if (!isRunningAgent && extendPlan) {
+	// Waiting (or pause-deferred) agent node amendment, or non-running agent pre-patch alongside `extendCycles`
+	// (takes effect on the node's next activation without waking an idle target prematurely via talk).
+	if (!isRunningAgent) {
 		const now = Date.now();
 		const prePatch = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			if (options?.actorGeneration !== undefined) {
@@ -751,9 +755,23 @@ async function updateSingleWfForHost(
 					message: `Node "${targetNode.id}" disappeared while updating workflow "${cleanId}".`,
 				};
 			}
-			const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
-			if (!rechecked.ok) return rechecked;
-			const summaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
+			if (!extendPlan) {
+				const stillWaiting =
+					cur.state === "waiting" || (cur.state === "running" && !cur.taskId && Boolean(cur.pausedDispatch));
+				if (!stillWaiting) {
+					return {
+						ok: false as const,
+						status: "blocked" as const,
+						message: `Node "${targetNode.id}" in workflow "${cleanId}" changed state to "${cur.state}" concurrently; retry update_wf.`,
+					};
+				}
+			}
+			let summaries: string[] = [];
+			if (extendPlan) {
+				const rechecked = resolveExtendCyclesPlan(liveWf, params.extendCycles!, new Map());
+				if (!rechecked.ok) return rechecked;
+				summaries = applyExtendCyclesPlan(liveWf, rechecked.plan);
+			}
 			if (hasContractPatch) applyNodeContractPatch(cur, params, parsedWriteScope, now);
 			liveWf.updatedAt = now;
 			markDirty();
@@ -762,11 +780,13 @@ async function updateSingleWfForHost(
 		if (!prePatch.ok) {
 			return { ok: false, status: prePatch.status, wfId: cleanId, nodeId: targetNode.id, message: prePatch.message };
 		}
+		hooks.onChange();
+		const extendSuffix = prePatch.summaries.length > 0 ? `; extended ${prePatch.summaries.join(", ")}` : "";
 		return {
 			ok: true,
 			wfId: cleanId,
 			nodeId: targetNode.id,
-			message: `Updated ${cleanId} (node "${targetNode.id}" queued for next activation; extended ${prePatch.summaries.join(", ")}).`,
+			message: `Updated ${cleanId} (node "${targetNode.id}" queued for next activation${extendSuffix}).`,
 		};
 	}
 
