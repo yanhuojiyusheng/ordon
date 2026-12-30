@@ -994,7 +994,7 @@ export class OrdonRuntime {
 		this.delivery.rearmAllMemberLongTaskNudges();
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
-		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
+		if (!this.isPaused) resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
 		this.pool.onMemberEvent(this.guardMemberEventHandler("runtime-member-event", (member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
@@ -3119,7 +3119,7 @@ export class OrdonRuntime {
 		const resumed = this.tasks.resumeTasks(interrupted, waitState);
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
-		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
+		if (!this.pause.isPaused) resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
 		if (waitState) {
 			// Restore wait barriers BEFORE replaying handovers / pending receipts so buffered receipts stay held.
 			this.waitInspector.restoreWaitStateAfterReload(waitState);

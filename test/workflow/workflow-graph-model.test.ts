@@ -20,7 +20,7 @@ import {
 	type GraphNodeInput,
 	type GraphWorkflowRecord,
 } from "../../src/workflow/graph-model.ts";
-import { renderWorkflowGraph } from "../../src/workflow/graph-render.ts";
+import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../../src/workflow/graph-render.ts";
 
 const READ_ONLY_TARGETS = new Set(["r1", "r2", "e1", "review-pool"]);
 const compileOpts = () => ({
@@ -1044,6 +1044,41 @@ describe("v3 edge parser & connected component compiler", () => {
 		const compact = renderWorkflowGraph(singleWf, { compactSingle: true });
 		expect(compact.split("\n")).toHaveLength(1);
 		expect(compact).toContain("wf-single1");
+	});
+
+	it("shows a compact blocker indicator in the workflow summary for a running node carrying a pool blockReason", () => {
+		const [comp] = compileWorkflowComponents({ nodes: { verify: { target: "r1", goal: "Verify" } } }, compileOpts());
+		const baseNode = comp!.nodes.verify!;
+		const summary = renderWorkflowSummaryLine({
+			id: "wf-running-block",
+			name: "Blocked pool verify",
+			status: "running",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			nodes: {
+				verify: {
+					...baseNode,
+					state: "running",
+					blockReason: 'pool "workers" has no eligible member: all 1 member(s) excluded (wa)',
+				},
+			},
+			nodeOrder: ["verify"],
+		});
+		expect(summary).toContain('● verify(r1) ⚠ pool "workers" has no eligible member');
+
+		const plain = renderWorkflowSummaryLine({
+			id: "wf-running-block",
+			name: "Blocked pool verify",
+			status: "running",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			nodes: { verify: { ...baseNode, state: "running" } },
+			nodeOrder: ["verify"],
+		});
+		expect(plain).toContain("● verify(r1)");
+		expect(plain).not.toContain("⚠");
 	});
 
 	it("exempts unconditional (always) read-only fan-in nodes from mandatory pass/fail verdicts while preserving terminal and conditional gates", () => {

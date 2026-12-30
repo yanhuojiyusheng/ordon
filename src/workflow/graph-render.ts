@@ -213,7 +213,8 @@ export function renderWorkflowSummaryLine(
 					: node.kind === "join"
 						? "join"
 						: options.describe?.(node) || node.assignedMember || node.target || "?";
-			runningLabels.push(`● ${id}(${who})`);
+			const reason = node.blockReason ? ` ⚠ ${clip(node.blockReason, 48)}` : "";
+			runningLabels.push(`● ${id}(${who})${reason}`);
 		} else if (node.state === "blocked") {
 			const who =
 				node.kind === "run"

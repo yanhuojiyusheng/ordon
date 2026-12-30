@@ -1067,7 +1067,7 @@ function clearWorkflowNodeBlockReason(
 			const liveWf = ownWorkflow(ledger, row.workflowId!);
 			if (!liveWf) return;
 			const cur = ownNode(liveWf, row.workflowNodeId!);
-			if (!cur || cur.taskId !== row.taskId || cur.blockReason !== reason) return;
+			if (!cur || (cur.taskId && cur.taskId !== row.taskId) || cur.blockReason !== reason) return;
 			delete cur.blockReason;
 			cur.updatedAt = Date.now();
 			markDirty();

@@ -444,6 +444,7 @@ async function dispatchAgent(
 	warnings?: string[];
 	parallelNotes?: string[];
 }> {
+	if (host.isPaused) return {};
 	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	const node = wf ? ownNode(wf, item.nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
@@ -808,6 +809,7 @@ export function launchRun(
 	nodeId: string,
 	triggerSender?: string,
 ): { failure?: { nodeId: string; reason: string } } {
+	if (host.isPaused) return {};
 	let wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	let node = wf ? ownNode(wf, nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return {};
@@ -1194,6 +1196,7 @@ export async function executeEffects(
 		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 	} = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[]; dispatchedCount: number }> {
+	if (host.isPaused) return { notes: [], warnings: [], parallelNotes: [], dispatchedCount: 0 };
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {

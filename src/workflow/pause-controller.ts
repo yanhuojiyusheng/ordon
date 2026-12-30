@@ -792,6 +792,37 @@ export class PauseController {
 			}
 		}
 
+		// Another foreground may pause the team while the last wake-up's `pool.insert` is in flight (the in-loop check runs only
+		// before that await), or while every remaining iteration takes an early continue. Re-read the shared pause state once
+		// more before wrap-up: never run wrap-up under a paused team, and fold every unwoken member into the new snapshot.
+		if (!rePaused) {
+			try {
+				this.host.reload();
+			} catch {
+				// A failed re-read keeps the current snapshot.
+			}
+			if (this.paused) {
+				const unwoken: { name: string; by?: string }[] = [];
+				for (const pendingName of wakeNames) {
+					if (resumedMemberSet.has(pendingName)) continue;
+					const pendingMember = this.host.team.members[pendingName];
+					if (!pendingMember || (pendingMember.generation ?? 1) !== savedGenerations.get(pendingName)) continue;
+					const owner = savedTalkOwners.get(pendingName) ?? (savedTalkMembers.includes(pendingName) ? undefined : sessionId);
+					unwoken.push(owner !== undefined ? { name: pendingName, by: owner } : { name: pendingName });
+				}
+				this.mergeUnwokenTalkMembers(unwoken);
+				for (const entry of unwoken) {
+					if (!this.pausedTalkMembers.includes(entry.name)) this.pausedTalkMembers.push(entry.name);
+					if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
+					else this.pausedTalkOwners.delete(entry.name);
+					this.retryMembers.delete(entry.name);
+				}
+				rePaused = true;
+				rePausedCount = unwoken.length;
+			}
+		}
+
+		// A concurrent re-pause keeps wrap-up skipped: clearing interrupted states, replaying handovers/receipts or retrying temporary releases would wake, notify or advance work under a paused team; the next resume performs them once the pause is lifted.
 		if (rePaused) {
 			const resumedMembers = [...resumedMemberSet];
 			const whoNames = resumedMembers.map((name) => `${sanitizeCellText(this.host.codenameOf(name))}(${sanitizeCellText(name)})`);
@@ -1220,6 +1251,7 @@ export class PauseController {
 		if (unwoken.length === 0) return;
 		const file = pauseStateFile(this.host.paths);
 		try {
+			let wrote = false;
 			withStateLock(this.host.paths, () => {
 				const text = readRegularFileSync(file);
 				if (text === undefined) return;
@@ -1249,9 +1281,12 @@ export class PauseController {
 					changed = true;
 				}
 				if (!changed) return;
-				writeJsonAtomic(file, { ...raw, talkMembers: merged });
+				writeJsonAtomic(file, { ...raw, talkMembers: merged, updatedAt: Date.now() });
+				wrote = true;
 			});
-			this.pauseStatKey = fileStatKey(file);
+			// Only advance the stat key on a real write: when the file vanished or was invalid, disk truth changed under us, and
+			// pinning the key to "missing" would make `reloadPauseState` early-return forever with a stale local pause.
+			if (wrote) this.pauseStatKey = fileStatKey(file);
 		} catch (error) {
 			this.host.options.onWarning?.(`Could not merge the re-paused members into pause.json: ${pausePersistMessage(error)}`);
 		}

@@ -292,6 +292,7 @@ export function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: W
 
 /** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, re-evaluate external edges, close orphaned/superseded workflow step rows, and settle any workflow left quiescent in `running` after a crash or busy lock between Tx 1 and Tx 2. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
+	if (host.closing || host.stopped || host.isPaused) return;
 	host.reloadAssignedTasks();
 	const ledgerRead = readWorkflowLedgerDegraded(host.paths);
 	if (!ledgerRead.ok) {

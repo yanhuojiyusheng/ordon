@@ -11,7 +11,7 @@ import { createPoolTool } from "../../src/tools/boss/pool.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
-import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { mutateWorkflowLedger, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
@@ -2342,5 +2342,96 @@ it("a workflow read-only eval step blocked solely by excluded pool members stays
 	const cleared = readWorkflowLedger(paths).workflows[wfId]?.nodes.verify;
 	expect(cleared?.blockReason).toBeUndefined();
 	expect(cleared?.assignedMember).toBe("wb");
+	for (const resolve of [...running.values()]) resolve({ status: "done", text: "ok" });
+});
+
+it("clears a queued pool node's blockReason even when the running node lost its taskId", async () => {
+	const dir = initGitRepo("ordon-pool-excluded-blocked-empty-taskid-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "wa", codename: "Alpha", role: "worker", department: "" },
+		{ name: "wb", codename: "Beta", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const running = new Map<string, (outcome: { status: "done"; text: string }) => void>();
+	rt.pool.runTask = async (member) =>
+		new Promise<{ status: "done"; text: string }>((resolve) => {
+			const finish = (outcome: { status: "done"; text: string }) => {
+				running.delete(member);
+				resolve(outcome);
+			};
+			running.set(member, finish);
+		});
+	const deliverAs = (memberName: string, taskId: string, summary: string) => {
+		const sender = rt.reload().members[memberName]!;
+		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+		const out = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: { kind: "deliver"; generation: number; taskId: string; expectedVersion?: number; fields: { summary: string } },
+					) => { ok: boolean };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: nextVer,
+			fields: { summary },
+		});
+		if (out.ok) running.get(memberName)?.({ status: "done", text: summary });
+		return out;
+	};
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "workers", role: "worker", members: ["wa"] })).ok,
+	).toBe(true);
+	const created = await rt.createWf("boss", {
+		nodes: {
+			write: { target: "pool:workers", goal: "Write app.ts", writeScope: ["app.ts"] },
+			verify: { target: "pool:workers", goal: "Verify app.ts", readOnly: true },
+		},
+		edges: ["write -> verify"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	expect(await waitUntil(() => running.has("wa"), 10_000)).toBe(true);
+	const writeTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.write!.taskId!;
+	expect(deliverAs("wa", writeTaskId, "Work complete").ok).toBe(true);
+
+	const verifyTaskId = () => readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.taskId;
+	expect(
+		await waitUntil(() => {
+			const id = verifyTaskId();
+			const row = id ? readTaskLedger(paths).get(id) : undefined;
+			return Boolean(row?.waitingPool && row.lastBlockerText?.includes("has no eligible member"));
+		}, 10_000),
+	).toBe(true);
+
+	// A running node can be missing its taskId while the queued pool row still points at it; the clear path must accept
+	// that same empty-taskId shape the set path accepts, otherwise the stale blocker survives even after an eligible member arrives.
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const verify = ledger.workflows[wfId]?.nodes.verify;
+		if (verify) {
+			delete verify.taskId;
+			markDirty();
+		}
+	});
+	expect(readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.taskId).toBeUndefined();
+	expect(readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.blockReason).toContain("has no eligible member");
+
+	expect((await rt.handlePoolAction("boss", { action: "add", name: "workers", members: ["wb"] })).ok).toBe(true);
+	expect(
+		await waitUntil(() => readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.blockReason === undefined, 10_000),
+	).toBe(true);
 	for (const resolve of [...running.values()]) resolve({ status: "done", text: "ok" });
 });

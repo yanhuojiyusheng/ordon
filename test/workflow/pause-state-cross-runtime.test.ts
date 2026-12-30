@@ -7,13 +7,73 @@
  */
 
 import { expect, it } from "vitest";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pauseStateFile } from "../../src/project/paths.ts";
+import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import type { ReloadTask } from "../../src/workflow/runtime-types.ts";
 import { appendLedger, buildTeam, freshGitProject, runSnapshot, runtimeInternals, stubPool, type RuntimeInternals } from "./_ledger-fixture.ts";
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	throw new Error(`Timed out waiting for: ${label}`);
+}
+
+async function startGateWorkflow(tag: string, sessionId: string) {
+	const fixture = freshGitProject(tag);
+	buildTeam(fixture);
+	const gateScript = join(fixture.dir, "gate.cjs");
+	const counterFile = join(fixture.dir, "gate-runs.log");
+	const releaseFile = join(fixture.dir, "release-gate");
+	writeFileSync(
+		gateScript,
+		[
+			'const fs = require("node:fs");',
+			"const [counter, release] = process.argv.slice(2);",
+			'fs.appendFileSync(counter, "run\\n");',
+			"const timer = setInterval(() => {",
+			"  if (fs.existsSync(release)) {",
+			"    clearInterval(timer);",
+			"    process.exit(0);",
+			"  }",
+			"}, 25);",
+		].join("\n"),
+		"utf8",
+	);
+	const gateRuns = () =>
+		existsSync(counterFile) ? readFileSync(counterFile, "utf8").trim().split("\n").filter(Boolean).length : 0;
+
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId, deliverToBoss: () => {} }));
+	stubPool(runtime);
+	runtime.start();
+	const created = await runtime.createWf("boss", {
+		name: `${tag}-gate`,
+		nodes: {
+			gate: {
+				run: [
+					`node ${JSON.stringify(gateScript)} ${JSON.stringify(counterFile)} ${JSON.stringify(releaseFile)}`,
+				],
+			},
+			downstream: { run: [`node -e "console.log('downstream ok')"`] },
+		},
+		edges: ["gate -> downstream"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	const wf = () => readWorkflowLedger(fixture.paths).workflows[wfId];
+	await waitForCondition(
+		() => gateRuns() === 1 && wf()?.nodes.gate?.state === "running",
+		10_000,
+		"gate command running",
+	);
+	return { fixture, runtime, wfId, wf, gateRuns, releaseFile };
+}
 
 /** A runtime whose member turn stays "running" until `release()` is called, so the team has real work to pause. */
 function makeBusyRuntime(dir: string, sessionId: string) {
@@ -771,8 +831,10 @@ for (const phase of ["after-sync", "after-reconcile"] as const) {
 			talkMembers?: Array<string | { name?: string; by?: string; retryAt?: number; retryCount?: number }>;
 			retryMembers?: string[];
 			retryOwners?: Record<string, string>;
+			updatedAt?: number;
 		};
 		expect(shared.paused, "the concurrent pause stays in effect").toBe(true);
+		expect(shared.updatedAt, "merging unwoken entries advances updatedAt").toBeGreaterThan(1700000000000);
 		expect(shared.retryMembers, "another foreground's retry fields are preserved verbatim").toEqual(["w2"]);
 		expect(shared.retryOwners, "another foreground's retry owners are preserved verbatim").toEqual({ w2: "sess-repauser" });
 		const entries = (shared.talkMembers ?? []).map((entry) => (typeof entry === "string" ? { name: entry } : entry));
@@ -791,3 +853,212 @@ for (const phase of ["after-sync", "after-reconcile"] as const) {
 		expect(entries.filter((entry) => entry.name === "w2").length, "the other foreground's member is not duplicated").toBe(1);
 	});
 }
+
+it("a restarted foreground does not relaunch a running { run } gate while the team is paused, and resume relaunches it", async () => {
+	const gate = await startGateWorkflow("pause-gate-reload", "gate-reload-owner");
+	const paused = await gate.runtime.pauseWork("paused gate reload probe", { pauseBoss: true });
+	expect(paused.ok && gate.runtime.isPaused, `precondition: the owning foreground pauses: ${JSON.stringify(paused)}`).toBe(true);
+	expect(existsSync(pauseStateFile(gate.fixture.paths)), "precondition: the pause is shared through the file").toBe(true);
+
+	const restarted = runtimeInternals(
+		new OrdonRuntime({ cwd: gate.fixture.dir, sessionId: "gate-reload-owner", deliverToBoss: () => {} }),
+	);
+	stubPool(restarted);
+	restarted.start();
+	expect(restarted.isPaused, "the restarted foreground loads the shared pause").toBe(true);
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	expect(gate.gateRuns(), "the gate command must not be relaunched while paused").toBe(1);
+	expect(gate.wf()?.status, "the workflow must not advance while paused").toBe("running");
+	expect(gate.wf()?.nodes.gate?.state, "the running gate node stays running").toBe("running");
+	expect(gate.wf()?.nodes.downstream?.state, "the downstream node must not be marked blocked while paused").toBe("waiting");
+
+	writeFileSync(gate.releaseFile, "release", "utf8");
+	const resumed = await restarted.resumeWork();
+	expect(resumed.ok, `resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	await waitForCondition(
+		() =>
+			gate.gateRuns() === 2 &&
+			readWorkflowHistory(gate.fixture.paths).some((record) => record.id === gate.wfId && record.status === "completed"),
+		10_000,
+		"gate relaunched and workflow completed after resume",
+	);
+});
+
+it("a second foreground starting while paused does not relaunch the gate; the owning foreground resume relaunches it", async () => {
+	const gate = await startGateWorkflow("pause-gate-second-foreground", "gate-second-owner");
+	const paused = await gate.runtime.pauseWork("paused gate second foreground probe", { pauseBoss: true });
+	expect(paused.ok && gate.runtime.isPaused, `precondition: the owning foreground pauses: ${JSON.stringify(paused)}`).toBe(true);
+
+	const second = runtimeInternals(
+		new OrdonRuntime({ cwd: gate.fixture.dir, sessionId: "gate-second-foreign", deliverToBoss: () => {} }),
+	);
+	stubPool(second);
+	second.start();
+	expect(second.isPaused, "the second foreground sees the shared pause on startup").toBe(true);
+	await new Promise((resolve) => setTimeout(resolve, 400));
+	expect(gate.gateRuns(), "the second foreground must not relaunch the gate while paused").toBe(1);
+	expect(gate.wf()?.status, "the workflow must not advance while paused").toBe("running");
+	expect(gate.wf()?.nodes.gate?.state, "the running gate node stays running").toBe("running");
+	expect(gate.wf()?.nodes.downstream?.state, "the downstream node must not be marked blocked while paused").toBe("waiting");
+
+	writeFileSync(gate.releaseFile, "release", "utf8");
+	const resumed = await gate.runtime.resumeWork();
+	expect(resumed.ok, `resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	await waitForCondition(
+		() =>
+			gate.gateRuns() === 2 &&
+			readWorkflowHistory(gate.fixture.paths).some((record) => record.id === gate.wfId && record.status === "completed"),
+		10_000,
+		"gate relaunched and workflow completed after owner resume",
+	);
+});
+
+it("a concurrent re-pause during the last member's pool.insert returns the partial result instead of running resume wrap-up while paused", async () => {
+	const fixture = freshGitProject("pause-concurrent-repause-last-insert");
+	buildTeam(fixture);
+
+	const owner = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-last-insert-owner", deliverToBoss: () => {} }));
+	stubPool(owner);
+	owner.pool.abort = async () => {};
+	owner.start();
+	trackerOf(owner).begin("w1");
+	expect((await owner.pauseWork("initial talk-only pause")).ok, "precondition: the owner pauses the talk-only member").toBe(true);
+
+	const other = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-last-insert-other", deliverToBoss: () => {} }));
+	stubPool(other);
+	const inserted: string[] = [];
+	other.pool.insert = async (name) => {
+		inserted.push(name);
+		// Another foreground pauses the team while the last wake-up's insert is in flight.
+		writeFileSync(
+			pauseStateFile(fixture.paths),
+			JSON.stringify({
+				version: 1,
+				paused: true,
+				reason: "concurrent repause during insert",
+				talkMembers: [{ name: "w2", by: "sess-repauser" }],
+				updatedAt: 1700000000000,
+			}),
+		);
+		return "";
+	};
+	other.start();
+	expect(other.isPaused, "precondition: the resuming foreground sees the shared pause").toBe(true);
+
+	const pauseController = (other as unknown as { pause: { clearIdleInterruptedMembers(skip?: ReadonlySet<string>): number } }).pause;
+	let wrapUpCalls = 0;
+	const originalWrapUp = pauseController.clearIdleInterruptedMembers.bind(pauseController);
+	pauseController.clearIdleInterruptedMembers = (skip) => {
+		wrapUpCalls += 1;
+		return originalWrapUp(skip);
+	};
+
+	const resumed = await other.resumeWork();
+	expect(resumed.ok, `resume returns the partial result: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(inserted, "the already started wake-up still completes").toEqual(["w1"]);
+	expect(resumed.resumedMembers, "the woken member is reported as resumed").toEqual(["w1"]);
+	expect(resumed.message, "the partial resume explains the concurrent re-pause").toMatch(/paused the team again/);
+	expect(resumed.message, "no unwoken member remains in this scenario").toMatch(/kept 0 unwoken member/);
+	expect(wrapUpCalls, "resume wrap-up must not run while the team is paused again").toBe(0);
+	expect(other.isPaused, "the resuming foreground keeps the re-paused team paused").toBe(true);
+	const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as { paused?: boolean; talkMembers?: Array<string | { name?: string }> };
+	expect(shared.paused, "the concurrent pause stays in effect").toBe(true);
+	const names = (shared.talkMembers ?? []).map((entry) => (typeof entry === "string" ? entry : entry.name));
+	expect(names, "the other foreground's snapshot is preserved").toContain("w2");
+});
+
+it("a concurrent re-pause with only skipped remaining iterations returns the partial result and folds unwoken members into the snapshot", async () => {
+	const fixture = freshGitProject("pause-concurrent-repause-skipped-rest");
+	buildTeam(fixture);
+
+	const owner = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-skipped-rest-owner", deliverToBoss: () => {} }));
+	stubPool(owner);
+	owner.pool.abort = async () => {};
+	owner.start();
+	trackerOf(owner).begin("w1");
+	expect((await owner.pauseWork("initial talk-only pause")).ok, "precondition: the owner pauses the talk-only member").toBe(true);
+
+	// Add a second paused member whose local status stays idle/missing, so its wake-up iteration takes an early continue.
+	const initial = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as Record<string, unknown>;
+	initial.talkMembers = [...(Array.isArray(initial.talkMembers) ? initial.talkMembers : []), "w2"];
+	writeFileSync(pauseStateFile(fixture.paths), JSON.stringify(initial));
+
+	const other = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-skipped-rest-other", deliverToBoss: () => {} }));
+	stubPool(other);
+	const inserted: string[] = [];
+	other.pool.insert = async (name) => {
+		inserted.push(name);
+		// The re-pause replaces the snapshot; the remaining member must be folded into it after the loop.
+		writeFileSync(
+			pauseStateFile(fixture.paths),
+			JSON.stringify({
+				version: 1,
+				paused: true,
+				reason: "concurrent repause with skipped remainder",
+				talkMembers: [{ name: "m_fix", by: "sess-repauser" }],
+				updatedAt: 1700000000000,
+			}),
+		);
+		return "";
+	};
+	other.start();
+	expect(other.isPaused, "precondition: the resuming foreground sees the shared pause").toBe(true);
+
+	const pauseController = (other as unknown as { pause: { clearIdleInterruptedMembers(skip?: ReadonlySet<string>): number } }).pause;
+	let wrapUpCalls = 0;
+	const originalWrapUp = pauseController.clearIdleInterruptedMembers.bind(pauseController);
+	pauseController.clearIdleInterruptedMembers = (skip) => {
+		wrapUpCalls += 1;
+		return originalWrapUp(skip);
+	};
+
+	const resumed = await other.resumeWork();
+	expect(resumed.ok, `resume returns the partial result: ${JSON.stringify(resumed)}`).toBe(true);
+	expect(inserted, "only the member with persisted running status is woken").toEqual(["w1"]);
+	expect(resumed.resumedMembers, "the woken member is reported as resumed").toEqual(["w1"]);
+	expect(resumed.message, "the partial resume explains the concurrent re-pause").toMatch(/paused the team again/);
+	expect(resumed.message, "the skipped member is kept in the new snapshot").toMatch(/kept 1 unwoken member/);
+	expect(wrapUpCalls, "resume wrap-up must not run while the team is paused again").toBe(0);
+	expect(other.isPaused, "the resuming foreground keeps the re-paused team paused").toBe(true);
+
+	const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as {
+		paused?: boolean;
+		talkMembers?: Array<string | { name?: string; by?: string }>;
+		updatedAt?: number;
+	};
+	expect(shared.paused, "the concurrent pause stays in effect").toBe(true);
+	expect(shared.updatedAt, "merging skipped members advances updatedAt").toBeGreaterThan(1700000000000);
+	const entries = (shared.talkMembers ?? []).map((entry) => (typeof entry === "string" ? { name: entry } : entry));
+	expect(entries.find((entry) => entry.name === "m_fix"), "the other foreground's snapshot entry is preserved").toMatchObject({
+		name: "m_fix",
+		by: "sess-repauser",
+	});
+	expect(entries.find((entry) => entry.name === "w2"), "the skipped member is folded into the snapshot").toMatchObject({ name: "w2" });
+	expect(entries.filter((entry) => entry.name === "w2").length, "the skipped member is added exactly once").toBe(1);
+});
+
+it("a re-pause merge that finds pause.json vanished leaves disk truth to reload instead of pinning the stat key to missing", async () => {
+	const fixture = freshGitProject("pause-merge-vanished");
+	buildTeam(fixture);
+
+	const owner = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-merge-vanished-owner", deliverToBoss: () => {} }));
+	stubPool(owner);
+	owner.pool.abort = async () => {};
+	owner.start();
+	trackerOf(owner).begin("w1");
+	expect((await owner.pauseWork("initial talk-only pause")).ok, "precondition: the owner pauses the talk-only member").toBe(true);
+
+	const other = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-merge-vanished-other", deliverToBoss: () => {} }));
+	stubPool(other);
+	other.start();
+	expect(other.isPaused, "precondition: the other foreground loads the shared pause").toBe(true);
+
+	// Another foreground resumes in the window between this foreground's reload and its re-pause merge.
+	rmSync(pauseStateFile(fixture.paths), { force: true });
+	const merge = (other as unknown as { pause: { mergeUnwokenTalkMembers(unwoken: readonly { name: string; by?: string }[]): void } }).pause;
+	merge.mergeUnwokenTalkMembers([{ name: "w1" }]);
+	expect(existsSync(pauseStateFile(fixture.paths)), "a vanished pause file is not resurrected").toBe(false);
+
+	other.reload();
+	expect(other.isPaused, "disk truth (resumed) wins instead of a stat key pinned to missing").toBe(false);
+});
