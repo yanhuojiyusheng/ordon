@@ -113,12 +113,12 @@ export function fireToolDocs(scope: ToolScope): { description: string } {
 // ---------------------------------------------------------------------------
 
 const sharedNoteFields = {
-	text: Type.String({ minLength: 1, description: "Concise handover tip (markdown)" }),
+	text: Type.String({ minLength: 1, description: "Persistent per-member constraint, preference, or handover reminder (markdown)" }),
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
 			description:
-				"Live workflow ID for a workflow-scoped tip (survives loops/rework, auto-cleaned on finish_wf; omit for persistent project note)",
+				"Optional live workflow ID when the reminder should auto-clear on finish_wf (omit for persistent per-member constraints that survive tasks and fresh resets; use update_wf to amend task steps)",
 		}),
 	),
 };
@@ -134,12 +134,20 @@ export const memberNoteParametersSchema = Type.Object({
 	...sharedNoteFields,
 });
 
-export function noteToolDocs(scope: ToolScope): { description: string } {
+export function noteToolDocs(scope: ToolScope): { description: string; promptSnippet: string } {
+	if (scope === "boss") {
+		return {
+			description:
+				"[model-only] Record silent persistent constraints, preferences, or handover reminders in one member's [NOTES] block without waking them (survives tasks, rework, and fresh resets; pass wfId only to auto-clear on finish_wf; use update_wf to amend live workflow steps; 4,000-char cap).",
+			promptSnippet:
+				"Leave a silent persistent per-member constraint/reminder in [NOTES] without waking them (optional wfId auto-clears on finish_wf).",
+		};
+	}
 	return {
 		description:
-			scope === "boss"
-				? "[model-only] Leave a silent handover tip in a member's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise; 4,000-char cap)."
-				: "[model-only] Prepend a silent handover tip (4,000-char cap) to a direct subordinate or peer's [NOTES] block without waking them (workflow-scoped with wfId, persistent otherwise).",
+			"[model-only] Prepend silent persistent constraints, preferences, or handover reminders to a direct subordinate or peer's [NOTES] block without waking them (survives tasks, rework, and fresh resets; pass wfId only to auto-clear on finish_wf; use update_wf to amend live workflow steps; 4,000-char cap).",
+		promptSnippet:
+			"Prepend a silent persistent constraint/reminder to a subordinate or peer's [NOTES] without waking them.",
 	};
 }
 
@@ -367,8 +375,8 @@ export function talkToolDocs(
 ): { description: string; promptSnippet: string } {
 	if (role === "boss") {
 		return {
-			description: `[model-only] Send a short pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers; never changes workflow state (use create_wf for rework).`,
-			promptSnippet: `Send a pure-communication message (<= ${TALK_MAX_CHARS} chars, no state changes).`,
+			description: `[model-only] Send a live pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers for discussion or clarification needing a reply; wakes idle recipients immediately and never changes workflow state (use note/board for silent constraints, update_wf to amend running/waiting steps, create_wf for rework).`,
+			promptSnippet: `Send a live message needing a reply (<= ${TALK_MAX_CHARS} chars; wakes idle recipients; no state changes).`,
 		};
 	}
 	const dept = (department ?? "").trim();
@@ -381,8 +389,8 @@ export function talkToolDocs(
 			? `peers (parent "${parentDept}" colleagues and sibling managers of "${parentDept}")`
 			: "peers (boss-direct colleagues and sibling managers of other top-level departments)";
 		return {
-			description: `[model-only] Short pure communication (<= ${TALK_MAX_CHARS} chars; changes no workflow/task state or worktree). Allowed recipients: ${superiorReach}, direct subordinates in this department (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}. Use create_wf to assign/rework, finish_wf to settle, and report/deliver upward.`,
-			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars, no state changes).`,
+			description: `[model-only] Live pure communication (<= ${TALK_MAX_CHARS} chars; wakes idle recipients and changes no workflow/task state or worktree). Use for discussion or clarification needing a reply — use note/board for silent constraints, update_wf to amend running/waiting steps, create_wf to assign/rework, finish_wf to settle, and report/deliver upward. Allowed recipients: ${superiorReach}, direct subordinates in this department (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}.`,
+			promptSnippet: `Send a live message needing a reply to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars; wakes idle recipients).`,
 		};
 	}
 	if (!dept) {

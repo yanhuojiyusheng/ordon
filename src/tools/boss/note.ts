@@ -11,6 +11,7 @@ export function createNoteTool(
 		label: "Note",
 		exposure: "model-only",
 		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: bossNoteParametersSchema,
 		/**
 		 * Deliberately outside both `checkBossDirectCommandGate` and `authorize()`: `note` is boss-only (this tool is

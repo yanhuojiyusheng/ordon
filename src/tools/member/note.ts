@@ -9,6 +9,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent, callHo
 		label: "Note",
 		exposure: "model-only",
 		description: docs.description,
+		promptSnippet: docs.promptSnippet,
 		parameters: memberNoteParametersSchema,
 		async execute(_id, params) {
 			const target = params.target.trim();
