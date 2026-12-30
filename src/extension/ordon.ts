@@ -1005,7 +1005,7 @@ export async function runOrdonCommand(args: string, deps: OrdonCommandDeps): Pro
 				);
 				return;
 			}
-			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail, lang });
+			const lines = renderCostReport({ boss, members: rows, metrics, taskHistory, detail: parsed.detail, lang });
 			const traces = runtime.tokenTraces?.() ?? [];
 			const roster = runtime.costRoster?.() ?? [];
 			const verifications = runtime.taskVerifications?.() ?? [];

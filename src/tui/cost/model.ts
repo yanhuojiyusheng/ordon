@@ -1,5 +1,5 @@
 import { type BilingualText, pickLang, type OrdonLanguage } from "../../i18n/index.js";
-import { ZERO_USAGE, type Role } from "../../team/types.js";
+import { ZERO_USAGE, type MemberUsage, type Role } from "../../team/types.js";
 import {
 	buildTeamActivity,
 	computeEffectiveSpanMs,
@@ -7,7 +7,16 @@ import {
 	type TeamActivitySnapshot,
 } from "../../workflow/activity.js";
 import { taskDisplayTitle } from "../../workflow/brief.js";
-import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
+import {
+	cacheHitRate,
+	formatDuration,
+	latestTaskHistoryByTaskId,
+	metricBelongsToActiveGeneration,
+	metricRecordKey,
+	metricStatusForTaskOutcome,
+	normalizeUsage,
+	summarizeTaskMetrics,
+} from "../../workflow/metrics.js";
 import {
 	analyzeSchedulingCost,
 	type BossSchedulingCategoryKey,
@@ -160,28 +169,114 @@ function extractWhoParts(who: string, explicitName?: string): { name: string; co
 	return { name, codename: who.trim() || name };
 }
 
+function mergeUsageTotals(
+	live: import("../../team/types.js").MemberUsage | undefined,
+	traceUsage: TraceUsageTotals | undefined,
+): TraceUsageTotals {
+	const liveNorm = live ? normalizeUsage(live) : undefined;
+	if (!traceUsage) {
+		const norm = liveNorm ?? normalizeUsage(ZERO_USAGE);
+		return { ...norm, cacheWrite1h: 0, reasoning: 0 };
+	}
+	if (!liveNorm || traceUsage.total >= liveNorm.total) {
+		return { ...traceUsage };
+	}
+	// If runtime started before tracing was enabled, keep the larger live cumulative usage and still attach the details captured by the trace.
+	return {
+		input: Math.max(liveNorm.input, traceUsage.input),
+		cacheRead: Math.max(liveNorm.cacheRead, traceUsage.cacheRead),
+		cacheWrite: Math.max(liveNorm.cacheWrite, traceUsage.cacheWrite),
+		cacheWrite1h: traceUsage.cacheWrite1h,
+		output: Math.max(liveNorm.output, traceUsage.output),
+		reasoning: traceUsage.reasoning,
+		total: Math.max(liveNorm.total, traceUsage.total),
+	};
+}
+
 function mergeUsageWithTrace(
 	live: import("../../team/types.js").MemberUsage | undefined,
 	tr: AgentTraceSummary | undefined,
 ): TraceUsageTotals {
-	if (!tr) {
-		const norm = normalizeUsage(live ?? ZERO_USAGE);
-		return { ...norm, cacheWrite1h: 0, reasoning: 0 };
-	}
-	const liveNorm = live ? normalizeUsage(live) : undefined;
-	if (!liveNorm || tr.usage.total >= liveNorm.total) {
-		return { ...tr.usage };
-	}
-	// If runtime started before tracing was enabled, keep the larger live cumulative usage and still attach the details captured by the trace.
+	return mergeUsageTotals(live, tr?.usage);
+}
+
+function addUsageTotals(target: TraceUsageTotals, source: TraceUsageTotals): void {
+	target.input += source.input;
+	target.cacheRead += source.cacheRead;
+	target.cacheWrite += source.cacheWrite;
+	target.cacheWrite1h += source.cacheWrite1h;
+	target.output += source.output;
+	target.reasoning += source.reasoning;
+	target.total += source.total;
+}
+
+function traceNumber(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function traceUsageTotals(record: TokenTraceRecord): TraceUsageTotals {
 	return {
-		input: Math.max(liveNorm.input, tr.usage.input),
-		cacheRead: Math.max(liveNorm.cacheRead, tr.usage.cacheRead),
-		cacheWrite: Math.max(liveNorm.cacheWrite, tr.usage.cacheWrite),
-		cacheWrite1h: tr.usage.cacheWrite1h,
-		output: Math.max(liveNorm.output, tr.usage.output),
-		reasoning: tr.usage.reasoning,
-		total: Math.max(liveNorm.total, tr.usage.total),
+		input: traceNumber(record.usage.input),
+		cacheRead: traceNumber(record.usage.cacheRead),
+		cacheWrite: traceNumber(record.usage.cacheWrite),
+		cacheWrite1h: traceNumber(record.usage.cacheWrite1h),
+		output: traceNumber(record.usage.output),
+		reasoning: traceNumber(record.usage.reasoning),
+		total: traceNumber(record.usage.total),
 	};
+}
+
+function splitTraceByHire(
+	records: readonly TokenTraceRecord[],
+	hiredAt: number,
+): { active: TraceUsageTotals; activeCost: number; old: TraceUsageTotals; oldCost: number } {
+	const active = emptyTotals();
+	const old = emptyTotals();
+	let activeCost = 0;
+	let oldCost = 0;
+	for (const record of records) {
+		const usage = traceUsageTotals(record);
+		const cost = traceNumber(record.usage.cost);
+		if (record.ts > 0 && record.ts < hiredAt) {
+			addUsageTotals(old, usage);
+			oldCost += cost;
+		} else {
+			addUsageTotals(active, usage);
+			activeCost += cost;
+		}
+	}
+	return { active, activeCost, old, oldCost };
+}
+
+/**
+ * Whether at least one same-name trace record already accounts for this metric's task/interval.
+ * Untimed (ts<=0) traces only ever match by taskId: real traces always carry ts>0, so an untimed record is legacy/corrupt
+ * data and must never suppress backfill for the whole member. `taskIdOnly` restricts previous-generation metrics to
+ * exact taskId matches instead of the looser time-interval heuristic.
+ */
+function metricCoveredByTrace(
+	records: readonly TokenTraceRecord[],
+	metric: { taskId: string; startedAt: number; finishedAt: number },
+	options?: { taskIdOnly?: boolean },
+): boolean {
+	if (records.length === 0) return false;
+	let hasTimedUntaskedTrace = false;
+	for (const record of records) {
+		if (record.taskId === metric.taskId) return true;
+		if (record.taskId) continue;
+		if (record.ts > 0) hasTimedUntaskedTrace = true;
+	}
+	if (options?.taskIdOnly) return false;
+	const start = metric.startedAt > 0 ? metric.startedAt : 0;
+	const finish = metric.finishedAt > 0 ? metric.finishedAt : 0;
+	if (start === 0 || finish === 0) return hasTimedUntaskedTrace;
+	const from = Math.min(start, finish);
+	const to = Math.max(start, finish);
+	for (const record of records) {
+		if (record.taskId || !(record.ts > 0)) continue;
+		if (record.ts >= from && record.ts <= to) return true;
+	}
+	return false;
 }
 
 function buildAgentRow(params: {
@@ -245,13 +340,18 @@ function buildAgentRow(params: {
 
 export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const now = input.now ?? Date.now();
-	const metricsSummary = summarizeTaskMetrics(input.metrics);
+	const metricsSummary = summarizeTaskMetrics(input.metrics, input.taskHistory);
+	const latestHistory = latestTaskHistoryByTaskId(input.taskHistory);
 	const traceSummary = summarizeTokenTrace(input.traces);
 
 	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics.
 	const dedupTasks = new Map<string, { member: string; status: string }>();
 	for (const m of input.metrics) {
 		dedupTasks.set(m.taskId, { member: m.member, status: m.status });
+	}
+	for (const h of latestHistory.values()) {
+		const existing = dedupTasks.get(h.taskId);
+		if (existing) existing.status = metricStatusForTaskOutcome(h.outcome);
 	}
 	const taskByMember = new Map<string, { runs: number; failed: number; cancelled: number }>();
 	for (const task of dedupTasks.values()) {
@@ -263,8 +363,8 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	}
 
 	// Objective per-member execution facts aggregated across tasks, taskHistory, metrics, traces, and profiles.
-	const memberTaskMap = new Map<string, Map<string, { status: string; reworks: number }>>();
-	const recordMemberTask = (member: string, taskId: string, status: string, reworks: number): void => {
+	const memberTaskMap = new Map<string, Map<string, { status: string; reworks: number; authoritative: boolean }>>();
+	const recordMemberTask = (member: string, taskId: string, status: string, reworks: number, authoritative = false): void => {
 		if (!member || !taskId) return;
 		let map = memberTaskMap.get(member);
 		if (!map) {
@@ -273,15 +373,25 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		}
 		const prev = map.get(taskId);
 		const bestReworks = Math.max(prev?.reworks ?? 0, Math.max(0, reworks));
-		const nextStatus = status === "done" || !prev ? status : prev.status;
-		map.set(taskId, { status: nextStatus, reworks: bestReworks });
+		const nextStatus = authoritative
+			? status
+			: prev?.authoritative
+				? prev.status
+				: !prev || status === "done"
+					? status
+					: prev.status;
+		map.set(taskId, {
+			status: nextStatus,
+			reworks: bestReworks,
+			authoritative: (prev?.authoritative ?? false) || authoritative,
+		});
 	};
 	for (const m of input.metrics) {
 		recordMemberTask(m.member, m.taskId, m.status, 0);
 	}
-	for (const h of input.taskHistory ?? []) {
+	for (const h of latestHistory.values()) {
 		const reworks = Math.max(h.reworkCount ?? 0, h.deliverableVersion && h.deliverableVersion > 1 ? h.deliverableVersion - 1 : 0);
-		recordMemberTask(h.target, h.taskId, h.outcome, reworks);
+		recordMemberTask(h.target, h.taskId, metricStatusForTaskOutcome(h.outcome), reworks, true);
 	}
 	for (const t of input.tasks ?? []) {
 		const reworks = t.deliverableVersion && t.deliverableVersion > 1 ? t.deliverableVersion - 1 : 0;
@@ -338,6 +448,14 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	};
 
 	const traceByAgent = new Map(traceSummary.byAgent.map((a) => [a.name, a]));
+	const traceRecordsByAgent = new Map<string, TokenTraceRecord[]>();
+	for (const rec of input.traces) {
+		const name = rec.agent.name;
+		if (!name) continue;
+		const records = traceRecordsByAgent.get(name);
+		if (records) records.push(rec);
+		else traceRecordsByAgent.set(name, [rec]);
+	}
 	const agentMap = new Map<string, CostAgentRow>();
 
 	const bossTrace = traceByAgent.get("boss");
@@ -372,22 +490,30 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		const resolvedCodename = tr?.codename || codename;
 		const resolvedRole = row.role ?? tr?.role ?? "worker";
 		const resolvedDept = row.department || tr?.department || "";
-		agentMap.set(
+		const agentRow = buildAgentRow({
 			name,
-			buildAgentRow({
-				name,
-				codename: resolvedCodename,
-				role: resolvedRole,
-				department: resolvedDept,
-				isBoss: false,
-				liveUsage,
-				liveCost: row.cost,
-				liveModel: row.model,
-				tr,
-				taskStat: taskByMember.get(name),
-				execFacts: execFactsOf(name),
-			}),
-		);
+			codename: resolvedCodename,
+			role: resolvedRole,
+			department: resolvedDept,
+			isBoss: false,
+			liveUsage,
+			liveCost: row.cost,
+			liveModel: row.model,
+			tr,
+			taskStat: taskByMember.get(name),
+			execFacts: execFactsOf(name),
+		});
+		const traceRecords = traceRecordsByAgent.get(name);
+		if (traceRecords && traceRecords.length > 0 && row.hiredAt !== undefined && Number.isFinite(row.hiredAt)) {
+			// Generation boundary: merge live usage with the current generation, and add previous generations' trace spend.
+			const split = splitTraceByHire(traceRecords, row.hiredAt);
+			const active = mergeUsageTotals(liveUsage, split.active);
+			addUsageTotals(active, split.old);
+			agentRow.usage = active;
+			agentRow.cost = Math.max(row.cost ?? 0, split.activeCost) + split.oldCost;
+			agentRow.cacheHitRate = cacheHitRate(active);
+		}
+		agentMap.set(name, agentRow);
 		if (!rosterMerged.has(name) && row.hiredAt !== undefined) {
 			rosterMerged.set(name, {
 				name,
@@ -413,6 +539,75 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 				tr,
 				taskStat: taskByMember.get(tr.name),
 				execFacts: execFactsOf(tr.name),
+			}),
+		);
+	}
+
+	// Metrics backfill covers departed members once trace tracking is off or rotated, and keeps a same-name rehire's
+	// previous-generation spend in the total. Rows already represented by a trace or the active generation are skipped.
+	const activeHiredAt = new Map<string, number | undefined>();
+	if (input.boss || bossTrace) activeHiredAt.set("boss", undefined);
+	for (const row of input.members) {
+		const { name } = extractWhoParts(row.who, row.name);
+		if (name) activeHiredAt.set(name, row.hiredAt);
+	}
+	const extraUsageByMember = new Map<
+		string,
+		{ usage: MemberUsage; cost: number; codename?: string; role?: Role; department?: string; latestAt: number }
+	>();
+	const seenMetricKeys = new Set<string>();
+	for (const m of input.metrics) {
+		const key = metricRecordKey(m);
+		if (seenMetricKeys.has(key)) continue;
+		seenMetricKeys.add(key);
+		const activeMember = activeHiredAt.has(m.member);
+		if (activeMember && metricBelongsToActiveGeneration(m, activeHiredAt.get(m.member))) continue;
+		// A metric reaching here for an active member is from a previous hire generation: dedup only by taskId.
+		const traceRecords = traceRecordsByAgent.get(m.member);
+		if (traceRecords && metricCoveredByTrace(traceRecords, m, { taskIdOnly: activeMember })) continue;
+		let bucket = extraUsageByMember.get(m.member);
+		if (!bucket) {
+			bucket = { usage: { ...ZERO_USAGE }, cost: 0, latestAt: -Infinity };
+			extraUsageByMember.set(m.member, bucket);
+		}
+		const usage = normalizeUsage(m.usage);
+		bucket.usage.input += usage.input;
+		bucket.usage.output += usage.output;
+		bucket.usage.cacheRead += usage.cacheRead;
+		bucket.usage.cacheWrite += usage.cacheWrite;
+		bucket.usage.total += usage.total;
+		bucket.cost += m.cost;
+		if (m.finishedAt >= bucket.latestAt) {
+			bucket.latestAt = m.finishedAt;
+			bucket.codename = m.codename;
+			bucket.role = m.role;
+			bucket.department = m.department;
+		}
+	}
+	for (const [name, extra] of extraUsageByMember) {
+		const existing = agentMap.get(name);
+		if (existing) {
+			existing.usage.input += extra.usage.input;
+			existing.usage.output += extra.usage.output;
+			existing.usage.cacheRead += extra.usage.cacheRead;
+			existing.usage.cacheWrite += extra.usage.cacheWrite;
+			existing.usage.total += extra.usage.total;
+			existing.cost += extra.cost;
+			existing.cacheHitRate = cacheHitRate(existing.usage);
+			continue;
+		}
+		agentMap.set(
+			name,
+			buildAgentRow({
+				name,
+				codename: extra.codename || name,
+				role: extra.role ?? "worker",
+				department: extra.department ?? "",
+				isBoss: name === "boss",
+				liveUsage: extra.usage,
+				liveCost: extra.cost,
+				taskStat: taskByMember.get(name),
+				execFacts: execFactsOf(name),
 			}),
 		);
 	}
@@ -589,7 +784,7 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	}
 
 	// 2) taskHistory fills in titles, parent/child lineage, body and completion summary.
-	for (const h of input.taskHistory ?? []) {
+	for (const h of latestTaskHistoryByTaskId(input.taskHistory).values()) {
 		const prev = nodes.get(h.taskId);
 		const title = taskDisplayTitle(h.title, h.text) || h.taskId;
 		if (prev) {

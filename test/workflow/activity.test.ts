@@ -435,6 +435,20 @@ it("activity: history reworkCount and closed outcomes cover history-only and par
 	expect(mixed.reworkTasks).toBe(1);
 	expect(mixed.reworkRate).toBeCloseTo(0.5, 4);
 	expect(mixed.firstPassRate).toBe(0);
+
+	// Newest-first duplicate history rows: the row with the latest finishedAt is authoritative,
+	// regardless of array order, even when metrics still say done.
+	const duplicate = buildTeamActivity({
+		traces: [],
+		metrics: [makeMetric({ taskId: "dup", status: "done" })],
+		taskHistory: [
+			makeHistory({ taskId: "dup", outcome: "cancelled", finishedAt: t0 + 20_000, durationMs: 20_000 }),
+			makeHistory({ taskId: "dup", outcome: "done", finishedAt: t0 + 10_000, durationMs: 10_000 }),
+		],
+	});
+	expect(duplicate.staffTasksTotal).toBe(1);
+	expect(duplicate.staffTasksDone).toBe(0);
+	expect(duplicate.staffTasksCancelled).toBe(1);
 });
 
 it("activity: metrics-only overlaps are independent of task input order", () => {

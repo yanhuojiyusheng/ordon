@@ -5,8 +5,9 @@ import { expect, it } from "vitest";
 import { loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE, type Member, type MemberUsage } from "../../src/team/types.ts";
 import { buildCostGoalRows, buildCostSnapshot } from "../../src/tui/cost/model.ts";
-import { readTaskMetrics, renderCostReport, summarizeTaskMetrics } from "../../src/workflow/metrics.ts";
+import { readTaskMetrics, renderCostReport, summarizeTaskMetrics, type TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
+import type { TaskHistoryRecord } from "../../src/workflow/task-history.ts";
 import { writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { appendTokenTrace, type TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -451,4 +452,158 @@ it("cancelled-metrics/boss-root-task: cancelling a boss root task records its in
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("cancelled-metrics/terminal-history-priority: done metrics overridden by cancelled history keeps usage but reports 0 completed", () => {
+	const usage: MemberUsage = { input: 1_000, output: 500, cacheRead: 13_500, cacheWrite: 0, total: 15_000 };
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-late-cancel",
+		member: "w1",
+		codename: "Lin",
+		role: "worker",
+		department: "eng",
+		status: "done",
+		startedAt: 1_000,
+		finishedAt: 46_000,
+		durationMs: 45_000,
+		usage,
+		cost: 0.05,
+		worktree: false,
+		retries: 0,
+		round: 1,
+	};
+	const history: TaskHistoryRecord = {
+		version: 1,
+		taskId: "t-late-cancel",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Lin",
+		department: "eng",
+		text: "task settled then cancelled",
+		outcome: "cancelled",
+		createdAt: 1_000,
+		finishedAt: 46_000,
+		durationMs: 45_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+	};
+
+	const summary = summarizeTaskMetrics([metric], [history]);
+	expect(summary.totalTasks).toBe(1);
+	expect(summary.doneTasks).toBe(0);
+	expect(summary.cancelledTasks).toBe(1);
+	expect(summary.successRate).toBe(0);
+	expect(summary.byRole[0]?.usage.total).toBe(15_000);
+	expect(summary.byRole[0]?.cost).toBeCloseTo(0.05, 6);
+
+	// Without history the metrics row remains the fallback source.
+	const fallback = summarizeTaskMetrics([metric]);
+	expect(fallback.doneTasks).toBe(1);
+	expect(fallback.successRate).toBe(1);
+
+	// History also wins in the other direction (done close shadows a non-done metrics row).
+	const shadowed = summarizeTaskMetrics([{ ...metric, taskId: "t-shadowed", status: "failed" }], [
+		{ ...history, taskId: "t-shadowed", outcome: "done" },
+	]);
+	expect(shadowed.doneTasks).toBe(1);
+	expect(shadowed.failedTasks).toBe(0);
+
+	const report = renderCostReport({
+		members: [{ who: "Lin(w1)", name: "w1", role: "worker", tokens: usage.total, cost: 0.05, usage }],
+		metrics: [metric],
+		taskHistory: [history],
+		detail: true,
+		lang: "en",
+	}).join("\n");
+	expect(report).toContain("done 0 / failed 0 / cancelled 1");
+	expect(report).toContain("success rate 0%");
+	expect(report).toContain("15000 tok");
+	expect(report).toContain("t-late-cancel  Lin(worker)  cancelled");
+
+	const snap = buildCostSnapshot({
+		members: [{ who: "Lin(w1)", name: "w1", role: "worker", tokens: usage.total, cost: 0.05, usage }],
+		metrics: [metric],
+		taskHistory: [history],
+		traces: [],
+	});
+	const agent = snap.agents.find((a) => a.name === "w1");
+	expect(agent?.tasksCompleted).toBe(0);
+	expect(agent?.cancelled).toBe(1);
+	expect(agent?.usage.total).toBe(15_000);
+});
+
+it("cancelled-metrics/duplicate-history: authoritative latest terminal outcome wins in any record order", () => {
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-dup",
+		member: "w1",
+		codename: "Lin",
+		role: "worker",
+		department: "eng",
+		status: "done",
+		startedAt: 1_000,
+		finishedAt: 40_000,
+		durationMs: 39_000,
+		usage: { input: 1_000, output: 500, cacheRead: 13_500, cacheWrite: 0, total: 15_000 },
+		cost: 0.05,
+		worktree: false,
+		retries: 0,
+	};
+	const olderDone: TaskHistoryRecord = {
+		version: 1,
+		taskId: "t-dup",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Lin",
+		department: "eng",
+		text: "older terminal row",
+		outcome: "done",
+		createdAt: 1_000,
+		finishedAt: 40_000,
+		durationMs: 39_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+	};
+	const newerCancelled: TaskHistoryRecord = { ...olderDone, outcome: "cancelled", finishedAt: 46_000, durationMs: 45_000 };
+	const newerDone: TaskHistoryRecord = { ...olderDone, finishedAt: 48_000, durationMs: 47_000 };
+
+	for (const history of [
+		[newerCancelled, olderDone],
+		[olderDone, newerCancelled],
+	]) {
+		const summary = summarizeTaskMetrics([metric], history);
+		expect(summary.doneTasks).toBe(0);
+		expect(summary.cancelledTasks).toBe(1);
+	}
+	for (const history of [
+		[newerDone, newerCancelled],
+		[newerCancelled, newerDone],
+	]) {
+		const summary = summarizeTaskMetrics([metric], history);
+		expect(summary.doneTasks).toBe(1);
+		expect(summary.cancelledTasks).toBe(0);
+	}
+
+	const report = renderCostReport({
+		members: [{ who: "Lin(w1)", name: "w1", role: "worker", tokens: 15_000, cost: 0.05, usage: metric.usage }],
+		metrics: [metric],
+		taskHistory: [newerCancelled, olderDone],
+		detail: true,
+		lang: "en",
+	}).join("\n");
+	expect(report).toContain("t-dup  Lin(worker)  cancelled");
+	expect(report).toContain("done 0 / failed 0 / cancelled 1");
+
+	const snap = buildCostSnapshot({
+		members: [{ who: "Lin(w1)", name: "w1", role: "worker", tokens: 15_000, cost: 0.05, usage: metric.usage }],
+		metrics: [metric],
+		taskHistory: [newerCancelled, olderDone],
+		traces: [],
+	});
+	const agent = snap.agents.find((a) => a.name === "w1");
+	expect(agent?.tasksCompleted).toBe(0);
+	expect(agent?.cancelled).toBe(1);
 });

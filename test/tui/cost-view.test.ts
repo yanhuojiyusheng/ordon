@@ -405,6 +405,277 @@ it("cost view: buildCostSnapshot merges boss/members/history traces and sorts by
 	).toBeTruthy();
 });
 
+it("cost view: metrics backfill keeps departed members and same-name rehire history in the total", () => {
+	const t0 = 1_760_000_000_000;
+	const usage = (total: number) => ({ input: total - 100, output: 50, cacheRead: 50, cacheWrite: 0, total });
+	const departedMetric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-departed",
+		member: "w9",
+		codename: "Ada",
+		role: "worker",
+		department: "core",
+		status: "done",
+		startedAt: t0 + 1_000,
+		finishedAt: t0 + 2_000,
+		durationMs: 1_000,
+		usage: usage(2_300),
+		cost: 0.23,
+		worktree: false,
+		retries: 0,
+	};
+
+	const departed = buildCostSnapshot({
+		now: t0 + 60_000,
+		boss: { usage: usage(500), cost: 0.05 },
+		members: [],
+		metrics: [departedMetric],
+		traces: [],
+	});
+	expect(departed.totalTokens).toBe(2800);
+	expect(departed.totalCost).toBeCloseTo(0.28, 6);
+	const departedRow = departed.agents.find((agent) => agent.name === "w9");
+	expect(departedRow?.codename).toBe("Ada");
+	expect(departedRow?.usage.total).toBe(2300);
+
+	// A trace row already represents this member's usage; metrics backfill must not double count it.
+	const withTrace = buildCostSnapshot({
+		now: t0 + 60_000,
+		boss: { usage: usage(500), cost: 0.05 },
+		members: [],
+		metrics: [departedMetric],
+		traces: [
+			{
+				version: 1,
+				kind: "turn",
+				ts: t0 + 1_500,
+				agent: { name: "w9", codename: "Ada", role: "worker", department: "core" },
+				model: { provider: "stub", id: "stub-model" },
+				trigger: { kind: "task_assign", from: "boss" },
+				action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+				usage: { input: 2_200, output: 50, cacheRead: 50, cacheWrite: 0, total: 2_300, cost: 0.23 },
+				compression: { kind: "none" },
+				durationMs: 1_000,
+			},
+		],
+	});
+	expect(withTrace.totalTokens).toBe(2800);
+
+	// A rehired name keeps its current-generation live usage and folds the previous generation's metrics into the same row.
+	const rehired = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [
+			{
+				who: "New(w1)",
+				name: "w1",
+				role: "worker",
+				hiredAt: t0 + 10_000,
+				tokens: 100,
+				cost: 0.01,
+				usage: usage(100),
+			},
+		],
+		metrics: [
+			{ ...departedMetric, taskId: "t-old", member: "w1", startedAt: t0 + 1_000, finishedAt: t0 + 2_000 },
+			{
+				...departedMetric,
+				taskId: "t-new",
+				member: "w1",
+				codename: "New",
+				startedAt: t0 + 11_000,
+				finishedAt: t0 + 12_000,
+				usage: usage(100),
+				cost: 0.01,
+			},
+		],
+		traces: [],
+	});
+	const w1Rows = rehired.agents.filter((agent) => agent.name === "w1");
+	expect(w1Rows).toHaveLength(1);
+	expect(w1Rows[0]?.usage.total).toBe(2400);
+	expect(rehired.totalTokens).toBe(2400);
+	expect(rehired.totalCost).toBeCloseTo(0.24, 6);
+});
+
+it("cost view: rehired same-name trace keeps previous-generation metrics and sums old trace spend", () => {
+	const t0 = 1_760_000_000_000;
+	const usage = (total: number) => ({ input: total - 100, output: 50, cacheRead: 50, cacheWrite: 0, total });
+	const trace = (ts: number, total: number, cost: number, taskId?: string): TokenTraceRecord => ({
+		version: 1,
+		kind: "turn",
+		ts,
+		agent: { name: "w1", codename: "New", role: "worker", department: "core", generation: 2 },
+		model: { provider: "stub", id: "stub-model" },
+		trigger: { kind: "task_assign", from: "boss" },
+		action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+		usage: { ...usage(total), cost },
+		compression: { kind: "none" },
+		durationMs: 1_000,
+		...(taskId ? { taskId } : {}),
+	});
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-old",
+		member: "w1",
+		codename: "Old",
+		role: "worker",
+		department: "core",
+		status: "done",
+		startedAt: t0 + 1_000,
+		finishedAt: t0 + 2_000,
+		durationMs: 1_000,
+		usage: usage(2_300),
+		cost: 0.23,
+		worktree: false,
+		retries: 0,
+	};
+
+	// A new-generation trace row must not suppress an older generation's metric backfill.
+	const oldMetric = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [
+			{ who: "New(w1)", name: "w1", role: "worker", hiredAt: t0 + 10_000, tokens: 100, cost: 0.01, usage: usage(100) },
+		],
+		metrics: [
+			metric,
+			{
+				...metric,
+				taskId: "t-new",
+				codename: "New",
+				startedAt: t0 + 11_000,
+				finishedAt: t0 + 12_000,
+				usage: usage(100),
+				cost: 0.01,
+			},
+		],
+		traces: [trace(t0 + 11_000, 100, 0.01, "t-new")],
+	});
+	expect(oldMetric.agents.find((agent) => agent.name === "w1")?.usage.total).toBe(2400);
+	expect(oldMetric.totalTokens).toBe(2400);
+	expect(oldMetric.totalCost).toBeCloseTo(0.24, 6);
+
+	// Old-generation trace spend is additive to the active generation's live cumulative usage.
+	const oldTrace = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [
+			{ who: "New(w1)", name: "w1", role: "worker", hiredAt: t0 + 10_000, tokens: 5000, cost: 0.5, usage: usage(5000) },
+		],
+		metrics: [],
+		traces: [trace(t0 + 1_500, 2300, 0.23), trace(t0 + 11_000, 100, 0.01, "t-new")],
+	});
+	expect(oldTrace.agents.find((agent) => agent.name === "w1")?.usage.total).toBe(7300);
+	expect(oldTrace.totalTokens).toBe(7300);
+	expect(oldTrace.totalCost).toBeCloseTo(0.73, 6);
+});
+
+it("cost view: untimed trace without taskId does not suppress metrics backfill", () => {
+	const t0 = 1_760_000_000_000;
+	const usage = (total: number) => ({ input: total - 100, output: 50, cacheRead: 50, cacheWrite: 0, total });
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-departed",
+		member: "w9",
+		codename: "Ada",
+		role: "worker",
+		department: "core",
+		status: "done",
+		startedAt: t0 + 1_000,
+		finishedAt: t0 + 2_000,
+		durationMs: 1_000,
+		usage: usage(2_300),
+		cost: 0.23,
+		worktree: false,
+		retries: 0,
+	};
+	const snap = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [],
+		metrics: [metric],
+		traces: [
+			{
+				version: 1,
+				kind: "turn",
+				ts: 0,
+				agent: { name: "w9", codename: "Ada", role: "worker", department: "core" },
+				model: { provider: "stub", id: "stub-model" },
+				trigger: { kind: "task_assign", from: "boss" },
+				action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+				usage: { input: 400, output: 50, cacheRead: 50, cacheWrite: 0, total: 500, cost: 0.05 },
+				compression: { kind: "none" },
+				durationMs: 1_000,
+			},
+		],
+	});
+	expect(snap.agents.find((agent) => agent.name === "w9")?.usage.total).toBe(2800);
+	expect(snap.totalTokens).toBe(2800);
+	expect(snap.totalCost).toBeCloseTo(0.28, 6);
+});
+
+it("cost view: previous-generation metrics dedup by taskId only, not by trace time interval", () => {
+	const t0 = 1_760_000_000_000;
+	const usage = (total: number) => ({ input: total - 100, output: 50, cacheRead: 50, cacheWrite: 0, total });
+	const trace = (ts: number, total: number, cost: number, taskId?: string): TokenTraceRecord => ({
+		version: 1,
+		kind: "turn",
+		ts,
+		agent: { name: "w1", codename: "New", role: "worker", department: "core", generation: 2 },
+		model: { provider: "stub", id: "stub-model" },
+		trigger: { kind: "task_assign", from: "boss" },
+		action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+		usage: { ...usage(total), cost },
+		compression: { kind: "none" },
+		durationMs: 1_000,
+		...(taskId ? { taskId } : {}),
+	});
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-old",
+		member: "w1",
+		codename: "Old",
+		role: "worker",
+		department: "core",
+		status: "done",
+		startedAt: t0 + 1_000,
+		finishedAt: t0 + 2_000,
+		durationMs: 1_000,
+		usage: usage(2_300),
+		cost: 0.23,
+		worktree: false,
+		retries: 0,
+	};
+	const member = {
+		who: "New(w1)",
+		name: "w1",
+		role: "worker" as const,
+		hiredAt: t0 + 10_000,
+		tokens: 100,
+		cost: 0.01,
+		usage: usage(100),
+	};
+
+	// An untasked old-generation trace inside the metric interval must not suppress the old metric backfill.
+	const untasked = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [member],
+		metrics: [metric],
+		traces: [trace(t0 + 1_500, 300, 0.03), trace(t0 + 11_000, 100, 0.01, "t-new")],
+	});
+	expect(untasked.agents.find((agent) => agent.name === "w1")?.usage.total).toBe(2700);
+	expect(untasked.totalTokens).toBe(2700);
+	expect(untasked.totalCost).toBeCloseTo(0.27, 6);
+
+	// An old-generation trace carrying the same taskId still dedups the metric (no double count).
+	const tasked = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [member],
+		metrics: [metric],
+		traces: [trace(t0 + 1_500, 2_300, 0.23, "t-old"), trace(t0 + 11_000, 100, 0.01, "t-new")],
+	});
+	expect(tasked.agents.find((agent) => agent.name === "w1")?.usage.total).toBe(2400);
+	expect(tasked.totalTokens).toBe(2400);
+	expect(tasked.totalCost).toBeCloseTo(0.24, 6);
+});
+
 it("cost view: renderCostView five tabs/popups/empty state with fixed sizes across dimensions + E2E regex compatibility", async () => {
 	const snap = buildCostSnapshot(makeRichSnapshotInput());
 	const palette = createPalette(fakeTheme("dark"), false);
@@ -1821,8 +2092,9 @@ it("cost view: a live refresh removing the detail target closes the popup and re
 		`Enter should open Alex detail: ${opened.slice(0, 200)}`,
 	).toBeTruthy();
 
-	// A live refresh removes the detail target: press keys without repainting first and the keyboard must already be restored.
+	// A live refresh removes the detail target (including its historical metrics row): press keys without repainting first and the keyboard must already be restored.
 	input.members = input.members.filter((m) => m.name !== "w1");
+	input.metrics = input.metrics.filter((m) => m.member !== "w1");
 	onChange();
 	comp.handleInput("6");
 	expect(
@@ -3075,4 +3347,60 @@ it("cost view: pressing q while help overlay is open dismisses help instead of c
 	comp.handleInput("\x03");
 	expect(closed).toBe(2);
 	comp.dispose();
+});
+
+it("cost view: task-history cancelled terminal outcome overrides done metrics for completed count without dropping usage", () => {
+	const t0 = 1_700_000_000_000;
+	const usage = { input: 1_000, output: 500, cacheRead: 13_500, cacheWrite: 0, total: 15_000 };
+	const metric: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-cancel-after-done",
+		member: "w1",
+		codename: "Ada",
+		role: "worker",
+		department: "eng",
+		status: "done",
+		startedAt: t0,
+		finishedAt: t0 + 45_000,
+		durationMs: 45_000,
+		usage,
+		cost: 0.05,
+		worktree: false,
+		retries: 0,
+		round: 1,
+	};
+	const snap = buildCostSnapshot({
+		members: [{ who: "Ada(w1)", name: "w1", role: "worker", tokens: usage.total, cost: 0.05, usage }],
+		metrics: [metric],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-cancel-after-done",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Ada",
+				department: "eng",
+				text: "cancelled workflow step",
+				outcome: "cancelled",
+				createdAt: t0,
+				finishedAt: t0 + 45_000,
+				durationMs: 45_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		],
+		traces: [],
+	});
+
+	const ada = snap.agents.find((a) => a.name === "w1")!;
+	expect(ada.tasksCompleted).toBe(0);
+	expect(ada.cancelled).toBe(1);
+	expect(ada.usage.total).toBe(15_000);
+	expect(snap.metricsSummary.doneTasks).toBe(0);
+	expect(snap.metricsSummary.cancelledTasks).toBe(1);
+	expect(snap.totalTokens).toBe(15_000);
+
+	const plainEn = costMod.renderMemberFactsPlain(snap.agents, "en").join("\n");
+	expect(plainEn).toContain("tasks 1 recv / 0 done");
 });

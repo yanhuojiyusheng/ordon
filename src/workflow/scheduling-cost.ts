@@ -8,7 +8,7 @@
 
 import type { TeamActivitySnapshot } from "./activity.js";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.js";
-import { cacheHitRate, type TaskMetricRecord } from "./metrics.js";
+import { cacheHitRate, latestTaskHistoryByTaskId, type TaskMetricRecord } from "./metrics.js";
 import { hasAnyOpsCounters, type TeamOpsCounters } from "./ops-counters.js";
 import { redactCommandSecrets } from "./report.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "./task-history.js";
@@ -373,8 +373,7 @@ function countCompletedTasks(
 	}
 	// Closed tasks: the durable history outcome is authoritative — a late/partial metrics
 	// append (or a cleared row leaving status `unknown`) must not shadow a `done` close.
-	for (const h of taskHistory ?? []) {
-		if (!h.taskId) continue;
+	for (const h of latestTaskHistoryByTaskId(taskHistory).values()) {
 		if (h.target === "boss") bossById.set(h.taskId, h.outcome);
 		else staffById.set(h.taskId, h.outcome);
 	}
@@ -433,7 +432,8 @@ export function summarizeDuplicateVerifications(
 	}
 
 	// Closed tasks no longer have a ledger: their aggregate numbers were folded into task history before cleanup.
-	for (const record of taskHistory ?? []) {
+	// Resolve each taskId to its authoritative terminal row (latest finishedAt) so duplicate history rows are not double-counted.
+	for (const record of latestTaskHistoryByTaskId(taskHistory).values()) {
 		if (!record.taskId || liveTaskIds.has(record.taskId)) continue;
 		const runs = Math.floor(nonNegative(record.totalVerifyRuns));
 		if (runs <= 0) continue;
@@ -892,7 +892,8 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		return { upstreamMs: 0, queueMs: 0, unclassifiedMs: total, queueStart: waitEnd };
 	};
 	const taskById = new Map<string, UnifiedTaskTiming>();
-	for (const h of input.taskHistory ?? []) {
+	// Authoritative terminal row per taskId (latest finishedAt), independent of raw history order; live tasks below still override.
+	for (const h of latestTaskHistoryByTaskId(input.taskHistory).values()) {
 		if (!h.taskId || h.target === "boss") continue;
 		taskById.set(h.taskId, {
 			taskId: h.taskId,

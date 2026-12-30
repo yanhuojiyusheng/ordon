@@ -1,5 +1,5 @@
 import type { Role } from "../team/types.js";
-import type { TaskMetricRecord } from "./metrics.js";
+import { latestTaskHistoryByTaskId, type TaskMetricRecord } from "./metrics.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "./task-history.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 
@@ -324,7 +324,7 @@ function mergeTasks(
 		}
 	}
 
-	for (const h of taskHistory ?? []) {
+	for (const h of latestTaskHistoryByTaskId(taskHistory).values()) {
 		const prev = map.get(h.taskId);
 		const historyRework = (h.reworkCount ?? 0) > 0;
 		// A cancelled/stopped task that never started has no execution interval; its creation-to-close span is

@@ -16,7 +16,7 @@ import {
 } from "../../src/tui/cost/index.ts";
 import { createPalette, type ViewThemeLike } from "../../src/tui/view/palette.ts";
 import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
-import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
+import { latestTaskHistoryByTaskId, type TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import {
 	analyzeSchedulingCost,
@@ -551,6 +551,36 @@ describe("verification-store repeat execution tracking", () => {
 		expect(result.kpis.duplicateVerifyRuns).toBe(2 + 1);
 		expect(result.kpis.duplicateVerifyDurationMs).toBe(8000 + 4500);
 	});
+
+	it("deduplicates repeated task-history rows by authoritative finishedAt before summing verification stats", () => {
+		const row = (taskId: string, finishedAt: number, runs: number, durationMs: number, dupRuns: number): TaskHistoryRecord => ({
+			version: 1,
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "eng",
+			text: "task",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt,
+			durationMs: finishedAt - 1000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+			totalVerifyRuns: runs,
+			totalVerifyDurationMs: durationMs,
+			duplicateVerifyRuns: dupRuns,
+			duplicateVerifyDurationMs: durationMs,
+		});
+		const newestFirst = [row("t-dup", 5000, 3, 900, 1), row("t-dup", 3000, 3, 500, 2)];
+		for (const history of [newestFirst, [...newestFirst].reverse()]) {
+			const result = summarizeDuplicateVerifications(undefined, history);
+			expect(result.totalVerifyRuns).toBe(3);
+			expect(result.totalVerifyDurationMs).toBe(900);
+			expect(result.duplicateVerifyRuns).toBe(1);
+		}
+	});
 });
 
 describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
@@ -937,6 +967,7 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 			taskId: string,
 			outcome: TaskHistoryRecord["outcome"],
 			target = "bai",
+			finishedAt = 2000,
 		): TaskHistoryRecord => ({
 			version: 1,
 			taskId,
@@ -948,8 +979,8 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 			text: "task",
 			outcome,
 			createdAt: 1000,
-			finishedAt: 2000,
-			durationMs: 1000,
+			finishedAt,
+			durationMs: finishedAt - 1000,
 			closedBy: "boss",
 			closedByLabel: "boss",
 		});
@@ -999,6 +1030,106 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 			taskHistory: [historyRecord("t-cancelled", "cancelled")],
 		});
 		expect(cancelled.kpis.completedTasks).toBe(0);
+
+		// Durable history views are newest-first: duplicate rows for one task must resolve by
+		// latest finishedAt, not by raw array order (an older `done` row must not override a newer close).
+		const duplicate = analyzeSchedulingCost({
+			traces: [],
+			metrics: [metricRow("t-duplicate", "done")],
+			taskHistory: [
+				historyRecord("t-duplicate", "cancelled", "bai", 46_000),
+				historyRecord("t-duplicate", "done", "bai", 40_000),
+			],
+		});
+		expect(duplicate.kpis.completedTasks).toBe(0);
+	});
+
+	it("resolves duplicate task-history rows for task timing by latest finishedAt regardless of order, while live tasks override", () => {
+		const rec = (
+			outcome: TaskHistoryRecord["outcome"],
+			startedAt: number,
+			deliveredAt: number,
+			finishedAt: number,
+		): TaskHistoryRecord => ({
+			version: 1,
+			taskId: "t-dup",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "bai",
+			targetLabel: "bai",
+			department: "eng",
+			text: "task",
+			outcome,
+			createdAt: 1000,
+			startedAt,
+			deliveredAt,
+			finishedAt,
+			durationMs: finishedAt - 1000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+		// Older row: queued 1s, waited 2s on superior. Newer row: queued 5s, waited 3s on superior and closed cancelled.
+		const older = rec("done", 2000, 3000, 5000);
+		const newer = rec("cancelled", 6000, 7000, 10_000);
+		for (const taskHistory of [[newer, older], [older, newer]]) {
+			const analysis = analyzeSchedulingCost({
+				traces: [],
+				metrics: [],
+				taskHistory,
+			});
+			const orch = analysis.orchestration!;
+			expect(orch.queuedTasks).toBe(1);
+			expect(orch.totalQueueMs).toBe(5000);
+			expect(orch.maxQueueMs).toBe(5000);
+			expect(orch.stalledForSuperiorNodes).toBe(1);
+			expect(orch.totalSuperiorWaitMs).toBe(3000);
+			expect(analysis.kpis.completedTasks).toBe(0);
+		}
+
+		const liveOverrides = analyzeSchedulingCost({
+			traces: [],
+			metrics: [],
+			taskHistory: [newer],
+			tasks: [
+				{
+					taskId: "t-dup",
+					assigner: "boss",
+					assignerLabel: "boss",
+					target: "bai",
+					targetLabel: "bai",
+					department: "eng",
+					state: "active",
+					text: "task",
+					createdAt: 1000,
+					startedAt: 3000,
+				},
+			],
+		});
+		const liveOrch = liveOverrides.orchestration!;
+		expect(liveOrch.totalQueueMs).toBe(2000);
+		expect(liveOrch.stalledForSuperiorNodes).toBe(0);
+	});
+
+	it("keeps the first row on finishedAt ties in latestTaskHistoryByTaskId", () => {
+		const row = (outcome: TaskHistoryRecord["outcome"]): TaskHistoryRecord => ({
+			version: 1,
+			taskId: "t-tie",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "bai",
+			targetLabel: "bai",
+			department: "eng",
+			text: "task",
+			outcome,
+			createdAt: 1000,
+			finishedAt: 5000,
+			durationMs: 4000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+		// Durable history views are newest-first, so the first row is the most recent append.
+		expect(latestTaskHistoryByTaskId([row("cancelled"), row("done")]).get("t-tie")?.outcome).toBe("cancelled");
+		expect(latestTaskHistoryByTaskId([row("done"), row("cancelled")]).get("t-tie")?.outcome).toBe("done");
 	});
 
 	it("handles legacy traces without statusInjectChars/costBreakdown and detects no-op wakes cleanly", () => {

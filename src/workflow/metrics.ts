@@ -9,6 +9,7 @@ import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.j
 import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { redactCommandSecrets } from "./report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
+import type { TaskHistoryOutcome, TaskHistoryRecord } from "./task-history.js";
 
 /** Observability metrics of one settled task, appended line by line to the active team's `.pi/ordon/teams/<name>/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
@@ -85,6 +86,17 @@ export interface MetricsSummary {
 
 function num(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/** Whether a metric round belongs to the active generation of a member hired at `hiredAt` (epoch ms); legacy rows without timestamps or members without a hire timestamp are treated as current. */
+export function metricBelongsToActiveGeneration(
+	record: Pick<TaskMetricRecord, "startedAt" | "finishedAt">,
+	hiredAt: number | undefined,
+): boolean {
+	if (hiredAt === undefined || !Number.isFinite(hiredAt)) return true;
+	if (record.startedAt > 0) return record.startedAt >= hiredAt;
+	if (record.finishedAt > 0) return record.finishedAt >= hiredAt;
+	return true;
 }
 
 /** Normalize a usage object. */
@@ -666,7 +678,7 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 }
 
 /** Full fingerprint of one metric round: identical field by field when both the legacy and current files hold the same round (used for dedup); rework rounds differ in start/finish, so they are never merged by mistake. */
-function metricRecordKey(r: TaskMetricRecord): string {
+export function metricRecordKey(r: TaskMetricRecord): string {
 	return [
 		r.taskId, r.member, r.codename, r.role, r.department, r.status,
 		r.startedAt, r.finishedAt, r.durationMs,
@@ -753,9 +765,39 @@ export function mergedActiveWallClockMs(
 	return total;
 }
 
+/** Map a durable task-history terminal outcome to the metric status vocabulary (stopped tasks are not completed). */
+export function metricStatusForTaskOutcome(outcome: TaskHistoryOutcome): TaskMetricRecord["status"] {
+	return outcome === "done" ? "done" : "cancelled";
+}
+
+/** Pick the authoritative terminal task-history row per taskId by latest `finishedAt`; ties keep the first row (newest-first views, i.e. latest appended row wins there). */
+export function latestTaskHistoryByTaskId(
+	taskHistory: readonly TaskHistoryRecord[] | undefined,
+): Map<string, TaskHistoryRecord> {
+	const latest = new Map<string, TaskHistoryRecord>();
+	for (const h of taskHistory ?? []) {
+		if (!h.taskId) continue;
+		const prev = latest.get(h.taskId);
+		if (!prev || num(h.finishedAt) > num(prev.finishedAt)) latest.set(h.taskId, h);
+	}
+	return latest;
+}
+
+function taskHistoryStatusMap(taskHistory: readonly TaskHistoryRecord[] | undefined): Map<string, TaskMetricRecord["status"]> {
+	const statuses = new Map<string, TaskMetricRecord["status"]>();
+	for (const h of latestTaskHistoryByTaskId(taskHistory).values()) {
+		statuses.set(h.taskId, metricStatusForTaskOutcome(h.outcome));
+	}
+	return statuses;
+}
+
 /** Summarize task-level metrics (aggregating multiple rework rounds of the same task by `taskId`, and computing success rate, average duration, active parallelism and role distribution). */
-export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): MetricsSummary {
+export function summarizeTaskMetrics(
+	records: readonly TaskMetricRecord[],
+	taskHistory?: readonly TaskHistoryRecord[],
+): MetricsSummary {
 	interface AggregatedTask {
+		taskId: string;
 		role: Role;
 		status: "done" | "unknown" | "failed" | "cancelled";
 		durationMs: number;
@@ -786,6 +828,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 		}
 		if (!prev) {
 			aggregated.set(r.taskId, {
+				taskId: r.taskId,
 				role: r.role,
 				status: r.status,
 				durationMs: num(r.durationMs),
@@ -814,6 +857,7 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	}
 
 	const tasks = [...aggregated.values()];
+	const historyStatus = taskHistoryStatusMap(taskHistory);
 	const totalTasks = tasks.length;
 	let doneTasks = 0;
 	let failedTasks = 0;
@@ -824,9 +868,10 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 	const byRoleMap = new Map<string, RoleMetricSummary>();
 
 	for (const r of tasks) {
-		if (r.status === "done") doneTasks += 1;
-		else if (r.status === "failed") failedTasks += 1;
-		else if (r.status === "cancelled") cancelledTasks += 1;
+		const status = historyStatus.get(r.taskId) ?? r.status;
+		if (status === "done") doneTasks += 1;
+		else if (status === "failed") failedTasks += 1;
+		else if (status === "cancelled") cancelledTasks += 1;
 		else unknownTasks += 1;
 		totalWorkMs += r.durationMs;
 		totalRetries += r.retries;
@@ -846,9 +891,9 @@ export function summarizeTaskMetrics(records: readonly TaskMetricRecord[]): Metr
 			byRoleMap.set(r.role, bucket);
 		}
 		bucket.tasks += 1;
-		if (r.status === "done") bucket.done += 1;
-		else if (r.status === "failed") bucket.failed += 1;
-		else if (r.status === "cancelled") bucket.cancelled += 1;
+		if (status === "done") bucket.done += 1;
+		else if (status === "failed") bucket.failed += 1;
+		else if (status === "cancelled") bucket.cancelled += 1;
 		bucket.durationMs += r.durationMs;
 		bucket.usage.input += r.usage.input;
 		bucket.usage.output += r.usage.output;
@@ -896,6 +941,7 @@ export function renderCostReport(input: {
 	boss?: { usage: MemberUsage; cost: number };
 	members: readonly CostReportRow[];
 	metrics: readonly TaskMetricRecord[];
+	taskHistory?: readonly TaskHistoryRecord[];
 	detail?: boolean;
 	/** UI language: human-facing report copy, defaulting to en when not passed (English unless the language is known). */
 	lang?: OrdonLanguage;
@@ -937,23 +983,28 @@ export function renderCostReport(input: {
 
 	// Members who already left the team are not in the current roster lines, but byRole still lists their cost by historical task;
 	// fold those members' task usage into the total so the same report's "total" never misses departed members.
-	const knownMembers = new Set(input.members.map((row) => row.name).filter((name): name is string => Boolean(name)));
-	if (input.boss) knownMembers.add("boss");
+	// Same-name rehires keep the old generation's metrics too: only rows from the active generation are already covered by the roster line.
+	const activeMembers = new Map<string, number | undefined>();
+	for (const row of input.members) {
+		if (row.name) activeMembers.set(row.name, row.hiredAt);
+	}
+	if (input.boss) activeMembers.set("boss", undefined);
 	let foldedDeparted = 0;
 	if (lines.length > 0) {
 		const seen = new Set<string>();
 		for (const record of input.metrics) {
-			if (knownMembers.has(record.member)) continue;
 			const key = metricRecordKey(record);
 			if (seen.has(key)) continue;
 			seen.add(key);
+			if (activeMembers.has(record.member) && metricBelongsToActiveGeneration(record, activeMembers.get(record.member))) continue;
 			foldedDeparted += 1;
 			addToTotal(record.usage, record.usage.total, record.cost);
 		}
 	}
 
 	// Even without boss/member lines, output the stats whenever historical task metrics are available instead of returning empty.
-	const summary = summarizeTaskMetrics(input.metrics);
+	const summary = summarizeTaskMetrics(input.metrics, input.taskHistory);
+	const historyStatus = taskHistoryStatusMap(input.taskHistory);
 	if (lines.length === 0 && summary.totalTasks === 0) return [];
 
 	// Print the Total row whenever it aggregates more than the single visible row: multiple rows, boss, or folded departed members
@@ -1007,8 +1058,9 @@ export function renderCostReport(input: {
 				m.model ? m.model : "",
 			].filter(Boolean);
 			const tag = flags.length ? `  [${flags.join(" · ")}]` : "";
+			const status = historyStatus.get(m.taskId) ?? m.status;
 			lines.push(
-				`  ${m.taskId}  ${m.codename}(${m.role})  ${m.status}  ${formatDuration(m.durationMs)}  ${m.usage.total} tok  $${m.cost.toFixed(4)}  ${formatCacheRate(m.usage)}${tag}`,
+				`  ${m.taskId}  ${m.codename}(${m.role})  ${status}  ${formatDuration(m.durationMs)}  ${m.usage.total} tok  $${m.cost.toFixed(4)}  ${formatCacheRate(m.usage)}${tag}`,
 			);
 		}
 	}
