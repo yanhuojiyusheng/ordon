@@ -21,7 +21,7 @@ export const MEMBER_PROFILES_FILENAME = "member-profiles.json";
 export const PROFILE_NOT_FOUND_PREFIX = "Member profile not found: ";
 export const PROFILE_DIRECT_CHAIN_PREFIX = "Direct-chain boundary: ";
 const MEMBER_PROFILES_LOCK_FILE = "member-profiles.sqlite";
-const MAX_STORED_MODULES = 32;
+const MAX_STORED_MODULES = 48;
 const MAX_STORED_RECENT_TASKS = 10;
 const MAX_METRIC_SAMPLES = 30;
 const MAX_ADOPTED_REVIEW_IDS = 50;
@@ -29,6 +29,24 @@ const MIN_PERCENT_SAMPLE = 3;
 const MAX_RECENT_TITLE_CHARS = 64;
 const CONTAINER_DIRS = new Set(["src", "test", "tests", "lib", "app", "apps", "packages", "pkg", "modules", "internal", "cmd"]);
 const IGNORED_PATH_PREFIXES = [".pi/ordon", ".ordon", "node_modules", ".git"];
+const IGNORED_PATH_SEGMENTS = new Set([".pi", ".ordon", "node_modules", ".git"]);
+const IGNORED_SUBMODULE_DIRS = new Set(["__tests__", "__mocks__", "__fixtures__"]);
+const KNOWN_SINGLE_SEGMENT_MODULES = new Set([
+	"docs",
+	"scripts",
+	"config",
+	"src",
+	"test",
+	"tests",
+	"lib",
+	"app",
+	"apps",
+	"packages",
+	"pkg",
+	"modules",
+	"internal",
+	"cmd",
+]);
 const FILE_EXT_RE = /\.[A-Za-z0-9]{1,8}$/;
 const ROOT_CONFIG_RE = /\.(?:json|ya?ml|toml|ini|lock|cjs|mjs|config\.[A-Za-z0-9]+)$/i;
 
@@ -212,15 +230,31 @@ function stripLineLocator(raw: string): string {
 	return raw.trim().replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/i, "");
 }
 
+/** Return the top-level parent domain of a 1- or 2-level module label (`workflow/worktree` -> `workflow`). */
+export function moduleParentOf(mod: string): string {
+	const idx = mod.indexOf("/");
+	return idx > 0 ? mod.slice(0, idx) : mod;
+}
+
 /**
- * Derive a compact module name from a repo-relative path or glob pattern (e.g., `src/team/approval.ts` -> `team`,
- * `test/workflow/write-scope.test.ts` -> `workflow`, `packages/core/index.ts` -> `core`, `docs/DESIGN.md` -> `docs`).
+ * Derive a compact 1- or 2-level module name from a repo-relative path or glob pattern:
+ * - `src/team/approval.ts` -> `team`
+ * - `src/workflow/worktree/prune.ts` -> `workflow/worktree`
+ * - `test/workflow/write-scope.test.ts` -> `workflow`
+ * - `packages/core/src/main.ts` -> `core`; `packages/core/src/auth/login.ts` -> `core/auth`
+ * - `docs/DESIGN.md` -> `docs`
+ *
+ * Rejects absolute host paths (`/home/...`, `C:\...`, `~/...`), URLs, `.pi`/`.ordon`/`node_modules`/`.git` paths,
+ * and stray single-segment code identifiers (e.g. `gateQueue`) that have neither a slash nor a file extension.
  */
 export function extractModuleFromPath(rawPath: string): string | undefined {
-	let cleaned = stripLineLocator(rawPath)
-		.replace(/\\/g, "/")
-		.replace(/^\.\//, "")
-		.replace(/^\/+/, "");
+	const raw = stripLineLocator(rawPath).replace(/\\/g, "/");
+	if (!raw) return undefined;
+	if (raw.startsWith("/") || raw.startsWith("~/") || /^[A-Za-z]:\//.test(raw) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(raw)) {
+		return undefined;
+	}
+	const hadTrailingSlash = raw.endsWith("/");
+	let cleaned = raw.replace(/^(?:\.\/)+/, "");
 	let end = cleaned.length;
 	while (end > 0 && cleaned.charCodeAt(end - 1) === 47) end -= 1;
 	cleaned = end === cleaned.length ? cleaned : cleaned.slice(0, end);
@@ -230,22 +264,71 @@ export function extractModuleFromPath(rawPath: string): string | undefined {
 	}
 	const segments = cleaned.split("/").filter((seg) => seg.length > 0 && seg !== ".");
 	if (segments.length === 0 || segments.includes("..")) return undefined;
+	if (segments.some((seg) => IGNORED_PATH_SEGMENTS.has(seg.toLowerCase()))) return undefined;
 	const first = segments[0]!;
 	if (/[*?[\]]/.test(first)) return undefined;
 	if (segments.length === 1) {
 		if (/\.md$/i.test(first)) return "docs";
 		if (ROOT_CONFIG_RE.test(first)) return "config";
 		if (FILE_EXT_RE.test(first)) return "root";
-		return first;
+		if (hadTrailingSlash || KNOWN_SINGLE_SEGMENT_MODULES.has(first.toLowerCase())) return first;
+		return undefined;
 	}
 	if (CONTAINER_DIRS.has(first.toLowerCase())) {
 		const second = segments[1]!;
 		if (/[*?[\]]/.test(second)) return first;
 		// `src/index.ts` (file directly inside `src/`) -> `src`; `src/team/` or `src/team/approval.ts` -> `team`.
-		if (segments.length === 2 && FILE_EXT_RE.test(second)) return first;
+		if (segments.length === 2 && !hadTrailingSlash && FILE_EXT_RE.test(second)) return first;
+		// Promote nested submodule directories to a 2-level label (`src/workflow/worktree/prune.ts` -> `workflow/worktree`),
+		// skipping inner container layers like `packages/core/src/...` and test fixture folders.
+		let subIdx = 2;
+		while (subIdx < segments.length && CONTAINER_DIRS.has(segments[subIdx]!.toLowerCase())) {
+			subIdx += 1;
+		}
+		if (subIdx < segments.length) {
+			const sub = segments[subIdx]!;
+			const isLast = subIdx === segments.length - 1;
+			const isSubDir = !isLast || hadTrailingSlash || !FILE_EXT_RE.test(sub);
+			if (isSubDir && !/[*?[\]]/.test(sub) && !sub.startsWith(".") && !IGNORED_SUBMODULE_DIRS.has(sub.toLowerCase())) {
+				return `${second}/${sub}`;
+			}
+		}
 		return second;
 	}
 	return first;
+}
+
+/**
+ * Score a member's familiarity with `targetModules`:
+ * - Exact module match (`workflow/worktree` == `workflow/worktree`) contributes `2 * count`;
+ * - Same parent-domain match (`workflow` or `workflow/graph` for `workflow/worktree`) contributes `1 * count`.
+ * Each stored module entry is counted at most once so multi-file tasks never double-count parent domains.
+ */
+export function scoreModuleFamiliarity(
+	modules: Record<string, MemberModuleStat> | undefined,
+	targetModules: readonly string[],
+): number {
+	if (!modules || targetModules.length === 0) return 0;
+	const exactSet = new Set<string>();
+	const parentSet = new Set<string>();
+	for (const mod of targetModules) {
+		const lower = mod.trim().toLowerCase();
+		if (!lower) continue;
+		exactSet.add(lower);
+		parentSet.add(moduleParentOf(lower));
+	}
+	if (exactSet.size === 0) return 0;
+	let score = 0;
+	for (const [mod, stat] of Object.entries(modules)) {
+		if (!stat || stat.count <= 0) continue;
+		const lower = mod.toLowerCase();
+		if (exactSet.has(lower)) {
+			score += stat.count * 2;
+		} else if (parentSet.has(moduleParentOf(lower))) {
+			score += stat.count;
+		}
+	}
+	return score;
 }
 
 /** Extract deduplicated module labels touched by a single task (capped at 12 per task). */
@@ -287,6 +370,7 @@ export function extractPathMentionsFromText(text: string | undefined): string[] 
 		const cleaned = stripLineLocator(raw.replace(/\.+$/, "")).replace(/^\.\//, "");
 		const segments = cleaned.split("/").filter((s) => s.length > 0 && s !== ".");
 		if (segments.length < 2 || segments.includes("..")) continue;
+		if (segments.some((s) => IGNORED_PATH_SEGMENTS.has(s.toLowerCase()))) continue;
 		const first = segments[0]!;
 		const last = segments[segments.length - 1]!;
 		const firstLower = first.toLowerCase();
@@ -737,13 +821,13 @@ function applyCompletionToStore(store: MemberProfilesStore, input: ProfileComple
 		existing.explorerStats = prevExp;
 	}
 
-	const sourcePaths =
-		input.touchedFiles && input.touchedFiles.length > 0
-			? input.touchedFiles
-			: input.fallbackPaths && input.fallbackPaths.length > 0
-				? input.fallbackPaths
-				: extractPathMentionsFromText([input.title, input.text, input.fallbackText].filter(Boolean).join("\n"));
-	const modules = extractModulesFromPaths(sourcePaths);
+	let modules = extractModulesFromPaths(input.touchedFiles);
+	if (modules.length === 0) modules = extractModulesFromPaths(input.fallbackPaths);
+	if (modules.length === 0) {
+		modules = extractModulesFromPaths(
+			extractPathMentionsFromText([input.title, input.text, input.fallbackText].filter(Boolean).join("\n")),
+		);
+	}
 	for (const mod of modules) {
 		const prev = existing.modules[mod];
 		existing.modules[mod] = {
@@ -1708,8 +1792,9 @@ export function evaluateDispatchContextHint(input: {
 	const recent = [...new Set((input.recentModules ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean))];
 	const incoming = [...new Set((input.incomingModules ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean))];
 	if (recent.length === 0 || incoming.length === 0) return undefined;
-	const recentSet = new Set(recent);
-	if (incoming.some((m) => recentSet.has(m))) return undefined;
+	if (incoming.some((m) => recent.some((r) => m === r || m.startsWith(`${r}/`) || r.startsWith(`${m}/`)))) {
+		return undefined;
+	}
 
 	const statsParts: string[] = [];
 	if (sc.tasksInSession > 0) statsParts.push(`${sc.tasksInSession} tasks in session`);
@@ -1769,13 +1854,94 @@ export function aggregateDepartmentModules(
 	return totals;
 }
 
+export interface AggregatedModuleGroup {
+	/** Display label (`workflow` when grouped, or exact `workflow/worktree` when only one submodule exists under `workflow`). */
+	name: string;
+	count: number;
+	lastAt: number;
+	/** Top child submodule breakdowns (only populated when multiple entries share the same parent domain). */
+	children: Array<{ name: string; count: number; lastAt: number }>;
+	/** Number of omitted child submodules beyond the child display cap. */
+	omittedChildren: number;
+}
+
+/**
+ * Group 2-level submodule stats under their top-level parent domain so managers see a clean, high-signal overview
+ * even when a member touches many files across nested directories.
+ * - Single entry under a parent keeps its exact label (`team (2)`, `workflow/worktree (3)`).
+ * - Multiple entries sharing a parent roll up into `workflow (10: worktree×4, tasks×3, graph×2, +1)`.
+ */
+export function aggregateModulesForDisplay(
+	modules: Record<string, MemberModuleStat> | undefined,
+	limit = 4,
+	childLimit = 3,
+): { groups: AggregatedModuleGroup[]; omittedGroups: number } {
+	if (!modules) return { groups: [], omittedGroups: 0 };
+	type Bucket = {
+		parent: string;
+		totalCount: number;
+		lastAt: number;
+		exactEntries: Array<{ full: string; child?: string; count: number; lastAt: number }>;
+	};
+	const buckets = new Map<string, Bucket>();
+	for (const [mod, stat] of Object.entries(modules)) {
+		if (!stat || stat.count <= 0) continue;
+		const slash = mod.indexOf("/");
+		const parent = slash > 0 ? mod.slice(0, slash) : mod;
+		const child = slash > 0 ? mod.slice(slash + 1) : undefined;
+		const key = parent.toLowerCase();
+		const bucket = buckets.get(key) ?? { parent, totalCount: 0, lastAt: 0, exactEntries: [] };
+		bucket.totalCount += stat.count;
+		if (stat.lastAt > bucket.lastAt) bucket.lastAt = stat.lastAt;
+		bucket.exactEntries.push({ full: mod, child, count: stat.count, lastAt: stat.lastAt });
+		buckets.set(key, bucket);
+	}
+
+	const allGroups: AggregatedModuleGroup[] = [];
+	for (const bucket of buckets.values()) {
+		if (bucket.exactEntries.length === 1) {
+			const only = bucket.exactEntries[0]!;
+			allGroups.push({
+				name: only.full,
+				count: only.count,
+				lastAt: only.lastAt,
+				children: [],
+				omittedChildren: 0,
+			});
+			continue;
+		}
+		const children = bucket.exactEntries
+			.filter((entry): entry is { full: string; child: string; count: number; lastAt: number } => Boolean(entry.child))
+			.sort((a, b) => b.count - a.count || b.lastAt - a.lastAt || a.child.localeCompare(b.child));
+		const shownChildren = children.slice(0, childLimit).map((c) => ({ name: c.child, count: c.count, lastAt: c.lastAt }));
+		allGroups.push({
+			name: bucket.parent,
+			count: bucket.totalCount,
+			lastAt: bucket.lastAt,
+			children: shownChildren,
+			omittedChildren: Math.max(0, children.length - shownChildren.length),
+		});
+	}
+
+	allGroups.sort((a, b) => b.count - a.count || b.lastAt - a.lastAt || a.name.localeCompare(b.name));
+	const shown = allGroups.slice(0, limit);
+	return { groups: shown, omittedGroups: Math.max(0, allGroups.length - shown.length) };
+}
+
+function formatAggregatedModuleCompact(group: AggregatedModuleGroup): string {
+	if (group.children.length === 0) return `${group.name} (${group.count})`;
+	const childParts = group.children.map((c) => `${c.name}×${c.count}`);
+	if (group.omittedChildren > 0) childParts.push(`+${group.omittedChildren}`);
+	return `${group.name} (${group.count}: ${childParts.join(", ")})`;
+}
+
 function moduleScore(modules: Record<string, MemberModuleStat> | undefined, queryLower: string): { count: number; lastAt: number } | undefined {
 	if (!modules) return undefined;
 	let bestCount = 0;
 	let bestLastAt = 0;
 	for (const [mod, stat] of Object.entries(modules)) {
 		const lower = mod.toLowerCase();
-		if (lower === queryLower || lower.includes(queryLower)) {
+		if (lower === queryLower || lower.startsWith(`${queryLower}/`) || lower.includes(queryLower)) {
 			bestCount += stat.count;
 			if (stat.lastAt > bestLastAt) bestLastAt = stat.lastAt;
 		}
@@ -1867,37 +2033,59 @@ export function formatMemberProfilesView(
 		const liveTag = subject.liveStatus ? ` · ${subject.liveStatus}` : "";
 		const lines = [`${nameTag} · ${subject.role}${deptTag}${tempTag}${liveTag}`];
 
-		const ownMods = topModulesList(profile?.modules, modLimit);
-		const deptMods = subject.role === "manager" ? topModulesList(subject.deptModules, modLimit) : [];
+		const childLimit = detailed ? 5 : 3;
+		const ownMods = aggregateModulesForDisplay(profile?.modules, modLimit, childLimit);
+		const deptMods =
+			subject.role === "manager"
+				? aggregateModulesForDisplay(subject.deptModules, modLimit, childLimit)
+				: { groups: [], omittedGroups: 0 };
 		if (detailed) {
-			if (ownMods.length > 0) {
+			if (ownMods.groups.length > 0) {
 				lines.push(lang === "zh" ? "  熟悉模块:" : "  modules:");
-				for (const m of ownMods) {
+				for (const m of ownMods.groups) {
+					const suffix =
+						m.children.length > 0
+							? ` (${m.children.map((c) => `${c.name}×${c.count}`).join(", ")}${m.omittedChildren > 0 ? `, +${m.omittedChildren}` : ""})`
+							: "";
 					lines.push(
 						lang === "zh"
-							? `    ${m.name.padEnd(14)} ${m.count} 次`
-							: `    ${m.name.padEnd(14)} ${m.count} ${m.count === 1 ? "task" : "tasks"}`,
+							? `    ${m.name.padEnd(14)} ${m.count} 次${suffix}`
+							: `    ${m.name.padEnd(14)} ${m.count} ${m.count === 1 ? "task" : "tasks"}${suffix}`,
 					);
 				}
+				if (ownMods.omittedGroups > 0) {
+					lines.push(lang === "zh" ? `    ...+${ownMods.omittedGroups} 个其他模块` : `    ...+${ownMods.omittedGroups} more`);
+				}
 			}
-			if (deptMods.length > 0) {
+			if (deptMods.groups.length > 0) {
 				lines.push(lang === "zh" ? "  部门熟悉模块:" : "  dept modules:");
-				for (const m of deptMods) {
+				for (const m of deptMods.groups) {
+					const suffix =
+						m.children.length > 0
+							? ` (${m.children.map((c) => `${c.name}×${c.count}`).join(", ")}${m.omittedChildren > 0 ? `, +${m.omittedChildren}` : ""})`
+							: "";
 					lines.push(
 						lang === "zh"
-							? `    ${m.name.padEnd(14)} ${m.count} 次`
-							: `    ${m.name.padEnd(14)} ${m.count} ${m.count === 1 ? "task" : "tasks"}`,
+							? `    ${m.name.padEnd(14)} ${m.count} 次${suffix}`
+							: `    ${m.name.padEnd(14)} ${m.count} ${m.count === 1 ? "task" : "tasks"}${suffix}`,
 					);
+				}
+				if (deptMods.omittedGroups > 0) {
+					lines.push(lang === "zh" ? `    ...+${deptMods.omittedGroups} 个其他模块` : `    ...+${deptMods.omittedGroups} more`);
 				}
 			}
 		} else {
-			if (ownMods.length > 0) {
+			if (ownMods.groups.length > 0) {
 				const label = lang === "zh" ? "熟悉模块" : "modules";
-				lines.push(`  ${label}: ${ownMods.map((m) => `${m.name} (${m.count})`).join(", ")}`);
+				const items = ownMods.groups.map(formatAggregatedModuleCompact);
+				if (ownMods.omittedGroups > 0) items.push(lang === "zh" ? `+${ownMods.omittedGroups} 个` : `+${ownMods.omittedGroups} more`);
+				lines.push(`  ${label}: ${items.join(", ")}`);
 			}
-			if (deptMods.length > 0) {
+			if (deptMods.groups.length > 0) {
 				const label = lang === "zh" ? "部门熟悉模块" : "dept modules";
-				lines.push(`  ${label}: ${deptMods.map((m) => `${m.name} (${m.count})`).join(", ")}`);
+				const items = deptMods.groups.map(formatAggregatedModuleCompact);
+				if (deptMods.omittedGroups > 0) items.push(lang === "zh" ? `+${deptMods.omittedGroups} 个` : `+${deptMods.omittedGroups} more`);
+				lines.push(`  ${label}: ${items.join(", ")}`);
 			}
 		}
 

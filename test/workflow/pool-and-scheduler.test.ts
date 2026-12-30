@@ -17,9 +17,11 @@ import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import {
 	handlePoolActionForHost,
+	pickBestIdlePoolMember,
 	sweepTemporaryPoolsForHost,
 	type PoolSchedulerHooks,
 } from "../../src/workflow/tasks/pool-scheduler.ts";
+import { profileStorageOf, recordMemberTaskCompletion } from "../../src/workflow/member-profile.ts";
 import { validateTaskDependencyLinks } from "../../src/workflow/tasks/dispatch.ts";
 import { freshTemplateRepo } from "../helpers/fixture.ts";
 
@@ -2434,4 +2436,105 @@ it("clears a queued pool node's blockReason even when the running node lost its 
 		await waitUntil(() => readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.blockReason === undefined, 10_000),
 	).toBe(true);
 	for (const resolve of [...running.values()]) resolve({ status: "done", text: "ok" });
+});
+
+it("pool familiarity routing prefers exact 2-level submodule matches, falls back to goal path mentions, and ranks parent-domain familiarity above unrelated peers", async () => {
+	const dir = initGitRepo("ordon-pool-familiarity-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "r1", codename: "Graph", role: "reviewer", department: "" },
+		{ name: "r2", codename: "Worktree", role: "reviewer", department: "" },
+		{ name: "r3", codename: "View", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new OrdonRuntime({ cwd: dir, idleCoalesceMs: 0, deliverToBoss: () => true });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+
+	const storage = profileStorageOf(paths);
+	recordMemberTaskCompletion(storage, {
+		taskId: "t-hist-r1-1",
+		target: "r1",
+		generation: 1,
+		role: "reviewer",
+		finishedAt: 1_000,
+		reworkCount: 0,
+		touchedFiles: ["src/workflow/graph/update-wf.ts"],
+	});
+	recordMemberTaskCompletion(storage, {
+		taskId: "t-hist-r1-2",
+		target: "r1",
+		generation: 1,
+		role: "reviewer",
+		finishedAt: 1_100,
+		reworkCount: 0,
+		touchedFiles: ["src/workflow/graph/effects.ts"],
+	});
+	recordMemberTaskCompletion(storage, {
+		taskId: "t-hist-r2-1",
+		target: "r2",
+		generation: 1,
+		role: "reviewer",
+		finishedAt: 1_200,
+		reworkCount: 0,
+		touchedFiles: ["src/workflow/worktree/node-modules.ts"],
+	});
+	recordMemberTaskCompletion(storage, {
+		taskId: "t-hist-r2-2",
+		target: "r2",
+		generation: 1,
+		role: "reviewer",
+		finishedAt: 1_300,
+		reworkCount: 0,
+		touchedFiles: ["src/workflow/worktree/prune.ts"],
+	});
+	recordMemberTaskCompletion(storage, {
+		taskId: "t-hist-r3-1",
+		target: "r3",
+		generation: 1,
+		role: "reviewer",
+		finishedAt: 1_400,
+		reworkCount: 0,
+		touchedFiles: ["src/tui/view/feed.ts"],
+	});
+
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "reviewers", role: "reviewer", members: ["r1", "r2", "r3"] })).ok,
+	).toBe(true);
+	const pool = poolBy(rt.team, "reviewers")!;
+	const host = rt as unknown as RuntimeHost;
+
+	// 1) Read-only task with no files/writeScope falls back to path mentions inside `goal` and picks exact 2-level match `r2`.
+	expect(
+		pickBestIdlePoolMember(host, pool, {
+			goal: "Audit src/workflow/worktree/node-modules.ts for .vite-temp EROFS regressions",
+		}),
+	).toBe("r2");
+
+	// 2) When `r2` is excluded/busy, a task targeting `workflow/worktree` falls back to parent-domain peer `r1` (`workflow/graph`) over unrelated `r3` (`tui/view`).
+	expect(
+		pickBestIdlePoolMember(host, pool, {
+			goal: "Audit src/workflow/worktree/node-modules.ts for .vite-temp EROFS regressions",
+			excludeTargets: ["r2"],
+		}),
+	).toBe("r1");
+
+	// 3) End-to-end pool dispatch via createTask without `files`/`writeScope` routes directly to `r2` via `goal` path mentions.
+	const dispatchedTo: string[] = [];
+	rt.pool.runTask = async (member) => {
+		dispatchedTo.push(member);
+		return { status: "done", text: "Audit passed." };
+	};
+	const created = await rt.createTask("pool:reviewers", "Review src/workflow/worktree/prune.ts edge cases", "boss", undefined, {
+		readOnly: true,
+	});
+	expect(created.target).toBe("r2");
+	await rt.settlePending(5_000);
+	expect(dispatchedTo).toEqual(["r2"]);
 });

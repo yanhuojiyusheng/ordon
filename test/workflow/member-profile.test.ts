@@ -11,14 +11,17 @@ import { fireMembers, hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import {
+	aggregateModulesForDisplay,
 	extractModuleFromPath,
 	extractModulesFromPaths,
+	formatMemberProfilesView,
 	MemberProfilesStoreError,
 	profileKey,
 	profileStorageOf,
 	readMemberProfiles,
 	recordMemberTaskCompletion,
 	resetMemberProfiles,
+	scoreModuleFamiliarity,
 } from "../../src/workflow/member-profile.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistoryAll } from "../../src/workflow/task-history.ts";
@@ -61,11 +64,24 @@ describe("member profile module extraction", () => {
 		expect(extractModuleFromPath("src/index.ts")).toBe("src");
 		expect(extractModuleFromPath("src/team/")).toBe("team");
 		expect(extractModuleFromPath("packages/core/src/main.ts")).toBe("core");
+		expect(extractModuleFromPath("packages/core/src/auth/login.ts")).toBe("core/auth");
+		expect(extractModuleFromPath("src/workflow/worktree/prune.ts")).toBe("workflow/worktree");
+		expect(extractModuleFromPath("src/workflow/worktree/")).toBe("workflow/worktree");
+		expect(extractModuleFromPath("test/workflow/worktree/prune.test.ts")).toBe("workflow/worktree");
+		expect(extractModuleFromPath("src/tui/view/feed.ts")).toBe("tui/view");
+		expect(extractModuleFromPath("src/workflow/__tests__/foo.ts")).toBe("workflow");
 		expect(extractModuleFromPath("docs/DESIGN.md")).toBe("docs");
 		expect(extractModuleFromPath("README.md")).toBe("docs");
 		expect(extractModuleFromPath("package.json")).toBe("config");
 		expect(extractModuleFromPath(".pi/ordon/tmp/notes.md")).toBeUndefined();
+		expect(extractModuleFromPath("sub/.pi/ordon/teams/1230/logs/a.log")).toBeUndefined();
 		expect(extractModuleFromPath("node_modules/pkg/index.js")).toBeUndefined();
+		expect(extractModuleFromPath("packages/core/node_modules/pkg/index.js")).toBeUndefined();
+		expect(extractModuleFromPath("/home/wxy/project/ordon/src/workflow/runtime.ts")).toBeUndefined();
+		expect(extractModuleFromPath("C:\\Users\\dev\\src\\workflow\\runtime.ts")).toBeUndefined();
+		expect(extractModuleFromPath("~/src/workflow/runtime.ts")).toBeUndefined();
+		expect(extractModuleFromPath("https://example.com/src/workflow/runtime.ts")).toBeUndefined();
+		expect(extractModuleFromPath("gateQueue")).toBeUndefined();
 
 		expect(
 			extractModulesFromPaths([
@@ -73,9 +89,70 @@ describe("member profile module extraction", () => {
 				"src/team/authz.ts",
 				"test/team/approval.test.ts",
 				"src/project/paths.ts",
+				"src/workflow/worktree/prune.ts",
+				"/home/wxy/project/ordon/src/workflow/runtime.ts",
 				".pi/ordon/tmp/scratch.md",
 			]),
-		).toEqual(["team", "project"]);
+		).toEqual(["team", "project", "workflow/worktree"]);
+	});
+
+	it("scores exact 2-level submodule familiarity above parent-domain familiarity and rolls up submodules cleanly in profile views", () => {
+		const worktreePro = { "workflow/worktree": { count: 2, lastAt: 200 } };
+		const graphPro = { "workflow/graph": { count: 2, lastAt: 200 } };
+		const parentPro = { workflow: { count: 2, lastAt: 200 } };
+		const uiPro = { "tui/view": { count: 5, lastAt: 200 } };
+
+		expect(scoreModuleFamiliarity(worktreePro, ["workflow/worktree"])).toBe(4);
+		expect(scoreModuleFamiliarity(graphPro, ["workflow/worktree"])).toBe(2);
+		expect(scoreModuleFamiliarity(parentPro, ["workflow/worktree"])).toBe(2);
+		expect(scoreModuleFamiliarity(uiPro, ["workflow/worktree"])).toBe(0);
+		// Multi-submodule target must not double-count a single parent-domain entry.
+		expect(scoreModuleFamiliarity(graphPro, ["workflow/worktree", "workflow/tasks"])).toBe(2);
+
+		const busyModules = {
+			"workflow/worktree": { count: 4, lastAt: 400 },
+			"workflow/tasks": { count: 3, lastAt: 300 },
+			"workflow/graph": { count: 2, lastAt: 200 },
+			"workflow/delivery": { count: 1, lastAt: 100 },
+			"tui/view": { count: 2, lastAt: 250 },
+			team: { count: 1, lastAt: 150 },
+		};
+		const rolled = aggregateModulesForDisplay(busyModules, 4, 3);
+		expect(rolled.omittedGroups).toBe(0);
+		expect(rolled.groups.map((g) => g.name)).toEqual(["workflow", "tui/view", "team"]);
+		expect(rolled.groups[0]?.count).toBe(10);
+		expect(rolled.groups[0]?.children.map((c) => `${c.name}×${c.count}`)).toEqual(["worktree×4", "tasks×3", "graph×2"]);
+		expect(rolled.groups[0]?.omittedChildren).toBe(1);
+
+		const store = {
+			version: 1 as const,
+			profiles: {
+				"w1#1": {
+					name: "w1",
+					generation: 1,
+					doneCount: 10,
+					firstPassCount: 9,
+					reworkCount: 1,
+					modules: busyModules,
+					recentTasks: [],
+					updatedAt: 400,
+				},
+			},
+		};
+		const subject = [{ name: "w1", codename: "Ada", role: "worker", generation: 1 }];
+		const compact = formatMemberProfilesView(subject, store);
+		expect(compact).toContain("modules: workflow (10: worktree×4, tasks×3, graph×2, +1), tui/view (2), team (1)");
+
+		const detailed = formatMemberProfilesView(subject, store, { detailed: true });
+		expect(detailed).toContain("workflow       10 tasks (worktree×4, tasks×3, graph×2, delivery×1)");
+		expect(detailed).toContain("tui/view       2 tasks");
+
+		const byParent = formatMemberProfilesView(subject, store, { moduleFilter: "workflow" });
+		expect(byParent).toContain("w1 (Ada)");
+		const bySub = formatMemberProfilesView(subject, store, { moduleFilter: "workflow/worktree" });
+		expect(bySub).toContain("w1 (Ada)");
+		const byMiss = formatMemberProfilesView(subject, store, { moduleFilter: "rack" });
+		expect(byMiss).toContain('No member profiles match module "rack".');
 	});
 });
 

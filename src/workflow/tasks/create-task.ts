@@ -584,6 +584,7 @@ export async function createTaskForHost(
 			: pickBestIdlePoolMember(host, matchedPool, {
 					files: effectiveBrief?.files,
 					writeScope: effectiveBrief?.writeScope,
+					goal: effectiveText,
 					excludeTargets,
 				});
 		if (idleMember) {

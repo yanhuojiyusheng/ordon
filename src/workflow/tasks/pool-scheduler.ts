@@ -22,7 +22,12 @@ import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { updateNodeAttemptExecutor, type GraphWorkflowRecord } from "../graph-model.js";
 import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
-import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
+import {
+	extractModulesFromPaths,
+	extractPathMentionsFromText,
+	readMemberProfiles,
+	scoreModuleFamiliarity,
+} from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
 import type { AssignedTaskRecord, QueuedTask, RuntimeHost, TalkResult } from "../runtime-types.js";
@@ -275,20 +280,29 @@ function scopePathsOf(files?: readonly string[], writeScope?: readonly WriteScop
 
 /**
  * Pick the best idle member in `pool` deterministically:
- * 1) Highest familiarity score on task `files` / `writeScope` modules (from `member-profiles.json`);
+ * 1) Highest familiarity score on task `files` / `writeScope` (or path mentions in `goal` when scope paths are omitted)
+ *    from `member-profiles.json`, weighting exact 2-level submodule matches above parent-domain matches;
  * 2) Least recently active (`lastEventAt` ascending) so work spreads evenly;
  * 3) Alphabetical member name tie-break.
  */
 export function pickBestIdlePoolMember(
 	host: RuntimeHost,
 	pool: MemberPool,
-	options: { files?: readonly string[]; writeScope?: readonly WriteScopeEntry[]; excludeTargets?: readonly string[] } = {},
+	options: {
+		files?: readonly string[];
+		writeScope?: readonly WriteScopeEntry[];
+		goal?: string;
+		excludeTargets?: readonly string[];
+	} = {},
 ): string | undefined {
 	const candidates = pool.members.filter((m) => isPoolMemberIdle(host, m, { excludeTargets: options.excludeTargets }));
 	if (candidates.length === 0) return undefined;
 	if (candidates.length === 1) return candidates[0];
 
-	const modules = extractModulesFromPaths(scopePathsOf(options.files, options.writeScope));
+	let modules = extractModulesFromPaths(scopePathsOf(options.files, options.writeScope));
+	if (modules.length === 0 && options.goal) {
+		modules = extractModulesFromPaths(extractPathMentionsFromText(options.goal));
+	}
 	let profiles: ReturnType<typeof readMemberProfiles> | undefined;
 	if (modules.length > 0) {
 		try {
@@ -302,13 +316,7 @@ export function pickBestIdlePoolMember(
 		if (!profiles || modules.length === 0) return 0;
 		const gen = host.team.members[name]?.generation ?? 1;
 		const p = profiles.profiles[`${name}#${gen}`];
-		if (!p?.modules) return 0;
-		let score = 0;
-		for (const mod of modules) {
-			const stat = p.modules[mod];
-			if (stat) score += stat.count;
-		}
-		return score;
+		return scoreModuleFamiliarity(p?.modules, modules);
 	};
 
 	candidates.sort((a, b) => {
@@ -1317,6 +1325,7 @@ export function drainPoolQueueForHost(
 			memberName = pickBestIdlePoolMember(host, pool, {
 				files: row.dispatchSpec?.files ?? row.brief?.files,
 				writeScope: row.dispatchSpec?.writeScope ?? row.brief?.writeScope,
+				goal: row.text,
 				excludeTargets: row.excludeTargets,
 			});
 		}
