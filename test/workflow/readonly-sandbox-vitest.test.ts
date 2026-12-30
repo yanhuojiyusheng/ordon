@@ -258,11 +258,19 @@ it("bwrap hardening: adds --unshare-pid/--unshare-ipc, masks host credentials, a
 				expect(bindOrdonTmpIdx).toBeGreaterThan(roBindRepoIdx);
 				expect(hasPair(roArgv, "--tmpfs", join(fakeHome, ".ssh"))).toBe(true);
 				expect(hasRoNull(roArgv, join(fakeHome, ".pi", "agent", "auth.json"))).toBe(true);
+				expect(
+					roArgv.some((v, i) => v === "--setenv" && roArgv[i + 1] === "npm_config_userconfig" && roArgv[i + 2] === "/dev/null"),
+					"sandbox must point npm_config_userconfig at /dev/null to avoid unreadable ~/.npmrc warnings",
+				).toBe(true);
 			}
 
 			const wtArgv = worktreeSandboxCommand("true", wt, { projectRoot: repo, homeDir: fakeHome, agentDir: fakeAgent });
 			if (wtArgv) {
 				expect(wtArgv).toContain("--unshare-pid");
+				expect(
+					wtArgv.some((v, i) => v === "--setenv" && wtArgv[i + 1] === "npm_config_userconfig" && wtArgv[i + 2] === "/dev/null"),
+					"worktree sandbox must point npm_config_userconfig at /dev/null to avoid unreadable ~/.npmrc warnings",
+				).toBe(true);
 				expect(wtArgv).toContain("--unshare-ipc");
 				const tmpfsIdx = wtArgv.findIndex((v, i) => v === "--tmpfs" && wtArgv[i + 1] === "/tmp");
 				const realWt = realpathSync(wt);

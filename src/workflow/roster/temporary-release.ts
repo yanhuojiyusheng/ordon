@@ -18,7 +18,7 @@ import {
 	readDepartmentBoardResult,
 	removeDepartmentBoard,
 } from "../../team/team.js";
-import type { Department, Member, Team } from "../../team/types.js";
+import { formatMemberRef, type Department, type Member, type Team } from "../../team/types.js";
 import type { GraphWorkflowRecord } from "../graph-model.js";
 import { readWorkflowLedgerStrict } from "../graph-store.js";
 import { clearDepartmentHandover } from "../handover.js";
@@ -156,7 +156,7 @@ export async function fireArchivedMembersForHost(
 			"fire",
 			now,
 			now,
-			`Temporary pool released ${member.codename}(${member.name}); archived without recall.`,
+			`Temporary pool released ${formatMemberRef(member.codename, member.name)}; archived without recall.`,
 		);
 	});
 	return hooks.stopMemberWork(unique, (stopped, assigned, targets, markCommitted) => {
@@ -191,7 +191,7 @@ export async function fireArchivedMembersForHost(
 			note: options.note ?? (actor === "system" ? "temporary pool auto-dissolved" : "temporary pool release"),
 			markBossExternal: actor !== "boss" && actor !== "system",
 		});
-		const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
+		const list = fired.map((member) => formatMemberRef(member.codename, member.name)).join(", ");
 		return {
 			ok: true as const,
 			targets,
@@ -559,7 +559,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred because workflows.json is unreadable (${openWorkflowsRes.reason}).`,
+				note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} auto-release deferred because workflows.json is unreadable (${openWorkflowsRes.reason}).`,
 			};
 		}
 		if (openWorkflowsRes.workflows.length > 0) return { released: false };
@@ -570,7 +570,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred while the team is paused.`,
+				note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} auto-release deferred while the team is paused.`,
 			};
 		}
 
@@ -579,7 +579,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary member ${member.codename}(${name}) still has active bg_task(s); auto-release deferred until they finish.`,
+				note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} still has active bg_task(s); auto-release deferred until they finish.`,
 			};
 		}
 
@@ -605,7 +605,7 @@ export async function autoReleaseTemporaryMemberForHost(
 			return {
 				released: false,
 				deferred: true,
-				note: `[temp hold] Temporary member ${member.codename}(${name}) still has unmerged worktree(s): ${list}; merge or drop them first and the member will be released automatically.`,
+				note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} still has unmerged worktree(s): ${list}; merge or drop them first and the member will be released automatically.`,
 			};
 		}
 		// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
@@ -618,7 +618,7 @@ export async function autoReleaseTemporaryMemberForHost(
 				return {
 					released: false,
 					deferred: true,
-					note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred: could not clean empty worktree ${wt.taskId} (${dropped.message}).`,
+					note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} auto-release deferred: could not clean empty worktree ${wt.taskId} (${dropped.message}).`,
 				};
 			}
 		}
@@ -700,8 +700,8 @@ export async function autoReleaseTemporaryMemberForHost(
 				markBossExternal: triggerActor !== "boss",
 			});
 			const headline = dissolvedPoolName
-				? `[temp released] Auto-released temporary member ${member.codename}(${member.name}) and auto-dissolved empty temporary pool "${dissolvedPoolName}" (deliverables and history preserved).`
-				: `[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`;
+				? `[temp released] Auto-released temporary member ${formatMemberRef(member.codename, member.name)} and auto-dissolved empty temporary pool "${dissolvedPoolName}" (deliverables and history preserved).`
+				: `[temp released] Auto-released temporary member ${formatMemberRef(member.codename, member.name)} (deliverables and history preserved).`;
 			return {
 				released: true,
 				note: [headline, ...postCommitWarnings.map((w) => `⚠ ${w}`)].join("\n"),
@@ -1073,7 +1073,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				note: `temporary department "${deptName}" auto-dissolved`,
 				markBossExternal: triggerActor !== "boss",
 			});
-			const who = fired.map((m) => `${m.codename}(${m.name})`).join(", ");
+			const who = fired.map((m) => formatMemberRef(m.codename, m.name)).join(", ");
 			const subDepts = subtreeDepts.filter((d) => d.name !== deptName).map((d) => d.name);
 			const subNote = subDepts.length > 0 ? ` (including sub-department(s): ${subDepts.join(", ")})` : "";
 			return {

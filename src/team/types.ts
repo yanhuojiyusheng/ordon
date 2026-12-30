@@ -48,6 +48,14 @@ export function isPoolRole(value: unknown): value is PoolRole {
 	return value === "worker" || value === "reviewer" || value === "explorer";
 }
 
+/** Format a member reference as `Codename(name)` when distinct, or plain `name` when `codename === name` (avoiding `Mei(Mei)`). */
+export function formatMemberRef(codename: string | undefined, name: string): string {
+	const c = codename?.trim();
+	const n = name.trim();
+	if (!c || c === n) return n || c || "";
+	return `${c}(${n})`;
+}
+
 /** Posts a manager may recruit into its own department. */
 export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
 	return role === "worker" || role === "reviewer" || role === "explorer";

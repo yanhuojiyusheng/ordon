@@ -12,7 +12,7 @@ import { withStateLock } from "../project/lock.js";
 import { pauseStateFile, type OrdonPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import { writeJsonAtomic } from "../team/team.js";
-import type { MemberUsage, Team } from "../team/types.js";
+import { formatMemberRef, type MemberUsage, type Team } from "../team/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import type { VizEvent } from "../tui/view/types.js";
 import type { AcceptanceRunner } from "./acceptance-runner.js";
@@ -458,7 +458,9 @@ export class PauseController {
 		// The summary only reports names whose pause state was really written, otherwise it would say "2 paused" while the tracker holds one interrupted.
 		const pausedList = pausedNow;
 		// Same notify path as the other summaries: codenames may come from a hand-edited team.json, so both halves are sanitized.
-		const whoNames = pausedList.map((name) => `${sanitizeCellText(this.host.codenameOf(name))}(${sanitizeCellText(name)})`);
+		const whoNames = pausedList.map((name) =>
+			formatMemberRef(sanitizeCellText(this.host.codenameOf(name)), sanitizeCellText(name)),
+		);
 		const whoText = whoNames.length > 0 ? ` (${whoNames.join(", ")})` : "";
 		const whoTextZh = whoNames.length > 0 ? `（${whoNames.join("、")}）` : "";
 		const reasonSuffix = cleanReason ? ` (reason: ${cleanReason})` : "";
@@ -825,7 +827,9 @@ export class PauseController {
 		// A concurrent re-pause keeps wrap-up skipped: clearing interrupted states, replaying handovers/receipts or retrying temporary releases would wake, notify or advance work under a paused team; the next resume performs them once the pause is lifted.
 		if (rePaused) {
 			const resumedMembers = [...resumedMemberSet];
-			const whoNames = resumedMembers.map((name) => `${sanitizeCellText(this.host.codenameOf(name))}(${sanitizeCellText(name)})`);
+			const whoNames = resumedMembers.map((name) =>
+				formatMemberRef(sanitizeCellText(this.host.codenameOf(name)), sanitizeCellText(name)),
+			);
 			const who = whoNames.join(", ");
 			const message = resumedMembers.length > 0
 				? `Work resumed partially: woke ${resumedMembers.length} member(s) (${who}), then another foreground paused the team again; kept ${rePausedCount} unwoken member(s) in the new pause snapshot.`

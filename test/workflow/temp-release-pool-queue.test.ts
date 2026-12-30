@@ -418,6 +418,13 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		expect(poolBy(afterReload, "armed_pool")?.members).toEqual([busyMember]);
 	});
 
+	it("avoids redundant Name(Name) formatting in temporary release notes when codename equals name", async () => {
+		const { formatMemberRef } = await import("../../src/team/types.ts");
+		expect(formatMemberRef("Mei", "Mei")).toBe("Mei");
+		expect(formatMemberRef("Ada", "w1")).toBe("Ada(w1)");
+		expect(formatMemberRef("", "w1")).toBe("w1");
+	});
+
 	it("keeps a temporary pool inside an active temporary department warm across multiple waves until the department dissolves", async () => {
 		const dir = freshGitRepo("pool-temp-dept-waves");
 		const rt = makeRuntime(dir);
