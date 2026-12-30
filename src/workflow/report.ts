@@ -1384,7 +1384,14 @@ export function renderReport(input: {
 	].join("\n");
 }
 
-const KEY_HEADING_RE = /^#{1,3}\s+\S/;
+const KEY_HEADING_RE = /^(#{1,3})\s+(.+?)\s*$/;
+const SUMMARY_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const ANY_HEADING_RE = /^#{1,6}(?:\s+|$)/;
+const ITEM_BRACKET_HEADING_RE = /^\[([A-Za-z0-9][A-Za-z0-9._-]{0,47})\](?:\s+(.*))?$/;
+const ITEM_ANCHOR_HEADING_RE = /^(.*?)\s*\{#([A-Za-z0-9][A-Za-z0-9._-]{0,47})\}\s*$/;
+const SKIPPED_SECTION_LABEL_RE = /^(?:approach|items|方案|条目)$/i;
+const SECTION_LABEL_RE =
+	/^(?:summary|conclusion|results?|verdict|rework\s+response|root\s+cause|problem|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|remaining\s+issues|assumptions?|plan|blockers?|next\s+steps?|结论|总结|摘要|返工说明|根因|问题|改动|改动文件|修改|变更|验证|测试|结果|未决|未决假设|假设|风险|遗留问题|阻塞|注意事项|下一步)$/i;
 const KEY_ZH_RE = /^(?:结论|总结|摘要|改动|改动文件|修改|变更|验证|测试|结果|未决|未决假设|假设|风险|阻塞|注意事项|下一步)\s*[:：]/;
 const KEY_EN_RE = /^(?:summary|conclusion|results?|verdict|changes|changed\s+files|modified|files|verification|verified|tests?|risks?|assumptions?|plan|blockers?|next\s+steps?)\s*:/i;
 
@@ -1402,14 +1409,137 @@ function stripKeyDecorations(line: string): string {
 		.trim();
 }
 
-function isKeySummaryLine(rawLine: string): boolean {
-	const trimmed = rawLine.trim();
-	if (!trimmed) return false;
-	if (KEY_HEADING_RE.test(trimmed)) return true;
-	// Strip list item prefixes (- / * / 1.), bold/italic wrappers (as in **Summary:**) and backticks first, then match the
-	// Chinese and English whitelists.
-	const stripped = stripKeyDecorations(trimmed);
-	return KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped);
+function stripHeadingLabel(raw: string): string {
+	return stripKeyDecorations(raw).replace(/\s*[:：]\s*$/, "").trim();
+}
+
+function cleanSectionBodyLine(raw: string): string {
+	return raw.trim().replace(/^(?:[-*+•]\s+|\d+[.)]\s+)/, "").trim();
+}
+
+/**
+ * Find the first non-empty prose/bullet line inside the section starting after `headingIdx`
+ * (skipping fenced code blocks and stopping at the next Markdown heading).
+ */
+function findFirstSectionContentLine(lines: readonly string[], headingIdx: number): { index: number; text: string } | undefined {
+	let fenceChar: string | undefined;
+	let fenceLen = 0;
+	for (let j = headingIdx + 1; j < lines.length; j += 1) {
+		const raw = lines[j]!;
+		const fence = SUMMARY_FENCE_RE.exec(raw);
+		if (fence) {
+			const marker = fence[1]!;
+			const ch = marker[0]!;
+			if (!fenceChar) {
+				fenceChar = ch;
+				fenceLen = marker.length;
+			} else if (ch === fenceChar && marker.length >= fenceLen && raw.trim().length === marker.length) {
+				fenceChar = undefined;
+				fenceLen = 0;
+			}
+			continue;
+		}
+		if (fenceChar) continue;
+		const trimmed = raw.trim();
+		if (!trimmed) continue;
+		if (ANY_HEADING_RE.test(trimmed)) break;
+		const cleaned = cleanSectionBodyLine(trimmed);
+		if (cleaned) return { index: j, text: cleaned };
+	}
+	return undefined;
+}
+
+function extractKeySummaryLines(lines: readonly string[]): string[] {
+	const out: string[] = [];
+	const consumed = new Set<number>();
+	let fenceChar: string | undefined;
+	let fenceLen = 0;
+
+	for (let i = 0; i < lines.length; i += 1) {
+		if (consumed.has(i)) continue;
+		const rawLine = lines[i]!;
+		const fence = SUMMARY_FENCE_RE.exec(rawLine);
+		if (fence) {
+			const marker = fence[1]!;
+			const ch = marker[0]!;
+			if (!fenceChar) {
+				fenceChar = ch;
+				fenceLen = marker.length;
+			} else if (ch === fenceChar && marker.length >= fenceLen && rawLine.trim().length === marker.length) {
+				fenceChar = undefined;
+				fenceLen = 0;
+			}
+			continue;
+		}
+		if (fenceChar) continue;
+
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+
+		const headingMatch = KEY_HEADING_RE.exec(trimmed);
+		if (headingMatch) {
+			const rawHeadingText = headingMatch[2]!.trim();
+			const bracketItem = ITEM_BRACKET_HEADING_RE.exec(rawHeadingText);
+			if (bracketItem) {
+				const itemId = bracketItem[1]!.trim();
+				const itemTitle = bracketItem[2]?.trim();
+				if (itemTitle) {
+					out.push(`[${itemId}] ${itemTitle}`);
+				} else {
+					const first = findFirstSectionContentLine(lines, i);
+					if (first) {
+						consumed.add(first.index);
+						out.push(`[${itemId}] ${first.text}`);
+					}
+				}
+				continue;
+			}
+			const anchorItem = ITEM_ANCHOR_HEADING_RE.exec(rawHeadingText);
+			if (anchorItem) {
+				const itemTitle = anchorItem[1]?.trim();
+				const itemId = anchorItem[2]!.trim();
+				if (itemTitle) {
+					out.push(`[${itemId}] ${itemTitle}`);
+				} else {
+					const first = findFirstSectionContentLine(lines, i);
+					if (first) {
+						consumed.add(first.index);
+						out.push(`[${itemId}] ${first.text}`);
+					}
+				}
+				continue;
+			}
+
+			const label = stripHeadingLabel(rawHeadingText);
+			if (SKIPPED_SECTION_LABEL_RE.test(label)) {
+				// Skip process/container headings (`## Approach`, `## Items`) so conclusion/changes/verification/items keep the budget.
+				const nextHeadingIdx = lines.findIndex((ln, idx) => idx > i && !SUMMARY_FENCE_RE.test(ln) && ANY_HEADING_RE.test(ln.trim()));
+				if (/^(?:approach|方案)$/i.test(label)) {
+					const stopAt = nextHeadingIdx === -1 ? lines.length : nextHeadingIdx;
+					for (let k = i + 1; k < stopAt; k += 1) consumed.add(k);
+				}
+				continue;
+			}
+			if (SECTION_LABEL_RE.test(label)) {
+				const first = findFirstSectionContentLine(lines, i);
+				if (first) {
+					consumed.add(first.index);
+					const prefixRe = new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:：]\\s*`, "i");
+					out.push(prefixRe.test(first.text) ? first.text : `${label}: ${first.text}`);
+				}
+				continue;
+			}
+
+			out.push(trimmed);
+			continue;
+		}
+
+		const stripped = stripKeyDecorations(trimmed);
+		if (KEY_ZH_RE.test(stripped) || KEY_EN_RE.test(stripped)) {
+			out.push(trimmed);
+		}
+	}
+	return out;
 }
 
 /** Join "main text + fixed suffix" within the total limit: the suffix takes its budget first, so the main text no longer pushes the receipt out of the limit. */
@@ -1453,8 +1583,10 @@ export function summarizeReceipt(
 	if (trimmed.length <= limit) return trimmed;
 
 	const lines = trimmed.split(/\r?\n/);
-	const picked = lines.filter((line) => isKeySummaryLine(line));
-	const source = picked.length >= 2 ? picked.join("\n") : trimmed;
+	const picked = extractKeySummaryLines(lines);
+	const source = picked.length >= 2 || (picked.length === 1 && KEY_HEADING_RE.test(lines.find((l) => l.trim().length > 0)?.trim() ?? ""))
+		? picked.join("\n")
+		: trimmed;
 	if (source.length <= limit) {
 		return withReceiptSuffix(source, `\n… (full body in ${reportFileName})`, limit);
 	}

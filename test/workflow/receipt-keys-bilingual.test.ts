@@ -80,3 +80,51 @@ it("receipt summary: stale Chinese bullet extraction does not regress", () => {
 	}
 	expect(!summary.includes("背景噪声"), `non-bullet lines must not crowd the summary: ${summary}`).toBeTruthy();
 });
+
+it("receipt summary: structured Markdown deliverable headings extract section bodies instead of bare section titles", () => {
+	const deliverableMarkdown = [
+		"## Summary",
+		"",
+		"Fixed phase-aware tail-alert reset when a queued task transitions to running.",
+		"",
+		"## Approach",
+		"",
+		`Long process narrative that should not crowd out conclusions ${"a".repeat(650)}`,
+		"",
+		"## Changes",
+		"",
+		"- src/workflow/runtime-delivery.ts: reset phase baseline on queue-to-running promotion",
+		"",
+		"## Verification",
+		"",
+		"```bash",
+		"# comment inside fence must not be mistaken for an ATX heading",
+		"```",
+		"- vitest run phase-aware-tail-alert (44/44 passed)",
+		"",
+		"## Risks",
+		"",
+		"No known residual risks.",
+		"",
+		"## Items",
+		"",
+		"### [finding-1] Queue-to-running timer drift",
+		"",
+		"Detailed repro trace.",
+		"",
+		"### [root-cause]",
+		"",
+		"phaseStartedAt kept the queued timestamp across start.",
+	].join("\n");
+
+	const summary = summarizeReceipt(deliverableMarkdown, undefined, "t-md-deliver", "t-md-deliver.v1.md", 600);
+	expect(summary).toContain("Summary: Fixed phase-aware tail-alert reset");
+	expect(summary).toContain("Changes: src/workflow/runtime-delivery.ts");
+	expect(summary).toContain("Verification: vitest run phase-aware-tail-alert");
+	expect(summary).toContain("Risks: No known residual risks.");
+	expect(summary).toContain("[finding-1] Queue-to-running timer drift");
+	expect(summary).toContain("[root-cause] phaseStartedAt kept the queued timestamp");
+	expect(summary).not.toContain("## Summary\n## Changes");
+	expect(summary).not.toContain("Long process narrative");
+	expect(summary).not.toContain("comment inside fence");
+});
