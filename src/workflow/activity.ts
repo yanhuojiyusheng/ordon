@@ -1206,6 +1206,42 @@ interface ColumnWindow {
 	kind: "slice" | "gap";
 	start: number;
 	end: number;
+	/** Active sub-ranges covered by a slice column (multiple spans when narrow screens group spans). */
+	ranges: Array<[number, number]>;
+}
+
+/**
+ * Map the effective active spans linearly onto `cols` terminal columns, preserving
+ * the active-time axis from the first span start to the last span end.
+ */
+function buildNarrowColumnWindows(spans: ReadonlyArray<readonly [number, number]>, cols: number): ColumnWindow[] {
+	const offsets: number[] = [0];
+	for (const [a, b] of spans) offsets.push(offsets[offsets.length - 1]! + Math.max(0, b - a));
+	const totalMs = offsets[offsets.length - 1]!;
+	if (!(totalMs > 0)) return [];
+
+	const windows: ColumnWindow[] = [];
+	let spanIdx = 0;
+	for (let c = 0; c < cols; c++) {
+		const sliceStart = (c * totalMs) / cols;
+		const sliceEnd = ((c + 1) * totalMs) / cols;
+		while (spanIdx < spans.length - 1 && offsets[spanIdx + 1]! <= sliceStart) spanIdx += 1;
+
+		const ranges: Array<[number, number]> = [];
+		for (let i = spanIdx; i < spans.length; i++) {
+			const spanEffStart = offsets[i]!;
+			const spanEffEnd = offsets[i + 1]!;
+			if (spanEffStart >= sliceEnd) break;
+			if (spanEffEnd <= sliceStart) continue;
+			const [a] = spans[i]!;
+			const from = a + Math.max(sliceStart, spanEffStart) - spanEffStart;
+			const to = a + Math.min(sliceEnd, spanEffEnd) - spanEffStart;
+			if (to > from) ranges.push([from, to]);
+		}
+		if (ranges.length === 0) continue;
+		windows.push({ kind: "slice", start: ranges[0]![0], end: ranges[ranges.length - 1]![1], ranges });
+	}
+	return windows;
 }
 
 /**
@@ -1216,6 +1252,9 @@ function buildColumnWindows(spans: ReadonlyArray<readonly [number, number]>, col
 	if (spans.length === 0 || cols <= 0) return [];
 	const gapCount = Math.max(0, spans.length - 1);
 	const includeGaps = cols >= spans.length * 2;
+	// When there are more active spans than columns, group spans by effective active time
+	// instead of truncating every span after the first `cols` columns.
+	if (!includeGaps && cols < spans.length) return buildNarrowColumnWindows(spans, cols);
 	const usableCols = includeGaps ? cols - gapCount : cols;
 	let totalMs = 0;
 	for (const [a, b] of spans) totalMs += Math.max(1, b - a);
@@ -1249,10 +1288,12 @@ function buildColumnWindows(spans: ReadonlyArray<readonly [number, number]>, col
 		const count = spanCols[s]!;
 		const step = (b - a) / count;
 		for (let c = 0; c < count; c++) {
-			windows.push({ kind: "slice", start: a + c * step, end: a + (c + 1) * step });
+			const start = a + c * step;
+			const end = a + (c + 1) * step;
+			windows.push({ kind: "slice", start, end, ranges: [[start, end]] });
 		}
 		if (includeGaps && s < spans.length - 1) {
-			windows.push({ kind: "gap", start: b, end: spans[s + 1]![0] });
+			windows.push({ kind: "gap", start: b, end: spans[s + 1]![0], ranges: [] });
 		}
 	}
 	return windows.slice(0, cols);
@@ -1283,27 +1324,30 @@ export function sampleTeamTimeline(activity: TeamActivitySnapshot, cols: number)
 				cells[c] = "gap";
 				continue;
 			}
-			const sliceLen = win.end - win.start;
+			let sliceLen = 0;
+			for (const [rs, re] of win.ranges) sliceLen += Math.max(0, re - rs);
 			if (sliceLen <= 0) {
 				cells[c] = "absent";
 				continue;
-			}
-			while (segIdx < segs.length && segs[segIdx]!.end <= win.start) {
-				segIdx += 1;
 			}
 			let llm = 0;
 			let tool = 0;
 			let wait = 0;
 			let idle = 0;
-			for (let k = segIdx; k < segs.length; k++) {
-				const seg = segs[k]!;
-				if (seg.start >= win.end) break;
-				const ov = overlapMs(seg.start, seg.end, win.start, win.end);
-				if (ov <= 0) continue;
-				if (seg.state === "llm") llm += ov;
-				else if (seg.state === "tool") tool += ov;
-				else if (seg.state === "wait") wait += ov;
-				else idle += ov;
+			for (const [rs, re] of win.ranges) {
+				while (segIdx < segs.length && segs[segIdx]!.end <= rs) {
+					segIdx += 1;
+				}
+				for (let k = segIdx; k < segs.length; k++) {
+					const seg = segs[k]!;
+					if (seg.start >= re) break;
+					const ov = overlapMs(seg.start, seg.end, rs, re);
+					if (ov <= 0) continue;
+					if (seg.state === "llm") llm += ov;
+					else if (seg.state === "tool") tool += ov;
+					else if (seg.state === "wait") wait += ov;
+					else idle += ov;
+				}
 			}
 
 			const running = llm + tool;

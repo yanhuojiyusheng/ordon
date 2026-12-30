@@ -445,3 +445,34 @@ it("activity: handles empty inputs cleanly with zero NaN", () => {
 	expect(act.staffRunningRate).toBeUndefined();
 	expect(sampleTeamTimeline(act, 40).lanes).toEqual([]);
 });
+
+it("activity: narrow timeline sampling preserves the first and latest active spans", () => {
+	const t0 = 1_760_000_000_000;
+	const gap = 15 * 60 * 1000;
+	const traces: TokenTraceRecord[] = [];
+	for (let i = 0; i < 23; i++) {
+		const isLast = i === 22;
+		traces.push(
+			makeTurn({
+				agentName: isLast ? "n" : "w1",
+				codename: isLast ? "N" : "W1",
+				ts: t0 + i * gap + 1_000,
+				durationMs: 1_000,
+			}),
+		);
+	}
+	const act = buildTeamActivity({ traces, metrics: [], silentGapMs: 10 * 60 * 1000 });
+	expect(act.activeSpans).toHaveLength(23);
+	const lastSpan = act.activeSpans[22]!;
+
+	const sampled = sampleTeamTimeline(act, 22);
+	expect(sampled.cols).toBe(22);
+	expect(sampled.timeTicks.at(-1)).toEqual({ col: 21, ts: lastSpan[1] });
+	expect(sampled.concurrencySeries[0]).toBeGreaterThan(0);
+	expect(sampled.concurrencySeries[21]).toBeGreaterThan(0);
+
+	const w1 = sampled.lanes.find((lane) => lane.codename === "W1")!;
+	const n = sampled.lanes.find((lane) => lane.codename === "N")!;
+	expect(w1.cells[0]).not.toBe("absent");
+	expect(n.cells[21]).not.toBe("absent");
+});
