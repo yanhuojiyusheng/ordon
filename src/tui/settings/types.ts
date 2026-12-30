@@ -43,6 +43,8 @@ export interface OrdonSettingsBridge {
 	getAvailableScopes(): readonly ConfigScope[];
 	getInitialScope(): ConfigScope;
 	describeScope(scope: ConfigScope, lang?: OrdonLanguage): string;
+	/** Human-readable note listing keys in the selected layer shadowed by a higher-priority layer (empty when none). */
+	describeOverrides?(scope: ConfigScope, lang?: OrdonLanguage): string;
 	getAvailableModels(): readonly AvailableModelOption[];
 	getAvailableSkills?(): readonly AvailableSkillOption[];
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;

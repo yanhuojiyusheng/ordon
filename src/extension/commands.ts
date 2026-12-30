@@ -2,6 +2,8 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
 	configLockPath,
+	findShadowedConfigKeys,
+	flattenConfigPatchKeys,
 	loadConfigForScope,
 	resolveConfigScopePath,
 	resolveNewTeamSeedConfig,
@@ -43,6 +45,7 @@ import {
 	type AvailableSkillOption,
 	type OrdonSettingsBridge,
 } from "../tui/settings.js";
+import { formatShadowedConfigSummary, SETTINGS_SCOPE_COMPARE_KEYS } from "../tui/settings/format.js";
 import type { MessageZh } from "../workflow/message-zh.js";
 
 /**
@@ -1191,6 +1194,11 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 	const defaultScope: ConfigScope = isNamedTeam ? "team" : "project";
 	const currentLang = () => fullConfigOf(runtime.config).language;
 
+	const describeShadowed = (scope: ConfigScope, lang: OrdonLanguage, keys: readonly string[]): string => {
+		const shadowed = findShadowedConfigKeys(runtime.paths, scope, keys);
+		return formatShadowedConfigSummary(shadowed, lang);
+	};
+
 	const applyHotPatch = (patch: ConfigPatch, scope: ConfigScope, label?: string): { ok: boolean; message: string } => {
 		if (typeof runtime.updateConfig !== "function") {
 			const lang = currentLang();
@@ -1204,10 +1212,17 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 			const lang = res.config.language ?? currentLang();
 			deps.onConfigUpdated?.({ codemodeChanged: res.codemodeChanged });
 			const scopeName = scopeShortLabel(res.scope, lang);
+			const overrideNote = describeShadowed(res.scope, lang, flattenConfigPatchKeys(patch));
 			if (lang === "zh") {
 				const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} 名在岗成员将在下次派活平滑同步` : "";
 				const bossNote = res.codemodeChanged ? " · Boss codemode 已即时热切换" : "";
 				const prefix = label ? `${label}` : "配置已更新";
+				if (overrideNote) {
+					return {
+						ok: true,
+						message: `已保存到${scopeName}：${prefix} · ${overrideNote}${memberNote}${bossNote}`,
+					};
+				}
 				return {
 					ok: true,
 					message: `已保存并热生效（${scopeName}）：${prefix}${memberNote}${bossNote}`,
@@ -1216,6 +1231,12 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 			const memberNote = res.dirtyMembers > 0 ? ` · ${res.dirtyMembers} member(s) will sync on next turn` : "";
 			const bossNote = res.codemodeChanged ? " · Boss codemode toggled live" : "";
 			const prefix = label ? `${label}` : "Settings updated";
+			if (overrideNote) {
+				return {
+					ok: true,
+					message: `Saved to ${scopeName}: ${prefix} · ${overrideNote}${memberNote}${bossNote}`,
+				};
+			}
 			return {
 				ok: true,
 				message: `Saved & hot-applied (${scopeName}): ${prefix}${memberNote}${bossNote}`,
@@ -1254,7 +1275,12 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 		}
 		const targetScope = explicitScope ?? defaultScope;
 		const path = resolveConfigScopePath(runtime.paths, targetScope);
-		const text = formatSettingsSummary(explicitScope ? scopeConfigOf(explicitScope) : fullConfigOf(runtime.config), path);
+		const cfg = explicitScope ? scopeConfigOf(explicitScope) : fullConfigOf(runtime.config);
+		let text = formatSettingsSummary(cfg, path);
+		if (targetScope !== "team") {
+			const overrideNote = describeShadowed(targetScope, cfg.language ?? "en", SETTINGS_SCOPE_COMPARE_KEYS);
+			if (overrideNote) text += `\n  ! ${overrideNote}`;
+		}
 		notify(ctx, text, "info");
 		if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 		return;
@@ -1312,6 +1338,8 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 				return shortName;
 			}
 		},
+		describeOverrides: (scope, lang) =>
+			describeShadowed(scope, lang ?? currentLang(), SETTINGS_SCOPE_COMPARE_KEYS),
 		getAvailableModels: () => collectAvailableModels(ctx),
 		getAvailableSkills: () => deps.getAvailableSkills?.() ?? [],
 		applyPatch: (patch, scope) => {

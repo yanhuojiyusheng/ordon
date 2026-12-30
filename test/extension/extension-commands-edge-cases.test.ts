@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -118,10 +118,11 @@ describe("settings-set-quoted-values", () => {
 		} as unknown as CommandDeps;
 		const disk = (): Record<string, unknown> => JSON.parse(readFileSync(paths.projectConfig, "utf8"));
 		try {
-			// Double-quoted values (also valid JSON string arguments): the wrapper must not land in config.json.
+			// The default team writes to the project layer (`.pi/ordon/config.json`) so newly created teams inherit it.
 			await runOrdonCommand('settings set language "zh"', deps);
 			expect(runtime.config.language, "a quoted language must hot-apply as zh").toBe("zh");
-			expect(disk().language, "config.json must store language without quotes").toBe("zh");
+			expect(disk().language, "project config.json must store language without quotes").toBe("zh");
+			expect(existsSync(paths.config), "default-team settings writes must not create a team-only override").toBe(false);
 			await runOrdonCommand("settings set language 'en'", deps);
 			expect(disk().language, "a single-quoted value must be stripped too").toBe("en");
 

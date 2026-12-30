@@ -90,7 +90,9 @@ export class OrdonSettingsComponent extends Container {
 		const title = paint(this.theme, "accent", pickLang(this.lang, { en: "Ordon Settings", zh: "Ordon 设置" }), true);
 		const prefix = pickLang(this.lang, { en: "Target: ", zh: "写入目标：" });
 		const target = paint(this.theme, "muted", `${prefix}${this.bridge.describeScope(this.scope, this.lang)}`);
-		return `  ${title}  ·  ${target}`;
+		const base = `  ${title}  ·  ${target}`;
+		const overrideNote = this.bridge.describeOverrides?.(this.scope, this.lang) ?? "";
+		return overrideNote ? `${base}\n${paint(this.theme, "warning", `  ! ${overrideNote}`)}` : base;
 	}
 
 	private renderDefaultStatus(): string {
@@ -123,8 +125,8 @@ export class OrdonSettingsComponent extends Container {
 				? (scopedCfg.language ?? patch.language)
 				: (this.bridge.getConfig().language ?? prevLang);
 		this.lang = nextLang;
+		this.headerText.setText(this.renderHeader());
 		if (nextLang !== prevLang) {
-			this.headerText.setText(this.renderHeader());
 			this.settingsList.replaceItems(this.buildItems(), preserveId ?? "language");
 		} else {
 			this.syncAllValues();

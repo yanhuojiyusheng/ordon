@@ -646,7 +646,7 @@ export function loadConfig(
 	return currentBase;
 }
 
-/** Config write layer: project-shared, user global or named-team specific. */
+/** Config write layer: project-shared, user global or team specific (default team included). */
 export type ConfigScope = "project" | "global" | "team";
 
 /**
@@ -738,10 +738,108 @@ export interface ConfigPatch {
 	managerSkills?: Record<string, string[] | null>;
 }
 
-/** Whether the current team is independent of the default project config (the `team` write layer is shown/enabled only for named teams). */
+/** Whether the current team owns a dedicated `team` config layer separate from the project-level config (true for every team directory, default team included). */
 export function hasDedicatedTeamConfig(paths: Pick<OrdonPaths, "config"> & { projectConfig?: string }): boolean {
 	const projectPath = paths.projectConfig ?? paths.config;
 	return resolve(paths.config) !== resolve(projectPath);
+}
+
+/** One settings key written to a lower-priority layer while a higher-priority layer supplies the effective value. */
+export interface ShadowedConfigKey {
+	key: string;
+	layerValue: unknown;
+	effectiveValue: unknown;
+	source: ConfigScope;
+}
+
+function configValueAtKey(config: OrdonConfig, key: string): unknown {
+	let current: unknown = config;
+	for (const segment of key.split(".")) {
+		if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
+		current = (current as Record<string, unknown>)[segment];
+	}
+	return current;
+}
+
+function configValuesEqual(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (a === undefined || b === undefined || typeof a !== typeof b) return false;
+	if (a && b && typeof a === "object" && typeof b === "object") {
+		if (Array.isArray(a) !== Array.isArray(b)) return false;
+		if (Array.isArray(a) && Array.isArray(b)) {
+			return a.length === b.length && a.every((value, index) => configValuesEqual(value, b[index]));
+		}
+		const left = a as Record<string, unknown>;
+		const right = b as Record<string, unknown>;
+		const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined).sort();
+		const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined).sort();
+		return (
+			leftKeys.length === rightKeys.length &&
+			leftKeys.every((key, index) => key === rightKeys[index] && configValuesEqual(left[key], right[key]))
+		);
+	}
+	return false;
+}
+
+/** Flatten a config patch into dotted leaf keys (`bossDelivery`, `roleModels.worker`, ...). */
+export function flattenConfigPatchKeys(patch: ConfigPatch): string[] {
+	const keys: string[] = [];
+	for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+		if (value === undefined) continue;
+		if (value && typeof value === "object" && !Array.isArray(value)) {
+			for (const sub of Object.keys(value as Record<string, unknown>)) keys.push(`${key}.${sub}`);
+		} else {
+			keys.push(key);
+		}
+	}
+	return keys;
+}
+
+/**
+ * Compare the written layer view with the effective config (plus the project view for global writes) and report which
+ * keys are still supplied by a higher-priority layer. Used by `/ordon settings` scope views and receipts so a lower-layer
+ * write never claims to have taken effect while a team (or project) override shadows it.
+ */
+export function findShadowedConfigKeys(
+	paths: Pick<OrdonPaths, "config"> & { projectConfig?: string },
+	scope: ConfigScope,
+	keys: readonly string[],
+	globalPath: string | undefined = globalConfigPath(),
+): ShadowedConfigKey[] {
+	if (scope === "team" || keys.length === 0) return [];
+	let scopeConfig: OrdonConfig;
+	let effectiveConfig: OrdonConfig;
+	let snapshotTeam = false;
+	try {
+		scopeConfig = loadConfigForScope(paths, scope, globalPath).config;
+		effectiveConfig = loadConfig(paths, globalPath);
+		if (hasDedicatedTeamConfig(paths)) {
+			const teamRaw = readRawConfigFile(paths.config);
+			snapshotTeam = teamRaw ? isTeamConfigSnapshot(teamRaw) : false;
+		}
+	} catch {
+		return [];
+	}
+	let projectConfig: OrdonConfig | undefined;
+	const out: ShadowedConfigKey[] = [];
+	for (const key of keys) {
+		const layerValue = configValueAtKey(scopeConfig, key);
+		const effectiveValue = configValueAtKey(effectiveConfig, key);
+		if (configValuesEqual(layerValue, effectiveValue)) continue;
+		let source: ConfigScope = "team";
+		if (scope === "global" && !snapshotTeam) {
+			if (!projectConfig) {
+				try {
+					projectConfig = loadConfigForScope(paths, "project", globalPath).config;
+				} catch {
+					projectConfig = scopeConfig;
+				}
+			}
+			source = configValuesEqual(configValueAtKey(projectConfig, key), effectiveValue) ? "project" : "team";
+		}
+		out.push({ key, layerValue, effectiveValue, source });
+	}
+	return out;
 }
 
 /** Resolve the on-disk file path for the given config layer. */

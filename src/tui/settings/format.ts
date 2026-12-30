@@ -47,6 +47,84 @@ export function scopeDisplayLabel(scope: ConfigScope, lang: OrdonLanguage): stri
 	return pickLang(lang, { en, zh });
 }
 
+/** Keys compared between a selected config layer view and the effective config when surfacing shadowed values. */
+export const SETTINGS_SCOPE_COMPARE_KEYS: readonly string[] = [
+	"language",
+	"memberCompaction.bili",
+	"memberCompaction.triggerRatio",
+	"memberCompaction.maxTokens",
+	"cloneInlineTokenLimit",
+	"bossDelivery",
+	"codemode",
+	"readonlySandbox",
+	"deptAutoCheckpoint",
+	"roleModels",
+	"managerModels",
+	"roleThinking",
+	"managerThinking",
+	"roleSkills",
+	"managerSkills",
+	"maxTeamSize",
+	"maxDepartmentDepth",
+	"directSpanRemindThreshold",
+	"rackSize",
+	"stallTimeoutMs",
+	"taskTimeoutMs",
+	"maxTaskDurationMs",
+	"lowConcurrencyAlertMs",
+	"memberLongTaskAlertMs",
+	"waitTimeoutMs",
+	"notifyCoalesceMs",
+	"view.motion",
+	"view.ascii",
+];
+
+export interface ShadowedConfigDisplayEntry {
+	key: string;
+	effectiveValue: unknown;
+	source: ConfigScope;
+}
+
+function formatOverrideValue(value: unknown, lang: OrdonLanguage): string {
+	if (value === undefined || value === null) return pickLang(lang, { en: "(unset)", zh: "（未设置）" });
+	if (Array.isArray(value)) return value.length === 0 ? "[]" : value.join(", ");
+	if (typeof value === "object") return JSON.stringify(value);
+	return String(value);
+}
+
+const DEFAULT_SHADOWED_SUMMARY_MAX_ITEMS = 5;
+const DEFAULT_SHADOWED_SUMMARY_MAX_CHARS = 240;
+
+/** Format shadowed keys with their effective value and source layer (bounded for receipts and TUI headers). */
+export function formatShadowedConfigSummary(
+	entries: readonly ShadowedConfigDisplayEntry[],
+	lang: OrdonLanguage,
+	options?: { maxItems?: number; maxChars?: number },
+): string {
+	if (entries.length === 0) return "";
+	const maxItems = Math.max(1, options?.maxItems ?? DEFAULT_SHADOWED_SUMMARY_MAX_ITEMS);
+	const shown = entries.slice(0, maxItems);
+	const hiddenCount = entries.length - shown.length;
+	const detail = shown.map((e) => `${e.key} = ${formatOverrideValue(e.effectiveValue, lang)}`).join(", ");
+	const tail =
+		hiddenCount > 0
+			? pickLang(lang, { en: ` (+${hiddenCount} more)`, zh: `（另有 ${hiddenCount} 项）` })
+			: "";
+	const layers = [...new Set(entries.map((e) => scopeShortLabel(e.source, lang)))].join("/");
+	const prefix = pickLang(lang, {
+		en: `Overridden by ${layers} layer: `,
+		zh: `被${layers}层覆盖：`,
+	});
+	const full = `${prefix}${detail}${tail}`;
+	const maxChars = options?.maxChars ?? DEFAULT_SHADOWED_SUMMARY_MAX_CHARS;
+	if (maxChars > 0 && full.length > maxChars) {
+		const reserve = tail.length + 1;
+		const headBudget = Math.max(prefix.length + 16, maxChars - reserve);
+		return `${full.slice(0, headBudget).trimEnd()}…${tail}`;
+	}
+	return full;
+}
+
 export function offPiDefaultLabel(lang: OrdonLanguage): string {
 	return pickLang(lang, { en: "Off (Pi default)", zh: "关闭 (Pi 默认)" });
 }

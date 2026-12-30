@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import * as __load8 from "../../src/extension/commands.js";
 import * as __load6 from "../../src/extension/ordon.js";
+import * as __loadConfig from "../../src/project/config.js";
 import * as __load11 from "../../src/project/paths.js";
 import * as __load13 from "../../src/project/tmp-cleanup.js";
 import * as __load10 from "../../src/team/team.js";
@@ -211,14 +212,14 @@ it("/ordon settings: in-place hot apply at runtime, quick CLI read/write, three-
 			const comp = new OrdonSettingsComponent(
 				{
 					getConfig: () => rt.config,
-					getAvailableScopes: () => ["project", "global"],
+					getAvailableScopes: () => ["project", "team", "global"],
 					getInitialScope: () => "project",
 					describeScope: (s: string) => s,
 					getAvailableModels: () => [
 						{ provider: "openai", id: "gpt-5-mini" },
 						{ provider: "anthropic", id: "claude-opus-4-6" },
 					],
-					applyPatch: (patch: Record<string, unknown>, scope: "project" | "global") => {
+					applyPatch: (patch: Record<string, unknown>, scope: "team" | "project" | "global") => {
 						const res = rt.updateConfig(patch, { scope });
 						return { ok: true, message: `applied(${res.scope})`, config: rt.config };
 					},
@@ -299,6 +300,130 @@ it("/ordon settings: in-place hot apply at runtime, quick CLI read/write, three-
 			// Esc closes the panel
 			comp.handleInput("\x1b");
 			expect(closed, "Esc must trigger the close callback").toBe(true);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+
+it("/ordon settings: default team defaults to project layer (inherited by new teams), preserves explicit team overrides, and surfaces shadowed lower-layer writes", async () => {
+	const { OrdonRuntime } = runtimeModule;
+	const { ordonPaths } = __load11;
+	const { runOrdonCommand } = __load6;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-settings-default-team-"));
+	try {
+		const paths = ordonPaths(dir);
+		mkdirSync(join(dir, ".pi/ordon/teams/default"), { recursive: true });
+		writeFileSync(
+			paths.config,
+			JSON.stringify(
+				{
+					bossDelivery: "steer",
+					maxTeamSize: 12,
+					managerModels: { "1": "team/model" },
+					managerThinking: { "1": "high" },
+					managerSkills: { "1": ["team-skill"] },
+				},
+				null,
+				2,
+			),
+		);
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.setContext = async () => {};
+		const notices: Array<{ msg: string; level?: string }> = [];
+		const deps = {
+			runtime: rt,
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, hasUI: true, ui: { notify(msg: string, level?: string) { notices.push({ msg, level }); }, confirm: async () => true } },
+			resetAll() {},
+			reviewPendingHire: async () => {},
+		} as unknown as CommandDeps;
+		try {
+			// 1) An existing explicit team override stays effective and is not silently discarded or rewritten.
+			expect(rt.config.bossDelivery, "seeded team override must stay effective").toBe("steer");
+			expect(rt.config.maxTeamSize, "seeded team value must stay effective").toBe(12);
+			// 2) Explicit --team writes update the team layer without clobbering sibling team overrides.
+			await runOrdonCommand("settings set bossDelivery queue --team", deps);
+			expect(rt.config.bossDelivery, "explicit --team write must take effect over the team layer").toBe("queue");
+			const teamCfg = JSON.parse(readFileSync(paths.config, "utf8"));
+			expect(teamCfg.bossDelivery, "explicit --team write lands in the team config").toBe("queue");
+			expect(teamCfg.maxTeamSize, "writing one team key must preserve other explicit team values").toBe(12);
+			expect(teamCfg.managerModels, "writing one team key must preserve manager model overrides").toEqual({ "1": "team/model" });
+			expect(teamCfg.managerThinking, "writing one team key must preserve manager thinking overrides").toEqual({ "1": "high" });
+			expect(teamCfg.managerSkills, "writing one team key must preserve manager skill overrides").toEqual({ "1": ["team-skill"] });
+			expect(existsSync(paths.projectConfig), "explicit --team write must not create a project config").toBe(false);
+			expect(notices.at(-1)?.msg, "receipt names the team layer").toContain("Saved & hot-applied (Team)");
+			// 3) /ordon delivery writes the same team layer without clobbering sibling team keys.
+			await runOrdonCommand("delivery steer", deps);
+			expect(rt.config.bossDelivery).toBe("steer");
+			const afterDelivery = JSON.parse(readFileSync(paths.config, "utf8"));
+			expect(afterDelivery.bossDelivery).toBe("steer");
+			expect(afterDelivery.maxTeamSize, "/ordon delivery must preserve explicit team keys").toBe(12);
+			// 4) Default-team writes default to the project layer; when shadowed by an explicit team override, the receipt
+			//    reports the effective value and source instead of claiming hot-applied.
+			await runOrdonCommand("settings set bossDelivery auto", deps);
+			expect(JSON.parse(readFileSync(paths.projectConfig, "utf8")).bossDelivery, "default-team write persists to project config").toBe("auto");
+			expect(rt.config.bossDelivery, "team override remains effective").toBe("steer");
+			const shadowReceipt = notices.at(-1)?.msg ?? "";
+			expect(shadowReceipt).toContain("Saved to Project");
+			expect(shadowReceipt, "shadowed receipt names the effective value and source layer").toContain("Overridden by Team layer: bossDelivery = steer");
+			expect(shadowReceipt, "shadowed receipt must not claim hot-applied").not.toContain("hot-applied");
+			// 5) The default scope view (project) also shows the effective value and source layer for shadowed keys.
+			await runOrdonCommand("settings --plain", deps);
+			const scopeView = notices.at(-1)?.msg ?? "";
+			expect(scopeView).toContain(paths.projectConfig);
+			expect(scopeView, "default project scope view reports the team override and effective value").toContain("Overridden by Team layer: bossDelivery = steer");
+			// 5b) Manager-level model/thinking/skills overrides are compared and surfaced too, not just role-level keys.
+			await runOrdonCommand("settings set managerModels.1 project/model --project", deps);
+			const managerModelReceipt = notices.at(-1)?.msg ?? "";
+			expect(managerModelReceipt).toContain("Saved to Project");
+			expect(managerModelReceipt, "shadowed managerModels receipt shows effective team value").toContain(
+				"Overridden by Team layer: managerModels.1 = team/model",
+			);
+			expect(managerModelReceipt, "shadowed managerModels write must not claim hot-applied").not.toContain("hot-applied");
+			await runOrdonCommand("settings set managerThinking.1 low --project", deps);
+			const managerThinkingReceipt = notices.at(-1)?.msg ?? "";
+			expect(managerThinkingReceipt, "shadowed managerThinking receipt shows effective team value").toContain(
+				"Overridden by Team layer: managerThinking.1 = high",
+			);
+			expect(managerThinkingReceipt, "shadowed managerThinking write must not claim hot-applied").not.toContain("hot-applied");
+			await runOrdonCommand("settings set managerSkills.1 project-skill --project", deps);
+			const managerSkillsReceipt = notices.at(-1)?.msg ?? "";
+			expect(managerSkillsReceipt, "shadowed managerSkills receipt shows effective team value").toContain(
+				"Overridden by Team layer: managerSkills.1 = team-skill",
+			);
+			expect(managerSkillsReceipt, "shadowed managerSkills write must not claim hot-applied").not.toContain("hot-applied");
+			await runOrdonCommand("settings --plain --project", deps);
+			const managerScopeView = notices.at(-1)?.msg ?? "";
+			expect(managerScopeView, "project scope view surfaces managerModels team override").toContain(
+				'managerModels = {"1":"team/model"}',
+			);
+			expect(managerScopeView, "project scope view surfaces managerThinking team override").toContain(
+				'managerThinking = {"1":"high"}',
+			);
+			expect(managerScopeView, "project scope view surfaces managerSkills team override").toContain(
+				'managerSkills = {"1":["team-skill"]}',
+			);
+			// 6) An unshadowed default-team write lands in project config, hot-applies, AND is inherited by new teams.
+			await runOrdonCommand("settings set maxDepartmentDepth 4", deps);
+			expect(rt.config.maxDepartmentDepth).toBe(4);
+			expect(notices.at(-1)?.msg, "unshadowed default-team write is hot-applied to Project").toContain("Saved & hot-applied (Project)");
+			const newTeamPaths = ordonPaths(dir, "sprint-inherited");
+			const seeded = __loadConfig.resolveNewTeamSeedConfig(newTeamPaths, join(dir, "missing-global.json"));
+			expect(seeded.config.maxDepartmentDepth, "new teams must inherit default-team project settings").toBe(4);
+			// 7) Global writes shadowed by team/project report their effective source too.
+			const globalFile = join(dir, "global-config.json");
+			writeFileSync(globalFile, JSON.stringify({ bossDelivery: "auto", rackSize: 3 }, null, 2));
+			const projectRaw = JSON.parse(readFileSync(paths.projectConfig, "utf8"));
+			writeFileSync(paths.projectConfig, JSON.stringify({ ...projectRaw, rackSize: 5 }, null, 2));
+			const globalShadowed = __loadConfig.findShadowedConfigKeys(paths, "global", ["bossDelivery", "rackSize"], globalFile);
+			expect(globalShadowed.find((item) => item.key === "bossDelivery")?.source, "team wins when it overrides global").toBe("team");
+			expect(globalShadowed.find((item) => item.key === "bossDelivery")?.effectiveValue).toBe("steer");
+			expect(globalShadowed.find((item) => item.key === "rackSize")?.source, "project wins over global for keys the team does not set").toBe("project");
+			expect(globalShadowed.find((item) => item.key === "rackSize")?.effectiveValue).toBe(5);
 		} finally {
 			rt.stop();
 		}

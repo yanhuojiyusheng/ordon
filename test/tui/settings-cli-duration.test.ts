@@ -23,6 +23,7 @@ import {
 	OrdonSettingsComponent,
 	type OrdonSettingsBridge,
 } from "../../src/tui/settings.ts";
+import { SETTINGS_SCOPE_COMPARE_KEYS } from "../../src/tui/settings/format.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { resolveWaitSeconds } from "../../src/workflow/wait-barrier.ts";
 
@@ -438,6 +439,74 @@ it("settings/scope copy: the panel states snapshot teams read only their own con
 	expect(zhScreen, "zh scope description must mention the snapshot-team exception").toContain("仅读自身快照");
 	expect(zhScreen, "zh scope description must still describe the normal merge order").toContain("读取按 全局 → 项目 → 团队 合并");
 	expect(zhScreen, "zh scope description must not claim reads always merge").not.toContain("始终");
+});
+
+it("settings/scope overrides: the panel header surfaces higher-layer shadows for the selected layer", () => {
+	const cfg: OrdonConfig = { ...DEFAULT_CONFIG, language: "en" };
+	const bridge: OrdonSettingsBridge = {
+		getConfig: () => cfg,
+		getAvailableScopes: () => ["team", "project"],
+		getInitialScope: () => "project",
+		describeScope: (scope: ConfigScope) => scope,
+		describeOverrides: (scope: ConfigScope) =>
+			scope === "project"
+				? 'Overridden by Team layer: bossDelivery = steer, managerModels = {"1":"team/model"}, managerThinking = {"1":"high"}, managerSkills = {"1":["team-skill"]}'
+				: "",
+		getAvailableModels: () => [],
+		applyPatch: () => ({ ok: true, message: "saved", config: cfg }),
+	};
+	const panel = new OrdonSettingsComponent(bridge, undefined, () => {});
+	const projectScreen = panel.render(240).join("\n");
+	expect(projectScreen, "project layer header warns about the team override").toContain("Overridden by Team layer: bossDelivery = steer");
+	expect(projectScreen, "project layer header includes manager model/thinking/skills overrides").toContain(
+		'managerModels = {"1":"team/model"}',
+	);
+	expect(projectScreen, "project layer header includes manager thinking overrides").toContain(
+		'managerThinking = {"1":"high"}',
+	);
+	expect(projectScreen, "project layer header includes manager skill overrides").toContain(
+		'managerSkills = {"1":["team-skill"]}',
+	);
+	// Switch the scope item from Project to Team: the header override note must disappear.
+	panel.handleInput("\x1b[C");
+	const teamScreen = panel.render(160).join("\n");
+	expect(teamScreen, "team layer view has no higher-layer override note").not.toContain("Overridden by");
+});
+
+it("settings/scope overrides: manager-level model, thinking, and skills keys are included in the shadow comparison", () => {
+	expect(SETTINGS_SCOPE_COMPARE_KEYS).toEqual(
+		expect.arrayContaining(["managerModels", "managerThinking", "managerSkills"]),
+	);
+});
+
+it("settings/scope overrides: formatShadowedConfigSummary bounds long multi-key override lists for TUI headers", async () => {
+	const { formatShadowedConfigSummary } = await import("../../src/tui/settings/format.ts");
+	const entries = [
+		{ key: "bossDelivery", effectiveValue: "steer", source: "team" as const },
+		{
+			key: "roleModels",
+			effectiveValue: {
+				worker: "anthropic/claude-sonnet-4-5-very-long-model-identifier",
+				reviewer: "openai/gpt-5-codex-very-long-model-identifier",
+				explorer: "google/gemini-2.5-pro-very-long-model-identifier",
+			},
+			source: "team" as const,
+		},
+		{ key: "managerModels", effectiveValue: { "1": "anthropic/claude-opus-4-6" }, source: "team" as const },
+		{ key: "managerThinking", effectiveValue: { "1": "high" }, source: "team" as const },
+		{ key: "managerSkills", effectiveValue: { "1": ["skill-a", "skill-b"] }, source: "team" as const },
+		{ key: "maxTeamSize", effectiveValue: 16, source: "team" as const },
+		{ key: "rackSize", effectiveValue: 4, source: "team" as const },
+	];
+	const en = formatShadowedConfigSummary(entries, "en");
+	expect(en.length, `bounded summary must stay compact (got ${en.length})`).toBeLessThanOrEqual(240);
+	expect(en).toContain("Overridden by Team layer:");
+	expect(en).toContain("(+2 more)");
+	expect(en).toContain("…");
+	const zh = formatShadowedConfigSummary(entries, "zh");
+	expect(zh.length, `bounded zh summary must stay compact (got ${zh.length})`).toBeLessThanOrEqual(240);
+	expect(zh).toContain("被当前团队层覆盖：");
+	expect(zh).toContain("（另有 2 项）");
 });
 
 it("settings/long-tail reminders: lowConcurrencyAlertMs (default 30m) and memberLongTaskAlertMs (default 1h) work across summary, CLI, and TUI panel", () => {
