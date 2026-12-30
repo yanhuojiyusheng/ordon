@@ -249,7 +249,7 @@ export interface OrphanBranchPruneOptions {
 	includeDeletedTeams?: boolean;
 	/** Scan all ordon team branch prefixes (`ordon/*` and `ordon-team/*`), default false. */
 	allTeams?: boolean;
-	/** Also identify and clean orphan branches whose non-empty net changes are proven by `git cherry` to be squashed into HEAD (default false, strictly conservative). */
+	/** Also identify and clean orphan branches whose non-empty net changes exactly match a squash commit in HEAD (default false, strictly conservative). */
 	includeSquashed?: boolean;
 	/** Preview the classification only, delete no branch (default false). */
 	dryRun?: boolean;

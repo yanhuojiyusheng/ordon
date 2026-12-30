@@ -225,7 +225,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 /ordon worktree show <taskId>     # 查看已提交、暂存、未暂存与未跟踪改动
 /ordon worktree merge <taskId> [--squash|--no-ff] [-m "<标题>" | --message="<标题>"]  # 合回登记的基线分支（根主分支默认 squash 线性单提交，嵌套部门主分支默认三路 --no-ff 保基线且拒绝 --squash）；-m 与 --message= 都接受带引号的多词说明，两个策略旗标互斥，成功后清理隔离现场
 /ordon worktree drop <taskId>     # 改动不要了：删 worktree 与分支
-/ordon worktree prune [--all-teams] [--include-squashed] [--dry-run] # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支（含已注销团队）；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史默认保留，加 --include-squashed 可清理经 git cherry 证实净改动已合入的孤儿分支，--dry-run 仅预览）
+/ordon worktree prune [--all-teams] [--include-squashed] [--dry-run] # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支（含已注销团队）；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史默认保留，加 --include-squashed 可清理净改动与 HEAD 中某个 squash 提交完全一致的孤儿分支，--dry-run 仅预览）
 ```
 
 - **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/ordon*`）连同紧凑结论沉淀到 `.pi/ordon/teams/<name>/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）与 `facts.json` 统一进入成员的 `[ORDON ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/ordon compact <成员|all> [说明]` 手动压缩。

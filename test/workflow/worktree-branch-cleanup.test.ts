@@ -7,6 +7,7 @@ import { runOrdonCommand } from "../../src/index.js";
 import { createTeamDir, ordonPaths, writeActiveTeam } from "../../src/project/paths.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import { parseRawLogCommitDiffs } from "../../src/workflow/worktree/prune.js";
 import {
 	acquireWorktreeLock,
 	createWorktree,
@@ -101,6 +102,82 @@ it("orphan branch cleanup: by default reclaims branches that are true ancestors 
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("orphan branch cleanup: squash detection is whitespace-exact and still finds squash commits followed by later commits", () => {
+	const dir = freshRepo("wt-orphan-branch-squash-exact");
+	try {
+		// 1) Whitespace-only difference: branch content 'a b' vs HEAD content 'ab' must NOT be treated as squashed.
+		const wtWs = createWorktree({ root: dir, taskId: "t-ws-src", owner: "w1" });
+		writeFileSync(join(wtWs.path, "str.txt"), "a b\n");
+		git(wtWs.path, ["add", "str.txt"], false);
+		git(wtWs.path, ["commit", "-m", "ws branch"], false);
+		git(dir, ["branch", "ordon/t-ws", wtWs.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtWs.path], false);
+		git(dir, ["branch", "-D", wtWs.branch], false);
+		writeFileSync(join(dir, "str.txt"), "ab\n");
+		git(dir, ["add", "str.txt"], false);
+		git(dir, ["commit", "-m", "different content"], false);
+
+		// 2) Exact squash followed by a later commit that further edits the same file: still detectable.
+		const wtSq = createWorktree({ root: dir, taskId: "t-exact-src", owner: "w1" });
+		writeFileSync(join(wtSq.path, "exact.txt"), "exact\n");
+		git(wtSq.path, ["add", "exact.txt"], false);
+		git(wtSq.path, ["commit", "-m", "exact change"], false);
+		git(dir, ["branch", "ordon/t-exact", wtSq.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
+		git(dir, ["branch", "-D", wtSq.branch], false);
+		git(dir, ["merge", "--squash", "ordon/t-exact"], false);
+		git(dir, ["commit", "-m", "squash exact"], false);
+		writeFileSync(join(dir, "exact.txt"), "exact\nlater\n");
+		git(dir, ["add", "exact.txt"], false);
+		git(dir, ["commit", "-m", "later follow-up"], false);
+
+		const res = pruneOrphanOrdonBranches(dir, new Set(), "default", { allTeams: true, includeSquashed: true });
+		expect(res.prunedSquashed).toEqual(["ordon/t-exact"]);
+		expect(res.kept.find((item) => item.branch === "ordon/t-ws")?.squashed).toBe(false);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-ws"]).ok).toBe(true);
+		expect(git(dir, ["show-ref", "--verify", "--quiet", "refs/heads/ordon/t-exact"]).ok).toBe(false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("orphan branch cleanup: squash detection handles paths with spaces, quotes, newlines and non-ASCII exactly", () => {
+	const dir = freshRepo("wt-orphan-branch-squash-special-path");
+	try {
+		const specialRel = 'special dir/line\nbreak "quoted" 中文.txt';
+		const wtSq = createWorktree({ root: dir, taskId: "t-special-src", owner: "w1" });
+		mkdirSync(join(wtSq.path, "special dir"), { recursive: true });
+		writeFileSync(join(wtSq.path, specialRel), "special\n");
+		git(wtSq.path, ["add", "--", specialRel], false);
+		git(wtSq.path, ["commit", "-m", "special path"], false);
+		git(dir, ["branch", "ordon/t-special", wtSq.branch], false);
+		git(dir, ["worktree", "remove", "--force", wtSq.path], false);
+		git(dir, ["branch", "-D", wtSq.branch], false);
+		git(dir, ["merge", "--squash", "ordon/t-special"], false);
+		git(dir, ["commit", "-m", "squash special"], false);
+
+		const res = pruneOrphanOrdonBranches(dir, new Set(), "default", { allTeams: true, includeSquashed: true });
+		expect(res.prunedSquashed).toEqual(["ordon/t-special"]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("parseRawLogCommitDiffs rejects truncated or malformed log output and preserves raw special paths", () => {
+	const rawLine = ":100644 100644 aaaa bbbb M";
+	const path = 'dir/line\nbreak "quoted" 中文.txt';
+	const parsed = parseRawLogCommitDiffs(`COMMIT:abc\0\n${rawLine}\0${path}\0`);
+	expect(parsed?.size).toBe(1);
+	expect(parsed?.has(`${rawLine}\0${path}`)).toBe(true);
+	expect(parseRawLogCommitDiffs("")).toEqual(new Set());
+	// Truncated mid-entry or mid-list: discard everything so callers keep branches conservatively.
+	expect(parseRawLogCommitDiffs(`COMMIT:abc\0\n${rawLine}\0`)).toBeUndefined();
+	expect(parseRawLogCommitDiffs(`COMMIT:a\0\n${rawLine}\0p\0COMMIT:b\0\n${rawLine}\0`)).toBeUndefined();
+	expect(parseRawLogCommitDiffs(`COMMIT:abc\0garbage\0path\0`)).toBeUndefined();
+	// A path that looks like a commit marker must stay a path because parsing is stateful.
+	expect(parseRawLogCommitDiffs(`COMMIT:abc\0\n${rawLine}\0COMMIT:fake\0`)).toEqual(new Set([`${rawLine}\0COMMIT:fake`]));
 });
 
 it("team branch encoding: legal team components stay readable while Git-illegal names (a..b / abc.lock / trailing dot) encode collision-free and create isolated worktrees", () => {

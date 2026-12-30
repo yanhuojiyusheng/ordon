@@ -75,7 +75,7 @@ export const bossWorktreeParametersSchema = Type.Object({
 	force: Type.Optional(Type.Boolean({ description: "drop: force-discard unmerged changes (default false)" })),
 	includeSquashed: Type.Optional(
 		Type.Boolean({
-			description: "prune: include orphan branches verified squash-merged via git cherry",
+			description: "prune: include orphan branches verified squash-merged by exact diff match",
 		}),
 	),
 	allTeams: Type.Optional(

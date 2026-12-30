@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE } from "../../project/lock.js";
 import { DEFAULT_TEAM, listTeamNames, ordonPaths } from "../../project/paths.js";
 import { readRegularFileSync } from "../safe-read-file.js";
-import { git } from "../worktree-git-state.js";
+import { git, splitNul } from "../worktree-git-state.js";
 import { candidateRoots, candidateStateDirs, currentBranch, probeRef, probeRepo } from "./git-ops.js";
 import {
 	acquireWorktreeLock,
@@ -369,32 +369,107 @@ function checkedOutBranches(root: string): { branches: Set<string>; probeFailure
 /**
  * Whether a non-ancestor orphan branch's non-empty net changes were merged into `HEAD` via squash:
  * - Take `base = merge-base(HEAD, branch)`; if `branch^{tree} === base^{tree}` (empty commit or net-zero change) return `false` directly, never a false positive;
- * - Then build a temporary single-parent virtual squash commit with `git commit-tree` and compare patch ids via `git cherry HEAD <sq>`;
- *   return `true` only when git explicitly answers `- <sq>` (touching no ref, index or working tree).
+ * - Compare the exact raw diff (blob SHAs, modes and paths) of `base..branch` against every non-merge commit diff in `base..HEAD`;
+ *   `git cherry` is intentionally avoided because its patch-id comparison ignores whitespace-only differences and would misjudge
+ *   branches with different content as squashed. The commit diffs for a base are read in a single `git log --raw -z` call and
+ *   cached across branches; any failure, malformed output or output-limit overflow returns `false` (keep the branch).
  */
-function isSquashMergedIntoHead(root: string, branch: string): boolean {
+function isSquashMergedIntoHead(root: string, branch: string, cache: Map<string, Set<string> | undefined>): boolean {
 	const baseRes = git(root, ["merge-base", "HEAD", `refs/heads/${branch}`]);
 	const base = baseRes.ok ? baseRes.stdout.trim() : "";
 	if (!base) return false;
-	const branchTreeRes = git(root, ["rev-parse", `refs/heads/${branch}^{tree}`]);
-	const baseTreeRes = git(root, ["rev-parse", `${base}^{tree}`]);
-	if (!branchTreeRes.ok || !baseTreeRes.ok) return false;
-	const branchTree = branchTreeRes.stdout.trim();
-	const baseTree = baseTreeRes.stdout.trim();
+	const treesRes = git(root, ["rev-parse", `refs/heads/${branch}^{tree}`, `${base}^{tree}`]);
+	if (!treesRes.ok) return false;
+	const trees = treesRes.stdout.split(/\r?\n/).map((line) => line.trim());
+	const branchTree = trees[0] ?? "";
+	const baseTree = trees[1] ?? "";
 	if (!branchTree || !baseTree || branchTree === baseTree) return false;
-	const virtualRes = git(root, ["commit-tree", branchTree, "-p", base, "-m", "_"]);
-	const virtualCommit = virtualRes.ok ? virtualRes.stdout.trim() : "";
-	if (!virtualCommit) return false;
-	const cherry = git(root, ["cherry", "HEAD", virtualCommit]);
-	if (!cherry.ok || !cherry.stdout) return false;
-	return cherry.stdout.split(/\r?\n/).some((line) => line.trim() === `- ${virtualCommit}`);
+	const branchDiff = rawDiff(root, base, branchTree);
+	if (branchDiff === undefined) return false;
+	const headDiffs = headCommitDiffs(root, base, cache);
+	if (!headDiffs) return false;
+	return headDiffs.has(branchDiff);
+}
+
+/** Cache commit raw diffs for `base..HEAD` so a prune pass runs one `git log` per distinct merge-base, never per commit. */
+function headCommitDiffs(root: string, base: string, cache: Map<string, Set<string> | undefined>): Set<string> | undefined {
+	if (cache.has(base)) return cache.get(base);
+	const res = git(root, [
+		"log",
+		"--raw",
+		"--no-renames",
+		"--no-abbrev",
+		"--no-merges",
+		"-z",
+		"--format=COMMIT:%H",
+		`${base}..HEAD`,
+	]);
+	const parsed = res.ok ? parseRawLogCommitDiffs(res.stdout) : undefined;
+	cache.set(base, parsed);
+	return parsed;
+}
+
+/**
+ * Parse `git log --raw -z --format=COMMIT:%H` output into canonical per-commit diff strings.
+ * Uses NUL-separated raw paths (no quoting/escaping), so spaces, quotes, newlines and non-ASCII names compare exactly.
+ * Returns `undefined` for malformed or truncated output so callers stay conservative.
+ * @internal Exported for squash-detection parser regression tests.
+ */
+export function parseRawLogCommitDiffs(stdout: string): Set<string> | undefined {
+	const tokens = splitNul(stdout);
+	const diffs = new Set<string>();
+	let entries: string[] | undefined;
+	let expectPath = false;
+	for (const token of tokens) {
+		if (expectPath) {
+			if (!entries) return undefined;
+			entries.push(token);
+			expectPath = false;
+			continue;
+		}
+		if (token.startsWith("COMMIT:")) {
+			if (entries && entries.length > 0) diffs.add(entries.join("\0"));
+			const sha = token.slice("COMMIT:".length).trim();
+			if (!sha) return undefined;
+			entries = [];
+			continue;
+		}
+		const rawLine = token.startsWith("\n") ? token.slice(1) : token;
+		if (!rawLine.startsWith(":") || !entries) return undefined;
+		entries.push(rawLine);
+		expectPath = true;
+	}
+	if (expectPath || !entries) return stdout ? undefined : new Set<string>();
+	if (entries.length > 0) diffs.add(entries.join("\0"));
+	return diffs;
+}
+
+/** Exact raw diff between two tree-ish objects (whitespace, modes and blob contents all matter). */
+function rawDiff(root: string, from: string, to: string): string | undefined {
+	const res = git(root, ["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "--no-commit-id", "-z", from, to]);
+	if (!res.ok) return undefined;
+	return canonicalRawDiff(res.stdout);
+}
+
+/** Canonicalize NUL-separated `--raw -z` output into alternating raw-line/path tokens; reject malformed or truncated output. */
+function canonicalRawDiff(stdout: string): string | undefined {
+	const tokens = splitNul(stdout);
+	if (tokens.length % 2 !== 0) return undefined;
+	const entries: string[] = [];
+	for (let i = 0; i < tokens.length; i += 2) {
+		const rawLine = (tokens[i] ?? "").replace(/^\n/, "");
+		const path = tokens[i + 1] ?? "";
+		if (!rawLine.startsWith(":") || !path) return undefined;
+		entries.push(rawLine, path);
+	}
+	return entries.join("\0");
 }
 
 /**
  * Scan and clean Ordon orphan temporary branches no longer associated with any active worktree.
  * - Strictly conservative by default: delete only branches that are true ancestors of `HEAD` (`git branch -d`), never unmerged or externally squashed ones;
  * - By default also reclaim merged orphan branches of deregistered named teams whose team directory no longer exists (`includeDeletedTeams: true`);
- * - Only with an explicit `includeSquashed: true` are orphan branches deleted whose non-empty net changes `git cherry` confirms as squashed into `HEAD`;
+ * - Only with an explicit `includeSquashed: true` are orphan branches deleted whose non-empty net changes exactly match a squash commit in `HEAD`;
  * - Only with an explicit `force: true` (used solely by `--force` clear/delete team) are all unchecked-out orphan branches under that team force-deleted.
  */
 export function pruneOrphanOrdonBranches(
@@ -463,6 +538,7 @@ export function pruneOrphanOrdonBranches(
 	const prunedSquashed: string[] = [];
 	const prunedForced: string[] = [];
 	const kept: Array<{ branch: string; squashed: boolean }> = [];
+	const squashCache = new Map<string, Set<string> | undefined>();
 
 	for (const line of listed.stdout.split(/\r?\n/)) {
 		const branch = line.trim();
@@ -491,7 +567,7 @@ export function pruneOrphanOrdonBranches(
 			continue;
 		}
 
-		const squashed = isSquashMergedIntoHead(root, branch);
+		const squashed = isSquashMergedIntoHead(root, branch, squashCache);
 		if (squashed && includeSquashed) {
 			if (dryRun) {
 				prunedSquashed.push(branch);
