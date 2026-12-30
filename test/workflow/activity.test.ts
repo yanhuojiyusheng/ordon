@@ -6,7 +6,7 @@ import {
 	splitActiveSpans,
 } from "../../src/workflow/activity.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
-import type { TaskHistoryRecord } from "../../src/workflow/task-history.ts";
+import type { InFlightTaskRecord, TaskHistoryRecord } from "../../src/workflow/task-history.ts";
 import type { TokenTraceRecord } from "../../src/workflow/token-trace.ts";
 
 function makeTurn(
@@ -435,6 +435,180 @@ it("activity: history reworkCount and closed outcomes cover history-only and par
 	expect(mixed.reworkTasks).toBe(1);
 	expect(mixed.reworkRate).toBeCloseTo(0.5, 4);
 	expect(mixed.firstPassRate).toBe(0);
+});
+
+it("activity: metrics-only overlaps are independent of task input order", () => {
+	const t0 = 1_760_000_000_000;
+	const makeMetric = (taskId: string, startedAt: number, finishedAt: number): TaskMetricRecord => ({
+		version: 1,
+		taskId,
+		member: "w1",
+		codename: "Alex",
+		role: "worker",
+		department: "",
+		status: "done",
+		startedAt,
+		finishedAt,
+		durationMs: finishedAt - startedAt,
+		usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 },
+		cost: 0.01,
+		worktree: false,
+		retries: 0,
+		round: 1,
+	});
+	const outer = makeMetric("a", t0 + 1_000, t0 + 10_000);
+	const inner = makeMetric("b", t0 + 5_000, t0 + 6_000);
+
+	for (const metrics of [
+		[inner, outer],
+		[outer, inner],
+	]) {
+		const act = buildTeamActivity({ traces: [], metrics });
+		expect(act.effectiveWallMs).toBe(9_000);
+		const w1 = act.agentMap.get("w1")!;
+		expect(w1.runningMs).toBe(9_000);
+		expect(w1.waitMs).toBe(0);
+	}
+});
+
+it("activity: cancelled history that never started contributes no work time", () => {
+	const t0 = 1_760_000_000_000;
+	const makeHistory = (taskId: string, outcome: TaskHistoryRecord["outcome"], startedAt?: number): TaskHistoryRecord => ({
+		version: 1,
+		taskId,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Alex",
+		department: "",
+		text: "task",
+		outcome,
+		createdAt: t0,
+		...(startedAt !== undefined ? { startedAt } : {}),
+		finishedAt: t0 + 30_000,
+		durationMs: 30_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+	});
+
+	const cancelledOnly = buildTeamActivity({
+		traces: [],
+		metrics: [],
+		taskHistory: [makeHistory("c1", "cancelled")],
+	});
+	expect(cancelledOnly.source).toBe("metrics");
+	expect(cancelledOnly.hasTimeline).toBe(false);
+	expect(cancelledOnly.staffTasksTotal).toBe(1);
+	expect(cancelledOnly.staffTasksCancelled).toBe(1);
+	expect(cancelledOnly.staffTaskWorkMs).toBe(0);
+
+	// A real execution row keeps its work interval while the unstarted cancellation adds nothing.
+	const mixed = buildTeamActivity({
+		traces: [],
+		metrics: [
+			{
+				version: 1,
+				taskId: "done-1",
+				member: "w1",
+				codename: "Alex",
+				role: "worker",
+				department: "",
+				status: "done",
+				startedAt: t0 + 10_000,
+				finishedAt: t0 + 20_000,
+				durationMs: 10_000,
+				usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 },
+				cost: 0.01,
+				worktree: false,
+				retries: 0,
+				round: 1,
+			},
+		],
+		taskHistory: [makeHistory("c1", "cancelled")],
+	});
+	expect(mixed.staffTaskWorkMs).toBe(10_000);
+	expect(mixed.agentMap.get("w1")?.runningMs).toBe(10_000);
+	expect(mixed.agentMap.get("w1")?.waitMs).toBe(0);
+});
+
+it("activity: started cancelled or stopped history excludes queue time before startedAt", () => {
+	const t0 = 1_760_000_000_000;
+	const makeHistory = (taskId: string, outcome: TaskHistoryRecord["outcome"]): TaskHistoryRecord => ({
+		version: 1,
+		taskId,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Alex",
+		department: "",
+		text: "task",
+		outcome,
+		createdAt: t0,
+		startedAt: t0 + 60_000,
+		finishedAt: t0 + 90_000,
+		durationMs: 90_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+	});
+
+	for (const outcome of ["cancelled", "stopped"] as const) {
+		const act = buildTeamActivity({ traces: [], metrics: [], taskHistory: [makeHistory(`h-${outcome}`, outcome)] });
+		expect(act.staffTasksTotal).toBe(1);
+		expect(act.staffTasksCancelled).toBe(1);
+		expect(act.effectiveWallMs).toBe(30_000);
+		expect(act.staffTaskWorkMs).toBe(30_000);
+		expect(act.agentMap.get("w1")?.runningMs).toBe(30_000);
+		expect(act.agentMap.get("w1")?.waitMs).toBe(0);
+	}
+
+	// When metrics already describe the same task, history must not overwrite its real work window.
+	const mixed = buildTeamActivity({
+		traces: [],
+		metrics: [
+			{
+				version: 1,
+				taskId: "h-cancelled",
+				member: "w1",
+				codename: "Alex",
+				role: "worker",
+				department: "",
+				status: "done",
+				startedAt: t0 + 60_000,
+				finishedAt: t0 + 90_000,
+				durationMs: 30_000,
+				usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 },
+				cost: 0.01,
+				worktree: false,
+				retries: 0,
+				round: 1,
+			},
+		],
+		taskHistory: [makeHistory("h-cancelled", "cancelled")],
+	});
+	expect(mixed.staffTaskWorkMs).toBe(30_000);
+	expect(mixed.agentMap.get("w1")?.runningMs).toBe(30_000);
+	expect(mixed.agentMap.get("w1")?.waitMs).toBe(0);
+	expect(mixed.staffTasksCancelled).toBe(1);
+});
+
+it("activity: queued live tasks keep their counts without a timeline interval", () => {
+	const t0 = 1_760_000_000_000;
+	const queued: InFlightTaskRecord = {
+		taskId: "q1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Alex",
+		department: "",
+		state: "queued",
+		text: "task",
+		createdAt: t0,
+	};
+	const act = buildTeamActivity({ traces: [], metrics: [], tasks: [queued], now: t0 + 11_000 });
+	expect(act.source).toBe("metrics");
+	expect(act.hasTimeline).toBe(false);
+	expect(act.staffTasksTotal).toBe(1);
+	expect(act.staffTasksLive).toBe(1);
 });
 
 it("activity: handles empty inputs cleanly with zero NaN", () => {

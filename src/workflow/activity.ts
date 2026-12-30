@@ -327,6 +327,21 @@ function mergeTasks(
 	for (const h of taskHistory ?? []) {
 		const prev = map.get(h.taskId);
 		const historyRework = (h.reworkCount ?? 0) > 0;
+		// A cancelled/stopped task that never started has no execution interval; its creation-to-close span is
+		// queue/lifecycle time, not work time. When a history row records a valid start time, count work only from
+		// that start so queue wait never inflates work time; legacy done rows without startedAt keep their span.
+		const historyStartedAt =
+			typeof h.startedAt === "number" && Number.isFinite(h.startedAt) && h.startedAt > 0 ? h.startedAt : undefined;
+		const neverStartedCancellation =
+			(h.outcome === "cancelled" || h.outcome === "stopped") && historyStartedAt === undefined;
+		const intervalStart = historyStartedAt ?? h.createdAt;
+		const historyDurationMs = neverStartedCancellation
+			? 0
+			: historyStartedAt !== undefined
+				? Math.max(0, h.finishedAt - historyStartedAt)
+				: Math.max(0, h.durationMs);
+		const historyIntervals: Array<[number, number]> =
+			!neverStartedCancellation && h.finishedAt > intervalStart ? [[intervalStart, h.finishedAt]] : [];
 		if (prev) {
 			prev.assigner = h.assigner || prev.assigner;
 			prev.assignerLabel = h.assignerLabel || prev.assignerLabel;
@@ -335,13 +350,15 @@ function mergeTasks(
 			prev.isBoss = prev.target === "boss";
 			prev.createdAt = Math.min(prev.createdAt || h.createdAt, h.createdAt);
 			prev.finishedAt = Math.max(prev.finishedAt, h.finishedAt);
-			if (prev.durationMs === 0) prev.durationMs = Math.max(0, h.durationMs);
+			if (!neverStartedCancellation) {
+				if (prev.durationMs === 0) prev.durationMs = historyDurationMs;
+				if (prev.intervals.length === 0 && historyIntervals.length > 0) {
+					prev.intervals.push(...historyIntervals);
+				}
+			}
 			prev.hasRework = prev.hasRework || historyRework;
 			prev.status = h.outcome;
 			prev.reportedDone = h.outcome === "done";
-			if (prev.intervals.length === 0 && h.finishedAt > h.createdAt) {
-				prev.intervals.push([h.createdAt, h.finishedAt]);
-			}
 		} else {
 			map.set(h.taskId, {
 				taskId: h.taskId,
@@ -351,14 +368,14 @@ function mergeTasks(
 				assignerLabel: h.assignerLabel || h.assigner || "boss",
 				isBoss: h.target === "boss",
 				createdAt: h.createdAt,
-				startedAt: h.createdAt,
+				startedAt: neverStartedCancellation ? h.finishedAt : intervalStart,
 				finishedAt: h.finishedAt,
-				durationMs: Math.max(0, h.durationMs),
+				durationMs: historyDurationMs,
 				isLive: false,
 				reportedDone: h.outcome === "done",
 				status: h.outcome,
 				hasRework: historyRework,
-				intervals: h.finishedAt > h.createdAt ? [[h.createdAt, h.finishedAt]] : [],
+				intervals: historyIntervals,
 			});
 		}
 	}
@@ -848,24 +865,60 @@ export function buildTeamActivity(input: TeamActivityInput): TeamActivitySnapsho
 	} else {
 		// Metrics-only fallback (no token-trace.jsonl): treat each non-boss task interval (or boss if solo) as active work.
 		const hasStaffTask = [...taskMap.values()].some((t) => !t.isBoss);
+		const intervalsByTarget = new Map<string, Array<[number, number]>>();
 		for (const task of taskMap.values()) {
 			if (hasStaffTask && task.isBoss) continue;
-			const segs = rawSegmentsByAgent.get(task.target) ?? [];
-			const ivs = task.intervals.length > 0 ? task.intervals : task.finishedAt > task.startedAt ? [[task.startedAt, task.finishedAt] as [number, number]] : [];
-			for (const [s, e] of mergeIntervals(ivs)) {
+			const ivs =
+				task.intervals.length > 0
+					? task.intervals
+					: task.finishedAt > task.startedAt
+						? ([[task.startedAt, task.finishedAt]] as Array<[number, number]>)
+						: [];
+			if (ivs.length === 0) continue;
+			let list = intervalsByTarget.get(task.target);
+			if (!list) {
+				list = [];
+				intervalsByTarget.set(task.target, list);
+			}
+			list.push(...ivs);
+		}
+		// Normalize per-agent intervals before emitting segments: task rows arrive in completion/insertion order,
+		// so overlapping live and historical tasks must be merged chronologically instead of appended as-is.
+		for (const [target, rawIntervals] of intervalsByTarget.entries()) {
+			const segs = rawSegmentsByAgent.get(target) ?? [];
+			for (const [s, e] of mergeIntervals(rawIntervals)) {
 				pushSegment(segs, s, e, "llm");
 				globalActiveIntervals.push([s, e]);
-				const first = firstActivityByAgent.get(task.target);
-				firstActivityByAgent.set(task.target, first === undefined ? s : Math.min(first, s));
-				lastActivityByAgent.set(task.target, Math.max(lastActivityByAgent.get(task.target) ?? -Infinity, e));
+				const first = firstActivityByAgent.get(target);
+				firstActivityByAgent.set(target, first === undefined ? s : Math.min(first, s));
+				lastActivityByAgent.set(target, Math.max(lastActivityByAgent.get(target) ?? -Infinity, e));
 			}
-			rawSegmentsByAgent.set(task.target, segs);
+			rawSegmentsByAgent.set(target, segs);
 		}
 	}
 
 	const { spans: activeSpans, gaps: trimmedGaps } = splitActiveSpans(globalActiveIntervals, silentGapMs);
 	if (activeSpans.length === 0) {
-		return emptyActivitySnapshot(management);
+		const closedStaffTasks = staffTasksDone + staffTasksFailed + staffTasksCancelled;
+		return {
+			...emptyActivitySnapshot(management),
+			source,
+			staffTaskWorkMs,
+			staffTasksTotal,
+			staffTasksDone,
+			staffTasksFailed,
+			staffTasksCancelled,
+			staffTasksLive,
+			reworkTasks,
+			reworkRate: staffTasksTotal > 0 ? reworkTasks / staffTasksTotal : undefined,
+			firstPassRate: closedStaffTasks > 0 ? firstPassDone / closedStaffTasks : undefined,
+			avgDispatchLatencyMs: dispatchSamples > 0 ? dispatchSum / dispatchSamples : undefined,
+			maxDispatchLatencyMs,
+			dispatchSamples,
+			avgAcceptLatencyMs: acceptSamples > 0 ? acceptSum / acceptSamples : undefined,
+			maxAcceptLatencyMs,
+			acceptSamples,
+		};
 	}
 
 	const windowStart = activeSpans[0]![0];
