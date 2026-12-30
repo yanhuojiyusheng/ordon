@@ -693,6 +693,7 @@ export async function fireForHost(
 	// Temporary departments that lose their manager by this firing: their staff carry the departure marker, but no
 	// event fires until some task/bg_task/worktree settles, so schedule the release sweep for the live session.
 	const temporaryVacated: string[] = [];
+	const emptyTempPoolsToSweep = new Set<string>();
 	const out = await stopMemberWorkForHost(host, unique, (stopped, assigned, targets, markCommitted) => {
 		let fired: Member[] = [];
 		let vacated: Array<{ name: string; manager: string }> = [];
@@ -719,6 +720,15 @@ export async function fireForHost(
 			);
 			fired = fireMembers(disk, host.paths, unique);
 			for (const member of fired) {
+				if (member.pool) {
+					const firedPool = disk.pools?.find((p) => p.name === member.pool);
+					if (
+						firedPool?.temporary === true &&
+						!firedPool.members.some((m) => Boolean(disk.members[m]))
+					) {
+						emptyTempPoolsToSweep.add(firedPool.name);
+					}
+				}
 				const department = departmentOf(member);
 				addRecall(disk, member, "fire", {
 					now: firedAt,
@@ -794,6 +804,9 @@ export async function fireForHost(
 	}).catch((error: Error) => ({ ok: false, message: error.message }));
 	if (out.ok) {
 		scheduleTemporaryDepartmentReleaseSweep(host, actor, temporaryVacated);
+		for (const poolName of emptyTempPoolsToSweep) {
+			await host.onPoolTaskSettled(poolName).catch(() => {});
+		}
 		await hooks.refreshSubordinateBindings(rebindNames);
 	}
 	return out;

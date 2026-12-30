@@ -20,7 +20,12 @@ export const poolParametersSchema = Type.Object({
 	members: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), { description: "Existing in-scope member names/codenames (create/add/remove)" }),
 	),
-	temporary: Type.Optional(Type.Boolean({ description: "create: temporary pool that auto-releases once drained" })),
+	temporary: Type.Optional(
+		Type.Boolean({
+			description:
+				"create: temporary pool whose members auto-release individually when idle and dissolve the pool once empty (omit for reusable pools)",
+		}),
+	),
 	releaseMembers: Type.Optional(Type.Boolean({ description: "dissolve (temporary pool): also release idle members" })),
 });
 

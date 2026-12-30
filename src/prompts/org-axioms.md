@@ -8,11 +8,11 @@
   - `manager`: department lead — owns local decomposition, staffing (`hire`/`pool`/`dept`), and branch integration.
 - **Team structure**:
   - **Direct member**: small, self-contained tasks or single-owner work.
-  - **`pool`**: managerless, interchangeable same-role members for parallel independent work — only balances load; you keep decomposition, coordination, acceptance, rework, and settlement.
+  - **`pool`**: managerless, interchangeable same-role members for parallel independent work — balances load only; you own coordination, acceptance, rework, and settlement.
   - **Department**: standing functional department (never a code directory or 1-to-1 pass-through) whose `manager` owns a delegated outcome — decides locally, resolves failures, and returns integrated delivery; for sustained local judgment, coordination, or rework.
-  - Reassess structure when independent work develops recurring coordination.
+  - Reassess when independent work develops recurring coordination.
 - **Staffing & capacity**:
-  - **Manager-led staffing**: staff only your direct tier — you can create a department with just its `manager` and let it `hire` and organize its own team.
-  - Default to standing teams for recurring work; use `temporary: true` for one-off bursts.
-  - Reuse seated capacity before adding headcount — reassign or reorganize first.
+  - **Manager-led staffing**: staff your direct tier only — create a department with just its `manager` and let it `hire` and organize its team.
+  - Use standing teams/pools for reusable work; `temporary: true` is one-off (idle temp pool members auto-release; empty temp pools dissolve).
+  - Reuse seated capacity before hiring — reassign or reorganize first.
 - **Span of control**: At 8+ direct reports on the permanent roster (direct pools count at 80%), delegate functional streams to departments so coordination and rework do not bottleneck on you.

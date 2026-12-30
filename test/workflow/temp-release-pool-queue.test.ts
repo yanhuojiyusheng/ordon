@@ -209,6 +209,215 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		expect((await rt.finishTask("boss", bobTaskId, { outcome: "done" })).ok).toBe(true);
 	});
 
+	it("releases idle temporary members inside a standalone temporary pool individually and dissolves the pool once empty", async () => {
+		const dir = freshGitRepo("temp-pool-per-member-release");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hireWithExistingMoves(
+			[
+				{ name: "tp_a", codename: "Alpha", role: "worker", department: "", temporary: true },
+				{ name: "tp_b", codename: "Beta", role: "worker", department: "", temporary: true },
+			],
+			[],
+			undefined,
+			undefined,
+			[{ name: "repairs", role: "worker", temporary: true, hiredMembers: ["tp_a", "tp_b"], existingMembers: [] }],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["tp_a", "tp_b"]));
+
+		// Two independent workflows run concurrently on the same standalone temporary pool.
+		const wf1 = await rt.createWf("boss", { target: "repairs", goal: "Fix issue 1", readOnly: true });
+		const wf2 = await rt.createWf("boss", { target: "repairs", goal: "Fix issue 2", readOnly: true });
+		expect(wf1.ok, wf1.message).toBe(true);
+		expect(wf2.ok, wf2.message).toBe(true);
+		await waitFor(() => [...gates.keys()].some((k) => k.startsWith("tp_a:")) && [...gates.keys()].some((k) => k.startsWith("tp_b:")));
+
+		const aKey = [...gates.keys()].find((k) => k.startsWith("tp_a:"))!;
+		const bKey = [...gates.keys()].find((k) => k.startsWith("tp_b:"))!;
+		const aTaskId = aKey.slice("tp_a:".length);
+		const bTaskId = bKey.slice("tp_b:".length);
+
+		// Alpha delivers and finishes while Beta is still running its separate workflow on `repairs`.
+		const aDeliver = await rt.handleMemberRpc("tp_a", {
+			kind: "deliver",
+			requestId: "req-tp-a-deliver",
+			generation: 1,
+			taskId: aTaskId,
+			fields: { summary: "Issue 1 fixed" },
+			body: "### Summary\nIssue 1 fixed",
+			expectedVersion: 1,
+		});
+		expect(aDeliver.ok, aDeliver.text).toBe(true);
+		gates.get(aKey)?.();
+
+		// Alpha must auto-release immediately while Beta and the pool remain active.
+		await waitFor(() => loadTeam(rt.paths).members.tp_a === undefined, 5_000);
+		const midTeam = loadTeam(rt.paths);
+		expect(midTeam.members.tp_a, "idle temporary pool member must release without waiting for busy peer").toBeUndefined();
+		expect(midTeam.archived?.tp_a, "released temporary pool member must be archived").toBeGreaterThan(0);
+		expect(midTeam.members.tp_b, "busy peer must stay seated").toBeDefined();
+		expect(poolBy(midTeam, "repairs")?.members, "pool keeps only the remaining busy member").toEqual(["tp_b"]);
+
+		// Once Beta also finishes, Beta auto-releases and the now-empty temporary pool auto-dissolves atomically.
+		const bDeliver = await rt.handleMemberRpc("tp_b", {
+			kind: "deliver",
+			requestId: "req-tp-b-deliver",
+			generation: 1,
+			taskId: bTaskId,
+			fields: { summary: "Issue 2 fixed" },
+			body: "### Summary\nIssue 2 fixed",
+			expectedVersion: 1,
+		});
+		expect(bDeliver.ok, bDeliver.text).toBe(true);
+		gates.get(bKey)?.();
+
+		await waitFor(() => poolBy(loadTeam(rt.paths), "repairs") === undefined, 5_000);
+		const finalTeam = loadTeam(rt.paths);
+		expect(finalTeam.members.tp_b).toBeUndefined();
+		expect(finalTeam.archived?.tp_b).toBeGreaterThan(0);
+		expect(poolBy(finalTeam, "repairs"), "empty temporary pool must auto-dissolve").toBeUndefined();
+	});
+
+	it("claims a queued temporary-pool task before releasing an idle temporary member, then releases per member and dissolves when empty", async () => {
+		const dir = freshGitRepo("temp-pool-queue-then-release");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hireWithExistingMoves(
+			[
+				{ name: "qp_a", codename: "QAlpha", role: "worker", department: "", temporary: true },
+				{ name: "qp_b", codename: "QBeta", role: "worker", department: "", temporary: true },
+			],
+			[],
+			undefined,
+			undefined,
+			[{ name: "qburst", role: "worker", temporary: true, hiredMembers: ["qp_a", "qp_b"], existingMembers: [] }],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["qp_a", "qp_b"]));
+		const t1 = await rt.createTask("qburst", "Burst task 1", "boss", undefined, { readOnly: true });
+		const t2 = await rt.createTask("qburst", "Burst task 2", "boss", undefined, { readOnly: true });
+		await waitFor(() => [...gates.keys()].some((k) => k.startsWith("qp_a:")) && [...gates.keys()].some((k) => k.startsWith("qp_b:")));
+		const t3 = await rt.createTask("qburst", "Burst task 3 (queued)", "boss", undefined, { readOnly: true });
+		expect(t3.waitingPool).toBe(true);
+
+		const aFirstKey = [...gates.keys()].find((k) => k.startsWith("qp_a:"))!;
+		const bFirstKey = [...gates.keys()].find((k) => k.startsWith("qp_b:"))!;
+		const aFirstTaskId = aFirstKey.slice("qp_a:".length);
+		const bFirstTaskId = bFirstKey.slice("qp_b:".length);
+		expect(new Set([aFirstTaskId, bFirstTaskId])).toEqual(new Set([t1.taskId, t2.taskId]));
+
+		// Finish QAlpha's first task while t3 is queued: QAlpha must claim t3 instead of auto-releasing!
+		gates.get(aFirstKey)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(aFirstTaskId)?.state !== "active");
+		expect((await rt.finishTask("boss", aFirstTaskId, { outcome: "done" })).ok).toBe(true);
+		await waitFor(() => gates.has(`qp_a:${t3.taskId}`), 5_000);
+		expect(loadTeam(rt.paths).members.qp_a, "member must stay seated to claim queued pool task").toBeDefined();
+
+		// Now finish QAlpha's second task (t3) with 0 queued tasks left while QBeta is still busy: QAlpha releases immediately.
+		gates.get(`qp_a:${t3.taskId}`)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(t3.taskId)?.state !== "active");
+		expect((await rt.finishTask("boss", t3.taskId, { outcome: "done" })).ok).toBe(true);
+		expect(loadTeam(rt.paths).members.qp_a, "member releases once no queued pool tasks remain").toBeUndefined();
+		expect(poolBy(loadTeam(rt.paths), "qburst")?.members).toEqual(["qp_b"]);
+
+		// Finish QBeta's task -> QBeta releases and empty temporary pool auto-dissolves.
+		gates.get(bFirstKey)?.();
+		await waitFor(() => readTaskLedger(rt.paths).get(bFirstTaskId)?.state !== "active");
+		expect((await rt.finishTask("boss", bFirstTaskId, { outcome: "done" })).ok).toBe(true);
+		expect(loadTeam(rt.paths).members.qp_b).toBeUndefined();
+		expect(poolBy(loadTeam(rt.paths), "qburst")).toBeUndefined();
+	});
+
+	it("auto-dissolves a standalone temporary pool when its last member is removed via pool remove or fire", async () => {
+		const dir = freshGitRepo("temp-pool-empty-dissolve");
+		const rt = makeRuntime(dir);
+		const hired = await rt.hireWithExistingMoves(
+			[
+				{ name: "rm_t1", codename: "RmOne", role: "worker", department: "", temporary: true },
+				{ name: "rm_t2", codename: "RmTwo", role: "worker", department: "", temporary: true },
+			],
+			[],
+			undefined,
+			undefined,
+			[
+				{ name: "temp_rm", role: "worker", temporary: true, hiredMembers: ["rm_t1"], existingMembers: [] },
+				{ name: "temp_fire", role: "worker", temporary: true, hiredMembers: ["rm_t2"], existingMembers: [] },
+			],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		const removed = await rt.handlePoolAction("boss", { action: "remove", name: "temp_rm", members: ["rm_t1"] });
+		expect(removed.ok, removed.message).toBe(true);
+		expect(removed.message).toContain("auto-dissolved");
+		expect(poolBy(loadTeam(rt.paths), "temp_rm"), "removing last member of temp pool must dissolve it").toBeUndefined();
+		expect(loadTeam(rt.paths).members.rm_t1, "pool remove keeps the member as a direct individual").toBeDefined();
+
+		const fired = await rt.fire(["rm_t2"]);
+		expect(fired.ok, fired.message).toBe(true);
+		expect(poolBy(loadTeam(rt.paths), "temp_fire"), "firing last member of temp pool must dissolve it").toBeUndefined();
+	});
+
+	it("releases idle members of an armed temporary pool on startup/reload while keeping a busy peer seated", async () => {
+		const dir = freshGitRepo("temp-pool-reload-sweep");
+		const rt1 = makeRuntime(dir);
+		const hired = await rt1.hireWithExistingMoves(
+			[
+				{ name: "rl_idle1", codename: "IdleOne", role: "worker", department: "", temporary: true },
+				{ name: "rl_idle2", codename: "IdleTwo", role: "worker", department: "", temporary: true },
+				{ name: "rl_busy", codename: "BusyOne", role: "worker", department: "", temporary: true },
+			],
+			[],
+			undefined,
+			undefined,
+			[
+				{
+					name: "armed_pool",
+					role: "worker",
+					temporary: true,
+					hiredMembers: ["rl_idle1", "rl_idle2", "rl_busy"],
+					existingMembers: [],
+				},
+			],
+		);
+		expect(hired.ok, hired.message).toBe(true);
+
+		// Simulate an existing on-disk state from before reload: the pool is armed (`autoReleasePending: true`),
+		// none of the individual members have `member.autoReleasePending`, and one peer still holds an open workflow/task.
+		const gates1 = installGatedRunner(rt1, new Set(["rl_idle1", "rl_idle2", "rl_busy"]));
+		const wf = await rt1.createWf("boss", { target: "armed_pool", goal: "Long running repair", readOnly: true });
+		expect(wf.ok, wf.message).toBe(true);
+		await waitFor(() => gates1.size === 1, 5_000);
+		const busyMember = [...gates1.keys()][0]!.split(":")[0]!;
+		const idleMembers = ["rl_idle1", "rl_idle2", "rl_busy"].filter((m) => m !== busyMember);
+
+		const teamPath = rt1.paths.team;
+		const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+			pools?: Array<{ name: string; autoReleasePending?: boolean }>;
+		};
+		const rawPool = rawTeam.pools?.find((p) => p.name === "armed_pool");
+		expect(rawPool).toBeDefined();
+		rawPool!.autoReleasePending = true;
+		writeFileSync(teamPath, `${JSON.stringify(rawTeam, null, 2)}\n`, "utf8");
+
+		// Stop the old runtime and start a fresh runtime (equivalent to `/reload`).
+		await rt1.stopAndWait();
+		const rt2 = makeRuntime(dir);
+		rt2.start();
+
+		await waitFor(
+			() => idleMembers.every((m) => loadTeam(rt2.paths).members[m] === undefined),
+			5_000,
+		);
+		const afterReload = loadTeam(rt2.paths);
+		for (const idle of idleMembers) {
+			expect(afterReload.members[idle], `idle temporary pool member ${idle} must release on reload`).toBeUndefined();
+			expect(afterReload.archived?.[idle], `released member ${idle} must be archived`).toBeGreaterThan(0);
+		}
+		expect(afterReload.members[busyMember], "busy peer must stay seated across reload").toBeDefined();
+		expect(poolBy(afterReload, "armed_pool")?.members).toEqual([busyMember]);
+	});
+
 	it("keeps a temporary pool inside an active temporary department warm across multiple waves until the department dissolves", async () => {
 		const dir = freshGitRepo("pool-temp-dept-waves");
 		const rt = makeRuntime(dir);

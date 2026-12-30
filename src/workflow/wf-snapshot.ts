@@ -2566,8 +2566,8 @@ export function buildPoolSnapshot(input: PoolSnapshotInput): GetWfJsonPool {
 				liveWorkflowIds,
 				blockers,
 				condition: armed
-					? "armed — auto-dissolves once 0 queued, 0 open tasks, 0 live workflows, 0 unmerged worktrees, 0 bg_tasks"
-					: "idle-reusable — arms after a pool task settles, then auto-dissolves once 0 queued, 0 open tasks, 0 live workflows, 0 unmerged worktrees, 0 bg_tasks",
+					? "armed — temporary members auto-release individually when idle; empty pool auto-dissolves once 0 queued, 0 open tasks, 0 live workflows, 0 unmerged worktrees, 0 bg_tasks"
+					: "per-task temporary — members auto-release individually when their tasks finish and the pool auto-dissolves when empty (use a standing pool for reusable work)",
 			};
 		}
 	}
@@ -2644,7 +2644,7 @@ export function formatPoolOrgMetadata(
 			} else {
 				const held = formatPoolHeldBySummary(pool.release, { compact: true });
 				if (held) parts.push(`held by ${held}`);
-				else parts.push(pool.release.armed ? "draining" : "reusable");
+				else parts.push(pool.release.armed ? "draining" : "per-task");
 			}
 		}
 	}
@@ -2672,7 +2672,7 @@ export function formatPoolDetailCard(
 			lines.push(
 				pool.release.armed
 					? "  held by: none (eligible for next auto-dissolve sweep)"
-					: "  held by: none (not armed yet; ready to reuse)",
+					: "  held by: none (members auto-release per task; use a standing pool for reusable work)",
 			);
 		}
 	}

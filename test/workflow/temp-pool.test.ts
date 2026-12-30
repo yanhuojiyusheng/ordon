@@ -735,7 +735,7 @@ describe("recovery-temp-pool-release", () => {
 		});
 		expect(createdTempDeptPool.ok, createdTempDeptPool.message).toBe(true);
 
-		// Before any workflow runs, standalone temporary pool is idle-reusable (not armed yet) and accepting work.
+		// Before any workflow runs, standalone temporary pool reports per-task temporary lifecycle and accepting work.
 		const initialList = await rt.handlePoolAction("boss", { action: "list" });
 		expect(initialList.ok).toBe(true);
 		expect(initialList.message).toContain("- acceptance");
@@ -743,8 +743,8 @@ describe("recovery-temp-pool-release", () => {
 		expect(initialList.message).toContain("context: reset per task · accepting: yes · idle: 2/2 · queued: 0");
 		expect(initialList.message).toContain("- blind-burst");
 		expect(initialList.message).toContain("lifecycle: temporary");
-		expect(initialList.message).toContain("idle-reusable");
-		expect(initialList.message).toContain("held by: none (not armed yet; ready to reuse)");
+		expect(initialList.message).toContain("per-task temporary");
+		expect(initialList.message).toContain("held by: none (members auto-release per task; use a standing pool for reusable work)");
 
 		// Single-pool filter on `pool({ action: "list", name })` + cross-tier & missing guards.
 		const single = await rt.handlePoolAction("boss", { action: "list", name: "acceptance" });

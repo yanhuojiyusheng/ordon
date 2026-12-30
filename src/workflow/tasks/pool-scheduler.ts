@@ -705,6 +705,7 @@ export async function handlePoolActionForHost(
 			if (!toRemove.includes(found.name)) toRemove.push(found.name);
 		}
 		let removeErr: string | undefined;
+		let autoDissolvedEmptyTempPool = false;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
 			const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
@@ -730,23 +731,51 @@ export async function handlePoolActionForHost(
 				const m = disk.members[mName];
 				if (m && m.pool === livePool.name) delete m.pool;
 			}
+			if (
+				remaining.length === 0 &&
+				livePool.temporary === true &&
+				!isPoolInsideTemporaryDepartment(disk, livePool)
+			) {
+				let referencedByLiveWf = false;
+				try {
+					const workflows = readWorkflowLedgerStrict(host.paths).workflows;
+					referencedByLiveWf = Object.values(workflows).some(
+						(wf) =>
+							(wf.status === "running" || wf.status === "awaiting_settlement" || wf.status === "blocked") &&
+							Object.values(wf.nodes).some(
+								(n) => n.kind === "agent" && n.target && poolBy(disk, n.target)?.name === livePool.name,
+							),
+					);
+				} catch {
+					referencedByLiveWf = true;
+				}
+				if (!referencedByLiveWf) {
+					dissolvePoolRecord(disk, livePool.name);
+					autoDissolvedEmptyTempPool = true;
+				}
+			}
 			alignPools(disk);
 			saveTeamNow(host.paths, disk);
 		});
 		host.reload();
 		if (removeErr) return { ok: false, message: removeErr };
 		// Removing a member can invalidate a queued row pinned to them; re-drain so an idle peer claims it immediately.
-		const drained = drainPoolQueueForHost(host, hooks, existingPool.name);
+		const drained = autoDissolvedEmptyTempPool
+			? { claimed: [] }
+			: drainPoolQueueForHost(host, hooks, existingPool.name);
 		hooks.onChange();
 		const claimNote =
 			drained.claimed.length > 0
 				? ` Immediately claimed ${drained.claimed.length} queued task(s): ${drained.claimed.map((c) => `${c.taskId}->${c.member}`).join(", ")}.`
 				: "";
+		const dissolveNote = autoDissolvedEmptyTempPool
+			? ` Temporary pool "${existingPool.name}" is now empty and auto-dissolved.`
+			: "";
 		return {
 			ok: true,
 			name: existingPool.name,
 			members: toRemove,
-			message: `Removed ${toRemove.length} member(s) from pool "${existingPool.name}" back to direct individuals: ${toRemove.join(", ")}.${claimNote}`,
+			message: `Removed ${toRemove.length} member(s) from pool "${existingPool.name}" back to direct individuals: ${toRemove.join(", ")}.${claimNote}${dissolveNote}`,
 		};
 	}
 
@@ -1438,7 +1467,7 @@ function isBlockingPoolMemberWorktree(wt: WorktreeRecord, memberSet: ReadonlySet
 }
 
 /** True when a pool belongs to a temporary department (or nested inside one); such pools follow the temporary department lifecycle instead of dissolving between waves. */
-function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean {
+export function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean {
 	const dept = (pool.department ?? "").trim();
 	if (!dept) return false;
 	if (departmentBy(team, dept)?.temporary === true) return true;
@@ -1446,13 +1475,14 @@ function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): boolean 
 }
 
 /**
- * Auto-dissolve standalone temporary pools once all their tasks are settled, zero waiting tasks remain,
- * and no pool member holds an unmerged worktree or active background command.
+ * Auto-dissolve standalone temporary pools when they become empty (zero live members) or once an armed pool's
+ * tasks are all settled, zero waiting tasks remain, and no pool member holds an unmerged worktree or active
+ * background command.
  *
+ * Individual temporary members inside a standalone temporary pool auto-release per task via
+ * `autoReleaseTemporaryMemberForHost` (which also dissolves the pool atomically when its last live member leaves).
  * Pools inside a temporary department stay warm across waves and dissolve atomically with their temporary
- * department when its mission finishes. Standalone temporary pools dissolve their pool record and archive/fire
- * their members inside a single `commitRosterChange` transaction so crashes or concurrent dispatches can never
- * orphan members or kill newly assigned work.
+ * department when its mission finishes.
  */
 export async function sweepTemporaryPoolsForHost(
 	host: RuntimeHost,
@@ -1463,7 +1493,10 @@ export async function sweepTemporaryPoolsForHost(
 	const team = host.reload();
 	hooks.reloadAssignedTasks();
 	const tempPools = (team.pools ?? []).filter(
-		(p) => p.temporary === true && p.autoReleasePending === true && !isPoolInsideTemporaryDepartment(team, p),
+		(p) =>
+			p.temporary === true &&
+			!isPoolInsideTemporaryDepartment(team, p) &&
+			(p.autoReleasePending === true || !p.members.some((m) => Boolean(team.members[m]))),
 	);
 	if (tempPools.length === 0) return { dissolved };
 
@@ -1475,10 +1508,11 @@ export async function sweepTemporaryPoolsForHost(
 			const freshTeam = host.reload();
 			hooks.reloadAssignedTasks();
 			const currentPool = poolBy(freshTeam, pool.name);
+			const isEmptyPool = Boolean(currentPool && !currentPool.members.some((m) => Boolean(freshTeam.members[m])));
 			if (
 				!currentPool ||
 				currentPool.temporary !== true ||
-				currentPool.autoReleasePending !== true ||
+				(currentPool.autoReleasePending !== true && !isEmptyPool) ||
 				isPoolInsideTemporaryDepartment(freshTeam, currentPool)
 			) {
 				continue;
@@ -1529,7 +1563,6 @@ export async function sweepTemporaryPoolsForHost(
 					if (
 						!livePool ||
 						livePool.temporary !== true ||
-						livePool.autoReleasePending !== true ||
 						isPoolInsideTemporaryDepartment(disk, livePool)
 					) {
 						return;

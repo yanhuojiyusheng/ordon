@@ -66,7 +66,10 @@ function makePoolSchema(scope: HireToolScope) {
 			}),
 		),
 		temporary: Type.Optional(
-			Type.Boolean({ description: "Temporary pool that auto-releases once drained (inherited by hired members)" }),
+			Type.Boolean({
+				description:
+					"Temporary pool: members auto-release individually when idle and the pool dissolves once empty (omit for reusable multi-round pools; inherited by hired members)",
+			}),
 		),
 		members: Type.Optional(
 			Type.Array(Type.Object(barePoolPersonFields), {

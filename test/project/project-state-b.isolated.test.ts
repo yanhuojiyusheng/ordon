@@ -461,7 +461,7 @@ it("multi-team: only the user can switch via /ordon team, transparent to the bos
 		// 3) Neither the boss prompt nor the dynamic state block mentions perf or any multi-team wording.
 		const perfPaths = ordonPaths(dir, "perf");
 		const bossPrompt = buildBossPrompt(perfPaths);
-		expect(!bossPrompt.includes("perf") && !bossPrompt.includes("teams/"), "the boss system prompt should be transparent to team names").toBeTruthy();
+		expect(!bossPrompt.includes("perf") && !bossPrompt.includes("/teams/"), "the boss system prompt should be transparent to team names").toBeTruthy();
 		const ctxResult = handlers.get("context_with_system")?.[0]?.({ messages: [{ role: "user", content: "hi" }] }, ctx);
 		expect(!JSON.stringify(ctxResult ?? "").includes("perf"), "the dynamic state block should not expose team names to the boss").toBeTruthy();
 

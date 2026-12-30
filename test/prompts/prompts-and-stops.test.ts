@@ -170,7 +170,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		for (const keyword of [
 			"Team structure",
 			"Span of control",
-			"Reuse seated capacity before adding headcount",
+			"Reuse seated capacity before hiring",
 			"standing functional department",
 		]) {
 			expect(boss.includes(keyword), `boss prompt should permanently include org axiom: ${keyword}`).toBeTruthy();
@@ -492,7 +492,7 @@ it("prompts: boss keeps stable resident org axioms across /ordon start, /ordon <
 		expect(!idleRes?.message, `should not inject a separate staffing message: ${JSON.stringify(idleRes)}`).toBeTruthy();
 		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toBe(BOSS_PROMPT);
 		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Span of control");
-		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Reuse seated capacity before adding headcount");
+		expect(idleEv.systemPromptOptions.sections["ordon-boss"]).toContain("Reuse seated capacity before hiring");
 
 		// Empty-team state block includes [NOW] guidance even when entered via `/ordon start` (without an initial taskText)
 		const emptyStartState = buildOrdonState({ team: loadTeam(paths), statuses: [] });
@@ -707,13 +707,13 @@ it("resident boss and manager org axioms check the projected span before hiring 
 	for (const template of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(template).toContain("8+ direct reports");
 		expect(template).toContain("Span of control");
-		expect(template).toContain("Reuse seated capacity before adding headcount");
+		expect(template).toContain("Reuse seated capacity before hiring");
 		expect(applyDirectSpanThreshold(template, 8)).toBe(template);
 		expect(applyDirectSpanThreshold(template, 4.9)).toBe(template.replace("8+ direct reports", "4+ direct reports"));
 		const off = applyDirectSpanThreshold(template, 0);
 		expect(off).not.toContain("8+ direct reports");
 		expect(off).not.toContain("Span of control");
-		expect(off).toContain("Reuse seated capacity before adding headcount");
+		expect(off).toContain("Reuse seated capacity before hiring");
 		expect(off).toContain("standing functional department");
 	}
 	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
@@ -738,7 +738,7 @@ it("prompts & tools: context-aware evaluation goes to reviewers, standing explor
 		expect(text, `${label} must define reviewer as context-aware`).toContain("context-aware");
 		expect(text, `${label} must define explorer as zero-bias`).toContain("zero-bias");
 		expect(text, `${label} must not keep the retired standing-explorer cap`).not.toContain("<=1 standing explorer");
-		expect(text, `${label} must default to standing staffing for recurring work`).toMatch(/default to standing/i);
+		expect(text, `${label} must use standing teams/pools for reusable work`).toMatch(/standing teams\/pools for reusable work/i);
 		expect(text, `${label} must guide manager-led staffing for departments`).toContain("Manager-led staffing");
 	}
 	for (const [label, text] of [

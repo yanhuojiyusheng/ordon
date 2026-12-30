@@ -10,9 +10,10 @@ import {
 	isTemporaryDepartmentShieldedByActiveDescendant,
 	membersOf,
 } from "../../team/department.js";
-import { poolBy, stripPoolPrefix } from "../../team/pool.js";
+import { alignPools, poolBy, stripPoolPrefix } from "../../team/pool.js";
 import {
 	dissolveDepartment,
+	dissolvePoolRecord,
 	fireMembers,
 	readDepartmentBoardResult,
 	removeDepartmentBoard,
@@ -30,7 +31,7 @@ import {
 	writeDepartmentArchive,
 } from "../suspend.js";
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
-import { queuedPoolTasksInDepartments } from "../tasks/pool-scheduler.js";
+import { isPoolInsideTemporaryDepartment, queuedPoolTasksInDepartments } from "../tasks/pool-scheduler.js";
 import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
@@ -454,8 +455,70 @@ function openWorkflowsForTargets(
 }
 
 /**
+ * Whether a live workflow still needs a specific temporary member to stay seated.
+ *
+ * Unlike whole-department dissolution (`workflowReferencesAnyMember`), a peer's already-claimed node inside the same
+ * pool does NOT block releasing an idle temporary member. Releasing a pooled member is only held by a pool-targeted
+ * node when that node is still unassigned/waiting/blocked AND this member is the last live member left in the pool.
+ */
+function workflowBlocksSingleMemberRelease(
+	team: Team,
+	wf: GraphWorkflowRecord,
+	memberName: string,
+): boolean {
+	if (wf.owner === memberName) return true;
+	if (wf.contributors.includes(memberName)) return true;
+	const memberPoolName = team.members[memberName]?.pool;
+	const memberPool = memberPoolName ? poolBy(team, memberPoolName) : undefined;
+	const hasOtherLivePoolMember = Boolean(
+		memberPool && memberPool.members.some((m) => m !== memberName && Boolean(team.members[m])),
+	);
+	for (const node of Object.values(wf.nodes)) {
+		if (node.assignedMember === memberName) return true;
+		if (node.kind === "agent" && node.target) {
+			if (node.target === memberName) return true;
+			if (memberPool && !hasOtherLivePoolMember) {
+				const cleanPool = stripPoolPrefix(node.target).name;
+				if (cleanPool === memberPool.name) {
+					if (
+						node.state === "waiting" ||
+						node.state === "blocked" ||
+						(node.state === "running" && !node.assignedMember)
+					) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
+function openWorkflowsForSingleMember(
+	host: RuntimeHost,
+	memberName: string,
+	ignoreWfId?: string,
+): { ok: true; workflows: GraphWorkflowRecord[] } | { ok: false; reason: string } {
+	let workflows: ReturnType<typeof readWorkflowLedgerStrict>["workflows"];
+	try {
+		workflows = readWorkflowLedgerStrict(host.paths).workflows;
+	} catch (error) {
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
+	const found: GraphWorkflowRecord[] = [];
+	for (const wf of Object.values(workflows)) {
+		if (ignoreWfId && wf.id === ignoreWfId) continue;
+		if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
+		if (workflowBlocksSingleMemberRelease(host.team, wf, memberName)) found.push(wf);
+	}
+	return { ok: true, workflows: found };
+}
+
+/**
  * Automatically release a standalone temporary member (`member.temporary === true` and not inside a temporary department)
  * once all of their assigned tasks are settled and no unmerged worktrees or active `bg_task`s remain.
+ * Temporary members inside a standalone temporary pool release individually when idle; if releasing them leaves the
+ * temporary pool empty, the pool record auto-dissolves atomically in the same roster transaction.
  * Preserves deliverables, archives, task history, metrics, and session logs without adding 30-min recall clutter.
  */
 export async function autoReleaseTemporaryMemberForHost(
@@ -480,15 +543,17 @@ export async function autoReleaseTemporaryMemberForHost(
 			// Staff inside a temporary department follow the department lifecycle, not individual release.
 			return { released: false };
 		}
-		if (member.pool && poolBy(host.team, member.pool)?.temporary) {
-			// Members inside a temporary pool follow the pool's drain-and-dissolve lifecycle, not individual release.
-			return { released: false };
+		const memberPoolName = member.pool;
+		if (memberPoolName && !host.isPaused) {
+			// Give any eligible queued pool task a chance to claim this idle member before releasing them.
+			host.drainPoolQueue(memberPoolName);
+			host.reloadAssignedTasks();
 		}
 		const gen = member.generation ?? 1;
 		const memberSet = new Set([name]);
 		const openTasks = openTasksForTargets(host, memberSet, new Map([[name, gen]]), options.triggeredByTaskId);
 		if (openTasks.length > 0) return { released: false };
-		const openWorkflowsRes = openWorkflowsForTargets(host, memberSet, options.triggeredByTaskId);
+		const openWorkflowsRes = openWorkflowsForSingleMember(host, name, options.triggeredByTaskId);
 		if (!openWorkflowsRes.ok) {
 			setMemberAutoReleasePending(host, hooks, name, true);
 			return {
@@ -571,6 +636,7 @@ export async function autoReleaseTemporaryMemberForHost(
 		const out = await hooks.stopMemberWork([name], (stopped, assigned, _targets, markCommitted) => {
 			let fired: Member[] = [];
 			let removedStopped: UnifiedTaskRecord[] = [];
+			let dissolvedPoolName: string | undefined;
 			hooks.commitRosterChange((disk) => {
 				if (host.stopped || host.closing || host.isPaused) {
 					throw new Error(
@@ -584,6 +650,7 @@ export async function autoReleaseTemporaryMemberForHost(
 				if (departmentBy(disk, departmentOf(live))?.temporary) {
 					throw new Error(`temporary member ${name} moved into a temporary department; auto-release skipped`);
 				}
+				const livePoolName = live.pool;
 				const livePools = poolsForMemberSet(disk, memberSet);
 				const liveLedger = readTaskLedger(host.paths);
 				for (const rec of liveLedger.values()) {
@@ -595,11 +662,24 @@ export async function autoReleaseTemporaryMemberForHost(
 					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
 						continue;
 					}
-					if (workflowReferencesAnyMember(liveWf, memberSet, livePools)) {
+					if (workflowBlocksSingleMemberRelease(disk, liveWf, name)) {
 						throw new Error(`temporary member ${name} is still part of workflow (${liveWf.id}); auto-release skipped`);
 					}
 				}
 				fired = archiveFiredMembersOnDisk(disk, host.paths, [name], now);
+				if (livePoolName) {
+					const livePool = poolBy(disk, livePoolName);
+					if (
+						livePool &&
+						livePool.temporary === true &&
+						!isPoolInsideTemporaryDepartment(disk, livePool) &&
+						!livePool.members.some((m) => Boolean(disk.members[m]))
+					) {
+						dissolvePoolRecord(disk, livePool.name);
+						alignPools(disk);
+						dissolvedPoolName = livePool.name;
+					}
+				}
 			}, () => {
 				removedStopped = hooks.clearStoppedLedger(stopped, assigned);
 			});
@@ -616,17 +696,23 @@ export async function autoReleaseTemporaryMemberForHost(
 			finalizeArchivedMemberTeardown(host, fired, {
 				actor: "system",
 				actorLabel: "⚙ ordon",
-				note: "temporary auto-release",
+				note: dissolvedPoolName ? `temporary pool "${dissolvedPoolName}" auto-dissolved` : "temporary auto-release",
 				markBossExternal: triggerActor !== "boss",
 			});
+			const headline = dissolvedPoolName
+				? `[temp released] Auto-released temporary member ${member.codename}(${member.name}) and auto-dissolved empty temporary pool "${dissolvedPoolName}" (deliverables and history preserved).`
+				: `[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`;
 			return {
 				released: true,
-				note: [
-					`[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`,
-					...postCommitWarnings.map((w) => `⚠ ${w}`),
-				].join("\n"),
+				note: [headline, ...postCommitWarnings.map((w) => `⚠ ${w}`)].join("\n"),
 			};
-		}).catch(() => ({ released: false as const }));
+		}).catch(() => {
+			if (memberPoolName && !host.isPaused) {
+				// If a concurrent pool task arrived while this member was stopping and aborted auto-release, drain now.
+				host.drainPoolQueue(memberPoolName);
+			}
+			return { released: false as const };
+		});
 		return out;
 	} finally {
 		settled = true;
@@ -1130,13 +1216,23 @@ export async function sweepDeferredTemporaryReleasesForHost(
 		if (!releasedAny) break;
 	}
 	host.reload();
-	const pendingMembers = Object.values(host.team.members).filter(
-		(m) =>
-			m.temporary === true &&
-			m.autoReleasePending === true &&
-			!departmentBy(host.team, departmentOf(m))?.temporary &&
-			(!memberFilter || memberFilter.has(m.name)),
-	);
+	const pendingMembers = Object.values(host.team.members).filter((m) => {
+		if (m.temporary !== true) return false;
+		if (departmentBy(host.team, departmentOf(m))?.temporary) return false;
+		if (memberFilter && !memberFilter.has(m.name)) return false;
+		if (m.autoReleasePending === true) return true;
+		if (m.pool) {
+			const pool = poolBy(host.team, m.pool);
+			if (
+				pool?.temporary === true &&
+				pool.autoReleasePending === true &&
+				!isPoolInsideTemporaryDepartment(host.team, pool)
+			) {
+				return true;
+			}
+		}
+		return false;
+	});
 	for (const member of pendingMembers) {
 		const res = await autoReleaseTemporaryMemberForHost(host, hooks, member.name, { actor: options.actor });
 		if (res.released && res.note) notes.push(res.note);
