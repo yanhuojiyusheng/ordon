@@ -1570,5 +1570,40 @@ describe("report-redaction-json-yaml", () => {
 				"version 1.2.3 and foo.bar.baz stay readable",
 			);
 		});
+
+		it("preserves review verdict PASS: prose and quoted Authorization: test titles while still redacting real pass/Authorization credentials", () => {
+			const reviewProse = [
+				"PASS: all 84 vitest cases pass; fresh probe passes on fix and fails on baseline 55eb7be69.",
+				"- Item 1 PASS: src/workflow/tasks/pool-scheduler.ts:1045 matches set semantics; fix passes.",
+				"- Item 3 PASS: src/workflow/graph-render.ts:46 appends clipped blockReason.",
+				'it("Authorization: only the sitting manager\'s ordinary-member hires are allowed", () => {})',
+				"it('Proxy-Authorization: delegates cannot bypass approval when busy', () => {})",
+			];
+			for (const line of reviewProse) {
+				expect(redactCommandSecrets(line), line).toBe(line);
+			}
+
+			// Real password keys and credentialed Authorization headers stay strictly redacted.
+			expect(redactCommandSecrets("pass: hunter2")).toBe("pass: [REDACTED]");
+			expect(redactCommandSecrets("db_pass: s3cr3t")).toBe("db_pass: [REDACTED]");
+			expect(redactCommandSecrets("DB_PASS: s3cr3t")).toBe("DB_PASS: [REDACTED]");
+			expect(redactCommandSecrets('{"PASS": "s3cr3t"}')).toBe('{"PASS": "[REDACTED]"}');
+			expect(redactCommandSecrets("PASS=s3cr3t")).toBe("PASS=[REDACTED]");
+			expect(redactCommandSecrets('headers = ["Authorization: Bearer tok_secret_12345"]')).toBe(
+				'headers = ["Authorization: [REDACTED]"]',
+			);
+			expect(redactCommandSecrets('headers = ["Authorization: Digest username=\\"u\\", response=\\"sec_999\\""]')).toBe(
+				'headers = ["Authorization: [REDACTED]"]',
+			);
+			expect(redactCommandSecrets('headers = ["Authorization: raw_secret_token_999"]')).toBe(
+				'headers = ["Authorization: [REDACTED]"]',
+			);
+			expect(redactCommandSecrets('{"Authorization": "only the sitting manager"}')).toBe(
+				'{"Authorization": "[REDACTED]"}',
+			);
+			expect(redactCommandSecrets(`headers = ["Cookie: a='sec_1'; b=sec_2"]`)).toBe(
+				'headers = ["Cookie: [REDACTED]"]',
+			);
+		});
 	});
 });

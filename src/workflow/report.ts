@@ -219,13 +219,36 @@ const QUERY_SECRET_RE = /([?&](?:X-Amz-Signature|signature|sig)=)([^&\s"'<>\\`;|
  */
 const HEADER_CRED_RE =
 	/(^[ \t]*)((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*["']?\s*:\s*)([^\r\n]+)/gim;
+const QUOTED_HEADER_NAME_SRC =
+	"(?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)";
 /**
- * A header inside a quoted argument (`-H "Cookie: …"`, JSON header objects) must end at its own closing quote, otherwise the
- * URL after a curl flag or the next JSON key would be swallowed. Quoted forms accept escaped quotes, and the bare form also
- * keeps `\"` escapes together so a quoted curl argument stays parseable by `FLAG_HEADER_CRED_RE`.
+ * Quoted JSON/object credential headers (`"Authorization": "…"`, `'Cookie': '…'`).
+ * The header name closes with its matching quote before `:`, so the value is always a structured header value.
  */
-const QUOTED_HEADER_CRED_RE =
-	/(["'])((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*["']?\s*:\s*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:\\.|[^"'\\\r\n])+)/gim;
+const JSON_HEADER_CRED_RE = new RegExp(
+	String.raw`(["'])(${QUOTED_HEADER_NAME_SRC}\1\s*:\s*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:\\.|[^"'\\\r\n,}\]]+))`,
+	"gim",
+);
+/**
+ * Whole-quoted HTTP header strings (`-H "Cookie: …"`, `"Authorization: Bearer …"`, `'X-Api-Key: …'`).
+ * Each quote flavor terminates only at its matching closing quote so apostrophes (`'s`) inside `"..."` never truncate
+ * or corrupt test names / prose.
+ */
+const QUOTED_STRING_HEADER_CRED_RE = new RegExp(
+	String.raw`(")(${QUOTED_HEADER_NAME_SRC}\s*:\s*)((?:\\.|[^"\\\r\n])+)|(')(${QUOTED_HEADER_NAME_SRC}\s*:\s*)((?:\\.|[^'\\\r\n])+)`,
+	"gim",
+);
+const QUOTED_AUTH_HEADER_RE = /^(?:proxy-)?authorization\s*:/i;
+const QUOTED_AUTH_SCHEME_RE = /^(?:Bearer|Basic|Token|Negotiate|Digest|AWS4-HMAC-SHA256|ApiKey|MAC|HOBA|Mutual|OAuth)\b/i;
+
+function isQuotedAuthHeaderCredential(value: string): boolean {
+	const trimmed = value.trim();
+	if (!trimmed) return false;
+	if (QUOTED_AUTH_SCHEME_RE.test(trimmed)) return true;
+	if (!/\s/.test(trimmed)) return true;
+	if (/[A-Za-z][A-Za-z0-9_-]*\s*=/.test(trimmed)) return true;
+	return false;
+}
 /**
  * Credential headers embedded mid-sentence (`done PRIVATE-TOKEN: <secret> was used`).
  *
@@ -246,9 +269,9 @@ const INLINE_AUTH_CRED_RE = new RegExp(
 	String.raw`((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Bearer|Basic|Token|Negotiate)\b[ \t]+)(${QUOTED_VALUE_OR}|[^\s"';|&]+)`,
 	"gi",
 );
-/** Digest/AWS4 `Authorization` parameters (comma- or space-separated, with escaped-quote support): mask the whole parameter list, stopping before following prose. */
+/** Digest/AWS4 `Authorization` parameters (comma- or space-separated, with quoted and escaped-quote support): mask the whole parameter list, stopping before closing delimiters or following prose. */
 const INLINE_DIGEST_AUTH_CRED_RE =
-	/((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Digest|AWS4-HMAC-SHA256)\b[ \t]+)(?:[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))(?:(?:[ \t]*,[ \t]*|[ \t]+)[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,]+))*/gi;
+	/((?:^|[^\w-])(?:proxy-)?authorization\s*["']?\s*:\s*(?:Digest|AWS4-HMAC-SHA256)\b[ \t]+)(?:[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:\\"(?:\\(?!").|[^"\\\n])*\\"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,"'\]}]+))(?:(?:[ \t]*,[ \t]*|[ \t]+)[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:\\"(?:\\(?!").|[^"\\\n])*\\"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,"'\]}]+))*/gi;
 /**
  * Inline cookies must contain `name=value` pairs (or a credential-shaped bare token), and the header name is matched
  * case-insensitively because HTTP header names are case-insensitive (`cookie`, `cOoKiE`, `cOOKIE`). A `/`, `?` or `&`
@@ -808,6 +831,10 @@ function redactColonSecrets(text: string): string {
 			}
 		}
 		const isQuoted = isColonValueQuoted(text, valueStart);
+		// Bare unquoted all-caps `PASS:` in markdown/review prose (`PASS: all 84 tests pass`, `- Item 1 PASS: foo.ts:42`)
+		// is a verdict/status label, not a password key; keep lowercase `pass: hunter2`, compound keys (`db_pass:`,
+		// `DB_PASS:`, `SSHPASS:`), quoted `"PASS": "secret"`, and structured `{ PASS: ... }` redacted.
+		if (key === "PASS" && !quotedKey && !structured && !isQuoted) continue;
 		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
 		// inline prose and structured JSON/object literals stop at whitespace so surrounding text is never swallowed.
 		const allowSpaces = lineStart && !structured;
@@ -923,7 +950,17 @@ export function redactCommandSecrets(text: string): string {
 			return `${prefix}[REDACTED]${trailing}`;
 		})
 		.replace(HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
-		.replace(QUOTED_HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
+		.replace(JSON_HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
+		.replace(
+			QUOTED_STRING_HEADER_CRED_RE,
+			(match: string, dq?: string, dHeader?: string, dVal?: string, sq?: string, sHeader?: string, sVal?: string) => {
+				const prefix = dq ?? sq ?? "";
+				const header = dHeader ?? sHeader ?? "";
+				const value = dVal ?? sVal ?? "";
+				if (QUOTED_AUTH_HEADER_RE.test(header) && !isQuotedAuthHeaderCredential(value)) return match;
+				return maskHeaderValue(prefix, header, value);
+			},
+		)
 		.replace(INLINE_COOKIE_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_COOKIE_BARE_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_TOKEN_HEADER_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
