@@ -383,13 +383,13 @@ export function talkToolDocs(
 	const parentDept = (parentDepartment ?? "").trim();
 	if (role === "manager") {
 		const superiorReach = parentDept
-			? `parent "${parentDept}" manager (or acting superior up to boss when vacant)`
-			: "boss (or acting superior up to boss when vacant)";
+			? `parent "${parentDept}" manager (or acting superior up to boss while superior manager seats are vacant)`
+			: "boss (or acting superior up to boss while superior manager seats are vacant)";
 		const peerReach = parentDept
-			? `peers (parent "${parentDept}" colleagues and sibling managers)`
-			: "peers (boss-direct colleagues and sibling managers)";
+			? `peers (parent "${parentDept}" colleagues and sibling managers of "${parentDept}")`
+			: "peers (boss-direct colleagues and sibling managers of other top-level departments)";
 		return {
-			description: `[model-only] Live message needing a reply (<= ${TALK_MAX_CHARS} chars; wakes idle recipients; no workflow/worktree changes — use note/board for silent rules, update_wf to amend steps, create_wf/finish_wf for workflows, report/deliver upward). Allowed: ${superiorReach}, direct subordinates (including direct sub-department managers and vacant sub-dept staff), and ${peerReach}.`,
+			description: `[model-only] Live reply message (<= ${TALK_MAX_CHARS} chars; wakes idle recipients; no state changes — use note/board for silent rules, create_wf/update_wf/finish_wf for workflows). Allowed: ${superiorReach}, direct subordinates (including direct sub-department managers and members of vacant direct sub-departments while acting down), and ${peerReach}.`,
 			promptSnippet: `Send a live message needing a reply to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars; wakes idle recipients).`,
 		};
 	}
