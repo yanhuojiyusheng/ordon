@@ -607,6 +607,8 @@ it("facts: deliver-closed tasks record the formal deliverable summary rather tha
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.setContext = async () => {};
+	// Keep the test unit-level: the real explorer reset would cold-spawn a rack process before the mocked turn runs.
+	rt.pool.resetExplorerContext = async () => ({ ok: true, skipped: true, reason: "stubbed in test" });
 
 	rt.pool.runTask = async (member) => {
 		const taskId = [...rt.assignedTasks.values()].find((rec) => rec.target === member)?.taskId;
@@ -645,9 +647,14 @@ it("facts: deliver-closed tasks record the formal deliverable summary rather tha
 	try {
 		const t1 = await rt.createTask("e1", "Inspect focus cleanup paths", "boss", undefined, { readOnly: true });
 		const t2 = await rt.createTask("e2", "Inspect pool replacement handoff", "boss", undefined, { readOnly: true });
-		await rt.settlePending(5_000);
+		// Both tasks settle asynchronously and recordFact runs during settlement, so wait for the actual completion
+		// condition (both facts on disk) instead of a one-shot settlePending snapshot.
+		let facts = readFacts(paths);
+		for (let i = 0; i < 20 && !(facts.some((f) => f.taskId === t1.taskId) && facts.some((f) => f.taskId === t2.taskId)); i += 1) {
+			await rt.settlePending(200);
+			facts = readFacts(paths);
+		}
 
-		const facts = readFacts(paths);
 		const f1 = facts.find((f) => f.taskId === t1.taskId);
 		const f2 = facts.find((f) => f.taskId === t2.taskId);
 		expect(f1?.summary).toContain("Confirmed zero dangling focus references");
