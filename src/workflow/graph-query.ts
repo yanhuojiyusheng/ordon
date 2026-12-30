@@ -50,7 +50,8 @@ import {
 import { bossVisibleMembers } from "./inject.js";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "./member-profile.js";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "./report.js";
-import type { RuntimeHost } from "./runtime-types.js";
+import type { AssignedTaskRecord, RuntimeHost } from "./runtime-types.js";
+import { hasActivePlanRecord, visiblePlanRecordsForHost } from "./tasks/plan-visibility.js";
 import {
 	collectWorkflowVerificationIds,
 	renderAwaitingSettlementWorkflowsBlock,
@@ -1166,39 +1167,39 @@ function getWfJsonForHost(
 	}
 
 	if (section === "plan") {
-		const rootRec = [...host.assignedTasks.values()].find((r) => r.target === "boss" && r.state === "active");
-		const visibleMemberNames = new Set(
-			isBoss
-				? bossVisibleMembers(team).direct.map((m) => m.name)
-				: Object.values(team.members)
-						.filter((m) => (m.department ?? "").trim() === ownerDept)
-						.map((m) => m.name),
-		);
-		const memberPlans = [...host.assignedTasks.values()]
-			.filter((r) => r.target !== "boss" && r.state === "active" && r.plan && visibleMemberNames.has(r.target))
-			.map((r) => ({
-				member: r.target,
-				taskId: r.taskId,
-				...(r.title ? { title: redactCommandSecrets(r.title) } : {}),
-				steps: r.plan!.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
-			}));
+		const projectPlan = (r: AssignedTaskRecord) => ({
+			taskId: r.taskId,
+			...(r.title ? { title: redactCommandSecrets(r.title) } : {}),
+			steps: r.plan!.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
+		});
+		let plan: NonNullable<GetWfJsonSnapshot["plan"]>;
+		if (isBoss) {
+			const visiblePlanRecords = visiblePlanRecordsForHost(host, { isBoss: true });
+			const rootRecords = visiblePlanRecords.filter((r) => r.target === "boss" && hasActivePlanRecord(r));
+			const root = rootRecords.find((r) => r.state === "active") ?? rootRecords[0];
+			plan = {
+				...(root ? { root: projectPlan(root) } : {}),
+				...(rootRecords.length > 1 ? { roots: rootRecords.map(projectPlan) } : {}),
+				members: visiblePlanRecords
+					.filter((r) => r.target !== "boss" && hasActivePlanRecord(r))
+					.map((r) => ({ member: r.target, ...projectPlan(r) })),
+			};
+		} else {
+			const visiblePlanRecords = visiblePlanRecordsForHost(host, { isBoss: false, ownerDept });
+			const rootRec = visiblePlanRecords.find((r) => r.target === "boss");
+			plan = {
+				...(rootRec?.plan ? { root: projectPlan(rootRec) } : {}),
+				members: visiblePlanRecords
+					.filter((r) => r.target !== "boss" && r.plan)
+					.map((r) => ({ member: r.target, ...projectPlan(r) })),
+			};
+		}
 		const snapshot: GetWfJsonSnapshot = {
 			schemaVersion: 1,
 			scope,
 			section: "plan",
 			generatedAt: now,
-			plan: {
-				...(rootRec?.plan
-					? {
-							root: {
-								taskId: rootRec.taskId,
-								...(rootRec.title ? { title: redactCommandSecrets(rootRec.title) } : {}),
-								steps: rootRec.plan.steps.map((s) => ({ title: redactCommandSecrets(s.title), status: s.status })),
-							},
-						}
-					: {}),
-				members: memberPlans,
-			},
+			plan,
 		};
 		return applyJsonMaxCharsBudget(snapshot, maxChars);
 	}

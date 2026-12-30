@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { pickLang } from "../../i18n/index.js";
 import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
-import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
+import { departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { resolveTaskGoal, REWORK_SECTION_MARKER, type DismissedFinding } from "../brief.js";
@@ -28,6 +28,7 @@ import {
 import { formatDuration, readTaskMetrics } from "../metrics.js";
 import { clipText, formatNumberedNotes } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
+import { bossTaskVisibility, hasActivePlanRecord, visiblePlanRecordsForHost } from "./plan-visibility.js";
 import { safeStatusNote } from "../status.js";
 import { formatDependencySummary } from "../task-deps.js";
 import { lookupTaskHistoryById, readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
@@ -488,26 +489,14 @@ export function getTaskTextForHost(
 
 	const allRecords = [...host.assignedTasks.values()];
 	const bossRecords = allRecords.filter((rec) => rec.target === "boss");
-	const visibleBossMemberNames = new Set(bossVisibleMembers(host.team).allVisible.map((m) => m.name));
-	const bossActingMembers = Object.values(host.team.members).filter(
-		(m) => m.role !== "boss" && !visibleBossMemberNames.has(m.name) && actingSuperiorOfMember(host.team, m) === "boss",
-	);
-	for (const m of bossActingMembers) visibleBossMemberNames.add(m.name);
-	const isBossActingOnTask = (rec: AssignedTaskRecord): boolean => {
-		const assignerDept = rec.assignerDepartment?.trim();
-		if (assignerDept && actingSuperiorOfDepartment(host.team, assignerDept) === "boss") return true;
-		const targetDept = host.team.members[rec.target]?.department?.trim();
-		if (targetDept && actingSuperiorOfDepartment(host.team, targetDept) === "boss") return true;
-		return false;
-	};
+	const visibility = bossTaskVisibility(host.team);
+	const { visibleBossMemberNames, bossActingMembers, isBossActingOnTask } = visibility;
 	// The boss overview shows only the tickets and states of members visible at two levels (plus tickets dispatched by boss himself or delegated to boss because a level is vacant); third-level execution details stay transparent;
 	// an explicit query by taskId (the branch above) is unrestricted, so boss can review and merge any worktree.
 	const memberRecords = allRecords.filter(
 		(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec)),
 	);
-	const visiblePlanRecords = allRecords.filter(
-		(rec) => rec.target === "boss" || visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec),
-	);
+	const visiblePlanRecords = visiblePlanRecordsForHost(host, { isBoss: true }, visibility);
 	const rawGoal = host.planState.task?.trim();
 	const section = options.section ?? "assigned";
 	const parts: string[] = [];
@@ -522,7 +511,7 @@ export function getTaskTextForHost(
 		const activePlansTitle = pickLang(lang, { en: "[ACTIVE PLANS", zh: "[活跃计划" });
 		const activePlansHeader = (count?: number): string => `${activePlansTitle}${count === undefined ? "" : ` ${count}`}]`;
 		const emptyPlan = pickLang(lang, { en: "No active plans registered.", zh: "当前没有活跃的执行计划。" });
-		const withPlan = visiblePlanRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
+		const withPlan = visiblePlanRecords.filter(hasActivePlanRecord);
 		if (withPlan.length === 0) {
 			if (rawGoal && bossRecords.length === 0) {
 				parts.push(`${goalHeader}\n${rawGoal}\n\n${activePlansHeader()}\n${emptyPlan}`);

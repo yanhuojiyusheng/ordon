@@ -641,7 +641,10 @@ export interface GetWfJsonSnapshot {
 	orchestration?: GetWfJsonOrchestration;
 	/** Boss/member plan view (populated when `section === "plan"`). */
 	plan?: {
+		/** First active Boss root plan, or the only visible root plan (kept for compatibility with single-root consumers). */
 		root?: { taskId: string; title?: string; steps: GetWfJsonPlanStep[] };
+		/** All visible Boss root plans when several root tasks are open (omitted otherwise). */
+		roots?: Array<{ taskId: string; title?: string; steps: GetWfJsonPlanStep[] }>;
 		members: Array<{ member: string; taskId: string; title?: string; steps: GetWfJsonPlanStep[] }>;
 	};
 	/** Runtime capability & dynamic restriction view (populated when `section === "capabilities"`). */

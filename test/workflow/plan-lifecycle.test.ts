@@ -11,6 +11,7 @@ import * as __load3 from "../../src/tools/member/index.js";
 import * as __load2 from "../../src/tools/member/plan.js";
 import { extractTaskGoal } from "../../src/workflow/brief.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { freshProject } from "../helpers/fixture.js";
 
 import {
@@ -683,6 +684,94 @@ it("worker with several active plans: reactivation outside git is reachable, an 
 		hold.resolve();
 		await rt.stopAndWait();
 	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("boss get_wf plan JSON covers the same visible plans as the text tree for level-two and boss-dispatched work", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-plan-json-scope-"));
+	const paths = ordonPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Mgr", role: "manager", department: "eng" },
+		{ name: "w1", codename: "Wkr", role: "worker", department: "eng" },
+		{ name: "l1", codename: "Leaf", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	rt.pool.insert = async () => "";
+	rt.pool.say = async () => {};
+	const hold = deferred<void>();
+	rt.pool.runTask = async () => {
+		await hold.promise;
+		return { status: "failed", text: "" };
+	};
+	try {
+		await rt.createTask("boss", "root task");
+		const rootPlan = rt.updatePlan("boss", {
+			steps: [
+				{ title: "root step", status: "in_progress" },
+				{ title: "root check", status: "pending" },
+			],
+		});
+		expect(rootPlan.ok, rootPlan.message).toBeTruthy();
+		const levelTwoTask = await rt.createTask("w1", "level-two task", "m1");
+		const levelTwoPlan = rt.updatePlan("w1", {
+			taskId: levelTwoTask.taskId,
+			steps: [
+				{ title: "level-two step", status: "in_progress" },
+				{ title: "level-two verify", status: "pending" },
+			],
+		});
+		expect(levelTwoPlan.ok, levelTwoPlan.message).toBeTruthy();
+
+		const directTask = await rt.createTask("l1", "boss direct task");
+		const directPlan = rt.updatePlan("l1", {
+			taskId: directTask.taskId,
+			steps: [
+				{ title: "direct step", status: "in_progress" },
+				{ title: "direct verify", status: "pending" },
+			],
+		});
+		expect(directPlan.ok, directPlan.message).toBeTruthy();
+
+		const singleRootJson = JSON.parse(rt.getWfText("boss", { section: "plan", format: "json" })) as GetWfJsonSnapshot;
+		expect(singleRootJson.plan?.root?.steps.map((s) => s.title)).toEqual(["root step", "root check"]);
+		expect(singleRootJson.plan && "roots" in singleRootJson.plan, "roots is only emitted when several root plans are visible").toBe(false);
+
+		const secondRoot = await rt.createTask("boss", "second root task");
+		const secondRootPlan = rt.updatePlan("boss", {
+			taskId: secondRoot.taskId,
+			steps: [
+				{ title: "second root step", status: "in_progress" },
+				{ title: "second root check", status: "pending" },
+			],
+		});
+		expect(secondRootPlan.ok, secondRootPlan.message).toBeTruthy();
+
+		const text = rt.getWfText("boss", { section: "plan" });
+		expect(
+			text.includes("root step") &&
+				text.includes("second root step") &&
+				text.includes("level-two step") &&
+				text.includes("direct step"),
+			text,
+		).toBeTruthy();
+
+		const json = JSON.parse(rt.getWfText("boss", { section: "plan", format: "json" })) as GetWfJsonSnapshot;
+		expect(json.plan?.root?.steps.map((s) => s.title)).toEqual(["root step", "root check"]);
+		expect(json.plan?.roots?.map((r) => r.steps.map((s) => s.title))).toEqual([
+			["root step", "root check"],
+			["second root step", "second root check"],
+		]);
+		const memberPlans = json.plan?.members ?? [];
+		expect(memberPlans.map((m) => m.member).sort()).toEqual(["l1", "w1"]);
+		expect(memberPlans.find((m) => m.member === "w1")?.steps.map((s) => s.title)).toEqual(["level-two step", "level-two verify"]);
+		expect(memberPlans.find((m) => m.member === "l1")?.steps.map((s) => s.title)).toEqual(["direct step", "direct verify"]);
+	} finally {
+		hold.resolve();
+		await rt.stopAndWait();
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });
 	}
