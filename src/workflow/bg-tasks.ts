@@ -399,9 +399,11 @@ export function extractBgCheckSummary(rawOutput: string, exitCode: number | null
 		});
 	}
 
-	// 8) Go test
-	const goOk = clean.match(/^ok\s+\S+/gm)?.length ?? 0;
-	const goFail = clean.match(/^FAIL\s+\S+/gm)?.length ?? 0;
+	// 8) Go test (`ok <pkg> 0.12s` / `ok <pkg> (cached)` / `FAIL <pkg> 0.12s` / `FAIL <pkg> [build failed]`)
+	const goOk =
+		clean.match(/^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+coverage:[^\r\n]*)?$/gm)?.length ?? 0;
+	const goFail =
+		clean.match(/^FAIL[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\[(?:build|setup) failed\])(?:[ \t]+[^\r\n]*)?$/gm)?.length ?? 0;
 	if (goOk > 0 || goFail > 0) {
 		entries.push({
 			name: "Go test",

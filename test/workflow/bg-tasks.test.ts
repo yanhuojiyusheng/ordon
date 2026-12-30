@@ -132,6 +132,26 @@ it("bg_task helpers: validates guardrails and extracts generic multi-runner chec
 	const failedSummary = extractBgCheckSummary(failedLog, 1);
 	expect(failedSummary).toContainEqual({ name: "TypeScript", status: "FAIL (2 errors)" });
 	expect(failedSummary).toContainEqual({ name: "Cargo", status: "FAIL (2 failed, 12 passed)" });
+
+	const docsAndVitestFailLog = [
+		"FAIL  Tool contracts: report.ts kind must be a required stringEnum",
+		"check:docs: 43 passed, 1 failed",
+		"FAIL  test/workflow/pool.test.ts > rejects invalid target",
+	].join("\n");
+	const docsFailSummary = extractBgCheckSummary(docsAndVitestFailLog, 1);
+	expect(docsFailSummary).toContainEqual({ name: "Docs", status: "FAIL (1 failed, 43 passed)" });
+	expect(docsFailSummary.find((e) => e.name === "Go test")).toBeUndefined();
+
+	const realGoLog = [
+		"ok  \tgithub.com/acme/ordon/pkg/core\t0.042s",
+		"ok  \tgithub.com/acme/ordon/pkg/util\t(cached)",
+		"FAIL\tgithub.com/acme/ordon/pkg/broken\t0.131s",
+		"FAIL\tgithub.com/acme/ordon/pkg/syntax [build failed]",
+	].join("\n");
+	expect(extractBgCheckSummary(realGoLog, 1)).toContainEqual({
+		name: "Go test",
+		status: "FAIL (2 failed, 2 ok)",
+	});
 });
 
 it("bg_task helpers: non-zero exit without parsed failure markers never reports PASS", () => {
