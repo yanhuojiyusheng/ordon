@@ -1270,7 +1270,15 @@ export function settleTaskOutcomeForHost(
 		host.onChange();
 		return {};
 	}
-	const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused, workflowStepUndelivered } = mutation.value;
+	const {
+		record: assigned,
+		reported: alreadyReportedDone,
+		text: settledText,
+		autoClosed,
+		keptActiveOnApiError,
+		refused,
+		workflowStepUndelivered,
+	} = mutation.value;
 	void host.syncMemberContext(target, true).catch(() => {});
 	if (refused !== undefined) {
 		if (host.pending.get(taskId) === pending) host.pending.delete(taskId);
@@ -1319,7 +1327,8 @@ export function settleTaskOutcomeForHost(
 		timeoutDetail,
 	);
 	const who = host.codenameOf(target);
-	if (!host.closing && !error && reply.trim() && !workflowStepUndelivered) {
+	const factReply = alreadyReportedDone && settledText.trim() ? settledText : reply;
+	if (!host.closing && !error && factReply.trim() && !workflowStepUndelivered) {
 		try {
 			const touchedFiles = record
 				? listChangedFiles(record.path, reviewBaseOf(record))
@@ -1334,8 +1343,8 @@ export function settleTaskOutcomeForHost(
 					taskId,
 					member: target,
 					codename: who,
-					taskText: text,
-					reply,
+					taskText: assigned.goal?.trim() || text,
+					reply: factReply,
 					reportFileName: relFactReport,
 					worktreeBranch: record?.branch,
 					touchedFiles,

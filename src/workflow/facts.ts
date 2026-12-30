@@ -29,8 +29,11 @@ const FACT_SUMMARY_MAX_CHARS = 280;
 /** Replacement for a fact whose goal was never recorded, so no `Goal: undefined` ever reaches the prompt. */
 const NO_GOAL_TEXT = "(no goal provided)";
 
+const WORKFLOW_VERDICT_PROMPT_TAIL_RE =
+	/\n+(?:Finish with deliver\(\{\s*verdict:|Optional:\s*pass deliver\(\{\s*verdict:)[\s\S]*$/;
+
 function normalizeGoal(taskText: string): string {
-	const beforeContract = taskText.split(BRIEF_TAIL_START_RE)[0] ?? taskText;
+	const beforeContract = (taskText.split(BRIEF_TAIL_START_RE)[0] ?? taskText).replace(WORKFLOW_VERDICT_PROMPT_TAIL_RE, "");
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
 	if (!flat) return NO_GOAL_TEXT;
 	const redacted = redactCommandSecrets(flat);

@@ -541,6 +541,19 @@ it("inject: an overlong board is truncated with a pointer to board.md", async ()
 	expect(isWellFormed(goalFact.goal), `normalizeGoal truncation must not leave a lone surrogate: ${JSON.stringify(goalFact.goal)}`).toBeTruthy();
 	expect(goalFact.goal.length, `normalizeGoal must not exceed the original budget: ${goalFact.goal.length}`).toBeLessThanOrEqual(72);
 
+	const verdictTailFact = buildSharedFact({
+		taskId: "t-verdict-tail",
+		member: "e1",
+		codename: "Echo",
+		taskText:
+			'Audit rack lifecycle and pause/resume paths.\n\nOptional: pass deliver({ verdict: "pass" | "fail" }) to record your conclusion in snapshot snap-123\'s Tree Provenance.',
+		reply: `## Summary\n\nAll lifecycle transitions verified clean.\n\n## Approach\n\n${"Detailed trace step. ".repeat(16)}\n\n## Verification\n\n- 42/42 passed`,
+		reportFileName: "t-verdict-tail.v1.md",
+	});
+	expect(verdictTailFact.goal).toBe("Audit rack lifecycle and pause/resume paths.");
+	expect(verdictTailFact.goal).not.toContain("Optional: pass deliver");
+	expect(verdictTailFact.summary).toContain("Summary: All lifecycle transitions verified clean.");
+
 	const baseFact = { taskId: "t-big", member: "m", codename: "c", goal: "g", summary: "S", report: "r.md", at: 1 };
 	const summaryStart = formatFacts([baseFact]).indexOf("S");
 	expect(summaryStart, "the probe must locate where summary starts in the fact line").toBeGreaterThan(0);
@@ -579,6 +592,71 @@ it("facts: missing or malformed goal/report fields degrade to safe text instead 
 	expect(rendered.includes("undefined"), `no undefined may reach the prompt: ${rendered}`).toBe(false);
 	expect(rendered.includes("Goal: (no goal provided)")).toBe(true);
 	expect(rendered.includes("t-good.md")).toBe(true);
+});
+
+it("facts: deliver-closed tasks record the formal deliverable summary rather than turn-1 orientation chatter or dropping silent completions", async () => {
+	const { dir, paths, team } = freshProject("facts-deliver-summary-");
+	const { readFacts } = __load4;
+	hireMembers(team, paths, [
+		{ name: "e1", codename: "Echo", role: "explorer", department: "" },
+		{ name: "e2", codename: "Nova", role: "explorer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-facts-deliver", deliverToBoss: () => {} });
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setContext = async () => {};
+
+	const taskIdsByMember = new Map<string, string>();
+	rt.pool.runTask = async (member) => {
+		const taskId = taskIdsByMember.get(member)!;
+		if (member === "e1") {
+			await rt.handleMemberRpc("e1", {
+				kind: "deliver",
+				requestId: "del-e1",
+				generation: 1,
+				taskId,
+				fields: {
+					summary: "Confirmed zero dangling focus references after fire and recall.",
+					verification: "vitest run runtime-focus-lifecycle (12/12 passed)",
+				},
+				body: "## Summary\n\nConfirmed zero dangling focus references after fire and recall.\n\n## Verification\n\nvitest run runtime-focus-lifecycle (12/12 passed)",
+				expectedVersion: 1,
+			});
+			return { status: "done", text: "I'll start by orienting myself in the repo and reading the task context." };
+		}
+		await rt.handleMemberRpc("e2", {
+			kind: "deliver",
+			requestId: "del-e2",
+			generation: 1,
+			taskId,
+			fields: {
+				summary: "Verified pool queue handoff under same-batch replacement.",
+			},
+			body: "## Summary\n\nVerified pool queue handoff under same-batch replacement.",
+			expectedVersion: 1,
+		});
+		return { status: "done", text: "" };
+	};
+
+	try {
+		const t1 = await rt.createTask("e1", "Inspect focus cleanup paths", "boss", undefined, { readOnly: true });
+		taskIdsByMember.set("e1", t1.taskId);
+		const t2 = await rt.createTask("e2", "Inspect pool replacement handoff", "boss", undefined, { readOnly: true });
+		taskIdsByMember.set("e2", t2.taskId);
+		await rt.settlePending(5_000);
+
+		const facts = readFacts(paths);
+		const f1 = facts.find((f) => f.taskId === t1.taskId);
+		const f2 = facts.find((f) => f.taskId === t2.taskId);
+		expect(f1?.summary).toContain("Confirmed zero dangling focus references");
+		expect(f1?.summary).not.toContain("orienting myself");
+		expect(f2?.summary).toContain("Verified pool queue handoff");
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+	}
 });
 
 it("inject: payload escaping prevents early tag closing", () => {
