@@ -362,6 +362,7 @@ it("task-model/bug7-stop-clears-tasks: /ordon stop clears cancelled active/queue
 		expect(!w1State.includes(t1.taskId) && !w1State.includes(t2.taskId) && w1State.includes(t0.taskId), `the w1 [TASKS] block should not keep cancelled tasks:\n${w1State}`).toBeTruthy();
 
 		// 4) stop w2: with no pending_review, the re-anchor should restore "No tasks for now; you may stay idle.".
+		pushed.length = 0;
 		const stopW2 = await rt.stopWork("w2");
 		expect(stopW2.ok, `stop w2 should succeed: ${stopW2.message}`).toBeTruthy();
 		expect(rt.assignedTasksOf("w2").length, "all of w2's cancelled tasks should be cleared").toBe(0);

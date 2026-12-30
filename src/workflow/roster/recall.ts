@@ -568,6 +568,13 @@ export async function stopWorkForHost(host: RuntimeHost, target: string): Promis
 			targets,
 		};
 	})
+		.then(async (res) => {
+			if (res.ok && !host.stopped) {
+				// Push the post-cleanup re-anchored `[TASKS]` state block now that `clearStoppedLedgerForHost` has removed cancelled tasks.
+				await Promise.allSettled(names.map((name) => host.syncMemberContext(name, true).catch(() => {})));
+			}
+			return res;
+		})
 		.catch((error: Error) => ({ ok: false, message: error.message }));
 }
 
