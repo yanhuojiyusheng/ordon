@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Member `[BOARD]` updates moved to `lazyScope` to protect in-flight prefix caches**: Received superior/department/workflow `[BOARD]` updates on members now land in `lazyScope` (riding along for free on new dispatches, compactions, or the 33-turn fallback) instead of strong `scope`, preventing a single `board` write from simultaneously invalidating the hot prefix cache of every in-flight subordinate; use `update_wf`, `note`, or `talk` when an active member must see an update immediately.
 - **Per-member release and empty-pool dissolution for temporary pools**: Standalone temporary pool members now auto-release individually once their own tasks finish (claiming queued pool tasks first and keeping the last member while a live workflow still waits on the pool), and standalone temporary pools auto-dissolve once empty (via per-member auto-release, `pool remove`, or `fire`). Use standing (non-temporary) pools for reusable multi-round work; pools inside temporary departments continue to follow their temporary department lifecycle.
 
 ### Fixed

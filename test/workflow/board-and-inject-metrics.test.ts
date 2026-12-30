@@ -1105,11 +1105,12 @@ it("scoped-board: layered board reads/writes, scheme A injection (leaves get no 
 			const w1EmptyOwn = rt.memberContextOf("w1");
 			expect(!w1EmptyOwn!.state.includes("[BOARD]") && !w1EmptyOwn!.state.includes("root goal") && !w1EmptyOwn!.state.includes("root body secret detail A"), `an L1 ordinary member must not see the superior board while its department board is empty: ${w1EmptyOwn!.state}`).toBeTruthy();
 
-			// Editing root board body changes m1's strong scope immediately, while w1 is completely unaffected
+			// Editing root board body changes m1's lazyScope (preserving hot prefix cache), while w1 is completely unaffected
 			rt.writeBoard("# root goal\nroot body now detail B\n## root red line\nstill never push on your own");
 			const m1AfterRootEdit = rt.memberContextOf("m1");
 			const w1AfterRootEdit = rt.memberContextOf("w1");
-			expect(m1AfterRootEdit!.scope, "a root board body change must immediately change the L1 manager strong scope").not.toBe(m1BeforeRootEdit!.scope);
+			expect(m1AfterRootEdit!.scope, "a root board edit must keep the L1 manager strong scope intact (cache preserved)").toBe(m1BeforeRootEdit!.scope);
+			expect(m1AfterRootEdit!.lazyScope, "a root board edit must land in the L1 manager lazyScope").not.toBe(m1BeforeRootEdit!.lazyScope);
 			expect(m1AfterRootEdit!.state.includes("root body now detail B"), `L1 managers must see the latest root board body: ${m1AfterRootEdit!.state}`).toBeTruthy();
 			expect(w1AfterRootEdit!.scope === w1EmptyOwn!.scope && w1AfterRootEdit!.lazyScope === w1EmptyOwn!.lazyScope, "a root board change must not affect ordinary department members' cache").toBeTruthy();
 
@@ -1128,25 +1129,28 @@ it("scoped-board: layered board reads/writes, scheme A injection (leaves get no 
 			expect(m1AfterOwnEdit!.lazyScope, "a manager editing its own department board must land in its own lazyScope").not.toBe(m1AfterRootEdit!.lazyScope);
 			expect(m1AfterOwnEdit!.state.includes("Superior board (root board):") && m1AfterOwnEdit!.state.includes("This department board (研发部):") && m1AfterOwnEdit!.state.includes("研发 detail body"), `an L1 manager must see both the full superior board and its own department board: ${m1AfterOwnEdit!.state}`).toBeTruthy();
 
-			// w1 (L1 ordinary worker): sees ONLY the L1 department board (no root board); strong scope changes immediately
+			// w1 (L1 ordinary worker): sees ONLY the L1 department board (no root board); updates lazyScope without piercing hot prefix cache
 			const w1AfterDeptEdit = rt.memberContextOf("w1");
-			expect(w1AfterDeptEdit!.scope, "a department board change must immediately change that department's ordinary member scope").not.toBe(w1AfterRootEdit!.scope);
+			expect(w1AfterDeptEdit!.scope, "a department board edit must keep ordinary member strong scope intact (cache preserved)").toBe(w1AfterRootEdit!.scope);
+			expect(w1AfterDeptEdit!.lazyScope, "a department board change must land in that department's ordinary member lazyScope").not.toBe(w1AfterRootEdit!.lazyScope);
 			expect(w1AfterDeptEdit!.state.includes("研发 detail body") && !w1AfterDeptEdit!.state.includes("root goal"), `an L1 ordinary member must see only its department board, never the root board: ${w1AfterDeptEdit!.state}`).toBeTruthy();
 
-			// m2 (L2 sitting manager): sees the L1 department full text (strong scope changes), never the root board; w2 (L2 ordinary worker) still sees nothing until the L2 sub-department board is written
+			// m2 (L2 sitting manager): sees the L1 department full text (lazyScope changes), never the root board; w2 (L2 ordinary worker) still sees nothing until the L2 sub-department board is written
 			const m2AfterL1Edit = rt.memberContextOf("m2");
-			expect(m2AfterL1Edit!.scope, "an L1 board change must immediately change the L2 manager strong scope").not.toBe(m2Before!.scope);
+			expect(m2AfterL1Edit!.scope, "an L1 board edit must keep the L2 manager strong scope intact").toBe(m2Before!.scope);
+			expect(m2AfterL1Edit!.lazyScope, "an L1 board change must land in the L2 manager lazyScope").not.toBe(m2Before!.lazyScope);
 			expect(m2AfterL1Edit!.state.includes('Superior board (superior "研发部" board):') && m2AfterL1Edit!.state.includes("研发 detail body") && !m2AfterL1Edit!.state.includes("root goal"), `an L2 manager must see the L1 full text, not the root board: ${m2AfterL1Edit!.state}`).toBeTruthy();
 			expect(!rt.memberContextOf("w2")!.state.includes("研发 detail body"), "an L2 ordinary member must not see the L1 board").toBeTruthy();
 
-			// Writing the L2 sub-department board: w2 sees ONLY the L2 sub-department board (strong scope changes); m2 keeps its strong scope and updates lazyScope
+			// Writing the L2 sub-department board: w2 sees ONLY the L2 sub-department board (lazyScope changes); m2 keeps its strong scope and updates lazyScope
 			rt.writeDepartmentBoard("前端组", "前端组 own-level body: build the status bar first");
 			const m2AfterOwnEdit = rt.memberContextOf("m2");
 			const w2After = rt.memberContextOf("w2");
 			expect(m2AfterOwnEdit!.scope, "an L2 manager editing its own department board must not break its own strong scope").toBe(m2AfterL1Edit!.scope);
 			expect(m2AfterOwnEdit!.lazyScope, "an L2 manager editing its own department board lands in lazyScope").not.toBe(m2AfterL1Edit!.lazyScope);
 			expect(w2After!.state.includes("前端组 own-level body: build the status bar first") && !w2After!.state.includes("研发 detail body") && !w2After!.state.includes("root goal"), `an L2 ordinary member must see only its own-level board: ${w2After!.state}`).toBeTruthy();
-			expect(w2After!.scope, "an ordinary member's scope must change once its own-level board is written").not.toBe(w2Before!.scope);
+			expect(w2After!.scope, "an ordinary member's strong scope stays intact when its own-level board is written").toBe(w2Before!.scope);
+			expect(w2After!.lazyScope, "an ordinary member's lazyScope must change once its own-level board is written").not.toBe(w2Before!.lazyScope);
 
 			// buildMemberState enforces leaf isolation even if a caller passes parentBoard for a non-manager worker
 			const leafBuilt = buildMemberState({ member: team.members.w1!, team, statuses: [], board: "direct board", parentBoard: "superior board that must never show up", tasks: [] });

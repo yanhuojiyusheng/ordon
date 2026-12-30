@@ -1158,15 +1158,15 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 	}
 
  // Member-side two-layer scope plus cache-preserving convergence metadata:
- // - strong-consistency scope: own role/department, personal handover notes, received board text (for leaf members: own level's board at BOARD_MAX_CHARS; for sitting managers: superior board at BOARD_MAX_CHARS) and actionable tasks (active/queued) changes enter scope;
- // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, a sitting manager's own department board (MANAGER_OWN_BOARD_MAX_CHARS, so self-edits never pierce own cache) and pending_review ids ride along plus the 33-round fallback;
+ // - strong-consistency scope: own role/department, personal/task handover notes ([NOTES]), and actionable tasks (active/queued) changes enter scope;
+ // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, ALL [BOARD] views (superior/team/dept/workflow boards plus a sitting manager's own department board — so superior board edits never broadcast-pierce every in-flight subordinate's hot prefix cache; newly dispatched tasks still re-anchor immediately via [TASKS]), and pending_review ids ride along on free windows plus the 33-round fallback;
  // - taskScopeBase / taskScopeEntries: only record the slot-independent contract fingerprint of the non-task baseline and active/queued tasks,
  // letting LiveContext recognize "report(done) / finish_wf(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
  // - [FACTS] and [PLAN] enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
 	const reviewTasks = tasks.filter((t) => t.state === "pending_review");
-	const strongBoardSig = renderedSignature(strongBoardRaw, BOARD_MAX_CHARS);
+	const receivedBoardSig = renderedSignature(strongBoardRaw, BOARD_MAX_CHARS);
 	const lazyOwnBoardSig = isHead ? renderedSignature(board, MANAGER_OWN_BOARD_MAX_CHARS) : "";
 	// Project [NOTES]'s truncation hint only points at the file without a count: a pure length change must not drift.
 	// With task notes present the block renders the truncated `combinedNotes` (task sections first), so the project-notes part
@@ -1179,7 +1179,6 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 		dept,
 		tasksFault ? "ledger:corrupt" : "ledger:ok",
 		projectNotesSig,
-		strongBoardSig,
 	].join("|");
 	const taskScopeEntries: Record<string, string> = {};
 	for (const t of actionableTasks) {
@@ -1210,6 +1209,7 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 		isHead ? poolsSigOf(team, dept) : "",
   // The parent task title is rendered only for Current ("parent task: ... - title"); the other entries cannot see it.
 		slots.current?.parentTitle ?? "",
+		receivedBoardSig,
 		lazyOwnBoardSig,
 		reviewTasks.map((t) => t.taskId).join(","),
 	].join("|");

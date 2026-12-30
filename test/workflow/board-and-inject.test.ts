@@ -1304,7 +1304,8 @@ it("cache: the state block anchors at the tail by default, and member live state
 		board: "baseline B",
 		tasks: [{ taskId: "t-1", assigner: "boss", assignerLabel: "boss", state: "active", text: "fix the docs" }],
 	});
-	expect(mBoardChanged.scope, "a global board [BOARD] change must enter the member strongly consistent scope and re-anchor immediately").not.toBe(mBase.scope);
+	expect(mBoardChanged.scope, "a board [BOARD] edit must not break an in-flight member's strongly consistent scope").toBe(mBase.scope);
+	expect(mBoardChanged.lazyScope, "a board [BOARD] edit must land in the member lazyScope (ride along + 33-turn fallback)").not.toBe(mBase.lazyScope);
 	const teamWithNewPeer = {
 		...team,
 		departments: [{ name: "docs", manager: "m1", members: ["m1", "w1", "w2"] }],
