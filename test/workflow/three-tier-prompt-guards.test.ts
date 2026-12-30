@@ -249,7 +249,9 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(keys).not.toContain("fromWfId");
 		const props = schema.properties as Record<string, { description?: string }>;
 		expect(props.target?.description).toContain("[single]");
-		expect(props.goal?.description).toBeUndefined();
+		expect(props.title?.description).toBeTruthy();
+		expect(props.goal?.description).toBeTruthy();
+		expect(props.context?.description).toBeTruthy();
 		expect(props.writeScope?.description).toBeUndefined();
 	}
 });

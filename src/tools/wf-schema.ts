@@ -81,18 +81,11 @@ function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 				...(targetDescription ? { description: targetDescription } : {}),
 			}),
 		),
-		goal: Type.Optional(
-			Type.String({
-				minLength: 1,
-				...d("Core objective (required unless independent=true)"),
-			}),
-		),
 		files: Type.Optional(Type.Array(Type.String(), d("Read-only reference paths or file:line"))),
 		writeScope: Type.Optional(describe ? writeScopeShorthandSchema : bareWriteScopeSchema),
 		readOnly: Type.Optional(
 			Type.Boolean(d("Read-only step (auto-true for reviewer/explorer/independent)")),
 		),
-		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
 		refs: Type.Optional(
 			Type.Array(
 				Type.String({ minLength: 1 }),
@@ -117,7 +110,14 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 	const d = (description: string) => (describe ? { description } : {});
 	return {
 		...makeAgentStepBaseProps(describe, targetDescription),
+		goal: Type.Optional(
+			Type.String({
+				minLength: 1,
+				...d("Core objective (required unless independent=true)"),
+			}),
+		),
 		title: Type.Optional(Type.String(d("Short step title (<=20 chars)"))),
+		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
 	};
 }
 
@@ -322,6 +322,19 @@ const commonCreateWfProps = {
 		Type.String({
 			minLength: 1,
 			description: "Workflow title (<=48 chars; on 1-node shortcut also sets the step title)",
+		}),
+	),
+	goal: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"Overall workflow goal (in graph mode, shown to all agent nodes for reference while each node completes its own step goal; on 1-node shortcut, the step's core objective)",
+		}),
+	),
+	context: Type.Optional(
+		Type.String({
+			description:
+				"Shared workflow context (in graph mode, prepended to non-independent agent nodes; on 1-node shortcut, the step's extra facts)",
 		}),
 	),
 	parentWfId: Type.Optional(
@@ -969,17 +982,51 @@ const FORBIDDEN_CREATE_WF_KEYS: Readonly<Record<string, string>> = {
 
 const TOP_SINGLE_ONLY_KEYS = [
 	"target",
-	"goal",
 	"files",
 	"writeScope",
 	"readOnly",
-	"context",
 	"refs",
 	"isolate",
 	"snapshotId",
 	"contextMode",
 	"independent",
 ] as const;
+
+export const WORKFLOW_GOAL_HEADER =
+	"[WORKFLOW GOAL — overall objective for reference; complete only your assigned step goal]";
+
+/**
+ * Layer workflow-level `goal` and `context` onto Agent nodes in a `nodes` graph:
+ * - `goal`: prepended with `WORKFLOW_GOAL_HEADER` to ALL Agent nodes (including `independent: true` clean-room nodes).
+ * - `context`: prepended ONLY to non-`independent` Agent nodes (preserving clean-room isolation).
+ * - `{ run }` and pure `{ join }` nodes are skipped untouched.
+ */
+export function applyWorkflowTopSharedContext(
+	nodes: Record<string, GraphNodeInput>,
+	shared: { goal?: string; context?: string },
+): Record<string, GraphNodeInput> {
+	const topGoal = shared.goal?.trim() || undefined;
+	const topContext = shared.context?.trim() || undefined;
+	if (!topGoal && !topContext) return nodes;
+	const goalBlock = topGoal ? `${WORKFLOW_GOAL_HEADER}\n${topGoal}` : undefined;
+	const out: Record<string, GraphNodeInput> = Object.create(null);
+	for (const [id, node] of Object.entries(nodes)) {
+		const isRun = node.run !== undefined;
+		const isPureJoin = node.run === undefined && node.target === undefined && node.join !== undefined;
+		if (isRun || isPureJoin) {
+			out[id] = node;
+			continue;
+		}
+		const existing = node.context?.trim() ?? "";
+		const segments: string[] = [];
+		if (goalBlock && !existing.includes(goalBlock)) segments.push(goalBlock);
+		if (topContext && node.independent !== true && !existing.includes(topContext)) segments.push(topContext);
+		if (existing) segments.push(existing);
+		const merged = segments.join("\n\n") || undefined;
+		out[id] = merged !== undefined ? { ...node, context: merged } : node;
+	}
+	return out;
+}
 
 const BOSS_SELF_TARGETS = new Set(["boss", "self", "me"]);
 const RESERVED_PRESET_NAMES = new Set(["__proto__", "constructor", "prototype"]);
@@ -1577,6 +1624,8 @@ export type NormalizedCreateWfRequest =
 			nodes: Record<string, GraphNodeInput>;
 			presets?: Record<string, NormalizedWfPreset>;
 			nodeUses?: Record<string, string>;
+			workflowGoal?: string;
+			workflowContext?: string;
 			edges?: GraphEdgeInput[];
 			output?: string[];
 			overrideManager?: boolean;
@@ -1679,6 +1728,8 @@ export function normalizeCreateWfRequest(
 			}
 			const normalizedPresets = hasPresets ? validateAndNormalizePresets(raw.presets) : undefined;
 			const parsed = parseCreateNodesWithPresets(rawNodes, normalizedPresets, true);
+			const topGoal = raw.goal?.trim() || undefined;
+			const topContext = raw.context?.trim() || undefined;
 			const coercedEdges: GraphEdgeInput[] =
 				typeof raw.edges === "string"
 					? raw.edges.trim()
@@ -1695,6 +1746,8 @@ export function normalizeCreateWfRequest(
 				nodes: parsed.nodes,
 				...(parsed.presets ? { presets: parsed.presets } : {}),
 				...(parsed.nodeUses ? { nodeUses: parsed.nodeUses } : {}),
+				...(topGoal ? { goal: topGoal } : {}),
+				...(topContext ? { context: topContext } : {}),
 				...(coercedEdges.length ? { edges: coercedEdges } : {}),
 				...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 				...(output?.length ? { output } : {}),
@@ -1767,6 +1820,11 @@ export function normalizeCreateWfRequest(
 		// node fields can serve as base); fresh graphs and full-reshape reworks expand immediately here.
 		const deferForReworkPartialPatch = Boolean(wfId && raw.edges === undefined && raw.output === undefined);
 		const parsed = parseCreateNodesWithPresets(rawNodes, normalizedPresets, deferForReworkPartialPatch);
+		const topGoal = raw.goal?.trim() || undefined;
+		const topContext = raw.context?.trim() || undefined;
+		const finalNodes = deferForReworkPartialPatch
+			? parsed.nodes
+			: applyWorkflowTopSharedContext(parsed.nodes, { goal: topGoal, context: topContext });
 		const coercedEdges: GraphEdgeInput[] =
 			typeof raw.edges === "string"
 				? raw.edges.trim()
@@ -1780,9 +1838,11 @@ export function normalizeCreateWfRequest(
 			...(wfId ? { wfId } : {}),
 			...(name ? { name } : {}),
 			...(parentWfId ? { parentWfId } : {}),
-			nodes: parsed.nodes,
+			nodes: finalNodes,
 			...(parsed.presets ? { presets: parsed.presets } : {}),
 			...(parsed.nodeUses ? { nodeUses: parsed.nodeUses } : {}),
+			...(deferForReworkPartialPatch && topGoal ? { workflowGoal: topGoal } : {}),
+			...(deferForReworkPartialPatch && topContext ? { workflowContext: topContext } : {}),
 			...(coercedEdges.length ? { edges: coercedEdges } : {}),
 			...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
 			...(output?.length ? { output } : {}),

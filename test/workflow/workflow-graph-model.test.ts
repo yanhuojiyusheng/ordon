@@ -134,14 +134,55 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		expect(graph.mode).toBe("graph");
 		if (graph.mode === "graph") expect(Object.keys(graph.nodes)).toEqual(["a", "b"]);
 
-		// Unified top-level `title` sets workflow name in graph mode (and legacy `name` stays silently compatible).
-		const titledGraph = normalizeCreateWfRequest(
-			{ nodes: { a: { target: "w1", goal: "A" } }, title: "Unified workflow title" },
+		// Unified top-level `title`, `goal`, and `context` work naturally in graph mode:
+		// - `goal` is prepended with the overall-reference header to ALL agent nodes (including independent clean-room nodes);
+		// - `context` is prepended ONLY to non-independent agent nodes;
+		// - `{ run }` and `{ join }` nodes remain untouched.
+		const sharedGraph = normalizeCreateWfRequest(
+			{
+				title: "Cost fixes",
+				goal: "Fix cost accounting defects D1 and D2 with regression tests.",
+				context: "Run targeted vitest only; do not edit CHANGELOG.md.",
+				presets: {
+					base: { instructions: "Verify edge cases carefully." },
+				},
+				nodes: {
+					work: { target: "w1", goal: "Fix D1+D2 in src/workflow/metrics.ts", use: "base", context: "Own note" },
+					check: { run: ["pnpm vitest run test/a.test.ts"], title: "Unit gate" },
+					blind: { target: "e1", independent: true },
+					done: { join: "all", title: "All checks" },
+				},
+				edges: ["work -> check -> blind -> done"],
+			},
 			{ allowBossRoot: true },
 		);
-		expect(titledGraph.mode).toBe("graph");
-		if (titledGraph.mode === "graph") expect(titledGraph.name).toBe("Unified workflow title");
+		expect(sharedGraph.mode).toBe("graph");
+		if (sharedGraph.mode === "graph") {
+			expect(sharedGraph.name).toBe("Cost fixes");
+			expect(sharedGraph.nodes.work?.goal).toBe("Fix D1+D2 in src/workflow/metrics.ts");
+			expect(sharedGraph.nodes.work?.context).toContain("[WORKFLOW GOAL — overall objective for reference; complete only your assigned step goal]");
+			expect(sharedGraph.nodes.work?.context).toContain("Fix cost accounting defects D1 and D2");
+			expect(sharedGraph.nodes.work?.context).toContain("Run targeted vitest only");
+			expect(sharedGraph.nodes.work?.context).toContain("[SHARED REQUIREMENTS]\nVerify edge cases carefully.");
+			expect(sharedGraph.nodes.work?.context).toContain("Own note");
+			// Order: [WORKFLOW GOAL] -> top context -> preset instructions -> own context.
+			const workCtx = sharedGraph.nodes.work?.context ?? "";
+			expect(workCtx.indexOf("[WORKFLOW GOAL")).toBeLessThan(workCtx.indexOf("Run targeted vitest only"));
+			expect(workCtx.indexOf("Run targeted vitest only")).toBeLessThan(workCtx.indexOf("[SHARED REQUIREMENTS]"));
+			expect(workCtx.indexOf("[SHARED REQUIREMENTS]")).toBeLessThan(workCtx.indexOf("Own note"));
+			// Independent clean-room node sees overall workflow goal reference, NEVER shared implementation context.
+			expect(sharedGraph.nodes.blind?.context).toContain("[WORKFLOW GOAL");
+			expect(sharedGraph.nodes.blind?.context).toContain("Fix cost accounting defects D1 and D2");
+			expect(sharedGraph.nodes.blind?.context).not.toContain("Run targeted vitest only");
+			// Run and join nodes stay untouched and compile cleanly.
+			expect(sharedGraph.nodes.check?.context).toBeUndefined();
+			expect(sharedGraph.nodes.done?.context).toBeUndefined();
+			const compiled = compileWorkflowComponents({ nodes: sharedGraph.nodes, edges: sharedGraph.edges }, compileOpts());
+			expect(compiled).toHaveLength(1);
+			expect(compiled[0]?.nodes.check?.title).toBe("Unit gate");
+		}
 
+		// Legacy `name` stays silently compatible as top-level fallback.
 		const legacyNamedGraph = normalizeCreateWfRequest(
 			{ nodes: { a: { target: "w1", goal: "A" } }, name: "Legacy workflow name" },
 			{ allowBossRoot: true },
@@ -149,13 +190,13 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		expect(legacyNamedGraph.mode).toBe("graph");
 		if (legacyNamedGraph.mode === "graph") expect(legacyNamedGraph.name).toBe("Legacy workflow name");
 
-		// Mutual exclusion: nodes + other top-level single-node fields must fail closed (never silently dropped).
+		// Mutual exclusion: nodes + single-only top-level fields must fail closed (never silently dropped).
 		expect(() =>
 			normalizeCreateWfRequest(
-				{ nodes: { a: { target: "w1", goal: "A" } }, context: "stray", isolate: false },
+				{ nodes: { a: { target: "w1", goal: "A" } }, files: ["a.ts"], isolate: false },
 				{ allowBossRoot: true },
 			),
-		).toThrow(/cannot combine nodes with top-level single-node field\(s\) \(context, isolate\)/);
+		).toThrow(/cannot combine nodes with top-level single-node field\(s\) \(files, isolate\)/);
 		expect(() =>
 			normalizeCreateWfRequest(
 				{ target: "w1", goal: "A", edges: ["a -> b"] },
@@ -209,7 +250,7 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 	it("returns self-healing 1-line examples on common graph authoring mistakes", () => {
 		expect(() =>
 			normalizeCreateWfRequest(
-				{ nodes: { a: { target: "w1", goal: "A" } }, goal: "stray" },
+				{ nodes: { a: { target: "w1", goal: "A" } }, target: "w1" },
 				{ allowBossRoot: true },
 			),
 		).toThrow(/edges: \["work -> gate"\]/);

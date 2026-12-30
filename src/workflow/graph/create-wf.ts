@@ -9,6 +9,7 @@ import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js"
 import { findMember } from "../../team/team.js";
 import type { Team } from "../../team/types.js";
 import {
+	applyWorkflowTopSharedContext,
 	expandNodesWithPresets,
 	normalizeCreateWfRequest,
 	type BossCreateWfParams,
@@ -791,7 +792,10 @@ export async function createWfForHost(
 				}
 			}
 			try {
-				finalNodes = mergePartialWorkflowNodes(baseNodes, req.nodes, req.presets, req.nodeUses);
+				finalNodes = applyWorkflowTopSharedContext(
+					mergePartialWorkflowNodes(baseNodes, req.nodes, req.presets, req.nodeUses),
+					{ goal: req.goal, context: req.context },
+				);
 			} catch (error) {
 				return { ok: false, message: `Refused: ${(error as Error).message}` };
 			}
@@ -893,13 +897,18 @@ export async function createWfForHost(
 		if (actorReadScope.canOwnWorkflow(reworkExisting)) {
 			const base = cloneLiveWorkflowDefinitionNodes(reworkExisting);
 			try {
-				const mergedNodes = mergePartialWorkflowNodes(base.nodes, req.nodes, req.presets, req.nodeUses);
+				const mergedNodes = applyWorkflowTopSharedContext(
+					mergePartialWorkflowNodes(base.nodes, req.nodes, req.presets, req.nodeUses),
+					{ goal: req.workflowGoal, context: req.workflowContext },
+				);
 				req = {
 					...req,
 					...(req.name ? {} : base.name ? { name: base.name } : {}),
 					nodes: mergedNodes,
 					presets: undefined,
 					nodeUses: undefined,
+					workflowGoal: undefined,
+					workflowContext: undefined,
 					...(base.edges?.length ? { edges: base.edges } : {}),
 					...(base.output?.length ? { output: base.output } : {}),
 				};
@@ -909,13 +918,16 @@ export async function createWfForHost(
 			}
 		}
 	}
-	if (!mergedReworkPartialPatch && req.presets && req.nodeUses) {
+	if (!mergedReworkPartialPatch && ((req.presets && req.nodeUses) || req.workflowGoal || req.workflowContext)) {
 		try {
+			const expanded = req.presets && req.nodeUses ? expandNodesWithPresets(req.nodes, req.presets, req.nodeUses) : req.nodes;
 			req = {
 				...req,
-				nodes: expandNodesWithPresets(req.nodes, req.presets, req.nodeUses),
+				nodes: applyWorkflowTopSharedContext(expanded, { goal: req.workflowGoal, context: req.workflowContext }),
 				presets: undefined,
 				nodeUses: undefined,
+				workflowGoal: undefined,
+				workflowContext: undefined,
 			};
 		} catch (error) {
 			return { ok: false, message: `Refused: ${(error as Error).message}` };
