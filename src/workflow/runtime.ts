@@ -1403,31 +1403,33 @@ export class OrdonRuntime {
 		return this.tasks.cancelTasks(targets);
 	}
 
-	private stopScheduling(): void {
+	private stopScheduling(persist = true): void {
 		// // First line, set before `stopped/closing`: the persistence path bypasses `queueHandover` (which both flags gate),
 		// // and `flushActiveDurations()` depends on `persistMemberActiveMs()` (it returns early once `closing=true`);
 		// // releasing this instance's non-paused worktreeClaim first also stops the isolated directory from staying locked long after a same-process session switch or shutdown.
 		unregisterRuntimeInstance(this.instanceId);
-		if (!this.pause.isPaused) this.tasks.releaseOwnWorktreeClaims();
-		this.roster.preserveFollowUps();
-		// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
-		// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps. It must run BEFORE the parking below: a failed book write
-		// re-enters the item into the batchers, and parking afterwards is the only chance to keep its original text instead of a generic recovery notice.
-		this.delivery.preserveWaitBarriers(this.waitInspector.takeReloadPreservedBarrierOwners());
-		// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
-		// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
-		// at the next startup.
-		try {
-			this.persistBossBuffer();
-		} catch {
+		if (persist) {
+			if (!this.pause.isPaused) this.tasks.releaseOwnWorktreeClaims();
+			this.roster.preserveFollowUps();
+			// Member-side barriers have no replay channel of their own: persist their buffered receipts into the durable handover book before the gate closes,
+			// otherwise a stop would drop an acceptance notice whose marker the ledger still keeps. It must run BEFORE the parking below: a failed book write
+			// re-enters the item into the batchers, and parking afterwards is the only chance to keep its original text instead of a generic recovery notice.
+			this.delivery.preserveWaitBarriers(this.waitInspector.takeReloadPreservedBarrierOwners());
+			// Boss undelivered entries have their own durable channel: park them before the batchers are cleared below, so a stop neither loses a receipt
+			// nor leaves the ledger marker dangling. Member leftovers that could not reach the handover book are parked in the deferred file and re-routed once
+			// at the next startup.
+			try {
+				this.persistBossBuffer();
+			} catch {
+				this.delivery.persistLeftoverMemberBuffers();
+			}
+			// A failed buffer write restores the entries into the replay queue, which the quit branch drops: park identical copies for the next startup.
+			const leftoverBoss = this.bossBuffer.peekReplayedBoss();
+			if (leftoverBoss.length > 0) this.delivery.persistBossCopies(leftoverBoss);
 			this.delivery.persistLeftoverMemberBuffers();
+			this.tasks.flushPendingBossMetrics();
+			this.tracker.flushActiveDurations();
 		}
-		// A failed buffer write restores the entries into the replay queue, which the quit branch drops: park identical copies for the next startup.
-		const leftoverBoss = this.bossBuffer.peekReplayedBoss();
-		if (leftoverBoss.length > 0) this.delivery.persistBossCopies(leftoverBoss);
-		this.delivery.persistLeftoverMemberBuffers();
-		this.tasks.flushPendingBossMetrics();
-		this.tracker.flushActiveDurations();
 		this.started = false;
 		this.stopped = true;
 		this.closing = true;
@@ -1449,7 +1451,7 @@ export class OrdonRuntime {
 		// // The quit branch still drops it for now; that is left to a later scope.
 		this.cancelTasks();
 		this.acceptanceRunner.cancelAll();
-		this.bgTasks.cancelAll("runtime stopped");
+		this.bgTasks.cancelAll("runtime stopped", { persist });
 		this.gateQueue.clear();
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -1459,8 +1461,8 @@ export class OrdonRuntime {
 		this.worktrees.releaseAllLocks();
 	}
 
-	stop(): void {
-		this.stopScheduling();
+	stop(options?: { persist?: boolean }): void {
+		this.stopScheduling(options?.persist !== false);
 		this.pool.shutdown();
 		this.releaseCheckoutLocks();
 		this.releaseTaskSession?.();
@@ -1468,8 +1470,8 @@ export class OrdonRuntime {
 	}
 
 	/** /** Close the gate, cancel tasks and wait until every rack process has really exited (used by `/ordon clear`, report M2). */
-	async stopAndWait(): Promise<void> {
-		this.stopScheduling();
+	async stopAndWait(options?: { persist?: boolean }): Promise<void> {
+		this.stopScheduling(options?.persist !== false);
 		try {
 			await this.pool.shutdownAndWait();
 		} finally {

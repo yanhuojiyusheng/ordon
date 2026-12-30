@@ -1133,6 +1133,8 @@ export class BgTaskManager {
 	private readonly onAdmit?: (owner: string) => void;
 	private readonly tasks = new Map<string, InternalBgTask>();
 	private seq = 0;
+	/** Set when a stale runtime is discarded without persistence; late child-close writes must not recreate the deleted team directory. */
+	private persistenceDisabled = false;
 
 	constructor(paths: OrdonPaths, onComplete: (event: BgTaskCompletionEvent) => void, options?: BgTaskManagerOptions) {
 		this.paths = paths;
@@ -1252,6 +1254,7 @@ export class BgTaskManager {
 		task: InternalBgTask,
 		options?: { bumpSeq?: number; preserveTerminalIfAlreadyCancelled?: boolean; finishedAtFallback?: number },
 	): void {
+		if (this.persistenceDisabled) return;
 		const file = this.stateFile();
 		const snapshot = toPersistedRecord(task, options?.finishedAtFallback);
 		try {
@@ -2328,7 +2331,8 @@ export class BgTaskManager {
 	}
 
 	/** Cancel all active (`queued` + `running`) background tasks across all owners (pause, shutdown, stop). */
-	cancelAll(reason: string): number {
+	cancelAll(reason: string, options?: { persist?: boolean }): number {
+		if (options?.persist === false) this.persistenceDisabled = true;
 		let count = 0;
 		for (const task of this.tasks.values()) {
 			if (isBgTaskActiveStatus(task.status)) {

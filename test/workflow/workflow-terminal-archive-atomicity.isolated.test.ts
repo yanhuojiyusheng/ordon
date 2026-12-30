@@ -353,7 +353,7 @@ function fakeReconcileHost(h: ReturnType<typeof makeHarness>) {
 	const host = {
 		paths: h.paths,
 		cwd: h.dir,
-		stopped: true,
+		stopped: false,
 		closing: false,
 		isPaused: false,
 		reloadAssignedTasks: () => {},

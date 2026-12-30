@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/ordon.ts";
@@ -1163,6 +1163,35 @@ it("persists interrupted bg_task terminal records across runtime restart, delive
 	expect(rt3.runBgTask("boss", { action: "status", id: "bg-1" }).ok).toBe(true);
 	expect(rt3.runBgTask("boss", { action: "status", id: "bg-2" }).ok).toBe(true);
 	rt3.stop();
+});
+
+it("stop({ persist: false }) suppresses late bg-task writes so a wiped team directory stays absent", async () => {
+	const dir = freshGitRepo("bg-stop-no-persist");
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-stop-no-persist",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	rt.start();
+	const started = rt.runBgTask("boss", {
+		action: "start",
+		label: "slow teardown task",
+		command: "echo hi && sleep 20",
+	});
+	expect(started.ok, started.text).toBe(true);
+	await new Promise((r) => setTimeout(r, 80));
+	expect(existsSync(join(paths.root, "bg-tasks.json")), "setup: the running task wrote its ledger").toBe(true);
+
+	// Simulate a stale extension instance discarding its runtime after the team was wiped.
+	rmSync(paths.root, { recursive: true, force: true });
+	rt.stop({ persist: false });
+	await new Promise((r) => setTimeout(r, 300));
+	expect(existsSync(paths.root), "late child-close persistence must not recreate the deleted team directory").toBe(false);
 });
 
 it("acks a boss interrupted notice immediately even when notifyCoalesceMs is enabled", async () => {

@@ -15,6 +15,7 @@ import {
 	resolveTeamName,
 	ordonPaths,
 	type OrdonPaths,
+	rosterStampRevision,
 	teamExists,
 	writeActiveTeam,
 } from "../project/paths.js";
@@ -1265,6 +1266,10 @@ const reloadState = globalThis as typeof globalThis & {
 		cwd: string;
 		sessionId: string;
 		teamName?: string;
+		/** Roster identity watermark at shutdown: a same-name delete/recreate during reload must invalidate task recovery. */
+		teamStamp?: number;
+		/** The team was already removed/replaced at shutdown; discard recovery and restore in-mode even if no stamp changed. */
+		staleTeam?: boolean;
 		tasks: ReloadTask[];
 		inMode: boolean;
 		focus?: string;
@@ -1347,6 +1352,7 @@ export default function (pi: ExtensionAPI) {
 	let bossAwaitingReply = false;
 	let lastBossAssistantOutcome: { stopReason?: string; errorMessage?: string } | undefined;
 	let activatedBossCodemode = false;
+	let rebindStaleRuntime: ((ctx: ExtensionContext) => void) | undefined;
 	const viewFeed = new ViewFeed();
 	let viewController: OrdonViewController | undefined;
 	let unregisterDialogGuard: (() => void) | undefined;
@@ -1362,6 +1368,7 @@ export default function (pi: ExtensionAPI) {
 	let lastTraceTimeoutNoticeAt = 0;
 
 	const emitBossTrace = (ctx: ExtensionContext | undefined, payload: TurnTracePayload): void => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		if (!ui?.inMode && !runtime) return;
 		const paths = runtime?.paths ?? (ctx?.cwd ? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd)) : undefined);
 		if (!paths) return;
@@ -1503,6 +1510,7 @@ export default function (pi: ExtensionAPI) {
 
 	const resolveBossUsage = (ctxOverride?: ExtensionContext) => {
 		const target = ctxOverride ?? lastCtx;
+		if (target) rebindStaleRuntime?.(target);
 		const raw = bossSessionUsageCache(target?.sessionManager?.getEntries?.(), target?.modelRegistry);
 		// When the ID is missing, only fall back for display: faking the current session with the previous runtimeSessionId would record another session's usage under it.
 		const sid = liveSessionId(target);
@@ -1624,7 +1632,7 @@ export default function (pi: ExtensionAPI) {
 		});
 
 	/** Release the old instance's references and restore the UI. Stopping the old instance is wrapped up by the caller after detach returns (including its failure diagnostics). */
-	const detachRuntime = (): OrdonRuntime | undefined => {
+	const detachRuntime = (options?: { quiet?: boolean }): OrdonRuntime | undefined => {
 		const previous = runtime;
 		const previousSessionId = runtimeSessionId;
 		const previousCwd = previous?.cwd;
@@ -1673,7 +1681,7 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			uiFailures.push(error);
 		}
-		if (uiFailures.length > 0 && previous) {
+		if (uiFailures.length > 0 && previous && !options?.quiet) {
 			logRuntimeWarning(
 				previous.paths,
 				t(
@@ -1738,9 +1746,35 @@ export default function (pi: ExtensionAPI) {
 		};
 	};
 
+	const runtimeBoundStamps = new WeakMap<OrdonRuntime, number>();
+	const staleRuntimeTeam = (active: OrdonRuntime): boolean => {
+		// `default` always satisfies teamExists(), but wipeOrdonState(default) still removes its team directory and
+		// advances the roster watermark; the stamp catches both default and named team replacement without flagging normal roster growth.
+		if (active.paths.teamName !== DEFAULT_TEAM && !teamExists(active.cwd, active.paths.teamName)) return true;
+		const boundStamp = runtimeBoundStamps.get(active);
+		return boundStamp !== undefined && rosterStampRevision(active.cwd, active.paths.teamName) > boundStamp;
+	};
+
 	const ensureRuntime = (ctx: ExtensionContext): OrdonRuntime => {
+		const stale = runtime && staleRuntimeTeam(runtime);
+		const staleTeamName = stale ? runtime!.paths.teamName : undefined;
+		const staleWasInMode = Boolean(stale && ui?.inMode);
+		if (stale) {
+			// The bound team directory was deleted while this session still held its runtime: drop it without persisting so
+			// timers/queues cannot recreate the old team directory, then bind a fresh runtime to the resolved surviving team.
+			// Forget this session's cached team choice too: a same-name team recreated after delete has a different identity,
+			// so resolution must fall back to the surviving active team on disk instead of reusing the stale name.
+			if (activeTeamCwd === ctx.cwd) {
+				activeTeamName = undefined;
+				activeTeamCwd = undefined;
+			}
+			detachRuntime({ quiet: true })?.stop({ persist: false });
+		}
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
+			// Capture the identity watermark before construction: if a wipe lands while the constructor is reading the roster,
+			// the newly built runtime must still look stale on the next check instead of binding itself to the post-wipe stamp.
+			const boundStamp = rosterStampRevision(ctx.cwd, teamName);
 			runtimeSessionId = savedSessionId(ctx);
 			seedBossSessionBaselineOnSessionBind(
 				ctx.cwd,
@@ -1804,12 +1838,26 @@ export default function (pi: ExtensionAPI) {
 					};
 				},
 			});
+			runtimeBoundStamps.set(runtime, boundStamp);
 			// The feed's UI language drives human-visible tool summaries (`describeTool`): the view only injects it at render time, so push the configured language right after the runtime loads it — before the first hydration and before any closed-view tool event.
 			viewFeed.setLanguage(currentLang(runtime.config));
 			viewFeed.attachTimeline(runtime.paths.timeline, legacyLogFile(runtime.paths, "timeline.jsonl"));
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
 			runtime.start();
+			if (staleWasInMode) {
+				ui = createOrdonUi(runtime);
+				ui.attach();
+			}
+			if (stale && staleTeamName && ctx.hasUI) {
+				notify(ctx,
+					t(
+						`Team "${staleTeamName}" was removed or replaced while this session was active; rebinding to "${runtime.paths.teamName}".`,
+						`团队「${staleTeamName}」在当前会话期间已被移除或替换，已重新绑定到「${runtime.paths.teamName}」。`,
+					),
+					"warning",
+				);
+			}
 			// Keep starting when reading the global config fails, and record one degraded warning.
 			const configNotice = runtime.configNotice;
 			if (configNotice) {
@@ -1824,11 +1872,20 @@ export default function (pi: ExtensionAPI) {
 		return runtime;
 	};
 
+	rebindStaleRuntime = (ctx: ExtensionContext): void => {
+		if (!runtime || !staleRuntimeTeam(runtime)) return;
+		ensureRuntime(ctx);
+	};
+
 	const switchTeam = async (
 		targetTeam: string,
 		ctx: ExtensionContext,
 		options?: { skipPause?: boolean },
 	): Promise<{ ok: boolean; message: string }> => {
+		// Capture mode before stale rebinding detaches the old UI; the rebind preserves it too, but the switch must restore
+		// mode for the final target runtime even if the intermediate rebind could not attach a UI.
+		const wasInMode = Boolean(ui?.inMode);
+		rebindStaleRuntime?.(ctx);
 		let normalized: string;
 		try {
 			normalized = normalizeTeamName(targetTeam);
@@ -1854,7 +1911,6 @@ export default function (pi: ExtensionAPI) {
 				),
 			};
 		}
-		const wasInMode = Boolean(ui?.inMode);
 		// Settle the outgoing team's share of the foreground session and seed the incoming team's watermark at the same
 		// snapshot before pausing or detaching: a busy state lock refuses the switch with zero side effects on either team
 		// (the original team stays unpaused and its background tasks keep running), instead of silently losing the watermark.
@@ -1992,7 +2048,14 @@ export default function (pi: ExtensionAPI) {
 		}
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
-		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId)) {
+		const staleTeam = Boolean(runtime && staleRuntimeTeam(runtime));
+		const staleTeamName = staleTeam ? runtime!.paths.teamName : undefined;
+		const staleWasInMode = Boolean(staleTeam && ui?.inMode);
+		if (staleTeam && activeTeamCwd === ctx.cwd) {
+			activeTeamName = undefined;
+			activeTeamCwd = undefined;
+		}
+		if (runtime && (runtime.cwd !== ctx.cwd || runtimeSessionId !== sessionId || staleTeam)) {
 			// Detaching the instance clears runtimeSessionId/cwd: both the context and the old instance must be snapshotted first.
 			// detachRuntime already folds UI-cleanup exceptions into an independent diagnostic (no longer rethrows); what is caught here is the old instance's
 			// `stopAndWait()` rejection (rack did not confirm exit) — the two failures each keep their own report and never swallow each other.
@@ -2001,11 +2064,11 @@ export default function (pi: ExtensionAPI) {
 			const stale = runtime;
 			const staleLang = currentLang(stale.config);
 			try {
-				detachRuntime();
-				await stale?.stopAndWait();
+				detachRuntime({ quiet: staleTeam });
+				await stale?.stopAndWait({ persist: !staleTeam });
 			} catch (error) {
 				// UI detachment is already handled separately by detachRuntime; only the unconfirmed shutdown remains here.
-				if (stale) {
+				if (stale && !staleTeam) {
 					logRuntimeWarning(stale.paths, t("Failed to clean up the old runtime on session/cwd switch; handoff continues.", "切换会话或目录时清理旧运行实例失败，已继续会话交接。", staleLang), {
 						detail: t(`Old session: ${staleSessionId ?? "(not recorded)"}; new session: ${sessionId ?? "(not recorded)"}; old cwd: ${staleCwd ?? "(not recorded)"}`, `旧会话：${staleSessionId ?? "(未记录)"}；新会话：${sessionId ?? "(未记录)"}；旧目录：${staleCwd ?? "(未记录)"}`, staleLang),
 						error,
@@ -2026,14 +2089,21 @@ export default function (pi: ExtensionAPI) {
 		// `await detachRuntime()` outside the critical section has already settled above), and JS is single-threaded, so a second start resuming reads
 		// `undefined` necessarily and lands in the else branch. `withStateLock` is deliberately not used here (`src/project/lock.ts:41`): it is a
 		// cross-process file lock, and wrapping it in the middle introduces exactly the new await gap that must be avoided.
-		const handoff = reloadState.__piOrdonReload;
-		if (
+		const storedHandoff = reloadState.__piOrdonReload;
+		const handoff =
 			event?.reason === "reload" &&
-			handoff &&
-			handoff.cwd === ctx.cwd &&
-			handoff.sessionId === ctx.sessionManager?.getSessionId?.()
-		) {
-			delete reloadState.__piOrdonReload;
+			storedHandoff &&
+			storedHandoff.cwd === ctx.cwd &&
+			storedHandoff.sessionId === ctx.sessionManager?.getSessionId?.()
+				? storedHandoff
+				: undefined;
+		const handoffTeamStampStale =
+			handoff !== undefined &&
+			(handoff.staleTeam === true ||
+				(handoff.teamStamp !== undefined &&
+					rosterStampRevision(ctx.cwd, handoff.teamName ?? DEFAULT_TEAM) !== handoff.teamStamp));
+		if (handoff) delete reloadState.__piOrdonReload;
+		if (handoff && !handoffTeamStampStale) {
 			if (handoff.teamName) {
 				activeTeamName = handoff.teamName;
 				activeTeamCwd = ctx.cwd;
@@ -2097,6 +2167,34 @@ export default function (pi: ExtensionAPI) {
 				if (ensureView().open(ctx) === false) notify(ctx, pickLang(lang(), VIEW_UNAVAILABLE_MESSAGE), "warning");
 			}
 		} else {
+			if (handoff && handoffTeamStampStale) {
+				// The old team identity is gone; forget any in-process team cache so rebinding resolves the surviving
+				// active-team choice on disk instead of a same-name directory recreated during the reload.
+				if (activeTeamCwd === ctx.cwd) {
+					activeTeamName = undefined;
+					activeTeamCwd = undefined;
+				}
+				const active = ensureRuntime(ctx);
+				if (handoff.inMode) {
+					ui = createOrdonUi(active);
+					ui.attach();
+				}
+				if (ctx.hasUI) {
+					const staleHandoffTeam = handoff.teamName ?? DEFAULT_TEAM;
+					notify(ctx,
+						handoff.staleTeam
+							? t(
+								`Team "${staleHandoffTeam}" was removed or replaced while this session was active; rebinding to "${active.paths.teamName}".`,
+								`团队「${staleHandoffTeam}」在当前会话期间已被移除或替换，已重新绑定到「${active.paths.teamName}」。`,
+							)
+							: t(
+								`Team "${staleHandoffTeam}" changed while the session was reloading; interrupted-task recovery was discarded.`,
+								`团队「${staleHandoffTeam}」在会话重载期间已变化，已丢弃中断任务恢复。`,
+							),
+						"warning",
+					);
+				}
+			}
 			restoreSessionPlan(ctx);
 			// On a cold restart without a PlanEntry, if an unreleased pause-state.json or an undelivered boss-buffer.json exists on disk,
 			// the runtime must still be initialised, to restore the pause prompt, replay buffered receipts and answer a bare "continue".
@@ -2110,6 +2208,22 @@ export default function (pi: ExtensionAPI) {
 					Boolean(coldOwnerBuffer && existsSync(coldOwnerBuffer)))
 			) {
 				ensureRuntime(ctx);
+			}
+		}
+		if (staleTeam) {
+			const active = runtime ?? (staleWasInMode ? ensureRuntime(ctx) : undefined);
+			if (active && staleWasInMode && !ui?.inMode) {
+				ui = createOrdonUi(active);
+				ui.attach();
+			}
+			if (active && staleTeamName && ctx.hasUI) {
+				notify(ctx,
+					t(
+						`Team "${staleTeamName}" was removed or replaced while this session was active; rebinding to "${active.paths.teamName}".`,
+						`团队「${staleTeamName}」在当前会话期间已被移除或替换，已重新绑定到「${active.paths.teamName}」。`,
+					),
+					"warning",
+				);
 			}
 		}
 		const bossModel = bossModelOf(ctx);
@@ -2145,7 +2259,8 @@ export default function (pi: ExtensionAPI) {
 	//   but investigation itself goes through bash (git log / rg / pnpm typecheck), and those read-only commands must be let through;
 	// - plan confirmed → the boss may execute the steps personally, which is normal division of labour.
 	// The third case where nobody has permission: cancelled (the user cancelled) also blocks writes.
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		if (!ui?.inMode) return;
 		// Leave no loophole with `as`: if pi ever renames `input`, this will simply fail to compile (the audit caught this once).
 		const record: ToolCallRecord = event;
@@ -2185,6 +2300,34 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event, ctx) => {
 		if (ctx) lastCtx = ctx;
+		const staleTeam = Boolean(runtime && staleRuntimeTeam(runtime));
+		if (staleTeam && runtime) {
+			const staleRuntime = runtime;
+			const staleWasInMode = Boolean(ui?.inMode);
+			const staleSessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
+			// Preserve the minimal handoff across `/reload`; without it session_start cold-starts and silently drops
+			// the stale-team warning and in-mode UI even though the team vanished while this session was active.
+			if (staleSessionId) {
+				reloadState.__piOrdonReload = {
+					cwd: staleRuntime.cwd,
+					sessionId: staleSessionId,
+					teamName: staleRuntime.paths.teamName,
+					teamStamp: runtimeBoundStamps.get(staleRuntime) ?? rosterStampRevision(staleRuntime.cwd, staleRuntime.paths.teamName),
+					staleTeam: true,
+					tasks: [],
+					inMode: staleWasInMode,
+					plan: { teamName: staleRuntime.paths.teamName, ...(staleRuntime.currentTask ? { task: staleRuntime.currentTask } : {}) },
+				};
+			}
+			// Discard a runtime whose team directory was deleted without flushing buffers, metrics, handoff or warnings back into it.
+			const stale = detachRuntime({ quiet: true });
+			try {
+				await stale?.stopAndWait({ persist: false });
+			} catch {
+				// The deleted team has nowhere safe to record a cleanup warning; continue shutdown.
+			}
+			return;
+		}
 		runtime?.flushPendingBossMetrics();
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
 		const bossTiming = viewFeed.flushBossTiming();
@@ -2201,7 +2344,7 @@ export default function (pi: ExtensionAPI) {
 				: undefined;
 		const waitState = runtime && sessionId ? runtime.snapshotReloadWaitState() : undefined;
 		const handoff = runtime && sessionId ? {
-			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
+			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, teamStamp: runtimeBoundStamps.get(runtime) ?? rosterStampRevision(runtime.cwd, runtime.paths.teamName), tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
 			retryMembers: runtime.snapshotReloadRetryMembers(),
 			focus: runtime.focus,
 			plan: {
@@ -2416,6 +2559,7 @@ export default function (pi: ExtensionAPI) {
 
 	// After entering ordon mode, the boss control prompt (including permanent org axioms) is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
 	pi.on("before_agent_start", async (event, ctx) => {
+		rebindStaleRuntime?.(ctx);
 		cancelBossWait();
 		clearBossWakingGuard();
 		bossAwaitingReply = false;
@@ -2473,6 +2617,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		// Receipts and reports come from the extension and go straight to the boss, avoiding triggering recovery or being forwarded to the focused member.
 		if (event.source !== "interactive" && event.source !== "rpc") return;
+		rebindStaleRuntime?.(ctx);
 		// README "Talking to a member directly": while a focused member can take work, every sentence (including a bare "continue") is ordinary talk to that member;
 		// the natural-language resume trigger belongs to the boss focus, otherwise resume would silently reset the focus and wake an unrelated paused task.
 		const focusedMemberOwnsInput =
@@ -2573,7 +2718,8 @@ export default function (pi: ExtensionAPI) {
 		viewFeed.onBossToolEnd();
 		ui?.refresh();
 	});
-	pi.on("turn_start", () => {
+	pi.on("turn_start", (_event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		lastBossAssistantOutcome = undefined;
 		bossTrace.onTurnStart(false);
 		bossPlanReminder.onTurnStart();
@@ -2586,6 +2732,7 @@ export default function (pi: ExtensionAPI) {
 		ui?.refresh();
 	});
 	pi.on("turn_end", async (event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		if (event?.outcome === "aborted") return;
 		const msg = event?.message as { stopReason?: unknown } | undefined;
 		if (msg?.stopReason === "aborted") return;
@@ -2607,6 +2754,7 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 	pi.on("tool_result", (event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		const trace = bossTrace.onToolResult(event);
 		if (trace) {
 			trace.sessionId = ctx?.sessionManager?.getSessionId?.();
@@ -2665,6 +2813,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("agent_settled", async (event, ctx) => {
 		lastCtx = ctx;
+		if (ctx) rebindStaleRuntime?.(ctx);
 		const settledOutcome = lastBossAssistantOutcome;
 		lastBossAssistantOutcome = undefined;
 		runtime?.flushPendingBossMetrics();
@@ -2827,6 +2976,7 @@ export default function (pi: ExtensionAPI) {
 	}
 	// After the history is rewritten (compaction / session-tree switch) the old anchor is invalid and is dropped outright.
 	pi.on("session_compact", (event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		live.clear(sessionKey(ctx));
 		bossPlanReminder.onCompacted();
 		runtime?.resetFooterDelta("boss");
@@ -2836,6 +2986,7 @@ export default function (pi: ExtensionAPI) {
 		if (trace) emitBossTrace(ctx, trace);
 	});
 	pi.on("session_tree", (event, ctx) => {
+		if (ctx) rebindStaleRuntime?.(ctx);
 		lastBossAssistantOutcome = undefined;
 		cancelBossWait();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
@@ -2864,6 +3015,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "assistant") {
 			lastCtx = ctx;
+			rebindStaleRuntime?.(ctx);
 			const msg = event.message as { stopReason?: unknown; errorMessage?: unknown };
 			lastBossAssistantOutcome = {
 				stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
@@ -2891,6 +3043,7 @@ export default function (pi: ExtensionAPI) {
 	// When the boss switches model or thinking level, sync it to the runtime; members without their own model config follow automatically.
 	pi.on("model_select", (event, ctx) => {
 		lastCtx = ctx;
+		if (ctx) rebindStaleRuntime?.(ctx);
 		const model = `${event.model.provider}/${event.model.id}`;
 		const thinkingLevel = bossModelOf(ctx).thinkingLevel;
 		runtime?.setDefaultModel({ model, thinkingLevel });
@@ -2898,6 +3051,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("thinking_level_select", (event, ctx) => {
 		lastCtx = ctx;
+		if (ctx) rebindStaleRuntime?.(ctx);
 		const model = bossModelOf(ctx).model;
 		runtime?.setDefaultModel({ model, thinkingLevel: event.level });
 		viewFeed.setBossModel(model, event.level);
