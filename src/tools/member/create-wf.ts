@@ -35,7 +35,8 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 			const requestId = nextRequestId("create_wf");
 			const targetLabel =
 				params.wfId?.trim() ||
-				params.name?.trim() ||
+				params.title?.trim() ||
+				(params as MemberCreateWfParams).name?.trim() ||
 				params.target?.trim() ||
 				(params.nodes ? `${Object.keys(params.nodes).length} nodes` : "workflow");
 			return dispatchMemberRequest(

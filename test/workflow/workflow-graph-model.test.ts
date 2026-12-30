@@ -134,13 +134,22 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		expect(graph.mode).toBe("graph");
 		if (graph.mode === "graph") expect(Object.keys(graph.nodes)).toEqual(["a", "b"]);
 
-		// Mutual exclusion: nodes + ANY top-level single-node field must fail closed (never silently dropped).
-		expect(() =>
-			normalizeCreateWfRequest(
-				{ nodes: { a: { target: "w1", goal: "A" } }, title: "stray" },
-				{ allowBossRoot: true },
-			),
-		).toThrow(/cannot combine nodes with top-level single-node field\(s\) \(title\)/);
+		// Unified top-level `title` sets workflow name in graph mode (and legacy `name` stays silently compatible).
+		const titledGraph = normalizeCreateWfRequest(
+			{ nodes: { a: { target: "w1", goal: "A" } }, title: "Unified workflow title" },
+			{ allowBossRoot: true },
+		);
+		expect(titledGraph.mode).toBe("graph");
+		if (titledGraph.mode === "graph") expect(titledGraph.name).toBe("Unified workflow title");
+
+		const legacyNamedGraph = normalizeCreateWfRequest(
+			{ nodes: { a: { target: "w1", goal: "A" } }, name: "Legacy workflow name" },
+			{ allowBossRoot: true },
+		);
+		expect(legacyNamedGraph.mode).toBe("graph");
+		if (legacyNamedGraph.mode === "graph") expect(legacyNamedGraph.name).toBe("Legacy workflow name");
+
+		// Mutual exclusion: nodes + other top-level single-node fields must fail closed (never silently dropped).
 		expect(() =>
 			normalizeCreateWfRequest(
 				{ nodes: { a: { target: "w1", goal: "A" } }, context: "stray", isolate: false },
@@ -200,7 +209,7 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 	it("returns self-healing 1-line examples on common graph authoring mistakes", () => {
 		expect(() =>
 			normalizeCreateWfRequest(
-				{ nodes: { a: { target: "w1", goal: "A" } }, title: "stray" },
+				{ nodes: { a: { target: "w1", goal: "A" } }, goal: "stray" },
 				{ allowBossRoot: true },
 			),
 		).toThrow(/edges: \["work -> gate"\]/);

@@ -591,7 +591,7 @@ it("highlights entry nodes, genuine concurrency, back edges, shared loop budgets
 		"tc-preview-predict-complex",
 		{
 			preview: true,
-			name: "Full Audit Loop",
+			title: "Full Audit Loop",
 			nodes: {
 				fix: { target: "lin", goal: "Apply fix", writeScope: ["a.ts"] },
 				checks: { run: ["node -e 'process.exit(0)'"] },

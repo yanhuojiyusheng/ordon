@@ -72,7 +72,7 @@ const bareContextModeSchema = stringEnum(["continue", "fresh", "distilled"]);
 // Shared Agent fields (11 total, 100% isomorphic between `nodes[nodeId]` and top-level 1-node shortcut).
 // Documented once inside `wfNodeInputSchema` (`describe=true`) so graph mode carries primary schema weight;
 // top-level shortcut fields stay bare (`describe=false`) aside from a concise `[single]` target hint.
-function makeAgentStepProps(describe: boolean, targetDescription?: string) {
+function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 	const d = (description: string) => (describe ? { description } : {});
 	return {
 		target: Type.Optional(
@@ -87,7 +87,6 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 				...d("Core objective (required unless independent=true)"),
 			}),
 		),
-		title: Type.Optional(Type.String(d("Short step title (<=20 chars)"))),
 		files: Type.Optional(Type.Array(Type.String(), d("Read-only reference paths or file:line"))),
 		writeScope: Type.Optional(describe ? writeScopeShorthandSchema : bareWriteScopeSchema),
 		readOnly: Type.Optional(
@@ -111,6 +110,14 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 		independent: Type.Optional(
 			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/refs, forces pipe="none" & fresh context')),
 		),
+	};
+}
+
+function makeAgentStepProps(describe: boolean, targetDescription?: string) {
+	const d = (description: string) => (describe ? { description } : {});
+	return {
+		...makeAgentStepBaseProps(describe, targetDescription),
+		title: Type.Optional(Type.String(d("Short step title (<=20 chars)"))),
 	};
 }
 
@@ -311,7 +318,12 @@ const commonCreateWfProps = {
 	// 		description: 'Clone live/archived wfId as template into a new workflow (see get_wf section="templates")',
 	// 	}),
 	// ),
-	name: Type.Optional(Type.String({ minLength: 1, description: "Workflow label (<=48 chars)" })),
+	title: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "Workflow title (<=48 chars; on 1-node shortcut also sets the step title)",
+		}),
+	),
 	parentWfId: Type.Optional(
 		Type.String({ minLength: 1, description: "Explicit parent wfId (required if multiple active parents)" }),
 	),
@@ -329,7 +341,7 @@ const commonCreateWfProps = {
 
 export const bossCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(
+	...makeAgentStepBaseProps(
 		false,
 		'[single] "boss" (root goal), member, department, or pool (1-hop shortcut; accepts same step fields as nodes[id])',
 	),
@@ -340,7 +352,7 @@ export const bossCreateWfParametersSchema = Type.Object({
 
 export const memberCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(
+	...makeAgentStepBaseProps(
 		false,
 		"[single] Direct subordinate, dept, peer, or pool (1-hop shortcut; accepts same step fields as nodes[id])",
 	),
@@ -349,10 +361,14 @@ export const memberCreateWfParametersSchema = Type.Object({
 export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema> & {
 	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
 	fromWfId?: string;
+	/** Legacy alias for top-level `title` (kept silently for backwards compatibility). */
+	name?: string;
 };
 export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema> & {
 	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
 	fromWfId?: string;
+	/** Legacy alias for top-level `title` (kept silently for backwards compatibility). */
+	name?: string;
 };
 export type WfNodeInput = Static<typeof wfNodeInputSchema>;
 export type WfCreateNodeInput = Static<typeof wfCreateNodeInputSchema>;
@@ -954,7 +970,6 @@ const FORBIDDEN_CREATE_WF_KEYS: Readonly<Record<string, string>> = {
 const TOP_SINGLE_ONLY_KEYS = [
 	"target",
 	"goal",
-	"title",
 	"files",
 	"writeScope",
 	"readOnly",
@@ -1621,7 +1636,9 @@ export function normalizeCreateWfRequest(
 	assertNoForbiddenCreateWfParams(raw);
 	const wfId = raw.wfId?.trim() || undefined;
 	const fromWfId = raw.fromWfId?.trim() || undefined;
-	const name = raw.name?.trim() || undefined;
+	const legacyName = raw.name?.trim() || undefined;
+	const topTitle = raw.title?.trim() || undefined;
+	const name = topTitle || legacyName;
 	const parentWfId = raw.parentWfId?.trim() || undefined;
 	const hasNodes = raw.nodes !== undefined;
 	const hasTargetField = raw.target !== undefined;
@@ -1866,7 +1883,7 @@ export function normalizeCreateWfRequest(
 			);
 		}
 		if (!goal) throw new Error('create_wf({ target: "boss" }) requires a non-empty goal.');
-		const rootTitle = title || name;
+		const rootTitle = topTitle || legacyName;
 		return {
 			mode: "boss_root",
 			goal,
@@ -1896,10 +1913,11 @@ export function normalizeCreateWfRequest(
 		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode as ContextMode } : {}),
 		...(independent ? { independent: true } : {}),
 	};
+	const singleWfName = legacyName || title;
 	return {
 		mode: "graph",
 		...(wfId ? { wfId } : {}),
-		...(name ? { name } : title ? { name: title } : {}),
+		...(singleWfName ? { name: singleWfName } : {}),
 		...(parentWfId ? { parentWfId } : {}),
 		nodes: { step: stepNode },
 		...(topOverride ? { overrideManager: true } : {}),
