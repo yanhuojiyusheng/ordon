@@ -1008,6 +1008,14 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		const entry = sessions.get(name);
 		if (entry) {
 			const sid = entry.session.sessionId;
+			// Emit `usage` BEFORE `turn_trace` so `team.json`'s `usageWatermark` advances before `token-trace.jsonl`
+			// records the turn; a crash/reload in between then never leaves `token-trace.jsonl` ahead of `team.json`.
+			try {
+				const stats = reconciledUsageOf(entry);
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
+			} catch {
+				// Missing stats do not affect the main flow.
+			}
 			const trace = entry.trace.onAssistantMessageEnd(record.message, {
 				sessionId: sid,
 				thinkingLevel: entry.session.thinkingLevel,
@@ -1026,12 +1034,6 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				}
 			} catch {
 				// A failed side-channel entry extraction does not affect the main flow.
-			}
-			try {
-				const stats = reconciledUsageOf(entry);
-				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
-			} catch {
-				// Missing stats do not affect the main flow.
 			}
 		}
 		return;

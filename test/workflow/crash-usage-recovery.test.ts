@@ -375,3 +375,93 @@ it("double-count prevention: a reworked task restart backfills only new rounds a
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("reload boundary: when token-trace.jsonl recorded a turn whose usage had not yet reached team.json, post-restart absorbUsage catch-up does not double-count that turn", async () => {
+	const { dir, paths } = freshProject("crash-usage-no-boundary-double");
+	try {
+		const rt1 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+		await hireApproved(rt1, [{ name: "cory", codename: "Cory", role: "worker" }]);
+		rt1.stop();
+
+		const t0 = Date.now() - 10 * 60_000;
+		const taskId = "t-reload-boundary";
+		// team.json absorbed turn 0 (100_000 tok / $0.01), but reload/crash occurred before turn 1 (51_327 tok / $0.002366) updated team.json.
+		const team = loadTeam(paths);
+		const turn0Usage = { input: 20_000, output: 1_000, cacheRead: 79_000, cacheWrite: 0, total: 100_000 };
+		team.members.cory!.usage = { ...turn0Usage };
+		team.members.cory!.cost = 0.01;
+		team.members.cory!.usageWatermark = { usage: { ...turn0Usage }, cost: 0.01 };
+		saveTeam(paths, team);
+
+		// token-trace.jsonl already has BOTH turn 0 and turn 1 (total 151_327 tok / $0.012366).
+		mkdirSync(paths.logs, { recursive: true });
+		appendTokenTrace(
+			paths,
+			makeTurnTrace({ member: "cory", taskId, turnIndex: 0, ts: t0 + 5_000, durationMs: 5_000, input: 20_000, output: 1_000, cacheRead: 79_000, total: 100_000, cost: 0.01 }),
+		);
+		appendTokenTrace(
+			paths,
+			makeTurnTrace({ member: "cory", taskId, turnIndex: 1, ts: t0 + 15_000, durationMs: 4_000, input: 14_271, output: 192, cacheRead: 36_864, total: 51_327, cost: 0.002366 }),
+		);
+
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					taskId,
+					{
+						taskId,
+						target: "cory",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "active across reload",
+						state: "active",
+						generation: 1,
+						createdAt: t0,
+						reportPath: `${paths.root}/deliverables/${taskId}.md`,
+					},
+				],
+			]),
+		);
+
+		let memberEventHandler: ((member: string, event: unknown) => void) | undefined;
+		const rt2 = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+		rt2.pool.say = async () => {};
+		rt2.pool.insert = async () => "";
+		rt2.pool.setContext = async () => {};
+		rt2.pool.setMemberDir = async () => {};
+		rt2.pool.releaseMemberDir = async () => {};
+		rt2.pool.onMemberEvent = (fn) => {
+			memberEventHandler = fn as (member: string, event: unknown) => void;
+		};
+		try {
+			rt2.start();
+			// Post-restart turn 2 adds 50_161 tok / $0.005469 on top of session.jsonl's cumulative 151_327 -> cumulative 201_488 / $0.017835.
+			const tracker = (rt2 as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
+			tracker.activatePrimary(
+				taskId,
+				{ member: "cory", generation: 1, role: "worker", department: "", worktree: false, startedAt: t0 },
+				{ usage: turn0Usage, cost: 0.01 },
+				Date.now(),
+			);
+			memberEventHandler!("cory", {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 69_810, output: 1_350, cacheRead: 130_328, cacheWrite: 0, total: 201_488 },
+				cost: 0.017835,
+			});
+
+			const finished = await rt2.finishTask("boss", taskId, { summary: "done after reload" });
+			expect(finished.ok, finished.message).toBe(true);
+			const rows = readTaskMetrics(paths).filter((m) => m.taskId === taskId);
+			expect(rows).toHaveLength(1);
+			// Must equal exact 100_000 + 51_327 + 50_161 = 201_488 (NOT 252_815 with turn 1 double-counted!).
+			expect(rows[0]!.usage.total).toBe(201_488);
+			expect(rows[0]!.cost).toBeCloseTo(0.017835, 6);
+		} finally {
+			rt2.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

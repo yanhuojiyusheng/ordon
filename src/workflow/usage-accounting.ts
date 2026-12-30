@@ -155,6 +155,13 @@ export class UsageAccountant {
 		}
 	>();
 
+	/**
+	 * Per-`(member, generation)` credit already seeded into rehydrated task buckets from `token-trace.jsonl` that
+	 * `team.json`'s `usageWatermark` had not yet absorbed before shutdown/crash. Consumed when post-restart
+	 * `absorbUsage` catches `team.json` up to `session.jsonl`, preventing double-billing that boundary turn.
+	 */
+	private readonly rehydratedUnabsorbedCredit = new Map<string, { usage: MemberUsage; cost: number }>();
+
 	constructor(host: UsageAccountantHost) {
 		this.host = host;
 	}
@@ -207,6 +214,7 @@ export class UsageAccountant {
 			// Conserve when old metrics cannot be read: only the createdAt lower bound is used for filtering.
 		}
 
+		const rehydratedByMemberGen = new Map<string, { member: Member; generation: number; total: MemberUsage; cost: number }>();
 		for (const { rec, member, generation } of candidates) {
 			const lastSettled = lastSettledByTask.get(`${rec.target}\0${rec.taskId}`);
 			// If metrics.jsonl already holds an earlier round of the same task (before rework, or with done already written), only backfill increments strictly later than lastSettled.
@@ -238,6 +246,41 @@ export class UsageAccountant {
 					reportedDone: rec.reportedDone === true,
 				},
 			);
+			const key = `${rec.target}\0${generation}`;
+			const prev = rehydratedByMemberGen.get(key);
+			rehydratedByMemberGen.set(key, {
+				member,
+				generation,
+				total: prev ? sumUsage(prev.total, rehydrated.usage) : rehydrated.usage,
+				cost: (prev?.cost ?? 0) + rehydrated.cost,
+			});
+		}
+		// If `token-trace.jsonl` recorded turn(s) that had not yet persisted to `team.json`'s `usageWatermark` before
+		// reload/crash, record the unabsorbed excess so the next post-restart `absorbUsage` catch-up does not double-count it.
+		for (const [key, entry] of rehydratedByMemberGen) {
+			const memberTotal = this.usageOf(entry.member.name);
+			let traceTotal: MemberUsage = { ...ZERO_USAGE };
+			let traceCost = 0;
+			for (const tr of traces) {
+				if (tr.agent.name !== entry.member.name) continue;
+				const trGen = tr.agent.generation ?? 1;
+				if (trGen !== entry.generation) continue;
+				traceTotal = sumUsage(traceTotal, normalizeUsage(tr.usage));
+				traceCost += typeof tr.usage.cost === "number" && Number.isFinite(tr.usage.cost) && tr.usage.cost > 0 ? tr.usage.cost : 0;
+			}
+			const excessUsage = usageDelta(memberTotal.usage, traceTotal);
+			const excessCost = Math.max(0, traceCost - memberTotal.cost);
+			const cappedUsage: MemberUsage = {
+				input: Math.min(excessUsage.input, entry.total.input),
+				output: Math.min(excessUsage.output, entry.total.output),
+				cacheRead: Math.min(excessUsage.cacheRead, entry.total.cacheRead),
+				cacheWrite: Math.min(excessUsage.cacheWrite, entry.total.cacheWrite),
+				total: Math.min(excessUsage.total, entry.total.total),
+			};
+			const cappedCost = Math.min(excessCost, entry.cost);
+			if (cappedUsage.total > 0 || cappedCost > 0) {
+				this.rehydratedUnabsorbedCredit.set(key, { usage: cappedUsage, cost: cappedCost });
+			}
 		}
 	}
 
@@ -320,11 +363,47 @@ export class UsageAccountant {
 				if (prevSnapshot) {
 					this.host.ensureActiveUsageBuckets(member, activeGen, prevSnapshot, { onlyIfEmpty: true });
 				}
+				const creditKey = `${member}\0${activeGen}`;
+				const pendingCredit = this.rehydratedUnabsorbedCredit.get(creditKey);
+				let netAbsorbedDelta = absorbedDelta;
+				if (pendingCredit && absorbedDelta) {
+					const consumedUsage: MemberUsage = {
+						input: Math.min(absorbedDelta.usage.input, pendingCredit.usage.input),
+						output: Math.min(absorbedDelta.usage.output, pendingCredit.usage.output),
+						cacheRead: Math.min(absorbedDelta.usage.cacheRead, pendingCredit.usage.cacheRead),
+						cacheWrite: Math.min(absorbedDelta.usage.cacheWrite, pendingCredit.usage.cacheWrite),
+						total: Math.min(absorbedDelta.usage.total, pendingCredit.usage.total),
+					};
+					const consumedCost = Math.min(absorbedDelta.cost, pendingCredit.cost);
+					if (consumedUsage.total > 0 || consumedCost > 0) {
+						this.usageTracker.advanceWatermark(member, activeGen, { usage: consumedUsage, cost: consumedCost });
+						const remUsage: MemberUsage = {
+							input: Math.max(0, pendingCredit.usage.input - consumedUsage.input),
+							output: Math.max(0, pendingCredit.usage.output - consumedUsage.output),
+							cacheRead: Math.max(0, pendingCredit.usage.cacheRead - consumedUsage.cacheRead),
+							cacheWrite: Math.max(0, pendingCredit.usage.cacheWrite - consumedUsage.cacheWrite),
+							total: Math.max(0, pendingCredit.usage.total - consumedUsage.total),
+						};
+						const remCost = Math.max(0, pendingCredit.cost - consumedCost);
+						if (remUsage.total <= 0 && remCost <= 0) this.rehydratedUnabsorbedCredit.delete(creditKey);
+						else this.rehydratedUnabsorbedCredit.set(creditKey, { usage: remUsage, cost: remCost });
+						netAbsorbedDelta = {
+							usage: {
+								input: Math.max(0, absorbedDelta.usage.input - consumedUsage.input),
+								output: Math.max(0, absorbedDelta.usage.output - consumedUsage.output),
+								cacheRead: Math.max(0, absorbedDelta.usage.cacheRead - consumedUsage.cacheRead),
+								cacheWrite: Math.max(0, absorbedDelta.usage.cacheWrite - consumedUsage.cacheWrite),
+								total: Math.max(0, absorbedDelta.usage.total - consumedUsage.total),
+							},
+							cost: Math.max(0, absorbedDelta.cost - consumedCost),
+						};
+					}
+				}
 				const hasActiveTaskBucket = this.usageTracker.hasActiveBuckets(member, activeGen);
 				if (hasActiveTaskBucket) {
 					// Flush any earlier pre-task idle talk usage before attributing new usage to the active task.
 					this.flushUnboundTalkMetric(member, activeEntry);
-				} else if (absorbedDelta && (absorbedDelta.usage.total > 0 || absorbedDelta.cost > 0)) {
+				} else if (netAbsorbedDelta && (netAbsorbedDelta.usage.total > 0 || netAbsorbedDelta.cost > 0)) {
 					const now = Date.now();
 					const key = `${member}\0${activeGen}`;
 					const prevUnbound = this.unboundTalkUsage.get(key);
@@ -335,8 +414,8 @@ export class UsageAccountant {
 					this.unboundTalkUsage.set(key, {
 						member,
 						generation: activeGen,
-						usage: prevUnbound ? sumUsage(prevUnbound.usage, absorbedDelta.usage) : absorbedDelta.usage,
-						cost: (prevUnbound?.cost ?? 0) + absorbedDelta.cost,
+						usage: prevUnbound ? sumUsage(prevUnbound.usage, netAbsorbedDelta.usage) : netAbsorbedDelta.usage,
+						cost: (prevUnbound?.cost ?? 0) + netAbsorbedDelta.cost,
 						startedAt: prevUnbound?.startedAt ?? now,
 						lastAt: now,
 						...(resolvedModel ? { model: resolvedModel } : prevUnbound?.model ? { model: prevUnbound.model } : {}),

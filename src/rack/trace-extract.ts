@@ -1060,17 +1060,22 @@ export class SessionTraceTracker {
 		};
 	}
 
-	/** Pre-mark UsageEntries already persisted in history, so restoring/reloading an old session does not write the historical records again as new consumption. */
+	/** Pre-mark side usage entries (`type: "usage"` and `toolResult` messages carrying `usage`) already persisted in history, so restoring/reloading an old session does not write historical records again as new consumption. */
 	seedSeenUsageEntries(entries: readonly unknown[] | undefined): void {
 		if (!Array.isArray(entries)) return;
 		for (let i = 0; i < entries.length; i += 1) {
 			const entry = asRecord(entries[i]);
-			if (!entry || entry.type !== "usage") continue;
+			if (!entry) continue;
+			const isUsageEntry = entry.type === "usage";
+			const msg = entry.type === "message" ? asRecord(entry.message) : undefined;
+			const isToolResultUsage = Boolean(msg && msg.role === "toolResult" && msg.usage);
+			if (!isUsageEntry && !isToolResultUsage) continue;
 			const key = typeof entry.id === "string" && entry.id ? entry.id : `idx:${i}:${String(entry.timestamp ?? "")}`;
 			this.seenEntryIds.add(key);
 		}
 	}
 
+	/** Drain unseen side usage entries (`type: "usage"` and `toolResult` messages carrying `usage`), mirroring `summarizeSessionUsage`. */
 	drainNewUsageEntries(
 		entries: readonly unknown[] | undefined,
 		opts: { sessionId?: string; now?: number; modelRegistry?: ModelCostRegistry } = {},
@@ -1079,19 +1084,26 @@ export class SessionTraceTracker {
 		const out: TurnTracePayload[] = [];
 		for (let i = 0; i < entries.length; i += 1) {
 			const entry = asRecord(entries[i]);
-			if (!entry || entry.type !== "usage") continue;
+			if (!entry) continue;
+			const isUsageEntry = entry.type === "usage";
+			const msg = entry.type === "message" ? asRecord(entry.message) : undefined;
+			const isToolResultUsage = Boolean(msg && msg.role === "toolResult" && msg.usage);
+			if (!isUsageEntry && !isToolResultUsage) continue;
 			const key = typeof entry.id === "string" && entry.id ? entry.id : `idx:${i}:${String(entry.timestamp ?? "")}`;
 			if (this.seenEntryIds.has(key)) continue;
 			this.seenEntryIds.add(key);
-			const provider = typeof entry.provider === "string" && entry.provider ? entry.provider : undefined;
-			const modelId = typeof entry.model === "string" && entry.model ? entry.model : undefined;
-			const usage = extractRawUsage(entry.usage, {
+			const rawUsage = isUsageEntry ? entry.usage : msg!.usage;
+			const provider = isUsageEntry && typeof entry.provider === "string" && entry.provider ? entry.provider : undefined;
+			const modelId = isUsageEntry && typeof entry.model === "string" && entry.model ? entry.model : undefined;
+			const usage = extractRawUsage(rawUsage, {
 				provider,
 				requestedModel: modelId,
 				registry: opts.modelRegistry,
 			});
 			if (usage.total <= 0 && usage.cost <= 0) continue;
-			const kindName = typeof entry.kind === "string" && entry.kind ? entry.kind : "side";
+			const kindName = isUsageEntry
+				? (typeof entry.kind === "string" && entry.kind ? entry.kind : "side")
+				: (typeof msg!.toolName === "string" && msg!.toolName ? `tool:${msg!.toolName}` : "toolResult");
 			out.push({
 				kind: "side_usage",
 				ts: opts.now ?? Date.now(),

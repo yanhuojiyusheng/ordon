@@ -401,6 +401,23 @@ export class TaskUsageTracker {
 		this.syncState(state, current, now);
 	}
 
+	/** Advance the member's cumulative watermark by an already-rehydrated credit without distributing it again to active buckets. */
+	advanceWatermark(member: string, generation: number, credit: UsageSnapshot, now = Date.now()): void {
+		const state = this.members.get(memberKey(member, generation));
+		if (!state) return;
+		state.watermark = {
+			usage: {
+				input: state.watermark.usage.input + credit.usage.input,
+				output: state.watermark.usage.output + credit.usage.output,
+				cacheRead: state.watermark.usage.cacheRead + credit.usage.cacheRead,
+				cacheWrite: state.watermark.usage.cacheWrite + credit.usage.cacheWrite,
+				total: state.watermark.usage.total + credit.usage.total,
+			},
+			cost: state.watermark.cost + credit.cost,
+		};
+		state.watermarkAt = now;
+	}
+
  /* Whether the member currently has at least one active bucket still sharing the split. */
 	hasActiveBuckets(member: string, generation: number): boolean {
 		const state = this.members.get(memberKey(member, generation));
