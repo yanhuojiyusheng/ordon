@@ -4,6 +4,7 @@ import { redactCommandSecrets } from "../report.js";
 import {
 	dirtyProjectFiles,
 	git,
+	ignoredLocalOverwritePaths,
 	pendingReason,
 	pendingReasonPair,
 	pendingState,
@@ -403,6 +404,26 @@ export function mergeWorktree(
 			ok: false,
 			reason: `${targetLabel} has switched branches; return to ${record.base} before merging.`,
 			reasonZh: `${targetLabelZh}已切换分支，请回到 ${record.base} 再合并。`,
+		};
+	}
+	// Git's merge/cherry-pick overwrite-ignore default silently replaces an ignored local file when the incoming
+	// branch adds that path. Detect the exact collision in the target checkout and refuse before touching it.
+	const ignoredOverwrite = ignoredLocalOverwritePaths(targetDir, record.base, mergeRef);
+	if (!ignoredOverwrite.ok) {
+		return {
+			ok: false,
+			reason: `cannot inspect ignored local files in ${targetLabel}; merge aborted to avoid overwriting them (${ignoredOverwrite.error}).`,
+			reasonZh: `无法检查${targetLabelZh}中被忽略的本地文件，为避免覆盖已中止合并（${ignoredOverwrite.error}）。`,
+		};
+	}
+	if (ignoredOverwrite.files.length > 0) {
+		const listed = ignoredOverwrite.files.slice(0, 20).map((file) => `- ${file}`).join("\n");
+		const more = ignoredOverwrite.files.length > 20 ? `\n- ... (${ignoredOverwrite.files.length - 20} more files not listed)` : "";
+		const moreZh = ignoredOverwrite.files.length > 20 ? `\n- ...（另有 ${ignoredOverwrite.files.length - 20} 个文件未列出）` : "";
+		return {
+			ok: false,
+			reason: `${targetLabel} has ignored local files (${ignoredOverwrite.files.length}) that this merge would overwrite; merge refused to preserve them. Move, delete or un-ignore them in ${targetLabel} first, then retry:\n${listed}${more}`,
+			reasonZh: `${targetLabelZh}存在被本次合并覆盖的已忽略本地文件（共 ${ignoredOverwrite.files.length} 个），为保留这些文件已拒绝合并。请先在${targetLabelZh}移走、删除或取消忽略后再重试：\n${listed}${moreZh}`,
 		};
 	}
 	const effectiveStrategy: WorktreeMergeStrategy = resolved.plan.strategy;

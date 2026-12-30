@@ -468,6 +468,120 @@ it("worktree: git mv reports both source and destination paths so writeScope can
 	}
 });
 
+it("worktree: merge refuses squash/no-ff/linear when the incoming branch would overwrite an ignored local file", () => {
+	for (const strategy of ["squash", "no-ff", "linear"] as const) {
+		const dir = freshRepo(`wt-ignored-overwrite-${strategy}`);
+		try {
+			writeFileSync(join(dir, ".gitignore"), "local.txt\n");
+			wt.git(dir, ["add", ".gitignore"], false);
+			wt.git(dir, ["commit", "-q", "-m", "ignore local file"], false);
+			const localRecord = wt.createWorktree({ root: dir, taskId: `t-ignored-local-${strategy}` });
+			try {
+				writeFileSync(join(dir, "local.txt"), "user\n");
+				rmSync(join(localRecord.path, ".gitignore"));
+				writeFileSync(join(localRecord.path, "local.txt"), "incoming\n");
+				wt.git(localRecord.path, ["add", "-A"], false);
+				wt.git(localRecord.path, ["commit", "-q", "-m", "incoming local"], false);
+				const merged = wt.mergeWorktree(localRecord, strategy === "squash" ? {} : { strategy });
+				expect(!merged.ok, `merge (${strategy}) must refuse to overwrite ignored local.txt: ${JSON.stringify(merged)}`).toBeTruthy();
+				const reason = merged.reason ?? "";
+				expect(reason.includes("local.txt") && reason.includes("ignored"), `refusal should name the ignored file: ${reason}`).toBeTruthy();
+				expect(readFileSync(join(dir, "local.txt"), "utf8"), "the ignored local file must stay untouched").toBe("user\n");
+				expect(wt.git(dir, ["diff", "--cached", "--name-only"], false).stdout.trim(), "refused merge must not stage anything").toBe("");
+			} finally {
+				wt.removeWorktree(localRecord, { force: true });
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+it("worktree: merge refuses to replace an ignored local file with an incoming directory and treats glob-like names literally", () => {
+	const dir = freshRepo("wt-ignored-ancestor");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "foo\na\\[bc\\].txt\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-q", "-m", "ignore ancestor and glob-like names"], false);
+		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-ancestor" });
+		try {
+			writeFileSync(join(dir, "foo"), "user-foo\n");
+			writeFileSync(join(dir, "a[bc].txt"), "user-special\n");
+			rmSync(join(record.path, ".gitignore"));
+			mkdirSync(join(record.path, "foo"), { recursive: true });
+			writeFileSync(join(record.path, "foo", "bar"), "incoming-dir\n");
+			writeFileSync(join(record.path, "a[bc].txt"), "incoming-special\n");
+			wt.git(record.path, ["add", "-A"], false);
+			wt.git(record.path, ["commit", "-q", "-m", "incoming ancestor and glob-like names"], false);
+			const merged = wt.mergeWorktree(record);
+			expect(!merged.ok, `merge must refuse ancestor/glob-like overwrite: ${JSON.stringify(merged)}`).toBeTruthy();
+			const reason = merged.reason ?? "";
+			expect(reason.includes("foo") && reason.includes("a[bc].txt"), `refusal should name both ignored paths: ${reason}`).toBeTruthy();
+			expect(lstatSync(join(dir, "foo")).isFile(), "the ignored local file foo must stay a file").toBeTruthy();
+			expect(readFileSync(join(dir, "foo"), "utf8"), "the ignored local file foo must stay untouched").toBe("user-foo\n");
+			expect(readFileSync(join(dir, "a[bc].txt"), "utf8"), "the glob-like ignored file must stay untouched").toBe("user-special\n");
+		} finally {
+			wt.removeWorktree(record, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: merge refuses to replace an ignored local directory with an incoming file, but allows same-directory additions", () => {
+	for (const strategy of ["squash", "no-ff", "linear"] as const) {
+		const dir = freshRepo(`wt-ignored-reverse-${strategy}`);
+		try {
+			writeFileSync(join(dir, ".gitignore"), "foo/\n");
+			wt.git(dir, ["add", ".gitignore"], false);
+			wt.git(dir, ["commit", "-q", "-m", "ignore foo directory"], false);
+			const record = wt.createWorktree({ root: dir, taskId: `t-ignored-reverse-${strategy}` });
+			try {
+				mkdirSync(join(dir, "foo"), { recursive: true });
+				writeFileSync(join(dir, "foo", "bar"), "user-bar\n");
+				writeFileSync(join(record.path, "foo"), "incoming-file\n");
+				wt.git(record.path, ["add", "-f", "foo"], false);
+				wt.git(record.path, ["commit", "-q", "-m", "add foo file"], false);
+				const merged = wt.mergeWorktree(record, strategy === "squash" ? {} : { strategy });
+				expect(!merged.ok, `merge (${strategy}) must refuse replacing ignored foo/bar: ${JSON.stringify(merged)}`).toBeTruthy();
+				const reason = merged.reason ?? "";
+				expect(reason.includes("foo/bar") && reason.includes("ignored"), `refusal should name foo/bar: ${reason}`).toBeTruthy();
+				expect(lstatSync(join(dir, "foo")).isDirectory(), "ignored local directory foo must stay a directory").toBeTruthy();
+				expect(readFileSync(join(dir, "foo", "bar"), "utf8"), "ignored local foo/bar must stay untouched").toBe("user-bar\n");
+				expect(wt.git(dir, ["diff", "--cached", "--name-only"], false).stdout.trim(), "refused merge must not stage anything").toBe("");
+			} finally {
+				wt.removeWorktree(record, { force: true });
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	const dir = freshRepo("wt-ignored-same-dir");
+	try {
+		writeFileSync(join(dir, ".gitignore"), "foo/\n");
+		wt.git(dir, ["add", ".gitignore"], false);
+		wt.git(dir, ["commit", "-q", "-m", "ignore foo directory"], false);
+		const record = wt.createWorktree({ root: dir, taskId: "t-ignored-same-dir" });
+		try {
+			mkdirSync(join(dir, "foo"), { recursive: true });
+			writeFileSync(join(dir, "foo", "bar"), "user-bar\n");
+			mkdirSync(join(record.path, "foo"), { recursive: true });
+			writeFileSync(join(record.path, "foo", "other"), "incoming-other\n");
+			wt.git(record.path, ["add", "-f", "foo/other"], false);
+			wt.git(record.path, ["commit", "-q", "-m", "add sibling file"], false);
+			const merged = wt.mergeWorktree(record);
+			expect(merged.ok, `non-colliding sibling addition must merge: ${JSON.stringify(merged)}`).toBeTruthy();
+			expect(readFileSync(join(dir, "foo", "bar"), "utf8"), "ignored sibling foo/bar must stay untouched").toBe("user-bar\n");
+			expect(readFileSync(join(dir, "foo", "other"), "utf8"), "incoming sibling must land").toBe("incoming-other\n");
+		} finally {
+			wt.removeWorktree(record, { force: true });
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("worktree: an ignored deliverable with a leading space must be recognised and its scene kept", () => {
 	const dir = freshRepo("wt-ignored-space");
 	try {

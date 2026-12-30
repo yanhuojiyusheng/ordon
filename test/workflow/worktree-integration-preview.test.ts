@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -417,6 +417,84 @@ describe("worktree show integration conflict preview (git merge-tree)", () => {
 			if (prevTmpdir === undefined) delete process.env.TMPDIR;
 			else process.env.TMPDIR = prevTmpdir;
 		}
+	});
+
+	it("reports an incoming branch that would overwrite an ignored local target file as CONFLICT without mutating the target", () => {
+		const dir = initRepo();
+		writeFileSync(join(dir, ".gitignore"), "local.txt\nfoo\n");
+		git(dir, ["add", ".gitignore"]);
+		git(dir, ["commit", "-m", "ignore local file"]);
+		const wtIgnored = createWorktree({ root: dir, taskId: "wf-ignored-overwrite", owner: "w1" });
+		writeFileSync(join(dir, "local.txt"), "user\n");
+		writeFileSync(join(dir, "foo"), "user-foo\n");
+		rmSync(join(wtIgnored.path, ".gitignore"));
+		writeFileSync(join(wtIgnored.path, "local.txt"), "incoming\n");
+		mkdirSync(join(wtIgnored.path, "foo"), { recursive: true });
+		writeFileSync(join(wtIgnored.path, "foo", "bar"), "incoming\n");
+		git(wtIgnored.path, ["add", "-A"]);
+		git(wtIgnored.path, ["commit", "-m", "incoming local"]);
+		for (const strategy of [undefined, "no-ff", "linear"] as const) {
+			const preview = previewWorktreeIntegration({
+				targetDir: dir,
+				items: [{ id: wtIgnored.taskId, record: wtIgnored }],
+				...(strategy ? { strategy } : {}),
+			});
+			expect(preview.verdict, `preview (${strategy ?? "squash"}) must not claim CLEAN`).toBe("conflict");
+			expect(preview.individual[0]).toMatchObject({ id: wtIgnored.taskId, status: "conflict" });
+			expect(preview.individual[0]!.conflictingFiles).toEqual(expect.arrayContaining(["local.txt", "foo"]));
+			expect(preview.heldBack).toContain(wtIgnored.taskId);
+			expect(preview.text).toContain("CONFLICT");
+			expect(preview.text).toContain("local.txt");
+			expect(readFileSync(join(dir, "local.txt"), "utf8"), "preview must not touch the local file").toBe("user\n");
+			expect(lstatSync(join(dir, "foo")).isFile(), "preview must not replace the local file foo").toBeTruthy();
+		}
+	});
+
+	it("reports an incoming file that would replace an ignored local directory as CONFLICT across strategies", () => {
+		const dir = initRepo();
+		writeFileSync(join(dir, ".gitignore"), "foo/\n");
+		git(dir, ["add", ".gitignore"]);
+		git(dir, ["commit", "-m", "ignore foo directory"]);
+		const wtIgnored = createWorktree({ root: dir, taskId: "wf-reverse-overwrite", owner: "w1" });
+		mkdirSync(join(dir, "foo"), { recursive: true });
+		writeFileSync(join(dir, "foo", "bar"), "user-bar\n");
+		writeFileSync(join(wtIgnored.path, "foo"), "incoming\n");
+		git(wtIgnored.path, ["add", "-f", "foo"]);
+		git(wtIgnored.path, ["commit", "-m", "incoming foo file"]);
+		for (const strategy of [undefined, "no-ff", "linear"] as const) {
+			const preview = previewWorktreeIntegration({
+				targetDir: dir,
+				items: [{ id: wtIgnored.taskId, record: wtIgnored }],
+				...(strategy ? { strategy } : {}),
+			});
+			expect(preview.verdict, `preview (${strategy ?? "squash"}) must flag reverse overwrite`).toBe("conflict");
+			expect(preview.individual[0]).toMatchObject({ id: wtIgnored.taskId, status: "conflict" });
+			expect(preview.individual[0]!.conflictingFiles).toContain("foo/bar");
+			expect(preview.heldBack).toContain(wtIgnored.taskId);
+			expect(preview.text).toContain("foo/bar");
+			expect(readFileSync(join(dir, "foo", "bar"), "utf8"), "preview must not touch foo/bar").toBe("user-bar\n");
+		}
+	});
+
+	it("keeps same-directory sibling additions clean while preserving the ignored file", () => {
+		const dir = initRepo();
+		writeFileSync(join(dir, ".gitignore"), "foo/\n");
+		git(dir, ["add", ".gitignore"]);
+		git(dir, ["commit", "-m", "ignore foo directory"]);
+		const wtIgnored = createWorktree({ root: dir, taskId: "wf-same-dir", owner: "w1" });
+		mkdirSync(join(dir, "foo"), { recursive: true });
+		writeFileSync(join(dir, "foo", "bar"), "user-bar\n");
+		mkdirSync(join(wtIgnored.path, "foo"), { recursive: true });
+		writeFileSync(join(wtIgnored.path, "foo", "other"), "incoming\n");
+		git(wtIgnored.path, ["add", "-f", "foo/other"]);
+		git(wtIgnored.path, ["commit", "-m", "incoming sibling"]);
+		const preview = previewWorktreeIntegration({
+			targetDir: dir,
+			items: [{ id: wtIgnored.taskId, record: wtIgnored }],
+		});
+		expect(preview.verdict).toBe("clean");
+		expect(preview.individual[0]).toMatchObject({ id: wtIgnored.taskId, status: "clean" });
+		expect(readFileSync(join(dir, "foo", "bar"), "utf8"), "preview must preserve foo/bar").toBe("user-bar\n");
 	});
 });
 

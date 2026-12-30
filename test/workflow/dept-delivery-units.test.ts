@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.js";
@@ -409,6 +409,53 @@ describe("department delivery units, dependency inference, and linear/selective 
 
 		// Zero side effects on master from all previews
 		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHead);
+	});
+
+	it("refuses an actual department linear merge when a cherry-pick would replace an ignored local directory, preserving the target", async () => {
+		const { dir, rt, deptWt, initial } = setupRuntimeDepartment((repo) => {
+			writeFileSync(join(repo, ".gitignore"), "foo/\n");
+			git(repo, ["add", ".gitignore"]);
+			git(repo, ["commit", "-m", "ignore foo directory"]);
+		});
+		const unit = createWorktree({
+			root: dir,
+			taskId: "wf-rev00001",
+			owner: "w1",
+			department: "runtime",
+			baseDir: deptWt.path,
+			parentTaskId: deptWt.taskId,
+		});
+		writeFileSync(join(unit.path, "foo"), "incoming file\n");
+		git(unit.path, ["add", "-f", "foo"]);
+		git(unit.path, ["commit", "-m", "Incoming foo file (wf-rev00001)"]);
+		const landed = mergeWorktree(unit, {
+			targetDir: deptWt.path,
+			strategy: "no-ff",
+			message: "Incoming foo file (wf-rev00001)",
+		});
+		expect(landed.ok, landed.reason).toBe(true);
+
+		mkdirSync(join(dir, "foo"), { recursive: true });
+		writeFileSync(join(dir, "foo", "bar"), "user-bar\n");
+		const headBefore = git(dir, ["rev-parse", "HEAD"]);
+		expect(headBefore).toBe(initial);
+
+		const bossTool = createWorktreeTool(() => rt);
+		const res = await bossTool.execute(
+			"tc-linear-ignored-reverse",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear", keepWorktree: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(res.isError).toBe(true);
+		const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+		expect(text).toContain("Linear merge preflight conflict");
+		expect(text).toContain("foo/bar");
+		expect(git(dir, ["rev-parse", "HEAD"]), "failed preflight must not advance the target branch").toBe(headBefore);
+		expect(lstatSync(join(dir, "foo")).isDirectory(), "ignored local directory must remain").toBeTruthy();
+		expect(readFileSync(join(dir, "foo", "bar"), "utf8"), "ignored local foo/bar must remain untouched").toBe("user-bar\n");
+		expect(existsSync(join(dir, ".git", "CHERRY_PICK_HEAD")), "no cherry-pick may be left in progress").toBe(false);
 	});
 
 	it("renders [check UNKNOWN] instead of [clean on base] and distinguishes observed workflow edges, derived patch edges, and unknown units", () => {

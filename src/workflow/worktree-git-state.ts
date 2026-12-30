@@ -372,6 +372,96 @@ export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; file
 	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
 }
 
+/** Marker prefix for listing untracked ignored files that an incoming merge/replay would overwrite. */
+const IGNORED_OVERWRITE_BATCH = 200;
+
+/**
+ * List untracked ignored files in `targetDir` whose paths are changed by `rightRef` relative to the merge base
+ * with `leftRef`. Git's default merge/cherry-pick overwrite-ignore behavior silently replaces these local files,
+ * so callers use this read-only probe to refuse the operation before touching the target checkout.
+ *
+ * Paths are matched against the exact leaf paths changed on the source side (never `git status`), preserving
+ * raw bytes and supporting ignored files nested inside ignored directories.
+ */
+export function ignoredLocalOverwritePaths(
+	targetDir: string,
+	leftRef: string,
+	rightRef: string,
+	options: { mergeBase?: string } = {},
+): { ok: boolean; files: string[]; error?: string } {
+	let base = options.mergeBase?.trim();
+	if (!base) {
+		const mergeBase = git(targetDir, ["merge-base", leftRef, rightRef]);
+		base = mergeBase.ok ? mergeBase.stdout.trim() : "";
+		if (!base) {
+			return { ok: false, files: [], error: mergeBase.stderr || "cannot determine merge base" };
+		}
+	}
+	const diff = git(targetDir, [
+		"diff",
+		"--name-only",
+		"--diff-filter=ACMRT",
+		"--no-renames",
+		"-z",
+		base,
+		rightRef,
+		"--",
+		...PROJECT_PATHS,
+	]);
+	if (!diff.ok) {
+		return { ok: false, files: [], error: diff.stderr || "cannot list incoming changed paths" };
+	}
+	const incoming = splitNul(diff.stdout);
+	if (incoming.length === 0) return { ok: true, files: [] };
+	const incomingSet = new Set(incoming);
+	// Include ancestor paths too: an ignored local file `foo` conflicts with an incoming `foo/bar` (Git replaces
+	// the file with a directory), while unrelated files inside an ignored directory are filtered out below.
+	const candidates = new Set<string>();
+	for (const path of incoming) {
+		const segments = path.split("/");
+		for (let i = 1; i < segments.length + 1; i++) {
+			const prefix = segments.slice(0, i).join("/");
+			if (prefix) candidates.add(prefix);
+		}
+	}
+	const candidateList = [...candidates];
+	const found = new Set<string>();
+	for (let i = 0; i < candidateList.length; i += IGNORED_OVERWRITE_BATCH) {
+		const batch = candidateList.slice(i, i + IGNORED_OVERWRITE_BATCH);
+		const listed = git(targetDir, [
+			"--literal-pathspecs",
+			"ls-files",
+			"--others",
+			"--ignored",
+			"--exclude-standard",
+			"-z",
+			"--",
+			...batch,
+		]);
+		if (!listed.ok) {
+			return { ok: false, files: [], error: listed.stderr || "cannot list ignored local files" };
+		}
+		for (const path of splitNul(listed.stdout)) {
+			// Exact match covers an ignored local file at the incoming path or at an ancestor of an incoming path.
+			if (candidates.has(path)) {
+				found.add(path);
+				continue;
+			}
+			// Reverse conflict: the incoming path is a file that would replace a local directory containing ignored
+			// files (e.g. ignored `foo/bar` vs incoming file `foo`). Same-directory additions (`foo/other`) stay safe.
+			let slash = path.lastIndexOf("/");
+			while (slash > 0) {
+				if (incomingSet.has(path.slice(0, slash))) {
+					found.add(path);
+					break;
+				}
+				slash = path.lastIndexOf("/", slash - 1);
+			}
+		}
+	}
+	return { ok: true, files: [...found].sort() };
+}
+
 /**
  * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree.
  */

@@ -24,7 +24,7 @@ import {
 	formatDeliveryTreeProvenanceLines,
 	type DeliveryTreeProvenance,
 } from "./tree-provenance.ts";
-import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
+import { dirtyProjectFiles, ignoredLocalOverwritePaths, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.ts";
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
@@ -244,8 +244,9 @@ export function simulateCommitSequence(options: {
 			continue;
 		}
 
+		const usedPrecomputed = !hasAppliedAny && Boolean(cur.precomputedOnBase);
 		let outcome: MergeTreeSimulationOutcome;
-		if (!hasAppliedAny && cur.precomputedOnBase) {
+		if (usedPrecomputed && cur.precomputedOnBase) {
 			if (cur.precomputedOnBase.verdict === "clean" && cur.precomputedOnBase.treeSha) {
 				outcome = { verdict: "clean", treeSha: cur.precomputedOnBase.treeSha, conflictingFiles: [] };
 			} else if (cur.precomputedOnBase.verdict === "conflict") {
@@ -263,6 +264,35 @@ export function simulateCommitSequence(options: {
 			}
 		} else {
 			outcome = simulateGitMergeTree(targetDir, accCommit, cur.commit, cur.mergeBase);
+		}
+
+		// Git's merge/cherry-pick overwrite-ignore default silently replaces ignored local target files.
+		// Keep the sequential simulation accurate with the real merge preflight by reporting those paths as conflicts.
+		// Precomputed first-step outcomes already include this probe, so it is not run twice for the same path.
+		if (!usedPrecomputed) {
+			const ignoredOverwrite = ignoredLocalOverwritePaths(
+				targetDir,
+				cur.mergeBase ?? accCommit,
+				cur.commit,
+				cur.mergeBase ? { mergeBase: cur.mergeBase } : {},
+			);
+			if (ignoredOverwrite.ok) {
+				if (ignoredOverwrite.files.length > 0) {
+					const contentConflicts = outcome.verdict === "conflict" ? outcome.conflictingFiles : [];
+					const treeSha = outcome.verdict === "unknown" ? "" : outcome.treeSha;
+					outcome = {
+						verdict: "conflict",
+						treeSha,
+						conflictingFiles: [...new Set([...contentConflicts, ...ignoredOverwrite.files])],
+					};
+				}
+			} else if (outcome.verdict !== "unknown") {
+				outcome = {
+					verdict: "unknown",
+					error: `cannot check ignored local files in ${targetDir}: ${ignoredOverwrite.error ?? "verification failed"}`,
+					conflictingFiles: [],
+				};
+			}
 		}
 
 		if (outcome.verdict === "unknown") {
@@ -805,6 +835,32 @@ export function previewWorktreeIntegration(options: {
 		const overlappingFiles = wtFiles.filter((f) => baseFiles.has(f));
 
 		const attempt = simulateGitMergeTree(targetDir, baseHead, snap.commit);
+		const ignoredOverwrite = ignoredLocalOverwritePaths(
+			targetDir,
+			baseHead,
+			snap.commit,
+			mergeBase ? { mergeBase } : {},
+		);
+		if (!ignoredOverwrite.ok) {
+			const error = `cannot check ignored local files in target checkout: ${ignoredOverwrite.error ?? "verification failed"}`;
+			individual.push({
+				id: item.id,
+				status: "unknown",
+				overlappingFiles,
+				conflictingFiles: [],
+				dirty: snap.dirty,
+				error,
+			});
+			seqInputs.push({
+				id: item.id,
+				commit: snap.commit,
+				...(snap.head ? { head: snap.head } : {}),
+				...(snap.treeOid ? { treeOid: snap.treeOid } : {}),
+				touchedFiles: wtFiles,
+				precomputedOnBase: { verdict: "unknown", overlappingFiles, error },
+			});
+			continue;
+		}
 		if (attempt.verdict === "unknown") {
 			individual.push({
 				id: item.id,
@@ -825,11 +881,19 @@ export function previewWorktreeIntegration(options: {
 			continue;
 		}
 
+		const conflictingFiles = [
+			...new Set([
+				...(attempt.verdict === "conflict" ? attempt.conflictingFiles : []),
+				...ignoredOverwrite.files,
+			]),
+		];
+		const status: IntegrationCheckVerdict =
+			attempt.verdict === "conflict" || conflictingFiles.length > 0 ? "conflict" : "clean";
 		individual.push({
 			id: item.id,
-			status: attempt.verdict,
+			status,
 			overlappingFiles,
-			conflictingFiles: attempt.conflictingFiles,
+			conflictingFiles,
 			dirty: snap.dirty,
 		});
 		seqInputs.push({
@@ -839,10 +903,10 @@ export function previewWorktreeIntegration(options: {
 			...(snap.treeOid ? { treeOid: snap.treeOid } : {}),
 			touchedFiles: wtFiles,
 			precomputedOnBase: {
-				verdict: attempt.verdict,
+				verdict: status,
 				treeSha: attempt.treeSha,
 				overlappingFiles,
-				conflictingFiles: attempt.conflictingFiles,
+				conflictingFiles,
 			},
 		});
 	}
