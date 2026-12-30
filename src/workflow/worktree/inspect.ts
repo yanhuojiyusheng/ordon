@@ -279,7 +279,7 @@ export function inspectWorktreeValidity(record: WorktreeRecord): WorktreeValidit
 		};
 	}
 
-	const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+	const status = git(record.path, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
 		return {
 			valid: true,

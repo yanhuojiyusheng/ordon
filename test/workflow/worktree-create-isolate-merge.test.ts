@@ -550,3 +550,31 @@ it("worktree: main-directory snapshot comparison preserves Chinese and space-pad
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("worktree: untracked files remain visible for state checks, checkpoints and merges when status.showUntrackedFiles=no", () => {
+	const dir = freshRepo("wt-untracked-config");
+	try {
+		wt.git(dir, ["config", "status.showUntrackedFiles", "no"], false);
+		const record = wt.createWorktree({ root: dir, taskId: "t-untracked-config" });
+		writeFileSync(join(record.path, "new.md"), "new delivery\n");
+		expect(wt.worktreeChangeState(record), "worktreeChangeState must see the untracked file").toBe("dirty");
+		expect(wt.hasChanges(record), "hasChanges must see the untracked file").toBeTruthy();
+		expect(wt.dirtyProjectFiles(record.path).files.includes("new.md"), "dirtyProjectFiles must list the untracked file").toBeTruthy();
+		const validity = wt.inspectWorktreeValidity(record);
+		expect(validity.valid && validity.dirty, `inspectWorktreeValidity must keep and mark it dirty: ${JSON.stringify(validity)}`).toBeTruthy();
+		const checkpoint = wt.checkpointWorktreeCommit(record.path, "ordon: checkpoint untracked file");
+		expect(checkpoint.ok && checkpoint.committed, `checkpoint must commit the untracked file: ${JSON.stringify(checkpoint)}`).toBeTruthy();
+		expect(wt.git(record.path, ["ls-tree", "-r", "--name-only", "HEAD"]).stdout.split("\n").includes("new.md"), "the checkpoint commit must contain new.md").toBeTruthy();
+		const merged = wt.mergeWorktree(record);
+		expect(merged.ok, `the merge should succeed: ${JSON.stringify(merged)}`).toBeTruthy();
+		expect(existsSync(join(dir, "new.md")), "the checkpointed untracked file must land on main").toBeTruthy();
+
+		const uncheckpointed = wt.createWorktree({ root: dir, taskId: "t-untracked-config-merge" });
+		writeFileSync(join(uncheckpointed.path, "late.md"), "late delivery\n");
+		const direct = wt.mergeWorktree(uncheckpointed);
+		expect(direct.ok, `the merge should succeed: ${JSON.stringify(direct)}`).toBeTruthy();
+		expect(existsSync(join(dir, "late.md")), "the uncheckpointed untracked file must land on main").toBeTruthy();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

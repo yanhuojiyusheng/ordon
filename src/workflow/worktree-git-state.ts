@@ -355,7 +355,7 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
  * Report dirty project files (excluding Ordon state directories) via `-z` porcelain status.
  */
 export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; files: string[]; more: number } {
-	const status = git(root, ["status", "--porcelain", "-z", "--", ...PROJECT_PATHS]);
+	const status = git(root, ["status", "--porcelain", "-z", "-uall", "--", ...PROJECT_PATHS]);
 	if (!status.ok) return { ok: false, files: [], more: 0 };
 	const raw = status.stdout;
 	if (!raw) return { ok: true, files: [], more: 0 };

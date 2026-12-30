@@ -271,7 +271,7 @@ export function captureBgGitSnapshot(dir: string): BgGitSnapshot {
 	const commit = shortRes.ok && shortRes.stdout.trim() ? shortRes.stdout.trim() : fullCommit.slice(0, 8);
 	const branchRes = gitQuick(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
 	const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : "HEAD";
-	const statusRes = gitQuick(dir, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+	const statusRes = gitQuick(dir, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
 	const dirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : undefined;
 	return { isGit: true, branch, commit, fullCommit, ...(dirty !== undefined ? { dirty } : {}) };
 }

@@ -370,7 +370,7 @@ export function mergeWorktree(
 		}
 		// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
 		ignored = ignoredArtifacts(record.path);
-		const status = git(record.path, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+		const status = git(record.path, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
 		if (!status.ok) {
 			return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
 		}

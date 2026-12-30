@@ -372,7 +372,7 @@ export function reviewBaseOf(record: WorktreeRecord): string | undefined {
  * Fail-closed: a failed `git status` or a HEAD probe that cannot be compared against `baseCommit` returns "unknown" instead of claiming the worktree is clean.
  */
 export function worktreeChangeState(record: WorktreeRecord): WorktreeChangeState {
-	const status = git(record.path, ["status", "--porcelain"]);
+	const status = git(record.path, ["status", "--porcelain", "-uall"]);
 	if (!status.ok) return "unknown";
 	if (status.stdout) return "dirty";
 	const head = git(record.path, ["rev-parse", "--verify", "HEAD"]);
@@ -526,7 +526,7 @@ export function checkpointWorktreeCommit(
 		}
 		return { ok: true, committed: true, mergeCompleted: true, head: headCommitOf(worktreePath) };
 	}
-	const status = git(worktreePath, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+	const status = git(worktreePath, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
 	if (!status.ok) {
 		return {
 			ok: false,
