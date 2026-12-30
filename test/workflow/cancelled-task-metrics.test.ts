@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { loadTeam, saveTeam } from "../../src/team/team.ts";
+import { ordonPaths } from "../../src/project/paths.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE, type Member, type MemberUsage } from "../../src/team/types.ts";
 import { buildCostGoalRows, buildCostSnapshot } from "../../src/tui/cost/model.ts";
 import { readTaskMetrics, renderCostReport, summarizeTaskMetrics, type TaskMetricRecord } from "../../src/workflow/metrics.ts";
@@ -606,4 +607,91 @@ it("cancelled-metrics/duplicate-history: authoritative latest terminal outcome w
 	const agent = snap.agents.find((a) => a.name === "w1");
 	expect(agent?.tasksCompleted).toBe(0);
 	expect(agent?.cancelled).toBe(1);
+});
+
+it("flushes idle talk-only turn usage into metrics.jsonl as kind=talk without inflating task counts", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-idle-talk-metrics-"));
+	try {
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Dax", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		let memberEventHandler: ((member: string, event: unknown) => void) | undefined;
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.onMemberEvent = (fn) => {
+			memberEventHandler = fn as (member: string, event: unknown) => void;
+		};
+		rt.pool.runTask = async (member) => {
+			// Task-bound usage increment on top of the earlier idle talk cumulative total.
+			memberEventHandler?.(member, {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 6_000, output: 861, cacheRead: 0, cacheWrite: 0, total: 6_861 },
+				cost: 0.141,
+			});
+			return { status: "done", text: "task finished" };
+		};
+		try {
+			rt.start();
+			expect(memberEventHandler).toBeDefined();
+
+			// 1) Idle talk-only turn consumes 2,415 tokens ($0.055) with zero active tasks, then settles.
+			memberEventHandler!("w1", {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 2_000, output: 415, cacheRead: 0, cacheWrite: 0, total: 2_415 },
+				cost: 0.055,
+			});
+			memberEventHandler!("w1", { kind: "settled", generation: 1 });
+
+			const afterTalk = readTaskMetrics(paths);
+			expect(afterTalk).toHaveLength(1);
+			expect(afterTalk[0]?.kind).toBe("talk");
+			expect(afterTalk[0]?.member).toBe("w1");
+			expect(afterTalk[0]?.usage.total).toBe(2_415);
+			expect(afterTalk[0]?.cost).toBeCloseTo(0.055, 6);
+
+			// 2) Subsequent real task consumes an additional 4,446 tokens ($0.086) and settles cleanly.
+			const task = await rt.createTask("w1", "Real work after talk", "boss", undefined, { readOnly: true });
+			await rt.settlePending(5_000);
+			expect((await rt.finishTask("boss", task.taskId, { outcome: "done" })).ok).toBe(true);
+
+			const allMetrics = readTaskMetrics(paths);
+			const talkRows = allMetrics.filter((r) => r.kind === "talk");
+			const taskRows = allMetrics.filter((r) => r.kind !== "talk");
+			expect(talkRows).toHaveLength(1);
+			expect(taskRows).toHaveLength(1);
+			expect(taskRows[0]?.usage.total).toBe(4_446);
+			expect(taskRows[0]?.cost).toBeCloseTo(0.086, 6);
+			expect(talkRows[0]!.usage.total + taskRows[0]!.usage.total, "100% of tokens conserved in metrics.jsonl").toBe(6_861);
+
+			// 3) Summary & cost snapshot include talk tokens/cost in totals without inflating task counts.
+			const summary = summarizeTaskMetrics(allMetrics);
+			expect(summary.totalTasks).toBe(1);
+			expect(summary.doneTasks).toBe(1);
+			expect(summary.byRole.find((r) => r.role === "worker")?.tasks).toBe(1);
+			expect(summary.byRole.find((r) => r.role === "worker")?.usage.total).toBe(6_861);
+			expect(summary.byRole.find((r) => r.role === "worker")?.cost).toBeCloseTo(0.141, 6);
+
+			const snap = buildCostSnapshot({
+				members: [{ who: "Dax(w1)", name: "w1", role: "worker", tokens: 6_861, cost: 0.141 }],
+				metrics: allMetrics,
+				traces: [],
+			});
+			const dax = snap.agents.find((a) => a.name === "w1");
+			expect(dax?.tasksCompleted).toBe(1);
+			expect(dax?.usage.total).toBe(6_861);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

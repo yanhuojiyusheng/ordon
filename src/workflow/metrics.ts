@@ -27,6 +27,8 @@ export interface TaskMetricRecord {
 	cost: number;
 	worktree: boolean;
 	retries: number;
+	/** Optional record category: omitted/`"task"` for dispatched tasks, `"talk"` for idle non-task conversation turns. */
+	kind?: "task" | "talk";
 	/** Execution round number of this task (`1` for initial run, `2+` for rework rounds). */
 	round?: number;
 	/** `true` when this metric row comes from a `rework_task` round rather than the initial execution. */
@@ -186,6 +188,8 @@ interface RollupTask {
 	reworkRounds: number;
 	/** Exact merged active intervals of the folded rows, so parallelism never counts intra-task gaps as active time. */
 	intervals: Array<[number, number]>;
+	/** Optional record category preserved across rollup compaction (`"talk"` rows contribute cost/usage without counting as tasks). */
+	kind?: "task" | "talk";
 	/** Latest non-empty row model seen for this task (optional: older rollup files predate attribution fields). */
 	model?: string;
 	/** Latest non-empty row title seen for this task (optional: older rollup files predate attribution fields). */
@@ -286,6 +290,7 @@ export function readMetricsRollup(paths: Pick<OrdonPaths, "logs">): MetricsRollu
 				rows: num(row.rows),
 				reworkRounds: num(row.reworkRounds),
 				intervals: sanitizeIntervals(row.intervals),
+				...(row.kind === "talk" ? { kind: "talk" as const } : {}),
 				...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
 				...(title ? { title } : {}),
 				...(typeof row.parentTaskId === "string" && row.parentTaskId.trim() ? { parentTaskId: row.parentTaskId.trim() } : {}),
@@ -318,6 +323,7 @@ export function rollupRows(paths: Pick<OrdonPaths, "logs">): TaskMetricRecord[] 
 			cost: task.cost,
 			worktree: false,
 			retries: task.retries,
+			...(task.kind === "talk" ? { kind: "talk" as const } : {}),
 			...(task.model ? { model: task.model } : {}),
 			...(task.title ? { title: task.title } : {}),
 			...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
@@ -471,6 +477,7 @@ function compactTaskMetrics(paths: OrdonPaths): void {
 					rows: 1,
 					reworkRounds: rework ? 1 : 0,
 					intervals: [[start, end]],
+					...(r.kind === "talk" ? { kind: "talk" as const } : {}),
 					...(r.model ? { model: r.model } : {}),
 					...(r.title ? { title: r.title } : {}),
 					...(r.parentTaskId ? { parentTaskId: r.parentTaskId } : {}),
@@ -620,6 +627,7 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 				cost: num(parsed.cost),
 				worktree: parsed.worktree === true,
 				retries: num(parsed.retries),
+				...(parsed.kind === "talk" ? { kind: "talk" as const } : {}),
 				...(typeof parsed.round === "number" && Number.isFinite(parsed.round) && parsed.round >= 1
 					? { round: Math.floor(parsed.round) }
 					: {}),
@@ -798,6 +806,7 @@ export function summarizeTaskMetrics(
 ): MetricsSummary {
 	interface AggregatedTask {
 		taskId: string;
+		kind?: "task" | "talk";
 		role: Role;
 		status: "done" | "unknown" | "failed" | "cancelled";
 		durationMs: number;
@@ -815,7 +824,8 @@ export function summarizeTaskMetrics(
 		if (seen.has(key)) continue;
 		seen.add(key);
 		const prev = aggregated.get(r.taskId);
-		const isReworkRow = r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined;
+		const isTalkRow = r.kind === "talk";
+		const isReworkRow = !isTalkRow && (r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined);
 		if (isReworkRow) {
 			reworkRounds += 1;
 			reworkedTaskIds.add(r.taskId);
@@ -829,6 +839,7 @@ export function summarizeTaskMetrics(
 		if (!prev) {
 			aggregated.set(r.taskId, {
 				taskId: r.taskId,
+				...(isTalkRow ? { kind: "talk" as const } : {}),
 				role: r.role,
 				status: r.status,
 				durationMs: num(r.durationMs),
@@ -858,7 +869,7 @@ export function summarizeTaskMetrics(
 
 	const tasks = [...aggregated.values()];
 	const historyStatus = taskHistoryStatusMap(taskHistory);
-	const totalTasks = tasks.length;
+	let totalTasks = 0;
 	let doneTasks = 0;
 	let failedTasks = 0;
 	let cancelledTasks = 0;
@@ -868,11 +879,15 @@ export function summarizeTaskMetrics(
 	const byRoleMap = new Map<string, RoleMetricSummary>();
 
 	for (const r of tasks) {
+		const isTalk = r.kind === "talk";
 		const status = historyStatus.get(r.taskId) ?? r.status;
-		if (status === "done") doneTasks += 1;
-		else if (status === "failed") failedTasks += 1;
-		else if (status === "cancelled") cancelledTasks += 1;
-		else unknownTasks += 1;
+		if (!isTalk) {
+			totalTasks += 1;
+			if (status === "done") doneTasks += 1;
+			else if (status === "failed") failedTasks += 1;
+			else if (status === "cancelled") cancelledTasks += 1;
+			else unknownTasks += 1;
+		}
 		totalWorkMs += r.durationMs;
 		totalRetries += r.retries;
 
@@ -890,10 +905,12 @@ export function summarizeTaskMetrics(
 			};
 			byRoleMap.set(r.role, bucket);
 		}
-		bucket.tasks += 1;
-		if (status === "done") bucket.done += 1;
-		else if (status === "failed") bucket.failed += 1;
-		else if (status === "cancelled") bucket.cancelled += 1;
+		if (!isTalk) {
+			bucket.tasks += 1;
+			if (status === "done") bucket.done += 1;
+			else if (status === "failed") bucket.failed += 1;
+			else if (status === "cancelled") bucket.cancelled += 1;
+		}
 		bucket.durationMs += r.durationMs;
 		bucket.usage.input += r.usage.input;
 		bucket.usage.output += r.usage.output;

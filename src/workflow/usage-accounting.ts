@@ -23,7 +23,7 @@ import {
 } from "../team/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import type { ActivityRosterEntry } from "./activity.js";
-import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
+import { appendTaskMetric, normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { AssignedTaskRecord, UsageEvent } from "./runtime-types.js";
 import type { StatusTracker } from "./status.js";
 import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
@@ -141,6 +141,19 @@ export function seedBossSessionBaselineOnSessionBind(
 export class UsageAccountant {
 	private readonly host: UsageAccountantHost;
 	readonly usageTracker = new TaskUsageTracker();
+	/** Usage deltas absorbed while a member has no active task bucket (e.g. idle `talk`-only wakeups), flushed to `metrics.jsonl` as `kind: "talk"`. */
+	private readonly unboundTalkUsage = new Map<
+		string,
+		{
+			member: string;
+			generation: number;
+			usage: MemberUsage;
+			cost: number;
+			startedAt: number;
+			lastAt: number;
+			model?: string;
+		}
+	>();
 
 	constructor(host: UsageAccountantHost) {
 		this.host = host;
@@ -267,6 +280,7 @@ export class UsageAccountant {
 
 		let updated = false;
 		let prevSnapshot: { usage: MemberUsage; cost: number } | undefined;
+		let absorbedDelta: { usage: MemberUsage; cost: number } | undefined;
 		const next = withStateLock(this.host.paths, () => {
 			const team = loadTeam(this.host.paths);
 			const entry = team.members[member];
@@ -280,6 +294,7 @@ export class UsageAccountant {
 			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
 
 			prevSnapshot = { usage: prevTotal, cost: prevCost };
+			absorbedDelta = { usage: delta, cost: costDelta };
 			entry.usage = sumUsage(prevTotal, delta);
 			entry.cost = prevCost + costDelta;
 			entry.usageWatermark = {
@@ -305,10 +320,82 @@ export class UsageAccountant {
 				if (prevSnapshot) {
 					this.host.ensureActiveUsageBuckets(member, activeGen, prevSnapshot, { onlyIfEmpty: true });
 				}
+				const hasActiveTaskBucket = this.usageTracker.hasActiveBuckets(member, activeGen);
+				if (hasActiveTaskBucket) {
+					// Flush any earlier pre-task idle talk usage before attributing new usage to the active task.
+					this.flushUnboundTalkMetric(member, activeEntry);
+				} else if (absorbedDelta && (absorbedDelta.usage.total > 0 || absorbedDelta.cost > 0)) {
+					const now = Date.now();
+					const key = `${member}\0${activeGen}`;
+					const prevUnbound = this.unboundTalkUsage.get(key);
+					const actualModel = this.host.tracker.get(member)?.actualModel;
+					const resolvedModel =
+						actualModel ??
+						resolveMemberModelConfig(activeEntry, this.host.config, this.host.defaultModel, this.host.team).model;
+					this.unboundTalkUsage.set(key, {
+						member,
+						generation: activeGen,
+						usage: prevUnbound ? sumUsage(prevUnbound.usage, absorbedDelta.usage) : absorbedDelta.usage,
+						cost: (prevUnbound?.cost ?? 0) + absorbedDelta.cost,
+						startedAt: prevUnbound?.startedAt ?? now,
+						lastAt: now,
+						...(resolvedModel ? { model: resolvedModel } : prevUnbound?.model ? { model: prevUnbound.model } : {}),
+					});
+				}
 				this.usageTracker.observeUsage(member, activeGen, currentSnapshot);
 			}
 			this.host.onChange();
 		}
+	}
+
+	/** Flush accumulated idle non-task (`talk`-only) usage for one member into `metrics.jsonl` as a `kind: "talk"` row. */
+	flushUnboundTalkMetric(member: string, memberSnapshot?: Member, finishedAt = Date.now()): boolean {
+		const active = memberSnapshot ?? this.host.team.members[member];
+		const gen = active?.generation ?? 1;
+		const key = `${member}\0${gen}`;
+		const pending = this.unboundTalkUsage.get(key);
+		if (!pending) return false;
+		if (pending.usage.total <= 0 && pending.cost <= 0) {
+			this.unboundTalkUsage.delete(key);
+			return false;
+		}
+		this.unboundTalkUsage.delete(key);
+		const end = Math.max(pending.startedAt, finishedAt);
+		try {
+			appendTaskMetric(this.host.paths, {
+				version: 1,
+				taskId: `talk-${member}-${pending.startedAt}`,
+				kind: "talk",
+				member,
+				codename: active?.codename || member,
+				role: active?.role ?? "worker",
+				department: active?.department ?? "",
+				status: "done",
+				startedAt: pending.startedAt,
+				finishedAt: end,
+				durationMs: Math.max(0, end - pending.startedAt),
+				usage: pending.usage,
+				cost: pending.cost,
+				worktree: false,
+				retries: 0,
+				title: "Idle talk turn",
+				...(pending.model ? { model: pending.model } : {}),
+			});
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Flush all pending idle non-task (`talk`-only) usage accumulators on orderly shutdown. */
+	flushAllUnboundTalkMetrics(finishedAt = Date.now()): number {
+		let count = 0;
+		for (const entry of [...this.unboundTalkUsage.values()]) {
+			if (this.flushUnboundTalkMetric(entry.member, this.host.team.members[entry.member], finishedAt)) {
+				count += 1;
+			}
+		}
+		return count;
 	}
 
 	/** Read the persisted cumulative active time and latest timestamp of the foreground boss. */

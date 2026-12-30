@@ -1193,6 +1193,7 @@ export class OrdonRuntime {
 			}
 			this.tracker.observe(member, event);
 			if (event.kind === "settled" && typeof event.id !== "string") {
+				this.usage.flushUnboundTalkMetric(member, active);
 				this.waitInspector.clearAwaitingReply(member);
 				this.waitInspector.clearWakingWaiter(member);
 				this.waitInspector.clearIdleStallWake(member);
@@ -1428,6 +1429,7 @@ export class OrdonRuntime {
 			if (leftoverBoss.length > 0) this.delivery.persistBossCopies(leftoverBoss);
 			this.delivery.persistLeftoverMemberBuffers();
 			this.tasks.flushPendingBossMetrics();
+			this.usage.flushAllUnboundTalkMetrics();
 			this.tracker.flushActiveDurations();
 		}
 		this.started = false;

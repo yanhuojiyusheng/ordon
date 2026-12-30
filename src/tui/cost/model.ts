@@ -344,9 +344,10 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const latestHistory = latestTaskHistoryByTaskId(input.taskHistory);
 	const traceSummary = summarizeTokenTrace(input.traces);
 
-	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics.
+	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics (talk-only rows excluded from task counts).
 	const dedupTasks = new Map<string, { member: string; status: string }>();
 	for (const m of input.metrics) {
+		if (m.kind === "talk") continue;
 		dedupTasks.set(m.taskId, { member: m.member, status: m.status });
 	}
 	for (const h of latestHistory.values()) {
@@ -387,6 +388,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		});
 	};
 	for (const m of input.metrics) {
+		if (m.kind === "talk") continue;
 		recordMemberTask(m.member, m.taskId, m.status, 0);
 	}
 	for (const h of latestHistory.values()) {
