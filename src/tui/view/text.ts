@@ -465,6 +465,11 @@ export const TXT = {
 		fired: { en: "fired", zh: "解雇暂离" },
 		autoReleased: { en: "auto-released", zh: "自动释放" },
 		note: { en: " ({note})", zh: "（{note}）" },
+		noteTemporaryAutoRelease: { en: "temporary auto-release", zh: "临时成员自动释放" },
+		noteTemporaryPoolAutoDissolvedNamed: { en: 'temporary pool "{name}" auto-dissolved', zh: "临时池「{name}」自动解散" },
+		noteTemporaryDeptAutoDissolvedNamed: { en: 'temporary department "{name}" auto-dissolved', zh: "临时部门「{name}」自动解散" },
+		noteTemporaryPoolAutoDissolved: { en: "temporary pool auto-dissolved", zh: "临时池自动解散" },
+		noteTemporaryPoolRelease: { en: "temporary pool release", zh: "临时池释放" },
 		summary: { en: "{verb}: {who}{note}", zh: "{verb}：{who}{note}" },
 	},
 	tree: {

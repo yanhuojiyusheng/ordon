@@ -761,11 +761,42 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ o
 	expect(zhMsg.to).toBe("system");
 	expect(zhMsg.toLabel).toBe("Lin");
 	expect(zhMsg.kind).toBe("roster");
-	expect(zhMsg.ok).toBe(false);
+	expect(zhMsg.ok, "system temporary auto-release is a normal lifecycle completion, not a failure").toBe(true);
 	expect(zhMsg.summary).toContain("自动释放");
+	expect(zhMsg.summary).toContain("临时成员自动释放");
+	expect(zhMsg.summary, "zh summary must localize canonical note without English mix").not.toContain("temporary auto-release");
 	expect(zhMsg.summary).not.toContain("解雇暂离");
 	expect(filterMessages([zhMsg], "selected", "boss")).toEqual([]);
 	expect(filterMessages([zhMsg], "no-system")).toHaveLength(1);
+
+	zhFeed.ingestVizEvent(
+		{
+			kind: "roster_event",
+			action: "fired",
+			names: ["tw2"],
+			actor: "system",
+			details: [{ name: "tw2", codename: "Kai", role: "worker" }],
+			note: 'temporary pool "repairs" auto-dissolved',
+		},
+		(id) => id,
+	);
+	const zhPoolMsg = nth(zhFeed.allMessages(), 1);
+	expect(zhPoolMsg.ok).toBe(true);
+	expect(zhPoolMsg.summary).toContain("临时池「repairs」自动解散");
+
+	zhFeed.ingestVizEvent(
+		{
+			kind: "roster_event",
+			action: "fired",
+			names: ["w1"],
+			actor: "boss",
+			details: [{ name: "w1", codename: "Ada", role: "worker" }],
+		},
+		(id) => id,
+	);
+	const manualFireMsg = nth(zhFeed.allMessages(), 2);
+	expect(manualFireMsg.ok, "manual firing by boss remains ok: false").toBe(false);
+	expect(manualFireMsg.summary).toContain("解雇暂离");
 
 	const enFeed = new ViewFeed();
 	enFeed.setLanguage("en");
@@ -788,8 +819,10 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ o
 	expect(enMsg.from).toBe("system");
 	expect(enMsg.fromLabel).toBe("⚙ ordon");
 	expect(enMsg.toLabel).toBe("2 people");
+	expect(enMsg.ok).toBe(true);
 	expect(enMsg.summary).toContain("auto-released:");
 	expect(enMsg.summary).toContain("Lin·worker, Kai·worker");
+	expect(enMsg.summary).toContain("(temporary department");
 });
 
 it("view/persistence: pipeline persists to project timeline.jsonl, restart restores history without fake bubbles/unread and restores boss history output", async () => {

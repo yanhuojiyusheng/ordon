@@ -90,6 +90,21 @@ const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"find",
 ]);
 
+const TEMP_POOL_DISSOLVED_NOTE_RE = /^temporary pool "([^"]+)" auto-dissolved$/;
+const TEMP_DEPT_DISSOLVED_NOTE_RE = /^temporary department "([^"]+)" auto-dissolved$/;
+
+/** Translate canonical system temporary-release roster notes into the active UI language while leaving custom notes intact. */
+function localizeRosterNote(note: string, lang: OrdonLanguage): string {
+	if (note === "temporary auto-release") return pickLang(lang, TXT.feed.noteTemporaryAutoRelease);
+	if (note === "temporary pool auto-dissolved") return pickLang(lang, TXT.feed.noteTemporaryPoolAutoDissolved);
+	if (note === "temporary pool release") return pickLang(lang, TXT.feed.noteTemporaryPoolRelease);
+	const poolMatch = TEMP_POOL_DISSOLVED_NOTE_RE.exec(note);
+	if (poolMatch) return fill(lang, TXT.feed.noteTemporaryPoolAutoDissolvedNamed, { name: poolMatch[1]! });
+	const deptMatch = TEMP_DEPT_DISSOLVED_NOTE_RE.exec(note);
+	if (deptMatch) return fill(lang, TXT.feed.noteTemporaryDeptAutoDissolvedNamed, { name: deptMatch[1]! });
+	return note;
+}
+
 const VALID_MESSAGE_KINDS = new Set<ViewMessageKind>([
 	"assign",
 	"talk",
@@ -856,7 +871,8 @@ export class ViewFeed {
 							? TXT.feed.autoReleased
 							: TXT.feed.fired,
 			);
-			const noteSuffix = event.note ? fill(this.lang, TXT.feed.note, { note: event.note }) : "";
+			const localizedNote = event.note ? localizeRosterNote(event.note, this.lang) : "";
+			const noteSuffix = localizedNote ? fill(this.lang, TXT.feed.note, { note: localizedNote }) : "";
 			const department = details.length === 1 ? details[0]?.department || undefined : undefined;
 			this.pushMessage({
 				from,
@@ -864,7 +880,9 @@ export class ViewFeed {
 				to,
 				toLabel,
 				kind: "roster",
-				ok: event.action !== "fired",
+				// System-initiated temporary auto-release / auto-dissolution is a normal lifecycle completion (`ok: true`);
+				// only manual firing by Boss/Manager renders as a warning/negative roster event (`ok: false`).
+				ok: event.action !== "fired" || from === "system",
 				summary: fill(this.lang, TXT.feed.summary, { verb, who: whoList || toLabel, note: noteSuffix }),
 				...(department ? { department } : {}),
 				ts: now,
