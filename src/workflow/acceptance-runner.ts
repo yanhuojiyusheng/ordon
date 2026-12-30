@@ -624,7 +624,8 @@ export class AcceptanceRunner {
 					continue;
 				}
 				const tagPart = options.logTag ? `-${safeFileSegment(options.logTag)}` : "";
-				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}${tagPart}-check${stepIndex}.log`;
+				const logTaskId = options.taskId.replace(/^wf:(?=wf-)/, "");
+				const logFileName = `${safeFileSegment(logTaskId)}-v${options.version}${tagPart}-check${stepIndex}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
 				const result = await this.runSingleCheck(

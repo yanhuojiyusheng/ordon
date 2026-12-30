@@ -1110,7 +1110,8 @@ function readGateLogTailLines(absPath: string): string[] {
 /**
  * Signature-keyed cache for `{ run }` gate log files under `<teamRoot>/logs/acceptance/`.
  * Supports both completed gates (`node.gateResults[].logPath`) and LIVE running gates (streaming
- * logs written by `AcceptanceRunner` at `wf-<wfId>-<nodeId>-v<round>-gate-check<N>.log`).
+ * logs written by `AcceptanceRunner` at `<wfId>-<nodeId>-v<round>-gate-check<N>.log`, with fallback
+ * to legacy `wf-<wfId>-...` files).
  */
 export class GateLogCache {
 	private fileCache = new Map<string, { sig: FileSig; lines: string[] }>();
@@ -1169,14 +1170,26 @@ export class GateLogCache {
 				});
 			}
 		} else if (node.run && node.run.length > 0) {
-			const prefix = safeGateFileSegment(`wf:${wf.id}:${node.id}`);
+			const rawGateKey = `wf:${wf.id}:${node.id}`;
+			const primaryPrefix = safeGateFileSegment(rawGateKey.replace(/^wf:(?=wf-)/, ""));
+			const legacyPrefix = safeGateFileSegment(rawGateKey);
 			for (let i = 0; i < node.run.length; i += 1) {
 				const cmd = redactCommandSecrets(node.run[i]!);
-				const candidate = teamRoot
-					? join(teamRoot, "logs", "acceptance", `${prefix}-v${wf.round}-gate-check${i + 1}.log`)
+				const primaryCandidate = teamRoot
+					? join(teamRoot, "logs", "acceptance", `${primaryPrefix}-v${wf.round}-gate-check${i + 1}.log`)
 					: undefined;
-				const abs = containedGateLogPath(candidate, projectRoot, teamRoot);
-				const lines = this.readCachedLines(abs);
+				const primaryAbs = containedGateLogPath(primaryCandidate, projectRoot, teamRoot);
+				let lines = this.readCachedLines(primaryAbs);
+				let abs = primaryAbs;
+				if (lines.length === 0 && legacyPrefix !== primaryPrefix && teamRoot) {
+					const legacyCandidate = join(teamRoot, "logs", "acceptance", `${legacyPrefix}-v${wf.round}-gate-check${i + 1}.log`);
+					const legacyAbs = containedGateLogPath(legacyCandidate, projectRoot, teamRoot);
+					const legacyLines = this.readCachedLines(legacyAbs);
+					if (legacyLines.length > 0) {
+						abs = legacyAbs;
+						lines = legacyLines;
+					}
+				}
 				const status: GateCheckLogEntry["status"] =
 					node.state === "running"
 						? node.gateQueuePos !== undefined

@@ -410,14 +410,14 @@ describe("k pane [5] Workflows tab", () => {
 				"utf8",
 			);
 
-			// Completed gate log file + live streaming gate log file + out-of-bounds secret file
-			const completedGateLog = join(acceptanceDir, "wf-wf-alpha-test-v2-gate-check1.log");
+			// Completed gate log file + live streaming gate log file (single wf- prefix) + out-of-bounds secret file
+			const completedGateLog = join(acceptanceDir, "wf-alpha-test-v2-gate-check1.log");
 			writeFileSync(
 				completedGateLog,
 				"# acceptance check\n# cmd: pnpm check\nFAIL test/cache.test.ts: expected 42 got 0 (TOKEN=sk-ant-api03-1234567890abcdef1234567890)\n",
 				"utf8",
 			);
-			const liveGateLog = join(acceptanceDir, "wf-wf-livegate-gate-v1-gate-check1.log");
+			const liveGateLog = join(acceptanceDir, "wf-livegate-gate-v1-gate-check1.log");
 			writeFileSync(
 				liveGateLog,
 				"# acceptance check\n# cmd: pnpm unit\nSTREAMING_GATE_LINE_42\n",
@@ -436,7 +436,7 @@ describe("k pane [5] Workflows tab", () => {
 					exitCode: 1,
 					durationMs: 2400,
 					errorSnippet: "FAIL test/cache.test.ts",
-					logPath: ".pi/ordon/teams/default/logs/acceptance/wf-wf-alpha-test-v2-gate-check1.log",
+					logPath: ".pi/ordon/teams/default/logs/acceptance/wf-alpha-test-v2-gate-check1.log",
 				},
 				{
 					command: "cat outside",

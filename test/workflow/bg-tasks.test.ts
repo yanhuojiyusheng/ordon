@@ -1941,7 +1941,7 @@ it("shares one host GateQueue across { run } AcceptanceRunner and BgTaskManager:
 		// 1) Start a { run } gate that holds the single active slot until `gateMarker` appears.
 		const runPromise = runner.runChecks({
 			paths,
-			taskId: "wf-shared:gate",
+			taskId: "wf:wf-shared:gate",
 			version: 1,
 			owner: "boss",
 			cwd: dir,
@@ -1987,6 +1987,7 @@ it("shares one host GateQueue across { run } AcceptanceRunner and BgTaskManager:
 		writeFileSync(gateMarker, "go", "utf8");
 		const gateRes = await runPromise;
 		expect(gateRes.ok).toBe(true);
+		expect(gateRes.results[0]?.logPath).toMatch(/\/wf-shared-gate-v1-check1\.log$/);
 		await waitFor(() => completed.includes(`${bg1.task!.id}:passed`), 5_000);
 		expect(existsSync(bg2Ran)).toBe(true);
 		expect(existsSync(cancelledMarker)).toBe(false);
