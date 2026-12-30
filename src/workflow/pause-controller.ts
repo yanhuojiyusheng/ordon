@@ -147,6 +147,21 @@ export class PauseController {
 		return this.bossFault;
 	}
 
+	/** Snapshot talk-only wake retry records (`name -> generation`) for the `/reload` handoff. */
+	snapshotReloadRetryMembers(): Array<[string, number]> {
+		return [...this.retryMembers.entries()];
+	}
+
+	/** Restore talk-only wake retry records after `/reload`, keeping only entries whose roster member still has the same generation. */
+	restoreReloadRetryMembers(entries: readonly [string, number][] | undefined): void {
+		if (!entries || entries.length === 0) return;
+		for (const [name, generation] of entries) {
+			const member = this.host.team.members[name];
+			if (!member || (member.generation ?? 1) !== generation) continue;
+			this.retryMembers.set(name, generation);
+		}
+	}
+
 	/** Reset all in-memory pause state during shutdown (`stopScheduling`). */
 	resetOnStop(): void {
 		this.paused = false;

@@ -1273,6 +1273,8 @@ const reloadState = globalThis as typeof globalThis & {
 		bossBuffer?: QueuedFollowUp[];
 		/** Waiting members and active wait barriers preserved across `/reload` so waiting roles are not woken up. */
 		waitState?: ReloadWaitState;
+		/** Talk-only wake retry records (`name -> generation`) preserved across `/reload` so a failed resume stays retryable. */
+		retryMembers?: Array<[string, number]>;
 		/** Boss foreground wait timer snapshot preserved across `/reload`. */
 		bossWait?: {
 			remainingMs: number;
@@ -2008,6 +2010,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const active = ensureRuntime(ctx);
 			active.restoreBossBranchPlan(handoff.plan);
+			active.restoreReloadRetryMembers(handoff.retryMembers);
 			if (handoff.inMode) {
 				ui = createOrdonUi(active);
 				if (handoff.focus) active.focusOn(handoff.focus);
@@ -2169,6 +2172,7 @@ export default function (pi: ExtensionAPI) {
 		const waitState = runtime && sessionId ? runtime.snapshotReloadWaitState() : undefined;
 		const handoff = runtime && sessionId ? {
 			cwd: runtime.cwd, sessionId, teamName: runtime.paths.teamName, tasks: runtime.snapshotReloadTasks(), inMode: ui?.inMode === true,
+			retryMembers: runtime.snapshotReloadRetryMembers(),
 			focus: runtime.focus,
 			plan: {
 				teamName: runtime.paths.teamName,

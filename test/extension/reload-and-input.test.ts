@@ -2135,3 +2135,123 @@ it("Boss bg-only wait with idleTimeoutMs ignores unrelated idle member tasks, an
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("/reload carries a failed talk-only wake retry across the handoff and retries only the failed member", async () => {
+	const { OrdonRuntime } = runtimeModule;
+	const { default: install } = __load4;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-retry-talk-")));
+	const started: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const insertCalls: string[] = [];
+	const origStart = OrdonRuntime.prototype.start;
+	const origStopAndWait = OrdonRuntime.prototype.stopAndWait;
+	OrdonRuntime.prototype.start = function patchedStart() {
+		started.push(this);
+		this.pool.setMemberDir = async () => {};
+		this.pool.releaseMemberDir = async () => {};
+		this.pool.setContext = async () => {};
+		this.pool.abort = async () => {};
+		this.pool.runTask = async () => ({ status: "done", text: "completed" });
+		this.pool.insert = async (name) => {
+			insertCalls.push(name);
+			if (started.length === 1 && name === "w2") throw new Error("temporary rack failure");
+			return "";
+		};
+		this.pool.shutdownAndWait = async () => {};
+		return origStart.call(this);
+	};
+	OrdonRuntime.prototype.stopAndWait = async function patchedStopAndWait() {
+		this.stop();
+	};
+	try {
+		const paths = ordonPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
+			{ name: "w2", codename: "Ida", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const w2Gen = must(team.members.w2, "w2 must exist").generation;
+		// A cold startup only boots the runtime eagerly when pause state exists on disk; seed a paused team, then resume it before the reload scenario.
+		writeFileSync(
+			__load0.pauseStateFile(paths),
+			JSON.stringify({ version: 1, paused: true, reason: "paused", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+		);
+
+		const handlers = new Map<string, Handler>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: () => {},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => {},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: false,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-reload-retry-talk",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		expect(started.length === 1, `startup should create one runtime, got ${started.length}`).toBeTruthy();
+		const rt1 = started[0]!;
+		expect(rt1.isPaused, "setup: the seeded pause state should boot the runtime paused").toBe(true);
+		await rt1.resumeWork();
+		rt1.tracker.begin("m1");
+		rt1.tracker.begin("w2");
+		const paused = await rt1.pauseWork("reload retry");
+		expect(paused.ok && paused.pausedMembers.length === 2, `setup: both talk-only members should pause: ${JSON.stringify(paused)}`).toBeTruthy();
+		const first = await rt1.resumeWork();
+		expect(first.resumedMembers.includes("m1") && !first.resumedMembers.includes("w2"), `only m1 should wake before reload: ${JSON.stringify(first)}`).toBeTruthy();
+		expect(insertCalls.length === 2, `both members should be attempted once before reload: ${JSON.stringify(insertCalls)}`).toBeTruthy();
+		insertCalls.length = 0;
+
+		await hookOf(handlers, "session_shutdown")({ reason: "reload" }, ctx);
+		const handoff = (globalThis as { __piOrdonReload?: { retryMembers?: Array<[string, number]> } }).__piOrdonReload;
+		expect(handoff?.retryMembers?.length === 1 && handoff.retryMembers[0]?.[0] === "w2" && handoff.retryMembers[0]?.[1] === w2Gen, `reload handoff should carry only the failed w2 record: ${JSON.stringify(handoff?.retryMembers)}`).toBeTruthy();
+
+		await hookOf(handlers, "session_start")({ reason: "reload" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		delete (globalThis as { __piOrdonReload?: unknown }).__piOrdonReload;
+		expect(started.length === 2, `reload should create the replacement runtime, got ${started.length}`).toBeTruthy();
+		const rt2 = started[1]!;
+		const restoredRetry = rt2.snapshotReloadRetryMembers();
+		expect(restoredRetry.length === 1 && restoredRetry[0]?.[0] === "w2", `the replacement runtime should restore only the w2 retry record: ${JSON.stringify(restoredRetry)}`).toBeTruthy();
+		expect(insertCalls.length === 0, `reload itself must not re-wake members; only the next resume should: ${JSON.stringify(insertCalls)}`).toBeTruthy();
+		const afterReload = await rt2.resumeWork();
+		expect(insertCalls.length === 1 && insertCalls[0] === "w2", `after reload the next resume should retry only w2 and never re-wake m1: ${JSON.stringify(insertCalls)}`).toBeTruthy();
+		expect(afterReload.resumedMembers.length === 1 && afterReload.resumedMembers[0] === "w2", `after reload resume should report w2: ${JSON.stringify(afterReload)}`).toBeTruthy();
+		expect(rt2.snapshotReloadRetryMembers().length === 0, "a successful retry after reload should clear the pending record").toBeTruthy();
+		expect(rt2.tracker.get("w2")?.state === "running", `w2 should be running after reload recovery: ${JSON.stringify(rt2.tracker.get("w2"))}`).toBeTruthy();
+	} finally {
+		for (const rt of started) {
+			try {
+				rt.stop();
+			} catch {
+				// ignore
+			}
+		}
+		OrdonRuntime.prototype.start = origStart;
+		OrdonRuntime.prototype.stopAndWait = origStopAndWait;
+		delete (globalThis as { __piOrdonReload?: unknown }).__piOrdonReload;
+	}
+});

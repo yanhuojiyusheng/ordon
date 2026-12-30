@@ -3136,6 +3136,14 @@ export class OrdonRuntime {
 		return resumed;
 	}
 
+	snapshotReloadRetryMembers(): Array<[string, number]> {
+		return this.pause.snapshotReloadRetryMembers();
+	}
+
+	restoreReloadRetryMembers(entries: readonly [string, number][] | undefined): void {
+		this.pause.restoreReloadRetryMembers(entries);
+	}
+
 	assignedTasksOf(name: string): AssignedTaskRecord[] {
 		return this.tasks.assignedTasksOf(name);
 	}

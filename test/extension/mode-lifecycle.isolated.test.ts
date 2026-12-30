@@ -1028,3 +1028,84 @@ it("pause / resume tool and /ordon pause|resume subcommands end to end", async (
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("pause / resume: reload handoff keeps a failed talk-only wake retry per member generation and does not re-wake already resumed members", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-retry-reload-"));
+	try {
+		const paths = ordonPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "core" },
+			{ name: "w2", codename: "Ida", role: "worker", department: "core" },
+		]);
+		saveTeam(paths, team);
+		const m1Gen = mustOwn(team.members, "m1", "retry member m1").generation;
+		const w2Gen = mustOwn(team.members, "w2", "retry member w2").generation;
+
+		const makeRuntime = (sessionId: string) => {
+			const rt = new OrdonRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
+			rt.tracker.hydrate();
+			rt.pool.setMemberDir = async () => {};
+			rt.pool.releaseMemberDir = async () => {};
+			rt.pool.setContext = async () => {};
+			rt.pool.abort = async () => {};
+			rt.pool.runTask = async () => ({ status: "done", text: "completed" });
+			rt.pool.shutdownAndWait = async () => {};
+			return rt;
+		};
+
+		// First runtime: pause two talk-only members, resume wakes m1 but fails for w2 (temporary rack error).
+		const rt1 = makeRuntime("sess-retry-reload");
+		const inserts1: string[] = [];
+		rt1.pool.insert = async (name) => {
+			inserts1.push(name);
+			if (name === "w2") throw new Error("temporary rack failure");
+			return "";
+		};
+		rt1.tracker.begin("m1");
+		rt1.tracker.begin("w2");
+		const paused = await rt1.pauseWork("reload retry");
+		expect(paused.ok && paused.pausedMembers.length === 2, `setup: both talk-only members should pause: ${JSON.stringify(paused)}`).toBeTruthy();
+
+		const first = await rt1.resumeWork();
+		expect(first.resumedMembers.includes("m1") && !first.resumedMembers.includes("w2"), `only m1 should wake on the first resume: ${JSON.stringify(first)}`).toBeTruthy();
+		expect(inserts1.length === 2 && inserts1.includes("m1") && inserts1.includes("w2"), `both members should be attempted once: ${JSON.stringify(inserts1)}`).toBeTruthy();
+		expect(internals(rt1).retryMembers.size === 1 && internals(rt1).retryMembers.get("w2") === w2Gen, `only the failed member w2 with its generation should remain retryable: ${JSON.stringify([...internals(rt1).retryMembers.entries()])}`).toBeTruthy();
+		expect(rt1.tracker.get("m1")?.state === "running", `the successfully resumed m1 should be running: ${JSON.stringify(rt1.tracker.get("m1"))}`).toBeTruthy();
+		expect(rt1.tracker.get("w2")?.state === "interrupted" && rt1.tracker.get("w2")?.note === NOTE_PAUSED, `the failed w2 should stay interrupted awaiting retry: ${JSON.stringify(rt1.tracker.get("w2"))}`).toBeTruthy();
+
+		// Simulate /reload: snapshot handoff, stop (clears in-memory retry state), then restore into a fresh runtime.
+		const handoffRetry = rt1.snapshotReloadRetryMembers();
+		expect(handoffRetry.length === 1 && handoffRetry[0]?.[0] === "w2" && handoffRetry[0]?.[1] === w2Gen, `handoff should carry only w2 and its generation: ${JSON.stringify(handoffRetry)}`).toBeTruthy();
+		await rt1.stopAndWait();
+		expect(internals(rt1).retryMembers.size === 0, "stopping must clear in-memory retry records as before").toBeTruthy();
+
+		const rt2 = makeRuntime("sess-retry-reload");
+		rt2.restoreReloadRetryMembers(handoffRetry);
+		expect(internals(rt2).retryMembers.size === 1 && internals(rt2).retryMembers.get("w2") === w2Gen, `reload should restore the failed retry record: ${JSON.stringify([...internals(rt2).retryMembers.entries()])}`).toBeTruthy();
+		const inserts2: string[] = [];
+		rt2.pool.insert = async (name) => {
+			inserts2.push(name);
+			return "";
+		};
+		const second = await rt2.resumeWork();
+		expect(inserts2.length === 1 && inserts2[0] === "w2", `after reload only the failed w2 should be woken, m1 must not be re-sent: ${JSON.stringify(inserts2)}`).toBeTruthy();
+		expect(second.resumedMembers.length === 1 && second.resumedMembers[0] === "w2", `after reload resume should report w2: ${JSON.stringify(second)}`).toBeTruthy();
+		expect(!second.message.includes("Nothing paused needs resuming"), `after reload resume must not take the early-exit path: ${second.message}`).toBeTruthy();
+		expect(internals(rt2).retryMembers.size === 0, "a successful retry should clear the pending record").toBeTruthy();
+		expect(rt2.tracker.get("w2")?.state === "running", `w2 should be running after the successful retry: ${JSON.stringify(rt2.tracker.get("w2"))}`).toBeTruthy();
+		rt2.stop();
+
+		// Generation isolation: if the member was re-created (generation bumped), the stale retry record must be dropped.
+		const bumpedTeam = loadTeam(paths);
+		mustOwn(bumpedTeam.members, "w2", "retry member w2").generation = w2Gen + 1;
+		mustOwn(bumpedTeam.members, "m1", "retry member m1").generation = m1Gen + 1;
+		saveTeam(paths, bumpedTeam);
+		const rt3 = makeRuntime("sess-retry-reload");
+		rt3.restoreReloadRetryMembers(handoffRetry);
+		expect(internals(rt3).retryMembers.size === 0, `a stale generation retry record must not be restored: ${JSON.stringify([...internals(rt3).retryMembers.entries()])}`).toBeTruthy();
+		rt3.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
