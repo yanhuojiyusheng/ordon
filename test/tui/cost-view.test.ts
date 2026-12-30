@@ -1968,6 +1968,36 @@ it("cost view: six-tab UI copy is all English in the default en locale (zh liter
 	}
 });
 
+it("cost view: the overview footer presents --plain as a post-exit command, never as an in-window hotkey (en/zh)", () => {
+	const palette = createPalette(fakeTheme("dark"), false);
+	const snap = buildCostSnapshot(makeRichSnapshotInput());
+	const overviewFooter = (lang: "en" | "zh"): string => {
+		const lines = renderCostView(
+			snap,
+			{ tab: "overview", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false },
+			140,
+			32,
+			palette,
+			undefined,
+			lang,
+		).map((l) => stripTerminalSequences(l));
+		return lines[lines.length - 1] ?? "";
+	};
+	const enFooter = overviewFooter("en");
+	const zhFooter = overviewFooter("zh");
+	// Red before the fix: `[--plain]` sat among `[1-6/Tab]`/`[r]`/`[q/Esc]` as if pressing it inside the window worked.
+	expect(enFooter.includes("[--plain]"), `en footer must not draw --plain as a hotkey: ${enFooter}`).toBe(false);
+	expect(zhFooter.includes("[--plain]"), `zh footer must not draw --plain as a hotkey: ${zhFooter}`).toBe(false);
+	expect(
+		enFooter.includes("after exit run: /ordon cost --plain"),
+		`en footer must say --plain is a post-exit command: ${enFooter}`,
+	).toBe(true);
+	expect(
+		zhFooter.includes("退出后运行: /ordon cost --plain"),
+		`zh footer must say --plain is a post-exit command: ${zhFooter}`,
+	).toBe(true);
+});
+
 /** en tab names (asserted by key, so the concrete language implementation of `COST_TABS.label` does not matter). */
 function pickCostTabLabelForTest(key: string): string {
 	const labels: Record<string, string> = {

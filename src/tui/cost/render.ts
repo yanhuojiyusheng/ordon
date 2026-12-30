@@ -183,8 +183,8 @@ function renderChrome(
 		footerText = pickLang(
 			lang,
 			bi(
-				` [${tabRange}/Tab] tabs   [r] refresh   [?] help   [--plain] text report   [q/Esc] close`,
-				` [${tabRange}/Tab] 切页   [r] 刷新   [?] 帮助   [--plain] 文本版   [q/Esc] 关闭`,
+				` [${tabRange}/Tab] tabs   [r] refresh   [?] help   after exit run: /ordon cost --plain   [q/Esc] close`,
+				` [${tabRange}/Tab] 切页   [r] 刷新   [?] 帮助   退出后运行: /ordon cost --plain   [q/Esc] 关闭`,
 			),
 		);
 	}
