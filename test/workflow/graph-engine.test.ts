@@ -4854,4 +4854,87 @@ describe("blocked round-ceiling unlock guards", () => {
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("allows update_wf({ wfId, nodes: { gate: { run } } }) to repair a blocked { run } gate, reopen the workflow, and reactivate skipped downstream nodes", async () => {
+		const h = makeHarness("ordon-repair-blocked-run-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Cai", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			name: "Broken gate recovery",
+			nodes: {
+				work: { target: "w1", goal: "Produce change", writeScope: ["a.ts"] },
+				check: { run: ["node -e \"process.exit(1)\""] },
+				after: { target: "r1", goal: "Final review after gate", readOnly: true },
+			},
+			edges: ["work -> check", "check -> after (pass)", "check -> work (fail, max=1)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+
+		// Attempt 1: w1 delivers -> check fails -> loops back to w1 (1/1).
+		const t1 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.work!.taskId!;
+		expect(
+			h.deliverAs("w1", t1, "v1", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.work?.activations === 2, 10_000, "work attempt 2");
+		await h.waitForMemberRunning("w1");
+
+		// Attempt 2: w1 delivers -> check fails again -> exhausts loop budget -> workflow becomes blocked and `after` is skipped.
+		const t2 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.work!.taskId!;
+		expect(
+			h.deliverAs("w1", t2, "v2", {
+				onBeforeDeliver: () => writeFileSync(join(wt.path, "a.ts"), "export const a = 3;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "blocked", 10_000, "workflow blocked on broken run gate");
+		const blockedWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(blockedWf.nodes.check?.state).toBe("blocked");
+		expect(blockedWf.nodes.after?.state).toBe("waiting");
+
+		// Control: modifying a non-run node (or not clearing the blocked run node) is still refused.
+		const refuseUnfixed = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { extra: { target: "r1", goal: "Extra", readOnly: true } },
+			addEdges: ["after -> extra (always)"],
+		});
+		expect(refuseUnfixed.ok).toBe(false);
+		expect(refuseUnfixed.message).toMatch(/still has blocked node/i);
+
+		// Preview repairing the broken `{ run }` command reports blocked -> running cleanly without side effects.
+		const preview = await h.rt.updateWf("boss", {
+			wfId,
+			preview: true,
+			nodes: { check: { run: ['node -e "console.log(\'fixed-gate\')"'] } },
+		});
+		expect(preview.ok, preview.message).toBe(true);
+		expect(preview.message).toContain("blocked -> running");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]?.status).toBe("blocked");
+
+		// Apply the repaired `{ run }` command: workflow reopens, `check` passes, and previously-skipped `after` runs!
+		const repaired = await h.rt.updateWf("boss", {
+			wfId,
+			nodes: { check: { run: ['node -e "console.log(\'fixed-gate\')"'] } },
+		});
+		expect(repaired.ok, repaired.message).toBe(true);
+		expect(repaired.message).toContain("Reopened");
+		expect(repaired.message).toContain("blocked -> running");
+
+		await h.waitForMemberRunning("r1");
+		const afterWf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(afterWf.nodes.check?.state).toBe("passed");
+		expect(afterWf.nodes.after?.state).toBe("running");
+
+		expect(h.deliverAs("r1", afterWf.nodes.after!.taskId!, "Approved", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow awaiting_settlement after repaired run gate",
+		);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

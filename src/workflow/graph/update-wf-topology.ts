@@ -77,6 +77,7 @@ function formatGraphEdgeLabel(
 
 export interface TopologyImpactReport {
 	reopenedFromSettlement: boolean;
+	reopenedFromBlocked?: boolean;
 	reusedCompleted: string[];
 	startingNow: string[];
 	addedWriters: string[];
@@ -202,6 +203,10 @@ function formatTopologyImpactLines(impact: TopologyImpactReport): string[] {
 	return lines;
 }
 
+function isEditableRunNodeState(node: Pick<GraphNodeRecord, "kind" | "state"> | undefined): boolean {
+	return Boolean(node && node.kind === "run" && (node.state === "blocked" || node.state === "failed"));
+}
+
 export function planInFlightGraphTransition(
 	liveWf: GraphWorkflowRecord,
 	compiled: CompiledComponent,
@@ -209,8 +214,10 @@ export function planInFlightGraphTransition(
 		addedNodes: readonly string[];
 		updatedNodes: readonly string[];
 		removedNodes: readonly string[];
+		resetRunNodes?: readonly string[];
 	},
 ): { ok: true; plan: InFlightGraphTransitionPlan } | { ok: false; status: "blocked" | "error"; message: string } {
+	const resetRunSet = new Set(touched.resetRunNodes ?? []);
 	// 1) Re-check node mutability against the live workflow state (protects against races with concurrent step completion).
 	for (const id of touched.removedNodes) {
 		const cur = ownNode(liveWf, id);
@@ -230,11 +237,12 @@ export function planInFlightGraphTransition(
 		if (!cur) {
 			return { ok: false, status: "blocked", message: `Node "${id}" no longer exists on workflow "${liveWf.id}"; refresh with get_wf.` };
 		}
-		if (cur.state !== "waiting") {
+		const allowResetRun = resetRunSet.has(id) && isEditableRunNodeState(cur) && compiled.nodes[id]?.kind === "run";
+		if (cur.state !== "waiting" && !allowResetRun) {
 			return {
 				ok: false,
 				status: "blocked",
-				message: `Refused: cannot modify node "${id}" in graph edit because its live state is "${cur.state}" (completed/blocked nodes are immutable; use single-node update_wf({ wfId: "${liveWf.id}", nodeId: "${id}", ... }) for running nodes).`,
+				message: `Refused: cannot modify node "${id}" in graph edit because its live state is "${cur.state}" (only waiting nodes or blocked/failed { run } nodes can be modified in graph edit; use single-node update_wf({ wfId: "${liveWf.id}", nodeId: "${id}", ... }) for running agent nodes).`,
 			};
 		}
 	}
@@ -449,7 +457,13 @@ export function planInFlightGraphTransition(
 	const mergedNodes = Object.create(null) as Record<string, GraphNodeRecord>;
 	for (const id of compiled.nodeOrder) {
 		if (touchedSet.has(id)) {
-			mergedNodes[id] = { ...compiled.nodes[id]! };
+			const existing = ownNode(liveWf, id);
+			const nextNode: GraphNodeRecord = { ...compiled.nodes[id]! };
+			if (resetRunSet.has(id) && existing) {
+				// Keep activation count monotonic when retrying a repaired blocked/failed `{ run }` gate.
+				nextNode.activations = existing.activations;
+			}
+			mergedNodes[id] = nextNode;
 		} else {
 			const existing = ownNode(liveWf, id);
 			if (!existing) {
@@ -476,6 +490,27 @@ export function planInFlightGraphTransition(
 					else delete clonedNode.blockedLoopEdges;
 				}
 				mergedNodes[id] = clonedNode;
+			}
+		}
+	}
+
+	// 4b) When a blocked/failed `{ run }` node is repaired and reset to `waiting`, clear its outgoing forward edge
+	// tokens and reopen any forward-downstream nodes that had been `skipped` because of its earlier failure.
+	if (resetRunSet.size > 0) {
+		const resetQueue: string[] = [...resetRunSet];
+		const visitedReset = new Set<string>(resetRunSet);
+		while (resetQueue.length > 0) {
+			const srcId = resetQueue.shift()!;
+			for (const e of compiled.edges) {
+				if (e.back || e.from !== srcId) continue;
+				nextEdgeStates[e.id] = { token: "none", runs: 0 };
+				const targetNode = mergedNodes[e.to];
+				if (targetNode && targetNode.state === "skipped" && !visitedReset.has(targetNode.id)) {
+					targetNode.state = "waiting";
+					delete targetNode.blockReason;
+					visitedReset.add(targetNode.id);
+					resetQueue.push(targetNode.id);
+				}
 			}
 		}
 	}
@@ -586,8 +621,8 @@ export function planInFlightGraphTransition(
 			if (hasExternalPending) viableWaiting.add(id);
 		}
 	}
-	if (liveWf.status === "awaiting_settlement" && hasStructuralDiff) {
-		// Propagate reachability through newly added waiting nodes so multi-hop chains from a ready/external node count as viable.
+	if ((liveWf.status === "awaiting_settlement" || liveWf.status === "blocked") && hasStructuralDiff) {
+		// Propagate reachability through newly added/reset waiting nodes so multi-hop chains from a ready/external node count as viable.
 		let grew = true;
 		while (grew) {
 			grew = false;
@@ -603,11 +638,24 @@ export function planInFlightGraphTransition(
 				}
 			}
 		}
+		if (liveWf.status === "blocked") {
+			const stillBlocked = compiled.nodeOrder.filter((id) => mergedNodes[id]?.state === "blocked");
+			if (stillBlocked.length > 0) {
+				return {
+					ok: false,
+					status: "blocked",
+					message: `Refused: workflow "${liveWf.id}" still has blocked node(s) (${stillBlocked.join(", ")}) after this edit; repair the blocked { run } node(s), extend loop budgets via extendCycles, or start round #${liveWf.round + 1} via create_wf({ wfId: "${liveWf.id}", ... }).`,
+				};
+			}
+		}
 		if (viableWaiting.size === 0) {
 			return {
 				ok: false,
 				status: "blocked",
-				message: `Refused: topology edit on awaiting_settlement workflow "${liveWf.id}" would not activate any new step (no added waiting node is reachable from completed outcomes or live external dependencies). Check edge conditions (e.g. use "node -> next" instead of "(fail)" on a done node), or settle via finish_wf.`,
+				message:
+					liveWf.status === "blocked"
+						? `Refused: topology edit on blocked workflow "${liveWf.id}" would not activate any work; patch the blocked { run } node's command, use extendCycles, or start round #${liveWf.round + 1} via create_wf({ wfId: "${liveWf.id}", ... }).`
+						: `Refused: topology edit on awaiting_settlement workflow "${liveWf.id}" would not activate any new step (no added waiting node is reachable from completed outcomes or live external dependencies). Check edge conditions (e.g. use "node -> next" instead of "(fail)" on a done node), or settle via finish_wf.`,
 			};
 		}
 	}
@@ -644,6 +692,7 @@ export function planInFlightGraphTransition(
 
 	const impact: TopologyImpactReport = {
 		reopenedFromSettlement: liveWf.status === "awaiting_settlement",
+		...(liveWf.status === "blocked" ? { reopenedFromBlocked: true } : {}),
 		reusedCompleted: reusedCompletedNodes.map(formatCompletedNodeTag),
 		startingNow,
 		addedWriters,
@@ -772,17 +821,17 @@ export async function applyInFlightGraphPatchForHost(
 	if (!actorReadScope.canOwnWorkflow(wf)) {
 		return { ok: false, status: "blocked", message: `Refused: workflow "${cleanId}" belongs to ${wf.owner}.` };
 	}
-	if (wf.status !== "running" && wf.status !== "awaiting_settlement") {
+	if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") {
 		return {
 			ok: false,
 			status: "blocked",
 			wfId: cleanId,
-			message: `Refused: workflow "${cleanId}" is "${wf.status}" (graph edits apply to running or awaiting_settlement workflows). To resume a loop-blocked workflow use update_wf({ wfId: "${cleanId}", extendCycles }), or to start round #${wf.round + 1} call create_wf({ wfId: "${cleanId}", ... }).`,
+			message: `Refused: workflow "${cleanId}" is "${wf.status}" (graph edits apply to running, awaiting_settlement, or blocked workflows). To start round #${wf.round + 1} call create_wf({ wfId: "${cleanId}", ... }).`,
 		};
 	}
 
 	// Build merged static node inputs: untouched nodes keep their original static definitions;
-	// touched nodes (added / updated waiting nodes) are validated & canonicalized in-scope.
+	// touched nodes (added / updated waiting nodes, or repaired blocked/failed `{ run }` gates) are validated in-scope.
 	const baseDef = cloneLiveWorkflowDefinitionNodes(wf);
 	const mergedNodeInputs: Record<string, GraphNodeInput> = Object.create(null);
 	for (const [nid, def] of Object.entries(baseDef.nodes)) {
@@ -791,6 +840,7 @@ export async function applyInFlightGraphPatchForHost(
 	const addedNodes: string[] = [];
 	const updatedNodes: string[] = [];
 	const removedNodes: string[] = [];
+	const resetRunNodes: string[] = [];
 
 	if (params.nodes !== undefined) {
 		for (const [rawId, patch] of Object.entries(params.nodes)) {
@@ -840,12 +890,16 @@ export async function applyInFlightGraphPatchForHost(
 					? { ...rawCleanPatch, run: [rawCleanPatch.run] }
 					: rawCleanPatch;
 			if (existing) {
-				if (existing.state !== "waiting") {
+				const canRepairRunNode =
+					isEditableRunNodeState(existing) &&
+					cleanPatch.target === undefined &&
+					(cleanPatch.run !== undefined || cleanPatch.integration !== undefined || cleanPatch.snapshotId !== undefined);
+				if (existing.state !== "waiting" && !canRepairRunNode) {
 					return {
 						ok: false,
 						status: "blocked",
 						wfId: cleanId,
-						message: `Refused: cannot modify node "${id}" in graph edit because its state is "${existing.state}" (completed/blocked nodes are immutable; use single-node update_wf({ wfId: "${cleanId}", nodeId: "${id}", ... }) for running nodes).`,
+						message: `Refused: cannot modify node "${id}" in graph edit because its state is "${existing.state}" (only waiting nodes or blocked/failed { run } nodes can be modified in graph edit; use single-node update_wf({ wfId: "${cleanId}", nodeId: "${id}", ... }) for running agent nodes).`,
 					};
 				}
 				// Only a kind switch replaces the whole node definition: run↔agent cannot be partially merged.
@@ -865,6 +919,7 @@ export async function applyInFlightGraphPatchForHost(
 					mergedNodeInputs[id] = mergedSingle[id]!;
 				}
 				updatedNodes.push(id);
+				if (canRepairRunNode) resetRunNodes.push(id);
 			} else {
 				mergedNodeInputs[id] = { ...cleanPatch };
 				addedNodes.push(id);
@@ -1063,7 +1118,7 @@ export async function applyInFlightGraphPatchForHost(
 		}
 	}
 
-	const touchedInfo = { addedNodes, updatedNodes, removedNodes };
+	const touchedInfo = { addedNodes, updatedNodes, removedNodes, resetRunNodes };
 	const prePlan = planInFlightGraphTransition(wf, compiled, touchedInfo);
 	if (!prePlan.ok) {
 		return { ok: false, status: prePlan.status, wfId: cleanId, message: prePlan.message };
@@ -1107,7 +1162,9 @@ export async function applyInFlightGraphPatchForHost(
 		];
 		const previewTag = prePlan.plan.impact.reopenedFromSettlement
 			? `[PREVIEW] Reopen ${cleanId} (awaiting_settlement -> running, topology v${nextVersion}: ${diffSummary}) · Side effects: none`
-			: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none`;
+			: prePlan.plan.impact.reopenedFromBlocked
+				? `[PREVIEW] Reopen ${cleanId} (blocked -> running, topology v${nextVersion}: ${diffSummary}) · Side effects: none`
+				: `[PREVIEW] ${cleanId} topology v${nextVersion} (${diffSummary}) · Side effects: none`;
 		return {
 			ok: true,
 			wfId: cleanId,
@@ -1129,7 +1186,7 @@ export async function applyInFlightGraphPatchForHost(
 			}
 		}
 		const liveWf = ownWorkflow(ledger, cleanId);
-		if (!liveWf || (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement")) {
+		if (!liveWf || (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked")) {
 			return {
 				ok: false as const,
 				status: "blocked" as const,
@@ -1139,7 +1196,13 @@ export async function applyInFlightGraphPatchForHost(
 		const livePlan = planInFlightGraphTransition(liveWf, compiled, touchedInfo);
 		if (!livePlan.ok) return livePlan;
 
-		const reopened = liveWf.status === "awaiting_settlement";
+		const reopenedFrom =
+			liveWf.status === "awaiting_settlement"
+				? ("awaiting_settlement" as const)
+				: liveWf.status === "blocked"
+					? ("blocked" as const)
+					: undefined;
+		const reopened = reopenedFrom !== undefined;
 		if (reopened) {
 			liveWf.status = "running";
 			delete liveWf.enteredSettlementAt;
@@ -1190,6 +1253,7 @@ export async function applyInFlightGraphPatchForHost(
 			ok: true as const,
 			version: ver,
 			reopened,
+			reopenedFrom,
 			impact: livePlan.plan.impact,
 			snapshot: structuredClone(liveWf),
 			summary: summarizeTopologyDiff({
@@ -1215,8 +1279,8 @@ export async function applyInFlightGraphPatchForHost(
 		...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 	});
 	const afterSnap = ownWorkflow(readWorkflowLedgerStrict(host.paths), cleanId);
-	const header = casResult.reopened
-		? `Reopened ${cleanId} from awaiting_settlement -> running (topology v${casResult.version}: ${casResult.summary}):`
+	const header = casResult.reopenedFrom
+		? `Reopened ${cleanId} from ${casResult.reopenedFrom} -> running (topology v${casResult.version}: ${casResult.summary}):`
 		: `Patched ${cleanId} topology (v${casResult.version}: ${casResult.summary}):`;
 	const impactLines = formatTopologyImpactLines(casResult.impact);
 	const body = afterSnap ? renderGraph(host, afterSnap) : "";
