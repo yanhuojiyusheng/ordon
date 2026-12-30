@@ -72,18 +72,66 @@ export function findBrokenNodeModulesSymlinks(
 }
 
 /**
+ * Ephemeral writable cache subdirectories pre-created as real empty directories inside every projected worktree
+ * `node_modules/` (matching `NODE_MODULES_EPHEMERAL_SUBDIRS` in `readonly.ts`), so both `--tmp-overlay` and degraded
+ * `--tmpfs` bwrap sandboxes can isolate Vitest/Vite writes without hitting `EROFS` against the read-only main repo.
+ */
+const WORKTREE_EPHEMERAL_CACHE_DIRS = [".vite-temp", ".vite", ".cache"] as const;
+
+/**
  * Decide whether a dot-prefixed entry under `node_modules/` should be skipped by the projection:
  * - Package-manager virtual store and metadata (`.pnpm`, `.yarn`, `.npm`, `.bun`, `.modules.yaml` etc.);
- * - Writable build/tool cache directories (`.cache`, `.vite`, `.turbo`, `.next`, `.nuxt`, `.parcel-cache` etc.):
- *   these must never be symlinked back to the main repo, or parallel worktrees would corrupt each other's caches and pollute the main repo; let each worktree
- *   generate an isolated cache under its own real `node_modules/` as needed.
+ * - Writable build/tool cache directories (`.cache`, `.vite`, `.vite-temp`, `.turbo`, `.next`, `.nuxt`, `.parcel-cache` etc.):
+ *   these must never be symlinked back to the main repo, or parallel worktrees would corrupt each other's caches,
+ *   pollute the main repo, and hit `EROFS` inside read-only bwrap sandboxes; let each worktree use its own real
+ *   isolated cache directories under `node_modules/`.
  * - Other generated client directories (e.g. `.prisma`) stay projected so tests run without regenerating.
  */
 function isExcludedNodeModulesDotEntry(name: string): boolean {
 	if (!name.startsWith(".")) return false;
-	return /^(?:\.pnpm(?:-|$|\.)|\.modules\.yaml$|\.package-lock\.json$|\.yarn(?:-|$|\.)|\.npm(?:-|$|\.)|\.bun(?:-|$|\.)|\.DS_Store$|\.ignored_|\.(?:cache|vite|turbo|next|nuxt|parcel-cache|svelte-kit|output|astro|webpack|rspack|rollup\.cache|esbuild|vitest|jest|eslintcache|tsbuildinfo|tmp|temp)(?:$|\.))$/i.test(
+	return /^(?:\.pnpm(?:-|$|\.)|\.modules\.yaml$|\.package-lock\.json$|\.yarn(?:-|$|\.)|\.npm(?:-|$|\.)|\.bun(?:-|$|\.)|\.DS_Store$|\.ignored_|\.(?:cache|vite|turbo|next|nuxt|parcel-cache|svelte-kit|output|astro|webpack|rspack|rollup\.cache|esbuild|vitest|jest|eslintcache|tsbuildinfo|tmp|temp)(?:$|[.-]))$/i.test(
 		name,
 	);
+}
+
+/**
+ * Ensure `WORKTREE_EPHEMERAL_CACHE_DIRS` exist as real directories (never symlinks) under a projected `node_modules/`
+ * and unlink any leftover symlinks matching `isExcludedNodeModulesDotEntry` on reused worktrees.
+ */
+function ensureIsolatedWorktreeCacheDirs(dstNm: string, pruneExistingSymlinks = false): void {
+	if (pruneExistingSymlinks) {
+		try {
+			for (const name of readdirSync(dstNm)) {
+				if (!isExcludedNodeModulesDotEntry(name)) continue;
+				const full = join(dstNm, name);
+				try {
+					if (lstatSync(full).isSymbolicLink()) {
+						rmSync(full, { force: true });
+					}
+				} catch {
+					// Ignore transient or unreadable entries.
+				}
+			}
+		} catch {
+			// Best-effort cleanup on existing projected directories.
+		}
+	}
+	for (const sub of WORKTREE_EPHEMERAL_CACHE_DIRS) {
+		const subPath = join(dstNm, sub);
+		try {
+			const st = lstatSync(subPath);
+			if (st.isDirectory()) continue;
+			if (!st.isSymbolicLink()) continue;
+			rmSync(subPath, { force: true });
+		} catch (error) {
+			if ((error as { code?: string }).code !== "ENOENT") continue;
+		}
+		try {
+			mkdirSync(subPath, { recursive: true });
+		} catch {
+			// Best-effort pre-creation; do not fail projection on read-only target edge cases.
+		}
+	}
 }
 
 /**
@@ -206,8 +254,12 @@ function projectSingleNodeModulesDir(
 	// orphaned broken links in the top level and `.bin` are skipped item by item below instead of failing everything.
 	if (findBrokenNodeModulesSymlinks(srcNm, 1, { includeTopLevel: false, includeBin: false }).total > 0) return false;
 	try {
-		lstatSync(dstNm);
-		// Target already exists (real directory or existing symlink): keep as is, never overwrite.
+		const existingStat = lstatSync(dstNm);
+		// Target already exists (real directory or existing symlink): keep as is and never overwrite,
+		// but self-heal any legacy symlinked excluded cache entries (such as `.vite-temp`) on real projected directories.
+		if (existingStat.isDirectory() && !existingStat.isSymbolicLink()) {
+			ensureIsolatedWorktreeCacheDirs(dstNm, true);
+		}
 		return false;
 	} catch (error) {
 		if ((error as { code?: string }).code !== "ENOENT") return false;
@@ -291,6 +343,7 @@ function projectSingleNodeModulesDir(
 			rmSync(dstNm, { recursive: true, force: true });
 			return false;
 		}
+		ensureIsolatedWorktreeCacheDirs(dstNm);
 		return true;
 	} catch {
 		if (created) {

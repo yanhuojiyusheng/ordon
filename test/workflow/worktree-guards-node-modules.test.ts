@@ -577,7 +577,7 @@ it("P1 regression: node_modules projection isolates writable-point caches, remap
 		writeFileSync(join(extPkg, "index.js"), "export const ext = 1;\n");
 		mkdirSync(join(mainNm, ".prisma/client"), { recursive: true });
 		writeFileSync(join(mainNm, ".prisma/client/index.js"), "export const p = 1;\n");
-		for (const cacheDir of [".vite", ".cache", ".turbo", ".next", ".nuxt"]) {
+		for (const cacheDir of [".vite", ".vite-temp", ".cache", ".turbo", ".next", ".nuxt"]) {
 			mkdirSync(join(mainNm, cacheDir), { recursive: true });
 			writeFileSync(join(mainNm, cacheDir, "stamp.txt"), "main-cache\n");
 		}
@@ -595,9 +595,24 @@ it("P1 regression: node_modules projection isolates writable-point caches, remap
 		try {
 			const wtNm = join(created.path, "node_modules");
 				expect(existsSync(join(wtNm, ".prisma/client/index.js")), "the .prisma generation directory should keep the projection").toBeTruthy();
-			for (const cacheDir of [".vite", ".cache", ".turbo", ".next", ".nuxt"]) {
+			for (const ephemeralDir of [".vite-temp", ".vite", ".cache"]) {
+				const wtCachePath = join(wtNm, ephemeralDir);
+				const st = lstatSync(wtCachePath);
+				expect(st.isDirectory() && !st.isSymbolicLink(), `${ephemeralDir} must be pre-created as a real isolated directory, never symlinked back to the main repo`).toBe(true);
+				expect(existsSync(join(wtCachePath, "stamp.txt")), `${ephemeralDir} must not inherit main-repo cache files`).toBe(false);
+			}
+			for (const cacheDir of [".turbo", ".next", ".nuxt"]) {
 					expect(!existsSync(join(wtNm, cacheDir)), `the writable build cache ${cacheDir} must never be symlinked back to the main repo`).toBeTruthy();
 			}
+			// Self-healing on reuse: if an existing worktree still holds a legacy symlinked `.vite-temp`, re-running
+			// projectWorktreeNodeModules replaces that symlink with a real isolated directory while returning false.
+			rmSync(join(wtNm, ".vite-temp"), { recursive: true, force: true });
+			symlinkSync(join(mainNm, ".vite-temp"), join(wtNm, ".vite-temp"), linkType);
+			expect(lstatSync(join(wtNm, ".vite-temp")).isSymbolicLink(), "precondition: legacy symlink planted").toBe(true);
+			expect(wt.projectWorktreeNodeModules(dir, created.path), "existing projected node_modules returns false").toBe(false);
+			const healedStat = lstatSync(join(wtNm, ".vite-temp"));
+			expect(healedStat.isDirectory() && !healedStat.isSymbolicLink(), "reused worktree must replace legacy .vite-temp symlink with a real directory").toBe(true);
+			expect(existsSync(join(wtNm, ".vite-temp", "stamp.txt")), "healed .vite-temp must not read main-repo contents").toBe(false);
 			const wtDeepNm = join(created.path, "packages/scope/pkg/node_modules");
 				expect(existsSync(join(wtDeepNm, "ext/index.js")), "the 3-level nested sub-package packages/scope/pkg should be discovered and projected").toBeTruthy();
 			writeFileSync(join(created.path, "index.js"), "export const rootVer = 'wt-root';\n");
