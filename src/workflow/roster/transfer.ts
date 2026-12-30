@@ -27,7 +27,7 @@ import { poolBy } from "../../team/pool.js";
 import { evaluateDispatchTargetPolicy } from "../../team/target-policy.js";
 import { loadTeam, saveTeamNow } from "../../team/team.js";
 import type { Member, Team } from "../../team/types.js";
-import type { GraphWorkflowRecord } from "../graph-model.js";
+import type { GraphNodeRecord, GraphWorkflowRecord } from "../graph-model.js";
 import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedgerStrict } from "../graph-store.js";
 import { push as pushHandover, vacate as vacateDepartment } from "../handover.js";
 import type { QueuedFollowUp } from "../followup-batch.js";
@@ -179,6 +179,33 @@ function collectWorkflowPendingParticipants(wf: GraphWorkflowRecord): {
 		addNodeParticipantTarget(dst, members, pools);
 	}
 	return { members, pools };
+}
+
+function collectWaitingOrReenterableAgentNodes(
+	wf: GraphWorkflowRecord,
+): Array<{ nodeId: string; node: GraphNodeRecord }> {
+	const ids = new Set<string>();
+	for (const [nodeId, node] of Object.entries(wf.nodes)) {
+		if (!Object.hasOwn(wf.nodes, nodeId) || !node) continue;
+		if (node.kind !== "agent") continue;
+		if (node.state === "waiting") ids.add(nodeId);
+	}
+	// Back-edges from still-running/waiting nodes can re-enter an already-completed target node in this round:
+	// that node will be freshly dispatched by the workflow owner after the move, so check it too.
+	for (const edge of wf.edges) {
+		if (!edge.back) continue;
+		const src = Object.hasOwn(wf.nodes, edge.from) ? wf.nodes[edge.from] : undefined;
+		const dst = Object.hasOwn(wf.nodes, edge.to) ? wf.nodes[edge.to] : undefined;
+		if (!src || !dst || dst.kind !== "agent") continue;
+		if (src.state !== "running" && src.state !== "waiting") continue;
+		ids.add(edge.to);
+	}
+	const out: Array<{ nodeId: string; node: GraphNodeRecord }> = [];
+	for (const nodeId of ids) {
+		const node = Object.hasOwn(wf.nodes, nodeId) ? wf.nodes[nodeId] : undefined;
+		if (node && node.kind === "agent") out.push({ nodeId, node });
+	}
+	return out;
 }
 
 function workflowReferencesMember(wf: GraphWorkflowRecord, memberName: string): boolean {
@@ -438,6 +465,27 @@ export function planDepartmentTransferForHost(
 				if (!p || !pDept || !isSameOrDescendantDept(team, pDept, targetDept.name)) {
 					conflicts.push(
 						`Workflow "${wfId}" references pool "${poolName}" (${pDept || "boss-direct"}) outside "${targetDept.name}".`,
+					);
+				}
+			}
+
+			// A running workflow's still-waiting or back-edge-re-enterable nodes will later be dispatched with the
+			// workflow owner (now the receiving manager) as assigner. Refuse the transfer if that manager cannot
+			// dispatch to such a target after the move — most notably its own node, which would self-dispatch and
+			// bypass the direct-command self-target refusal — until the node is rebound.
+			if (wf.status === "running" && targetManagerName && projectedTeam) {
+				for (const { nodeId, node } of collectWaitingOrReenterableAgentNodes(wf)) {
+					const rawTarget = node.target?.trim();
+					if (!rawTarget) continue;
+					const verdict = evaluateDispatchTargetPolicy(projectedTeam, {
+						actor: targetManagerName,
+						ownerDepartment: targetDept.name,
+						rawTarget,
+						overrideManager: false,
+					});
+					if (verdict.ok) continue;
+					conflicts.push(
+						`Workflow "${wfId}" node "${nodeId}" targets "${rawTarget}" which receiving manager ${targetManagerName} cannot dispatch after transfer (${verdict.message}) — rebind via update_wf or move the target before transferring.`,
 					);
 				}
 			}

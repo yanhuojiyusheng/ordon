@@ -430,10 +430,14 @@ export class WaitStallInspector {
 	/** Compute which target member names each role in `waiting` state is waiting on (for weak hints and wait edges in the visualization view). */
 	waitingTargetsMap(): Map<string, string[]> {
 		const out = new Map<string, string[]>();
-		if (this.host.bossState === "waiting") {
-			const targets = this.waitTargetsOf("boss");
-			if (targets.length > 0) out.set("boss", targets);
-		}
+		const liveWorkflows = readWorkflowLedgerDegraded(this.host.paths).ledger.workflows;
+		const record = (owner: string): void => {
+			const { targets, explicit } = this.waitTargetsOf(owner, undefined, liveWorkflows);
+			// An explicit wait whose targets resolve to no member (bg-only/gate-only) keeps an empty entry so views never
+			// fall back to listing unrelated pending/running work.
+			if (targets.length > 0 || explicit) out.set(owner, targets);
+		};
+		if (this.host.bossState === "waiting") record("boss");
 		for (const st of this.host.tracker.all()) {
 			if (
 				st.state !== "waiting" ||
@@ -443,8 +447,7 @@ export class WaitStallInspector {
 			) {
 				continue;
 			}
-			const targets = this.waitTargetsOf(st.name);
-			if (targets.length > 0) out.set(st.name, targets);
+			record(st.name);
 		}
 		return out;
 	}
@@ -581,7 +584,7 @@ export class WaitStallInspector {
 		const includeBg = !hasEventFilter || events!.has("bg_complete") || events!.has("bg_failed");
 		const includeApproval = !hasEventFilter || events!.has("approval");
 		if (includeMembers) {
-			for (const target of this.waitTargetsOf(owner, ownerScope)) targets.add(target);
+			for (const target of this.waitTargetsOf(owner, ownerScope, liveWorkflows).targets) targets.add(target);
 			for (const [wfId, fxState] of this.workflowEffectsInFlight) {
 				if (fxState.count > 0 && (fxState.owner === owner || owner === "boss")) {
 					targets.add(`__wf_fx__:${wfId}`);
@@ -634,15 +637,35 @@ export class WaitStallInspector {
 	}
 
 	/** Real member/boss wait targets used by visualization views (never emits synthetic `__bg__:` or `__approval__` nodes). */
-	private waitTargetsOf(owner: string, ownerScope: ActorReadScope = this.ownerScopeOf(owner)): string[] {
+	private waitTargetsOf(
+		owner: string,
+		ownerScope: ActorReadScope = this.ownerScopeOf(owner),
+		liveWorkflows?: Readonly<Record<string, GraphWorkflowRecord>>,
+	): { targets: string[]; explicit: boolean } {
 		const targets = new Set<string>();
 		const barrier = this.host.waitBarriers.get(owner);
-		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
-			for (const taskId of barrier.remaining) {
-				const target = this.host.pending.get(taskId)?.target ?? this.host.assignedTasks.get(taskId)?.target;
+		const explicitTargets =
+			barrier && barrier.mode === "all" && barrier.remaining.size > 0
+				? [...barrier.remaining]
+				: barrier && barrier.mode === "any" && barrier.targets.length > 0
+					? barrier.targets
+					: undefined;
+		if (explicitTargets) {
+			const workflows = liveWorkflows ?? readWorkflowLedgerDegraded(this.host.paths).ledger.workflows;
+			const activeNodes = new Set<string>();
+			for (const id of explicitTargets) {
+				if (Object.hasOwn(workflows, id) && workflows[id]?.status === "running") {
+					const resolved = new Set<string>();
+					this.collectWorkflowStallTargets(id, workflows, activeNodes, resolved);
+					for (const target of resolved) {
+						if (target === "boss" || this.host.team.members[target]) targets.add(target);
+					}
+					continue;
+				}
+				const target = this.host.pending.get(id)?.target ?? this.host.assignedTasks.get(id)?.target;
 				if (target && (target === "boss" || this.host.team.members[target])) targets.add(target);
 			}
-			return [...targets];
+			return { targets: [...targets], explicit: true };
 		}
 		for (const job of this.host.pending.values()) {
 			const jobOwner = job.assigner || "boss";
@@ -662,6 +685,6 @@ export class WaitStallInspector {
 				}
 			}
 		}
-		return [...targets];
+		return { targets: [...targets], explicit: false };
 	}
 }

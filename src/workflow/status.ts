@@ -7,7 +7,7 @@ import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, t
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import type { OrdonLanguage } from "../i18n/index.js";
-import type { MemberState, MemberStatus, OrdonConfig } from "../team/types.js";
+import type { MemberState, MemberStatus, OrdonConfig, Team } from "../team/types.js";
 
 /**
  * Dual-clock status tracking.
@@ -887,6 +887,30 @@ export class StatusTracker {
 		const remote = this.remoteStatus(name);
   // The display snapshot is a shared cache: callers get a copy, so they cannot accidentally mutate the cached one (and nothing they change would take effect anyway).
 		return remote ? { ...remote } : undefined;
+	}
+
+	/**
+	 * Read the persisted status for one member generation directly from disk, bypassing this process's cached local row.
+	 *
+	 * Another foreground may have written a run/pause status while this process's tracker still caches an older `idle` row;
+	 * resume decisions must consult this persisted view before treating cached idle as proof the work ended.
+	 */
+	persistedStatus(name: string, generation?: number, recordedSessionFile?: string): MemberStatus | undefined {
+		const safeName = assertSafeName(name, "member name");
+		let gen = generation;
+		let session = recordedSessionFile;
+		if (gen === undefined || session === undefined) {
+			let member: Team["members"][string] | undefined;
+			try {
+				if (existsSync(this.paths.team)) member = loadTeam(this.paths).members[safeName];
+			} catch {
+				// Transient roster read failure: fall back to the explicit generation/session arguments (or the caches below).
+			}
+			if (gen === undefined) gen = member?.generation ?? this.generations.get(safeName) ?? 1;
+			if (session === undefined) session = member?.sessionFile ?? this.sessionFiles.get(safeName);
+		}
+		const saved = getStatus(this.paths, safeName, gen, session);
+		return saved ? redactStatus(saved) : undefined;
 	}
 
 	/** Whether this row is a mirror of another live foreground's run (runtime pause must not treat it as local work). */

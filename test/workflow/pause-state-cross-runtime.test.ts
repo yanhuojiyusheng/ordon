@@ -652,3 +652,142 @@ it("one resume recovers this session's snapshot task and crashed disk task while
 	turns.release();
 	foreign.release();
 });
+
+type TrackerProbe = {
+	tracker: {
+		begin(name: string, taskId?: string): unknown;
+		get(name: string): { state?: string } | undefined;
+	};
+};
+
+function trackerOf(runtime: RuntimeInternals): TrackerProbe["tracker"] {
+	return (runtime as unknown as TrackerProbe).tracker;
+}
+
+for (const order of ["other-started-first", "owner-started-first"] as const) {
+	it(`resume wakes a talk-only member whose talk belongs to another foreground (${order})`, async () => {
+		const fixture = freshGitProject(`pause-talk-only-${order}`);
+		buildTeam(fixture);
+
+		const owner = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-talk-owner", deliverToBoss: () => {} }));
+		stubPool(owner);
+		owner.pool.abort = async () => {};
+		const other = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-talk-other", deliverToBoss: () => {} }));
+		stubPool(other);
+		const inserted: string[] = [];
+		other.pool.insert = async (name) => {
+			inserted.push(name);
+			return "";
+		};
+		if (order === "other-started-first") {
+			other.start();
+			owner.start();
+		} else {
+			owner.start();
+			other.start();
+		}
+
+		// The owner starts a talk-only run (no ledger task) and pauses it while the other foreground never sees the running status.
+		trackerOf(owner).begin("w1");
+		expect(trackerOf(other).get("w1")?.state, "precondition: the other foreground caches an older idle row").toBe("idle");
+		const paused = await owner.pauseWork("talk-only pause");
+		expect(paused.ok && owner.isPaused, `precondition: the talk-only pause is saved: ${JSON.stringify(paused)}`).toBe(true);
+		expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is shared through the file").toBe(true);
+
+		const resumed = await other.resumeWork();
+		expect(resumed.ok, `resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+		expect(resumed.resumedMembers, `the talk-only member is woken, not skipped as cached idle: ${JSON.stringify(resumed)}`).toContain("w1");
+		expect(inserted, "exactly one wake-up is delivered to the paused talk-only member").toEqual(["w1"]);
+		expect(existsSync(pauseStateFile(fixture.paths)), "the shared pause file is cleared after the wake").toBe(false);
+	});
+}
+
+for (const phase of ["after-sync", "after-reconcile"] as const) {
+	it(`a concurrent re-pause during resume ${phase} keeps the unwoken member in the new snapshot without waking it`, async () => {
+		const fixture = freshGitProject(`pause-concurrent-repause-${phase}`);
+		buildTeam(fixture);
+
+		const owner = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-talk-owner", deliverToBoss: () => {} }));
+		stubPool(owner);
+		owner.pool.abort = async () => {};
+		owner.start();
+		trackerOf(owner).begin("w1");
+		expect((await owner.pauseWork("initial talk-only pause")).ok, "precondition: the owner pauses the talk-only member").toBe(true);
+
+		const other = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-talk-other", deliverToBoss: () => {} }));
+		stubPool(other);
+		const inserted: string[] = [];
+		other.pool.insert = async (name) => {
+			inserted.push(name);
+			return "";
+		};
+		other.start();
+		expect(other.isPaused, "precondition: the resuming foreground sees the shared pause").toBe(true);
+
+		// Another foreground pauses the team (with its own retry bookkeeping) while this resume is between its awaits.
+		const rePause = {
+			version: 1,
+			paused: true,
+			reason: "concurrent repause",
+			talkMembers: [{ name: "w2", by: "sess-repauser", retryAt: 1700000000000, retryCount: 2 }],
+			retryMembers: ["w2"],
+			retryOwners: { w2: "sess-repauser" },
+			updatedAt: 1700000000000,
+		};
+		let injected = false;
+		const injectRePause = () => {
+			if (injected) return;
+			injected = true;
+			writeFileSync(pauseStateFile(fixture.paths), JSON.stringify(rePause));
+		};
+		const hooks = other as unknown as {
+			syncMemberContext(name: string, reanchor?: boolean): Promise<void>;
+			reconcileHomeBinding(name: string): Promise<string | undefined>;
+		};
+		if (phase === "after-sync") {
+			const originalSync = hooks.syncMemberContext.bind(other);
+			hooks.syncMemberContext = async (name, reanchor) => {
+				await originalSync(name, reanchor);
+				if (name === "w1") injectRePause();
+			};
+		} else {
+			const originalReconcile = hooks.reconcileHomeBinding.bind(other);
+			hooks.reconcileHomeBinding = async (name) => {
+				const result = await originalReconcile(name);
+				if (name === "w1") injectRePause();
+				return result;
+			};
+		}
+
+		const resumed = await other.resumeWork();
+		expect(resumed.ok, `resume returns the partial result: ${JSON.stringify(resumed)}`).toBe(true);
+		expect(resumed.resumedMembers, "the unwoken member must not be reported as woken").not.toContain("w1");
+		expect(inserted, "the wake must be skipped after the concurrent re-pause").toEqual([]);
+		expect(other.isPaused, "the resuming foreground keeps the re-paused team paused").toBe(true);
+		expect(resumed.message, "the partial resume explains the concurrent re-pause").toMatch(/paused the team again/);
+
+		const shared = JSON.parse(readFileSync(pauseStateFile(fixture.paths), "utf8")) as {
+			paused?: boolean;
+			talkMembers?: Array<string | { name?: string; by?: string; retryAt?: number; retryCount?: number }>;
+			retryMembers?: string[];
+			retryOwners?: Record<string, string>;
+		};
+		expect(shared.paused, "the concurrent pause stays in effect").toBe(true);
+		expect(shared.retryMembers, "another foreground's retry fields are preserved verbatim").toEqual(["w2"]);
+		expect(shared.retryOwners, "another foreground's retry owners are preserved verbatim").toEqual({ w2: "sess-repauser" });
+		const entries = (shared.talkMembers ?? []).map((entry) => (typeof entry === "string" ? { name: entry } : entry));
+		const byName = new Map(entries.map((entry) => [entry.name, entry]));
+		expect(byName.get("w2"), "the other foreground's talk entry keeps its owner and retry bookkeeping").toMatchObject({
+			name: "w2",
+			by: "sess-repauser",
+			retryAt: 1700000000000,
+			retryCount: 2,
+		});
+		expect(byName.get("w1"), "the unwoken member is folded into the new busy snapshot with its original owner identity").toMatchObject({
+			name: "w1",
+			by: "sess-talk-owner",
+		});
+		expect(entries.filter((entry) => entry.name === "w1").length, "the unwoken member is added exactly once").toBe(1);
+		expect(entries.filter((entry) => entry.name === "w2").length, "the other foreground's member is not duplicated").toBe(1);
+	});
+}

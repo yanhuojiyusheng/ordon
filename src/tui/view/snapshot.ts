@@ -142,7 +142,8 @@ export function buildViewSnapshot(
 	const isKnownWaitingTarget = (id: string): boolean => id === "boss" || Boolean(team.members[id]);
 	const waitingTargetsOf = (owner: string, isWaiting: boolean): string[] => {
 		const explicit = rawWaitingMap.get(owner);
-		if (explicit?.length) return explicit.filter(isKnownWaitingTarget);
+		// An explicit entry (including an empty list for bg-only/gate-only waits) is authoritative: never fall back to unrelated work.
+		if (explicit !== undefined) return explicit.filter(isKnownWaitingTarget);
 		if (!isWaiting) return [];
 		const fallback = pendingTargetsByOwner.get(owner);
 		if (fallback?.size) return [...fallback].filter(isKnownWaitingTarget);

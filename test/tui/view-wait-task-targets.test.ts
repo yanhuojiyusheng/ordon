@@ -399,6 +399,31 @@ it("view/waiting-tree-member-to-boss: a member waiting on boss keeps its waiting
 	expect(memberOf(fallbackSnap)?.waitingOn).toEqual(["boss"]);
 });
 
+it("view/waiting-explicit-empty: an explicit empty wait target set never falls back to pending or running work", () => {
+	const team = makeTeamFixture(2, 2);
+	const feed = new ViewFeed();
+	feed.onBossWait(60_000, 10_000);
+	const source = dev<SnapshotSource>({
+		...(makeSnapshotSource(team, {
+			statuses: new Map([
+				["m1", { name: "m1", state: "running", lastEventAt: 10_000, runStartedAt: 9_000 }],
+				["m2", { name: "m2", state: "running", lastEventAt: 10_000, runStartedAt: 9_000 }],
+			]),
+			pendingTasks: new Map([["T-m1", { target: "m1", text: "pending work", assigner: "boss" }]]),
+		}) as object),
+		waitingTargets: () => new Map([["boss", []]]),
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_500 });
+	expect(
+		snap.boss.waitingOn,
+		`an explicit empty wait must not fall back to pending/running workers: ${JSON.stringify(snap.boss.waitingOn)}`,
+	).toBeUndefined();
+	expect(
+		snap.waitingLinks.filter((link) => link.from === "boss"),
+		`no waiting edges may be fabricated for an explicit empty wait: ${JSON.stringify(snap.waitingLinks)}`,
+	).toEqual([]);
+});
+
 it("view/detail-expanded: an expanded long block reports the rows cut by the 500-row cap", () => {
 	const team = makeTeamFixture(1, 1);
 	const feed = new ViewFeed();

@@ -555,6 +555,8 @@ export class PauseController {
 		const hadBossFault = this.bossFault !== undefined;
 		const savedTasks = [...this.pausedTasks];
 		const savedTalkMembers = [...this.pausedTalkMembers];
+		// Owner tags are part of the cross-foreground identity; keep them for entries that must be folded back into a re-pause.
+		const savedTalkOwners = new Map(this.pausedTalkOwners);
 		const retryNames = [...this.retryMembers.keys()];
 		const diskTasks = this.resumableDiskTasks();
 
@@ -665,7 +667,11 @@ export class PauseController {
 			const member = this.host.team.members[name];
 			if (member) savedGenerations.set(name, member.generation ?? 1);
 		}
-		for (const name of savedGenerations.keys()) {
+		const wakeNames = [...savedGenerations.keys()];
+		let rePaused = false;
+		let rePausedCount = 0;
+		for (let index = 0; index < wakeNames.length; index += 1) {
+			const name = wakeNames[index]!;
 			if (!this.host.team.members[name] || resumedMemberSet.has(name)) {
 				this.retryMembers.delete(name);
 				continue;
@@ -681,8 +687,16 @@ export class PauseController {
 				continue;
 			}
 			if (!this.retryMembers.has(name) && this.host.tracker.get(name)?.state === "idle") {
-				this.retryMembers.delete(name);
-				continue;
+				// Cached local idle is not proof the talk ended: another foreground may have started a run (and even paused it)
+				// while this process never observed it. Only a persisted idle/missing status for this generation may skip the wake.
+				const member = this.host.team.members[name];
+				const persisted = member
+					? this.host.tracker.persistedStatus(name, member.generation ?? savedGenerations.get(name) ?? 1, member.sessionFile)
+					: undefined;
+				if (!persisted || persisted.state === "idle") {
+					this.retryMembers.delete(name);
+					continue;
+				}
 			}
 			// `begin` is placed after the state-sync await and before the real wake-up: state collection needs the entry to exist, and the only await before it
 			// is the re-hire window (`fire` + same-name re-hire, C10-b path A) — past that gate, the running state written belongs to the current generation.
@@ -706,6 +720,35 @@ export class PauseController {
 					continue;
 				}
 				await this.host.reconcileHomeBinding(name);
+				// Another foreground may pause the team while either await above is in flight. Re-read the shared pause snapshot
+				// for the same generation before waking: a wake racing that pause would start work under a paused team and leave
+				// the new snapshot's entries out of sync. Keep this member and every not-yet-woken name in the new snapshot instead.
+				this.host.reload();
+				const current = this.host.team.members[name];
+				if (!current || (current.generation ?? 1) !== gen) {
+					this.retryMembers.delete(name);
+					continue;
+				}
+				if (this.paused) {
+					const unwoken: { name: string; by?: string }[] = [];
+					for (let rest = index; rest < wakeNames.length; rest += 1) {
+						const pendingName = wakeNames[rest]!;
+						const pendingMember = this.host.team.members[pendingName];
+						if (!pendingMember || (pendingMember.generation ?? 1) !== savedGenerations.get(pendingName)) continue;
+						const owner = savedTalkOwners.get(pendingName) ?? (savedTalkMembers.includes(pendingName) ? undefined : sessionId);
+						unwoken.push(owner !== undefined ? { name: pendingName, by: owner } : { name: pendingName });
+					}
+					this.mergeUnwokenTalkMembers(unwoken);
+					for (const entry of unwoken) {
+						if (!this.pausedTalkMembers.includes(entry.name)) this.pausedTalkMembers.push(entry.name);
+						if (entry.by !== undefined) this.pausedTalkOwners.set(entry.name, entry.by);
+						else this.pausedTalkOwners.delete(entry.name);
+						this.retryMembers.delete(entry.name);
+					}
+					rePaused = true;
+					rePausedCount = unwoken.length;
+					break;
+				}
 				this.host.ensureActiveUsageBuckets(name, gen, this.host.usageOf(name));
 				this.host.tracker.begin(name, undefined, { resuming: true });
 				await this.host.pool.insert(name, wakePrompt);
@@ -747,6 +790,34 @@ export class PauseController {
 				this.host.tracker.markPaused(name);
 				this.host.options.onWarning?.(`Restoring member ${name} failed; kept for retry: ${(error as Error).message}`);
 			}
+		}
+
+		if (rePaused) {
+			const resumedMembers = [...resumedMemberSet];
+			const whoNames = resumedMembers.map((name) => `${sanitizeCellText(this.host.codenameOf(name))}(${sanitizeCellText(name)})`);
+			const who = whoNames.join(", ");
+			const message = resumedMembers.length > 0
+				? `Work resumed partially: woke ${resumedMembers.length} member(s) (${who}), then another foreground paused the team again; kept ${rePausedCount} unwoken member(s) in the new pause snapshot.`
+				: `Could not finish resuming: another foreground paused the team again; kept ${rePausedCount} unwoken member(s) in the new pause snapshot.`;
+			const messageZh = resumedMembers.length > 0
+				? `已部分恢复工作：唤醒了 ${resumedMembers.length} 名成员（${whoNames.join("、")}），但另一个前台随后再次暂停了团队；已将 ${rePausedCount} 名尚未唤醒的成员保留在新的暂停快照中。`
+				: `无法完成恢复：另一个前台再次暂停了团队；已将 ${rePausedCount} 名尚未唤醒的成员保留在新的暂停快照中。`;
+			this.host.emitViz({
+				kind: "message",
+				from: "system",
+				to: "boss",
+				messageKind: "system",
+				summary: message,
+			});
+			this.host.options.onChange?.();
+			return {
+				ok: true,
+				resumedTasks,
+				resumedMembers,
+				...(wasBossPaused || hadBossFault ? { bossResumed: true } : {}),
+				message,
+				messageZh,
+			};
 		}
 
 		// Resume wrap-up: any idle member currently `interrupted` (whether from a pause snapshot or from an unreconciled crash restart) with no in-flight tickets,
@@ -1137,6 +1208,53 @@ export class PauseController {
 			}
 		}
 		return { tasks: [...taskById.values()], talkMembers: [...talkByName.values()], added };
+	}
+
+	/**
+	 * Fold unwoken talk members into the pause snapshot another foreground wrote while this resume was in flight.
+	 *
+	 * Runs under the state lock and edits only `talkMembers`, preserving every other field (including another foreground's
+	 * retry bookkeeping) verbatim; a vanished/invalid file is left untouched rather than resurrected.
+	 */
+	private mergeUnwokenTalkMembers(unwoken: readonly { name: string; by?: string }[]): void {
+		if (unwoken.length === 0) return;
+		const file = pauseStateFile(this.host.paths);
+		try {
+			withStateLock(this.host.paths, () => {
+				const text = readRegularFileSync(file);
+				if (text === undefined) return;
+				let raw: Record<string, unknown>;
+				try {
+					const parsed = JSON.parse(text) as unknown;
+					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+					raw = parsed as Record<string, unknown>;
+				} catch {
+					return;
+				}
+				if (raw.version !== 1) return;
+				const current = Array.isArray(raw.talkMembers) ? raw.talkMembers : [];
+				const existing = new Set<string>();
+				for (const entry of current) {
+					if (typeof entry === "string") existing.add(entry);
+					else if (entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string") {
+						existing.add((entry as { name: string }).name);
+					}
+				}
+				const merged = [...current];
+				let changed = false;
+				for (const entry of unwoken) {
+					if (!this.host.team.members[entry.name] || existing.has(entry.name)) continue;
+					existing.add(entry.name);
+					merged.push(entry.by !== undefined ? { name: entry.name, by: entry.by } : entry.name);
+					changed = true;
+				}
+				if (!changed) return;
+				writeJsonAtomic(file, { ...raw, talkMembers: merged });
+			});
+			this.pauseStatKey = fileStatKey(file);
+		} catch (error) {
+			this.host.options.onWarning?.(`Could not merge the re-paused members into pause.json: ${pausePersistMessage(error)}`);
+		}
 	}
 
 	/** Restore this team's unresolved pause state at startup or reload. */

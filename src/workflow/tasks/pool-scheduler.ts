@@ -694,7 +694,7 @@ export async function handlePoolActionForHost(
 	}
 
 	if (params.action === "remove") {
-		const refs = [...new Set((params.members ?? []).map((m) => m.trim()).filter(Boolean))];
+		const refs = (params.members ?? []).map((m) => m.trim()).filter(Boolean);
 		if (refs.length === 0) return { ok: false, message: `pool remove "${existingPool.name}" requires members[].` };
 		const toRemove: string[] = [];
 		for (const ref of refs) {
@@ -702,7 +702,7 @@ export async function handlePoolActionForHost(
 			if (!found || !existingPool.members.includes(found.name)) {
 				return { ok: false, message: `Refused: "${ref}" is not a member of pool "${existingPool.name}".` };
 			}
-			toRemove.push(found.name);
+			if (!toRemove.includes(found.name)) toRemove.push(found.name);
 		}
 		let removeErr: string | undefined;
 		withStateLock(host.paths, () => {
@@ -853,6 +853,7 @@ export function enqueueWaitingPoolTaskForHost(
 	const reviewOf = input.brief?.reviewOf?.trim() || undefined;
 	const storedBrief = makeStoredBrief(input.text, input.brief);
 	const normalizedDeps = normalizeTaskDependenciesStrict(input.brief?.dependsOn);
+	const excludedReason = excludedPoolBlockReason(input.pool, input.excludeTargets);
 	const historyLookup: DependencyHistoryMap | undefined =
 		normalizedDeps && normalizedDeps.length > 0 ? buildDependencyHistoryMap(host) : undefined;
 	const effectiveReadOnly =
@@ -880,6 +881,7 @@ export function enqueueWaitingPoolTaskForHost(
 		...(normalizedDeps?.length ? { dependsOn: normalizedDeps } : {}),
 		...(input.excludeTargets?.length ? { excludeTargets: [...input.excludeTargets] } : {}),
 		...(input.pinnedMember?.trim() ? { pinnedMember: input.pinnedMember.trim() } : {}),
+		...(excludedReason ? { lastBlockerText: excludedReason, lastBlockerAt: now } : {}),
 		assigner,
 		assignerLabel: input.sender,
 		...(assignerDepartment ? { assignerDepartment } : {}),
@@ -953,6 +955,18 @@ export function enqueueWaitingPoolTaskForHost(
 		},
 		{ strict: true },
 	);
+	if (excludedReason) {
+		const warnMap = orphanPoolWarnMapOf(host);
+		if (warnMap.get(taskId) !== excludedReason) {
+			warnMap.set(taskId, excludedReason);
+			host.onWarning(excludedPoolBlockWarning(taskId, input.pool.name, excludedReason));
+		}
+		setWorkflowNodeBlockReason(
+			host,
+			{ taskId, workflowId: input.workflowId, workflowNodeId: input.workflowNodeId },
+			excludedReason,
+		);
+	}
 	const isUserDirect = input.sender === "user" && !input.assigner;
 	const fromId = input.vizSource?.from ?? (isUserDirect ? "user" : assigner);
 	const fromLabel =
@@ -990,7 +1004,7 @@ export function enqueueWaitingPoolTaskForHost(
 	};
 }
 
-/** Deduplicate repeated orphan-pool warnings per `(host, taskId)` until the block reason changes or resolves. */
+/** Deduplicate repeated waiting-pool blocker warnings per `(host, taskId)` until the block reason changes or resolves. */
 const warnedOrphanPoolTasks = new WeakMap<RuntimeHost, Map<string, string>>();
 
 function orphanPoolWarnMapOf(host: RuntimeHost): Map<string, string> {
@@ -1000,6 +1014,119 @@ function orphanPoolWarnMapOf(host: RuntimeHost): Map<string, string> {
 		warnedOrphanPoolTasks.set(host, map);
 	}
 	return map;
+}
+
+/** Non-empty block reason when every member of a pool is excluded (e.g. a read-only eval excluding the only writer). */
+function excludedPoolBlockReason(
+	pool: Pick<MemberPool, "name" | "members">,
+	excludeTargets: readonly string[] | undefined,
+): string | undefined {
+	if (!excludeTargets?.length || pool.members.length === 0) return undefined;
+	if (pool.members.some((m) => !excludeTargets.includes(m))) return undefined;
+	return `pool "${pool.name}" has no eligible member: all ${pool.members.length} member(s) excluded (${pool.members.join(", ")})`;
+}
+
+function excludedPoolBlockWarning(taskId: string, poolName: string, reason: string): string {
+	return `Queued pool task ${taskId} is blocked: ${reason}. Add an eligible member to pool "${poolName}" or clear the exclusion; it will claim automatically once one is available.`;
+}
+
+function setWorkflowNodeBlockReason(
+	host: RuntimeHost,
+	row: Pick<AssignedTaskRecord, "taskId" | "workflowId" | "workflowNodeId">,
+	reason: string,
+): boolean {
+	if (!row.workflowId || !row.workflowNodeId) return false;
+	let changed = false;
+	try {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, row.workflowId!);
+			if (!liveWf) return;
+			const cur = ownNode(liveWf, row.workflowNodeId!);
+			if (!cur || (cur.taskId && cur.taskId !== row.taskId)) return;
+			if (cur.blockReason === reason) return;
+			cur.blockReason = reason;
+			cur.updatedAt = Date.now();
+			markDirty();
+			changed = true;
+		});
+	} catch {
+		// Best-effort workflow blocker surfacing; the task row blocker still stands.
+	}
+	return changed;
+}
+
+function clearWorkflowNodeBlockReason(
+	host: RuntimeHost,
+	row: Pick<AssignedTaskRecord, "taskId" | "workflowId" | "workflowNodeId">,
+	reason: string,
+): boolean {
+	if (!row.workflowId || !row.workflowNodeId) return false;
+	let changed = false;
+	try {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, row.workflowId!);
+			if (!liveWf) return;
+			const cur = ownNode(liveWf, row.workflowNodeId!);
+			if (!cur || cur.taskId !== row.taskId || cur.blockReason !== reason) return;
+			delete cur.blockReason;
+			cur.updatedAt = Date.now();
+			markDirty();
+			changed = true;
+		});
+	} catch {
+		// Best-effort workflow blocker clear.
+	}
+	return changed;
+}
+
+/** Persist (or clear) a waiting-pool blocker on the task row and its owning workflow node; returns whether anything changed. */
+function persistWaitingPoolBlocker(
+	host: RuntimeHost,
+	hooks: PoolSchedulerHooks,
+	row: AssignedTaskRecord,
+	reason: string | undefined,
+): boolean {
+	const previous = row.lastBlockerText;
+	let changed = false;
+	if (reason !== previous) {
+		let persisted = false;
+		try {
+			hooks.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(row.taskId);
+				if (!live || live.waitingPool !== true) return;
+				if (reason) {
+					if (live.lastBlockerText === reason) return;
+					live.lastBlockerText = reason;
+					live.lastBlockerAt = Date.now();
+				} else {
+					if (!live.lastBlockerText) return;
+					delete live.lastBlockerText;
+					delete live.lastBlockerAt;
+				}
+				bumpTaskStateRevision(live);
+				markDirty();
+				persisted = true;
+			});
+		} catch {
+			// Best-effort blocker persistence.
+		}
+		if (persisted) {
+			if (reason) {
+				row.lastBlockerText = reason;
+				row.lastBlockerAt = Date.now();
+			} else {
+				delete row.lastBlockerText;
+				delete row.lastBlockerAt;
+			}
+			changed = true;
+		}
+	}
+	if (reason) {
+		if (setWorkflowNodeBlockReason(host, row, reason)) changed = true;
+	} else if (previous) {
+		if (clearWorkflowNodeBlockReason(host, row, previous)) changed = true;
+	}
+	return changed;
 }
 
 /**
@@ -1032,8 +1159,10 @@ export function drainPoolQueueForHost(
 	let dependencyHistory: DependencyHistoryMap | undefined;
 	const pendingNotices: DependencyBlockedNotice[] = [];
 	let dependencyChanged = false;
+	let blockerChanged = false;
 	for (const row of waitingRows) {
 		const pName = row.pool!;
+		const priorBlocker = row.lastBlockerText;
 		const pool = poolBy(host.team, pName);
 		if (!pool || pool.members.length === 0) {
 			const reason = !pool ? `pool "${pName}" no longer exists` : `pool "${pName}" has no members`;
@@ -1043,9 +1172,20 @@ export function drainPoolQueueForHost(
 					`Queued pool task ${row.taskId} is blocked: ${reason}. Cancel it with outcome: "cancelled" or add a member to the pool.`,
 				);
 			}
+			if (persistWaitingPoolBlocker(host, hooks, row, reason)) blockerChanged = true;
+			continue;
+		}
+		const excludedReason = excludedPoolBlockReason(pool, row.excludeTargets);
+		if (excludedReason) {
+			if (orphanWarned.get(row.taskId) !== excludedReason) {
+				orphanWarned.set(row.taskId, excludedReason);
+				host.onWarning(excludedPoolBlockWarning(row.taskId, pName, excludedReason));
+			}
+			if (persistWaitingPoolBlocker(host, hooks, row, excludedReason)) blockerChanged = true;
 			continue;
 		}
 		orphanWarned.delete(row.taskId);
+		if (persistWaitingPoolBlocker(host, hooks, row, undefined)) blockerChanged = true;
 
 		const rowDeps: readonly TaskDependency[] | undefined = row.dependsOn;
 		if (rowDeps && rowDeps.length > 0) {
@@ -1195,6 +1335,8 @@ export function drainPoolQueueForHost(
 					delete live.pinnedMember;
 					delete live.dependencyBlock;
 					delete live.dispatchSpec;
+					delete live.lastBlockerText;
+					delete live.lastBlockerAt;
 					live.target = memberName;
 					live.reportPath = claimedReportPath;
 					live.state = "active";
@@ -1235,6 +1377,7 @@ export function drainPoolQueueForHost(
 						const cur = ownNode(liveWf, row.workflowNodeId);
 						if (cur && cur.taskId === row.taskId) {
 							cur.assignedMember = memberName;
+							if (priorBlocker && cur.blockReason === priorBlocker) delete cur.blockReason;
 							updateNodeAttemptExecutor(cur, row.taskId, memberName);
 							cur.updatedAt = Date.now();
 						}
@@ -1273,7 +1416,7 @@ export function drainPoolQueueForHost(
 		notifyDependencyBlockedForHost(host, notice);
 	}
 	if (pendingNotices.length > 0) host.armTailAlertWake();
-	if (claimed.length > 0 || dependencyChanged) hooks.onChange();
+	if (claimed.length > 0 || dependencyChanged || blockerChanged) hooks.onChange();
 	return { claimed };
 }
 

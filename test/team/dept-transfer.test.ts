@@ -878,3 +878,175 @@ it("regression (1228 wf-7e937c97): multi-node workflow created under Boss root a
 	expect(closeDeptWf.ok, closeDeptWf.message).toBe(true);
 	expect(readPendingWorktreeMergeMarker(paths, "dept-history")).toBeUndefined();
 });
+
+it("running dept transfer refuses a waiting node that would self-dispatch to the receiving manager until rebound", async () => {
+	const dir = freshTemplateRepo("dept-transfer-running-waiting-self-dispatch");
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	const hired = await rt.hire([
+		{ name: "wa", codename: "Ada", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wf = await rt.createWf("boss", {
+		nodes: {
+			start: { target: "wa", goal: "Start step", readOnly: true },
+			verify: { target: "m1", goal: "Verify step", readOnly: true },
+		},
+		edges: "start -> verify",
+	});
+	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
+	const wfId = wf.wfId!;
+	await waitUntil(
+		() => rt.assignedTasksOf("wa").some((t) => t.state === "active" && t.workflowId === wfId),
+		5_000,
+		"wa active on start",
+	);
+	const running = readWorkflowLedgerStrict(paths).workflows[wfId]!;
+	expect(running.status).toBe("running");
+	expect(running.nodes.start?.state).toBe("running");
+	expect(running.nodes.verify?.state).toBe("waiting");
+
+	// 1) Preview must report the self-dispatch conflict instead of silently approving the transfer.
+	const preview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+		preview: true,
+	});
+	expect(preview.ok).toBe(false);
+	expect(
+		preview.conflicts?.some(
+			(c) => c.includes(`Workflow "${wfId}" node "verify"`) && c.includes("cannot dispatch a workflow to itself"),
+		),
+		JSON.stringify(preview.conflicts),
+	).toBe(true);
+
+	// 2) Live transfer must be refused with zero mutations.
+	const refused = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+	});
+	expect(refused.ok).toBe(false);
+	expect(refused.message).toContain("Transfer refused");
+	expect(loadTeam(paths).members.wa?.department).toBe("");
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.owner).toBe("boss");
+
+	// 3) Rebind the waiting node away from the receiving manager -> preview clean and transfer succeeds.
+	const rebound = await rt.updateWf("boss", { wfId, nodeId: "verify", target: "wa" });
+	expect(rebound.ok, rebound.message).toBe(true);
+	const cleanPreview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+		preview: true,
+	});
+	expect(cleanPreview.ok, cleanPreview.message).toBe(true);
+	expect(cleanPreview.message).toContain("Conflicts\n  None");
+	const transferred = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+	});
+	expect(transferred.ok, transferred.message).toBe(true);
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.owner).toBe("m1");
+});
+
+it("running dept transfer refuses a back-edge-re-enterable node that would self-dispatch to the receiving manager until rebound", async () => {
+	const dir = freshTemplateRepo("dept-transfer-running-reenter-self-dispatch");
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = async (member) => {
+		if (member === "m1") {
+			const active = rt.assignedTasksOf("m1").find((t) => t.state === "active");
+			if (active) {
+				await rt.handleMemberRpc("m1", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields: { summary: "Lead passed", verdict: "pass" },
+					body: "Lead passed",
+				});
+			}
+			return { status: "done", text: "done" };
+		}
+		return new Promise(() => {});
+	};
+
+	const hired = await rt.hire([
+		{ name: "wa", codename: "Ada", role: "worker", department: "" },
+		{ name: "m1", codename: "Mia", role: "manager", department: "runtime" },
+	]);
+	expect(hired.ok, hired.message).toBe(true);
+
+	const wf = await rt.createWf("boss", {
+		nodes: {
+			lead: { target: "m1", goal: "Lead step", readOnly: true },
+			work: { target: "wa", goal: "Work step", readOnly: true },
+			done: { target: "wa", goal: "Wrap up", readOnly: true },
+		},
+		edges: ["lead -> work (pass)", "work -> lead (fail, max=1)", "work -> done (pass)"],
+	});
+	expect(wf.ok && wf.wfId, wf.message).toBeTruthy();
+	const wfId = wf.wfId!;
+	await waitUntil(
+		() => rt.assignedTasksOf("wa").some((t) => t.state === "active" && t.workflowId === wfId),
+		5_000,
+		"wa active on work",
+	);
+	const running = readWorkflowLedgerStrict(paths).workflows[wfId]!;
+	expect(running.status).toBe("running");
+	expect(running.nodes.lead?.state).toBe("passed");
+	expect(running.nodes.work?.state).toBe("running");
+	expect(running.edges.some((e) => e.back && e.from === "work" && e.to === "lead")).toBe(true);
+
+	// `lead` is already passed, but the running `work` node can re-enter it via the back-edge under the receiving
+	// manager as assigner — report that self-dispatch conflict up front.
+	const preview = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+		preview: true,
+	});
+	expect(preview.ok).toBe(false);
+	expect(
+		preview.conflicts?.some(
+			(c) => c.includes(`Workflow "${wfId}" node "lead"`) && c.includes("cannot dispatch a workflow to itself"),
+		),
+		JSON.stringify(preview.conflicts),
+	).toBe(true);
+
+	// Live transfer refused with zero mutations until the re-enterable target is rebound away from `m1`.
+	const refused = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+	});
+	expect(refused.ok).toBe(false);
+	expect(refused.message).toContain("Transfer refused");
+	expect(loadTeam(paths).members.wa?.department).toBe("");
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.owner).toBe("boss");
+
+	const rebound = await rt.updateWf("boss", { wfId, nodeId: "lead", target: "wa" });
+	expect(rebound.ok, rebound.message).toBe(true);
+	const transferred = await rt.transferToDepartment({
+		department: "runtime",
+		members: ["wa"],
+		workflows: [wfId],
+	});
+	expect(transferred.ok, transferred.message).toBe(true);
+	expect(readWorkflowLedgerStrict(paths).workflows[wfId]?.owner).toBe("m1");
+});

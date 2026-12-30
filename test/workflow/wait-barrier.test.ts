@@ -38,6 +38,8 @@ import {
 	WaitBarrierManager,
 } from "../../src/workflow/wait-barrier.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
+import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
 
 /**
  * The wait-barrier instance, its buffer and the in-flight taskPromises are `private` in the production class; the test only reads them through a runtime view,
@@ -1820,6 +1822,98 @@ it("gather-barrier scope regression: while the boss is not waiting the display s
 			!f.runtime.waitingTargetsMap().has("boss"),
 			"with the boss not waiting the display side must not list barrier wait edges",
 		).toBeTruthy();
+		await f.shutdown();
+	} finally {
+		rmSync(f.dir, { recursive: true, force: true });
+	}
+});
+
+function seedRunningWorkflow(
+	paths: ReturnType<typeof ordonPaths>,
+	id: string,
+	node: { kind: "agent"; member: string } | { kind: "run" },
+): void {
+	const now = Date.now();
+	const wf: GraphWorkflowRecord = {
+		version: 3,
+		id,
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: ["work"],
+		outputNodes: ["work"],
+		status: "running",
+		nodes: {
+			work:
+				node.kind === "agent"
+					? {
+							id: "work",
+							kind: "agent",
+							target: node.member,
+							assignedMember: node.member,
+							pipe: "summary",
+							state: "running",
+							activations: 1,
+							updatedAt: now,
+						}
+					: {
+							id: "work",
+							kind: "run",
+							run: ["true"],
+							pipe: "none",
+							state: "running",
+							activations: 1,
+							updatedAt: now,
+						},
+		},
+		nodeOrder: ["work"],
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+	};
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows[id] = wf;
+		markDirty();
+	});
+}
+
+it("wait-display: an explicit workflow wait shows only that workflow's member in both any and all modes", async () => {
+	const f = makeRuntime("wait-display-workflow");
+	try {
+		seedRunningWorkflow(f.paths, "wf-x", { kind: "agent", member: "w1" });
+		seedRunningWorkflow(f.paths, "wf-y", { kind: "agent", member: "w2" });
+		seedRunningWorkflow(f.paths, "wf-gate", { kind: "run" });
+		// Both workers are running so an unresolved explicit target would fall back to listing both of them.
+		f.runtime.tracker.begin("w1", "t-w1");
+		f.runtime.tracker.begin("w2", "t-w2");
+		for (const mode of ["any", "all"] as const) {
+			f.runtime.setBossState("running");
+			const armed = f.runtime.armWaitBarrier("boss", { tasks: ["wf-x"], mode });
+			expect(armed.armed, `the explicit barrier must arm in ${mode} mode: ${JSON.stringify(armed)}`).toBe(true);
+			f.runtime.setBossState("waiting");
+			const targets = f.runtime.waitingTargetsMap().get("boss");
+			expect(
+				JSON.stringify(targets),
+				`explicit wait on wf-x (${mode}) must list only w1, not unrelated running w2: ${JSON.stringify(targets)}`,
+			).toBe(JSON.stringify(["w1"]));
+			f.runtime.releaseWaitBarrier("boss", "interrupted", false);
+		}
+		// A gate-only explicit wait resolves to no member, but must stay an explicit empty entry instead of falling back.
+		f.runtime.setBossState("running");
+		const armedGate = f.runtime.armWaitBarrier("boss", { tasks: ["wf-gate"], mode: "all" });
+		expect(armedGate.armed, `the gate-only barrier must arm: ${JSON.stringify(armedGate)}`).toBe(true);
+		f.runtime.setBossState("waiting");
+		expect(
+			JSON.stringify(f.runtime.waitingTargetsMap().get("boss")),
+			`gate-only wait must keep an explicit empty target list: ${JSON.stringify(f.runtime.waitingTargetsMap().get("boss"))}`,
+		).toBe(JSON.stringify([]));
+		f.runtime.releaseWaitBarrier("boss", "interrupted", false);
 		await f.shutdown();
 	} finally {
 		rmSync(f.dir, { recursive: true, force: true });

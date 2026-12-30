@@ -11,6 +11,7 @@ import { createPoolTool } from "../../src/tools/boss/pool.ts";
 import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
@@ -724,6 +725,33 @@ it("pool remove refuses clearing the last member while waitingPool tasks remain"
 	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual([]);
 
 	for (const resolve of gates.values()) resolve();
+});
+
+it("pool remove dedupes name and codename aliases resolving to the same member", async () => {
+	const dir = initGitRepo("ordon-pool-remove-dedupe-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "wa", codename: "Alpha", role: "worker", department: "" },
+		{ name: "wb", codename: "Beta", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "workers", role: "worker", members: ["wa", "wb"] })).ok,
+	).toBe(true);
+	const removed = await rt.handlePoolAction("boss", {
+		action: "remove",
+		name: "workers",
+		members: ["wa", "Alpha"],
+	});
+	expect(removed.ok, removed.message).toBe(true);
+	expect(removed.members).toEqual(["wa"]);
+	expect(removed.message).toContain("Removed 1 member(s)");
+	expect(poolBy(loadTeam(paths), "workers")?.members).toEqual(["wb"]);
 });
 
 it("dept move/create/lead refuse removing a pool's last member while waitingPool tasks remain", async () => {
@@ -2208,4 +2236,111 @@ it("pool VizEvents emit two-hop dispatcher -> pool -> member for immediate claim
 	expect(claimMsgs[0]!.fromLabel).toBe("⊞ fixers");
 
 	for (const resolve of gates.values()) resolve();
+});
+
+it("a workflow read-only eval step blocked solely by excluded pool members stays queued with a visible blocker and auto-claims once an eligible member is added", async () => {
+	const dir = initGitRepo("ordon-pool-excluded-blocked-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "wa", codename: "Alpha", role: "worker", department: "" },
+		{ name: "wb", codename: "Beta", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const warnings: string[] = [];
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const running = new Map<string, (outcome: { status: "done"; text: string }) => void>();
+	rt.pool.runTask = async (member, _prompt, _timeoutMs, signal) => {
+		return await new Promise<{ status: "done"; text: string }>((resolve) => {
+			const finish = (outcome: { status: "done"; text: string }) => {
+				running.delete(member);
+				resolve(outcome);
+			};
+			running.set(member, finish);
+			if (signal?.aborted) finish({ status: "done", text: "aborted" });
+			else signal?.addEventListener("abort", () => finish({ status: "done", text: "aborted" }), { once: true });
+		});
+	};
+	const deliverAs = (memberName: string, taskId: string, summary: string) => {
+		const sender = rt.reload().members[memberName]!;
+		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+		const out = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: { kind: "deliver"; generation: number; taskId: string; expectedVersion?: number; fields: { summary: string } },
+					) => { ok: boolean };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: nextVer,
+			fields: { summary },
+		});
+		if (out.ok) running.get(memberName)?.({ status: "done", text: summary });
+		return out;
+	};
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "workers", role: "worker", members: ["wa"] })).ok,
+	).toBe(true);
+	const created = await rt.createWf("boss", {
+		nodes: {
+			write: { target: "pool:workers", goal: "Write app.ts", writeScope: ["app.ts"] },
+			verify: { target: "pool:workers", goal: "Verify app.ts", readOnly: true },
+		},
+		edges: ["write -> verify"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	expect(await waitUntil(() => running.has("wa"), 10_000)).toBe(true);
+	const writeTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.write!.taskId!;
+	warnings.length = 0;
+	expect(deliverAs("wa", writeTaskId, "Work complete").ok).toBe(true);
+
+	const verifyTaskId = () => readWorkflowLedger(paths).workflows[wfId]?.nodes.verify?.taskId;
+	expect(
+		await waitUntil(() => {
+			const id = verifyTaskId();
+			const row = id ? readTaskLedger(paths).get(id) : undefined;
+			return Boolean(row?.waitingPool && row.lastBlockerText?.includes("has no eligible member"));
+		}, 10_000),
+	).toBe(true);
+	const blockedTaskId = verifyTaskId()!;
+	expect(readTaskLedger(paths).get(blockedTaskId)?.waitingPool).toBe(true);
+	expect(warnings.filter((w) => w.includes(blockedTaskId) && w.includes("has no eligible member"))).toHaveLength(1);
+
+	// Repeated drains keep the task waiting legally and do not spam the same warning.
+	warnings.length = 0;
+	expect(rt.drainPoolQueue("workers").claimed).toEqual([]);
+	expect(warnings).toEqual([]);
+	expect(readTaskLedger(paths).get(blockedTaskId)?.waitingPool).toBe(true);
+
+	// get_wf surfaces the blocker on both the workflow node and the queued task.
+	const wfJson = JSON.parse(rt.getWfText("boss", { wfId, format: "json" })) as {
+		workflow?: { nodes?: Array<{ id?: string; blockReason?: string }> };
+	};
+	const verifyNode = wfJson.workflow?.nodes?.find((n) => n.id === "verify");
+	expect(verifyNode?.blockReason).toContain("has no eligible member");
+	const wfText = rt.getWfText("boss", { wfId });
+	expect(wfText).toContain("BLOCKED:");
+	expect(wfText).toContain("has no eligible member");
+
+	// Adding an eligible member resolves the block and auto-claims the queued step.
+	expect((await rt.handlePoolAction("boss", { action: "add", name: "workers", members: ["wb"] })).ok).toBe(true);
+	expect(await waitUntil(() => running.has("wb"), 10_000)).toBe(true);
+	expect(readTaskLedger(paths).get(blockedTaskId)?.waitingPool).toBeUndefined();
+	expect(readTaskLedger(paths).get(blockedTaskId)?.lastBlockerText).toBeUndefined();
+	const cleared = readWorkflowLedger(paths).workflows[wfId]?.nodes.verify;
+	expect(cleared?.blockReason).toBeUndefined();
+	expect(cleared?.assignedMember).toBe("wb");
+	for (const resolve of [...running.values()]) resolve({ status: "done", text: "ok" });
 });
