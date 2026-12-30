@@ -118,7 +118,7 @@ it("resume: a session exit keeps the task, and manually resuming in the original
 	const open = (sessionId: string): OrdonRuntime => new OrdonRuntime({ cwd: dir, sessionId, deliverToBoss: () => {} });
 	const first = open("original");
 	const entered = withResolvers();
-	const observed: Array<{ text: string; dir: string | undefined }> = [];
+	const observed: Array<{ text: string; dir: string | undefined; state: string }> = [];
 	let restored: OrdonRuntime | undefined;
 	let other: OrdonRuntime | undefined;
 	try {
@@ -143,7 +143,7 @@ it("resume: a session exit keeps the task, and manually resuming in the original
 		restored = open("original");
 		const resumed = restored;
 		resumed.pool.runTask = async (name, text) => {
-			observed.push({ text, dir: resumed.pool.memberDir(name) });
+			observed.push({ text, dir: resumed.pool.memberDir(name), state: resumed.memberContextOf(name)?.state ?? "" });
 				return { status: "done", text: "checked" };
 		};
 		resumed.start();
@@ -153,8 +153,9 @@ it("resume: a session exit keeps the task, and manually resuming in the original
 		await restored.settlePending();
 			expect(observed.length === 2 && observed[0]?.dir === checkout && observed[1]?.dir === undefined, "a started task should continue in its original directory first, then queued tasks run normally").toBeTruthy();
 			expect(observed[0]?.text.includes(original.taskId), "the resume instruction must state the original task number").toBeTruthy();
+			expect(observed[0]?.state.includes("check the workspace"), `the restored active task state block must preserve the task content: ${observed[0]?.state}`).toBeTruthy();
 		const restoredState = resumed.memberContextOf("w1")?.state ?? "";
-			expect(restoredState.includes("check the workspace"), `the restored task state block must preserve the task content: ${restoredState}`).toBeTruthy();
+			expect(restoredState.includes(original.taskId) && restoredState.includes(second.taskId), `the restored state block must keep both task ids in pending_review: ${restoredState}`).toBeTruthy();
 			expect(restoredState.includes("keep the acceptance artifact"), `the restored task state block should carry the handover notes: ${restoredState}`).toBeTruthy();
 			expect(existsSync(original.reportPath) && existsSync(second.reportPath), "the reports are delivered under the previous numbers").toBeTruthy();
 	} finally {

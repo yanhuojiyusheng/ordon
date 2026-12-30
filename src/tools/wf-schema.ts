@@ -328,7 +328,7 @@ const commonCreateWfProps = {
 		Type.String({
 			minLength: 1,
 			description:
-				"Overall workflow goal (in graph mode, shown to all agent nodes for reference while each node completes its own step goal; on 1-node shortcut, the step's core objective)",
+				"Workflow goal (in graph mode, shown to all agent nodes as overall reference while each completes its step; on 1-node shortcut, the step goal)",
 		}),
 	),
 	context: Type.Optional(

@@ -241,9 +241,11 @@ it("H5: with no member able to take work, the user's words fall back to the boss
 	runtime.focusOn("w1");
 	expect(runtime.canTakeUserInput(), "with a live member focused it should be able to take work").toBe(true);
 	const prompts: string[] = [];
+	const activeStates: string[] = [];
 	const pool = runtime.pool as unknown as { runTask: (name: string, text: string) => Promise<unknown> };
-	pool.runTask = async (_name, text) => {
+	pool.runTask = async (name, text) => {
 		prompts.push(text);
+		activeStates.push(runtime.memberContextOf(name)?.state ?? "");
 		return { status: "done", text: "completed" };
 	};
 	runtime.writeNotes("w1", "keep the existing heading");
@@ -257,7 +259,9 @@ it("H5: with no member able to take work, the user's words fall back to the boss
 	expect(w1Context, "member context should be readable").not.toBeNull();
 	const w1State = must(w1Context ?? undefined, "member context should be readable").state;
 	expect(w1State.includes("[NOTES]") && w1State.includes("keep the existing heading"), `handover notes should be written into the member state block [NOTES]: ${w1State}`).toBeTruthy();
-	expect(w1State.includes("take a look at README") && w1State.includes("check the doc links"), `both tasks should appear in the member state block [TASKS]: ${w1State}`).toBeTruthy();
+	expect(activeStates.some((s) => s.includes("take a look at README")) && activeStates.some((s) => s.includes("check the doc links")), `both tasks should appear in the active member state block [TASKS]: ${JSON.stringify(activeStates)}`).toBeTruthy();
+	const w1Tasks = runtime.assignedTasksOf("w1");
+	expect(w1Tasks.length === 2 && w1Tasks.every((t) => w1State.includes(t.taskId)), `both settled tasks should remain listed as pending_review in [TASKS]: ${w1State}`).toBeTruthy();
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

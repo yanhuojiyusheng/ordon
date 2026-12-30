@@ -140,9 +140,9 @@ it("insert mode: new work is injected into the current turn when a member is bus
 	});
 	// Only the pool is replaced: the check is whether followUp is used at all and whether it really waits for settled.
 	// It now goes through runTask (which reports the H4 three-state outcome), so that is what gets replaced.
-	const calls: { name: string; text: string }[] = [];
+	const calls: { name: string; text: string; state: string }[] = [];
 	runtime.pool.runTask = async (name, text) => {
-		calls.push({ name, text });
+		calls.push({ name, text, state: runtime.memberContextOf(name)?.state ?? "" });
 		return { status: "done", text: "done" };
 	};
 	runtime.start();
@@ -150,7 +150,8 @@ it("insert mode: new work is injected into the current turn when a member is bus
 	expect(calls.length, `executeTask should call runTask once, actual ${calls.length}`).toBe(1);
 	expect(calls[0]!.name, `task dispatched to the wrong member: ${calls[0]!.name}`).toBe("w1");
 	expect(calls[0]!.text.includes("New task t-test-1"), `the trigger message should identify the task id: ${calls[0]!.text}`).toBeTruthy();
-	expect(runtime.memberContextOf("w1")?.state.includes("read package.json"), "the member state block [TASKS] should contain the full task text").toBeTruthy();
+	expect(calls[0]!.state.includes("read package.json"), "the active member state block [TASKS] should contain the full task text").toBeTruthy();
+	expect(runtime.memberContextOf("w1")?.state.includes("t-test-1"), "after completion [TASKS] should list the pending_review task id").toBeTruthy();
 	runtime.stop();
 });
 

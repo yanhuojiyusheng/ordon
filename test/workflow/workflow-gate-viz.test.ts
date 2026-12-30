@@ -326,7 +326,7 @@ describe("workflow gate (run node) viz animation and timeline recording", () => 
 				m.summary.includes("Found 2 auth edge cases in login.ts"),
 		);
 		const releaseIdx = msgs.findIndex(
-			(m) => m.from === "system" && m.kind === "roster" && m.ok === false && m.toLabel === "Echo",
+			(m) => m.from === "system" && m.kind === "roster" && m.ok === true && m.toLabel === "Echo",
 		);
 		expect(toPoolIdx, `expected boss -> pool:scouts assign: ${JSON.stringify(msgs)}`).toBeGreaterThanOrEqual(0);
 		expect(poolToMemberIdx, `expected pool:scouts -> e1 assign: ${JSON.stringify(msgs)}`).toBeGreaterThan(toPoolIdx);
