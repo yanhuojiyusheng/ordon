@@ -4,6 +4,8 @@
 
 import { verifyActorGeneration } from "../../team/authz.js";
 import { findMember } from "../../team/team.js";
+import { applyWorkflowTopSharedContext } from "../../tools/wf-schema.js";
+import { clipText, redactCommandSecrets } from "../report.js";
 import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
@@ -53,7 +55,7 @@ import {
 } from "./context.js";
 import { executeEffects } from "./effects.js";
 import { advanceInLock, newEffects, ownEdgeStateOf } from "./transitions.js";
-import { WF_NOT_FOUND_PREFIX, type UpdateWfResult, type WorkflowEngineHooks } from "./types.js";
+import { MAX_WORKFLOW_NAME_CHARS, WF_NOT_FOUND_PREFIX, type UpdateWfResult, type WorkflowEngineHooks } from "./types.js";
 import type { SingleUpdateWfParams } from "./update-wf-helpers.js";
 
 function edgeSemanticKey(edge: Pick<GraphEdge, "from" | "to" | "when" | "ref">): string {
@@ -756,13 +758,17 @@ export async function applyInFlightGraphPatchForHost(
 	if (params.target !== undefined) forbiddenMixed.push("target");
 	if (params.effective !== undefined) forbiddenMixed.push("effective");
 	if (params.handoffNote !== undefined) forbiddenMixed.push("handoffNote");
-	if (params.title !== undefined) forbiddenMixed.push("title");
-	if (params.goal !== undefined) forbiddenMixed.push("goal");
 	if (params.files !== undefined) forbiddenMixed.push("files");
 	if (params.writeScope !== undefined) forbiddenMixed.push("writeScope");
-	if (params.context !== undefined) forbiddenMixed.push("context");
 	if (params.refs !== undefined) forbiddenMixed.push("refs");
 	if (params.extendCycles !== undefined) forbiddenMixed.push("extendCycles");
+	// In graph edit mode, top-level `title` updates the workflow display name (`wf.name`), while top-level
+	// `goal` / `context` apply to newly added/patched Agent nodes inside `params.nodes` (mirroring `create_wf`).
+	// Refuse `goal` / `context` when `nodes` is omitted so they are never silently dropped.
+	if (params.nodes === undefined) {
+		if (params.goal !== undefined) forbiddenMixed.push("goal");
+		if (params.context !== undefined) forbiddenMixed.push("context");
+	}
 	if (forbiddenMixed.length > 0) {
 		return {
 			ok: false,
@@ -934,8 +940,23 @@ export async function applyInFlightGraphPatchForHost(
 	// Canonicalize and authorize ONLY newly added / modified waiting nodes so historical nodes whose temporary
 	// member already auto-released or paused never block editing future steps.
 	const touchedIds = [...addedNodes, ...updatedNodes];
-	const touchedInputs: Record<string, GraphNodeInput> = Object.create(null);
-	for (const id of touchedIds) touchedInputs[id] = mergedNodeInputs[id]!;
+	const rawTouchedInputs: Record<string, GraphNodeInput> = Object.create(null);
+	for (const id of touchedIds) rawTouchedInputs[id] = mergedNodeInputs[id]!;
+	const sharedGoal = params.goal?.trim() || undefined;
+	const sharedContext = params.context?.trim() || undefined;
+	if ((sharedGoal || sharedContext) && touchedIds.length === 0) {
+		return {
+			ok: false,
+			status: "error",
+			wfId: cleanId,
+			message:
+				"Refused: top-level goal/context in graph edit requires at least one added or modified node in nodes (cannot pair with delete-only patches).",
+		};
+	}
+	const touchedInputs =
+		sharedGoal || sharedContext
+			? applyWorkflowTopSharedContext(rawTouchedInputs, { goal: sharedGoal, context: sharedContext })
+			: rawTouchedInputs;
 
 	const override = actor === "boss" && params.overrideManager === true;
 	const canon = canonicalizeNodes(team, actor, wf.ownerDepartment, touchedInputs, override);
@@ -1118,12 +1139,21 @@ export async function applyInFlightGraphPatchForHost(
 		}
 	}
 
+	const hasWorkflowTitleChange = params.title !== undefined;
+	const nextWfName =
+		params.title !== undefined
+			? params.title.trim()
+				? clipText(redactCommandSecrets(params.title.trim()), MAX_WORKFLOW_NAME_CHARS, "…")
+				: undefined
+			: wf.name;
+	const titleChanged = hasWorkflowTitleChange && nextWfName !== wf.name;
+
 	const touchedInfo = { addedNodes, updatedNodes, removedNodes, resetRunNodes };
 	const prePlan = planInFlightGraphTransition(wf, compiled, touchedInfo);
 	if (!prePlan.ok) {
 		return { ok: false, status: prePlan.status, wfId: cleanId, message: prePlan.message };
 	}
-	if (!prePlan.plan.hasStructuralDiff) {
+	if (!prePlan.plan.hasStructuralDiff && !titleChanged) {
 		return {
 			ok: true,
 			wfId: cleanId,
@@ -1132,15 +1162,21 @@ export async function applyInFlightGraphPatchForHost(
 	}
 
 	const nextVersion = (wf.topologyVersion ?? 1) + 1;
-	const diffSummary = summarizeTopologyDiff({
+	const rawDiffSummary = summarizeTopologyDiff({
 		...touchedInfo,
 		addedEdges: prePlan.plan.addedEdges,
 		removedEdges: prePlan.plan.removedEdges,
 	});
+	const diffSummary = titleChanged
+		? rawDiffSummary === "output/edges updated" && !prePlan.plan.hasStructuralDiff
+			? "title updated"
+			: `${rawDiffSummary} · title updated`
+		: rawDiffSummary;
 
 	if (params.preview === true) {
 		const previewWf: GraphWorkflowRecord = {
 			...wf,
+			...(nextWfName ? { name: nextWfName } : { name: undefined }),
 			topologyVersion: nextVersion,
 			nodes: prePlan.plan.mergedNodes,
 			nodeOrder: [...compiled.nodeOrder],
@@ -1229,6 +1265,10 @@ export async function applyInFlightGraphPatchForHost(
 		}
 		liveWf.edgeSeq = Math.max(liveWf.edgeSeq, compiled.edges.length);
 		liveWf.isSingleShortcut = false;
+		if (hasWorkflowTitleChange) {
+			if (nextWfName) liveWf.name = nextWfName;
+			else delete liveWf.name;
+		}
 		liveWf.topologyVersion = ver;
 		liveWf.activitySeq += 1;
 		const revEntry: GraphTopologyRevision = {

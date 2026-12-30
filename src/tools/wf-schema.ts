@@ -436,11 +436,23 @@ const commonUpdateWfProps = {
 			description: "Concise handoff note for outgoing and incoming executors on target rebind",
 		}),
 	),
-	title: Type.Optional(Type.String({ description: "New title <=20 chars (empty clears)" })),
-	goal: Type.Optional(Type.String({ minLength: 1, description: "New core objective" })),
+	title: Type.Optional(
+		Type.String({ description: "New step title <=20 chars, or workflow title <=48 chars in graph edit (empty clears)" }),
+	),
+	goal: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "New core objective (in graph edit with nodes, shown as [WORKFLOW GOAL] to added/patched agent nodes)",
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "New read-only paths ([] clears)" })),
 	writeScope: Type.Optional(writeScopeShorthandSchema),
-	context: Type.Optional(Type.String({ description: "New extra facts (empty clears)" })),
+	context: Type.Optional(
+		Type.String({
+			description:
+				"New extra facts (in graph edit with nodes, prepended to added/patched non-independent agent nodes; empty clears on single-node edit)",
+		}),
+	),
 	refs: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			maxItems: MAX_WORKFLOW_REFS,

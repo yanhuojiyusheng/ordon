@@ -1379,4 +1379,63 @@ describe("writable verdict gate routing", () => {
 		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "fan-in workflow awaiting settlement");
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("update_wf graph edit supports top-level workflow title and shared goal/context on added/patched agent nodes (preserving independent isolation)", async () => {
+		const h = makeHarness("ordon-v3-update-graph-shared-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "e1", codename: "Eli", role: "explorer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			title: "Initial title",
+			nodes: {
+				work: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+			},
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// Top-level goal/context without `nodes` must still be refused so nothing is silently dropped.
+		const noNodes = await h.rt.updateWf("boss", {
+			wfId,
+			addEdges: ["work -> work"],
+			goal: "Stray without nodes",
+		});
+		expect(noNodes.ok).toBe(false);
+		expect(noNodes.message).toContain("single-node fields (goal)");
+
+		// Graph edit with `nodes` + top-level `title`, `goal`, `context`:
+		// - updates wf.name to "Renamed workflow";
+		// - injects [WORKFLOW GOAL] into added/patched agent nodes (both `rev` and clean-room `blind`);
+		// - injects shared `context` ONLY into non-independent `rev` (never `blind`);
+		// - leaves `{ run }` node `gate` and untouched running node `work` alone.
+		const patched = await h.rt.updateWf("boss", {
+			wfId,
+			title: "Renamed workflow",
+			goal: "Ship safe a.ts fix with full verification",
+			context: "Check edge cases in a.ts only",
+			nodes: {
+				gate: { run: ["node -e 'process.exit(0)'"], title: "Smoke gate" },
+				rev: { target: "r1", goal: "Review a.ts diff", context: "Own review note" },
+				blind: { target: "e1", independent: true },
+			},
+			addEdges: ["work -> gate", "gate -> rev", "rev -> blind"],
+		});
+		expect(patched.ok, patched.message).toBe(true);
+
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.name).toBe("Renamed workflow");
+		expect(wf.nodes.work?.context).toBeUndefined();
+		expect(wf.nodes.gate?.title).toBe("Smoke gate");
+		expect(wf.nodes.rev?.context).toContain("[WORKFLOW GOAL — overall objective for reference; complete only your assigned step goal]");
+		expect(wf.nodes.rev?.context).toContain("Ship safe a.ts fix with full verification");
+		expect(wf.nodes.rev?.context).toContain("Check edge cases in a.ts only");
+		expect(wf.nodes.rev?.context).toContain("Own review note");
+		expect(wf.nodes.blind?.context).toContain("[WORKFLOW GOAL");
+		expect(wf.nodes.blind?.context).toContain("Ship safe a.ts fix with full verification");
+		expect(wf.nodes.blind?.context).not.toContain("Check edge cases in a.ts only");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });
