@@ -307,11 +307,26 @@ describe("cancel-wf-refused-step-task", () => {
 			live.drainingTasks = [
 				{ taskId: "drain-not-live", nodeId: "step", reworkTargetNodeId: "step", reworkActivation: 1, startedAt: 101 },
 			];
+			live.nodeOrder = [...live.nodeOrder, "deferred"];
+			live.nodes.deferred = {
+				id: "deferred",
+				kind: "agent",
+				pipe: "summary",
+				target: "w2",
+				assignedMember: "w2",
+				goal: "Deferred work",
+				readOnly: true,
+				state: "running",
+				activations: 1,
+				pausedDispatch: { feedback: "resume me" },
+				updatedAt: 102,
+			};
 			markDirty();
 		});
 		const preCancel = readWorkflowLedger(paths).workflows[wfId]!;
 		expect(preCancel.nodes.step!.pendingHandoff?.fromTaskId).toBe(stepTask);
 		expect(preCancel.nodes.step!.attempts?.[0]?.status).toBe("handing_off");
+		expect(preCancel.nodes.deferred!.pausedDispatch).toEqual({ feedback: "resume me" });
 
 		const rt2 = makeRuntime(dir, "sess-2", new Map(), { start: false });
 		const refused = await rt2.finishWf("boss", { wfId, outcome: "cancelled" });
@@ -325,6 +340,8 @@ describe("cancel-wf-refused-step-task", () => {
 		expect(after.nodes.step!.attempts).toEqual(preCancel.nodes.step!.attempts);
 		expect(after.pendingLoopReentries).toEqual(preCancel.pendingLoopReentries);
 		expect(after.drainingTasks).toEqual(preCancel.drainingTasks);
+		expect(after.nodes.deferred!.state).toBe("running");
+		expect(after.nodes.deferred!.pausedDispatch).toEqual({ feedback: "resume me" });
 		gates.get("w1")?.({ status: "failed", text: "aborted" });
 	});
 

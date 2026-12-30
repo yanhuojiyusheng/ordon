@@ -11,9 +11,12 @@ import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pauseStateFile } from "../../src/project/paths.ts";
-import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { executeEffects } from "../../src/workflow/graph/effects.ts";
+import { newEffects } from "../../src/workflow/graph/transitions.ts";
+import type { WorkflowEngineHooks } from "../../src/workflow/graph/types.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
-import type { ReloadTask } from "../../src/workflow/runtime-types.ts";
+import type { ReloadTask, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { appendLedger, buildTeam, freshGitProject, runSnapshot, runtimeInternals, stubPool, type RuntimeInternals } from "./_ledger-fixture.ts";
 
 async function waitForCondition(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
@@ -1061,4 +1064,327 @@ it("a re-pause merge that finds pause.json vanished leaves disk truth to reload 
 
 	other.reload();
 	expect(other.isPaused, "disk truth (resumed) wins instead of a stat key pinned to missing").toBe(false);
+});
+
+it("an agent node activated during pause is deferred cleanly and dispatched on resume instead of being ghost-blocked", async () => {
+	const fixture = freshGitProject("pause-defer-downstream-agent");
+	buildTeam(fixture);
+
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-defer-agent", deliverToBoss: () => {} }));
+	stubPool(runtime);
+	const dispatched: string[] = [];
+	let releaseFirst = () => {};
+	const holdFirst = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	let releaseSecond = () => {};
+	const holdSecond = new Promise<void>((resolve) => {
+		releaseSecond = resolve;
+	});
+	runtime.pool.runTask = async (target, _prompt, _timeoutMs, signal) => {
+		dispatched.push(target);
+		if (target === "w1") {
+			const onAbort = () => releaseFirst();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			await holdFirst;
+			signal?.removeEventListener("abort", onAbort);
+			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		} else if (target === "w2") {
+			const onAbort = () => releaseSecond();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			await holdSecond;
+			signal?.removeEventListener("abort", onAbort);
+			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		}
+		return { status: "done", text: `${target} ok` };
+	};
+	runtime.start();
+
+	const created = await runtime.createWf("boss", {
+		name: "pause-downstream-agent",
+		overrideManager: true,
+		nodes: {
+			step1: { target: "w1", goal: "First step", readOnly: true },
+			step2: { target: "w2", goal: "Second step", readOnly: true },
+		},
+		edges: ["step1 -> step2"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	await waitForCondition(() => dispatched.includes("w1"), 5_000, "w1 started");
+	const step1TaskId = readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step1?.taskId;
+	expect(step1TaskId, "step1 must have a bound taskId").toBeTruthy();
+
+	// Pause the team, then simulate step1's in-flight delivery landing while the pause flag is already up.
+	const paused = await runtime.pauseWork("pause before step1 settles", { pauseBoss: true });
+	expect(paused.ok && runtime.isPaused, `precondition: paused (${JSON.stringify(paused)})`).toBe(true);
+
+	const deliverRes = await runtime.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "req-step1-paused-deliver",
+		generation: 1,
+		taskId: step1TaskId!,
+		fields: { summary: "step1 delivered during pause", verdict: "pass" },
+		body: "### Summary\nstep1 delivered during pause",
+		expectedVersion: 1,
+	});
+	expect(deliverRes.ok, deliverRes.text).toBe(true);
+
+	await waitForCondition(
+		() => Boolean(readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step2?.pausedDispatch),
+		5_000,
+		"step2 marked pausedDispatch while paused",
+	);
+	const pausedWf = readWorkflowLedger(fixture.paths).workflows[wfId];
+	expect(pausedWf?.status).toBe("running");
+	expect(pausedWf?.nodes.step1?.state).toBe("passed");
+	expect(pausedWf?.nodes.step2?.state).toBe("running");
+	expect(pausedWf?.nodes.step2?.taskId, "step2 must not bind or dispatch a task while paused").toBeUndefined();
+	expect(dispatched, "w2 must not run while paused").toEqual(["w1"]);
+
+	// Resume must dispatch step2 cleanly instead of marking it blocked via ghost reconciliation.
+	const resumed = await runtime.resumeWork();
+	expect(resumed.ok, `resume succeeds: ${JSON.stringify(resumed)}`).toBe(true);
+	await waitForCondition(
+		() =>
+			dispatched.includes("w2") &&
+			Boolean(readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step2?.taskId),
+		10_000,
+		"step2 dispatched and bound after resume",
+	);
+	const resumedWf = readWorkflowLedger(fixture.paths).workflows[wfId];
+	expect(
+		resumedWf?.nodes.step2?.state,
+		`step2 must run rather than be blocked (blockReason=${resumedWf?.nodes.step2?.blockReason ?? "none"})`,
+	).toBe("running");
+	expect(resumedWf?.nodes.step2?.pausedDispatch, "pausedDispatch clears once dispatched").toBeUndefined();
+	const step2TaskId = resumedWf!.nodes.step2!.taskId!;
+	const step2Deliver = await runtime.handleMemberRpc("w2", {
+		kind: "deliver",
+		requestId: "req-step2-resumed-deliver",
+		generation: 1,
+		taskId: step2TaskId,
+		fields: { summary: "step2 delivered after resume", verdict: "pass" },
+		body: "### Summary\nstep2 delivered after resume",
+		expectedVersion: 1,
+	});
+	expect(step2Deliver.ok, step2Deliver.text).toBe(true);
+	releaseSecond();
+	await waitForCondition(
+		() => readWorkflowHistory(fixture.paths).some((record) => record.id === wfId && record.status === "completed"),
+		10_000,
+		"workflow completed after resumed step2 delivered",
+	);
+	expect(readWorkflowLedger(fixture.paths).workflows[wfId], "completed workflow archived out of live ledger").toBeUndefined();
+});
+
+it("a final step completing during pause still runs quiescence settlement instead of stranding the workflow in running", async () => {
+	const fixture = freshGitProject("pause-quiescence-settle");
+	buildTeam(fixture);
+
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "sess-pause-settle", deliverToBoss: () => {} }));
+	stubPool(runtime);
+	let releaseStep = () => {};
+	const holdStep = new Promise<void>((resolve) => {
+		releaseStep = resolve;
+	});
+	let started = false;
+	runtime.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
+		started = true;
+		const onAbort = () => releaseStep();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		await holdStep;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		return { status: "done", text: "done" };
+	};
+	runtime.start();
+
+	const created = await runtime.createWf("boss", {
+		name: "pause-single-step",
+		overrideManager: true,
+		nodes: {
+			only: { target: "w1", goal: "Single read-only step", readOnly: true },
+		},
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	await waitForCondition(() => started, 5_000, "only step started");
+	const onlyTaskId = readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.only?.taskId;
+	expect(onlyTaskId).toBeTruthy();
+
+	const paused = await runtime.pauseWork("pause before final delivery", { pauseBoss: true });
+	expect(paused.ok && runtime.isPaused).toBe(true);
+
+	const deliverRes = await runtime.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "req-only-paused-deliver",
+		generation: 1,
+		taskId: onlyTaskId!,
+		fields: { summary: "single step done during pause" },
+		body: "### Summary\nsingle step done during pause",
+		expectedVersion: 1,
+	});
+	expect(deliverRes.ok, deliverRes.text).toBe(true);
+
+	await waitForCondition(
+		() => readWorkflowHistory(fixture.paths).some((record) => record.id === wfId && record.status === "completed"),
+		5_000,
+		"workflow settled and archived even while paused",
+	);
+	expect(readWorkflowLedger(fixture.paths).workflows[wfId], "settled workflow must not stay stranded in running").toBeUndefined();
+});
+
+it("concurrent dispatch of the same paused-deferred running node does not overwrite the first pre-bound taskId", async () => {
+	const fixture = freshGitProject("pause-prebound-race");
+	buildTeam(fixture);
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	stubPool(runtime);
+	runtime.start();
+	const host = (runtime as unknown as { host: RuntimeHost }).host;
+	const hooks = (runtime as unknown as { workflowEngineHooks(): WorkflowEngineHooks }).workflowEngineHooks();
+	const wfId = "wf-prebound-race";
+	const now = Date.now();
+	mutateWorkflowLedger(fixture.paths, (ledger, markDirty) => {
+		ledger.workflows[wfId] = {
+			version: 3,
+			id: wfId,
+			owner: "boss",
+			ownerDepartment: "",
+			status: "running",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: ["step"],
+			outputNodes: ["step"],
+			nodeOrder: ["step"],
+			nodes: {
+				step: {
+					id: "step",
+					kind: "agent",
+					pipe: "summary",
+					target: "w1",
+					assignedMember: "w1",
+					goal: "Race",
+					readOnly: true,
+					state: "running",
+					activations: 1,
+					updatedAt: now,
+				},
+			},
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 1,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+		markDirty();
+	});
+	let dispatchCalls = 0;
+	let releaseFirst!: () => void;
+	const firstGate = new Promise<void>((resolve) => {
+		releaseFirst = resolve;
+	});
+	let firstEntered!: () => void;
+	const entered = new Promise<void>((resolve) => {
+		firstEntered = resolve;
+	});
+	const spyHooks: WorkflowEngineHooks = {
+		...hooks,
+		dispatchWorkflowTask: async (input) => {
+			dispatchCalls += 1;
+			if (dispatchCalls === 1) {
+				firstEntered();
+				await firstGate;
+			}
+			return {
+				taskId: input.taskId ?? "t-unexpected",
+				target: input.target,
+			} as unknown as Awaited<ReturnType<WorkflowEngineHooks["dispatchWorkflowTask"]>>;
+		},
+	};
+	const fx1 = newEffects();
+	fx1.dispatch.push({ nodeId: "step" });
+	const fx2 = newEffects();
+	fx2.dispatch.push({ nodeId: "step" });
+	const first = executeEffects(host, spyHooks, wfId, fx1, { inline: true });
+	await entered;
+	await executeEffects(host, spyHooks, wfId, fx2, { inline: true });
+	expect(dispatchCalls, "second concurrent dispatch must abort before allocating a task").toBe(1);
+	const preBoundTaskId = readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step?.taskId;
+	expect(preBoundTaskId, "first dispatch pre-binds its taskId").toBeTruthy();
+	releaseFirst();
+	await first;
+	const after = readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step;
+	expect(after?.taskId).toBe(preBoundTaskId);
+});
+
+it("cancelling a paused workflow clears pausedDispatch from the cancelled deferred node before a failed worktree drop keeps it awaiting settlement", async () => {
+	const fixture = freshGitProject("pause-cancel-clears-deferred");
+	buildTeam(fixture);
+	const runtime = runtimeInternals(new OrdonRuntime({ cwd: fixture.dir, sessionId: "[REDACTED]", deliverToBoss: () => {} }));
+	stubPool(runtime);
+	let releaseStep = () => {};
+	const holdStep = new Promise<void>((resolve) => {
+		releaseStep = resolve;
+	});
+	let started = false;
+	runtime.pool.runTask = async (_target, _prompt, _timeoutMs, signal) => {
+		started = true;
+		const onAbort = () => releaseStep();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		await holdStep;
+		signal?.removeEventListener("abort", onAbort);
+		if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
+		return { status: "done", text: "done" };
+	};
+	runtime.start();
+	const created = await runtime.createWf("boss", {
+		name: "pause-cancel-write",
+		overrideManager: true,
+		nodes: {
+			step1: { target: "w1", goal: "Edit README", writeScope: ["README.md"] },
+			step2: { target: "w2", goal: "Review README", readOnly: true },
+		},
+		edges: [{ from: "step1", to: "step2" }],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	await waitForCondition(() => started, 5_000, "write step started");
+	const step1TaskId = readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step1?.taskId;
+	expect(step1TaskId).toBeTruthy();
+	const paused = await runtime.pauseWork("pause before step1 delivery", { pauseBoss: true });
+	expect(paused.ok && runtime.isPaused).toBe(true);
+	const deliverRes = await runtime.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "req-step1-paused-deliver",
+		generation: 1,
+		taskId: step1TaskId!,
+		fields: { summary: "step1 done during pause" },
+		body: "### Summary\nstep1 done during pause",
+		expectedVersion: 1,
+	});
+	expect(deliverRes.ok, deliverRes.text).toBe(true);
+	await waitForCondition(
+		() => Boolean(readWorkflowLedger(fixture.paths).workflows[wfId]?.nodes.step2?.pausedDispatch),
+		5_000,
+		"step2 deferred with pausedDispatch",
+	);
+	const originalSettleWorktree = runtime.settleWorktree.bind(runtime);
+	runtime.settleWorktree = async (taskId, action, options) => {
+		if (taskId === wfId && action === "drop") {
+			return { ok: false, message: "worktree busy" };
+		}
+		return await originalSettleWorktree(taskId, action, options);
+	};
+	const cancelled = await runtime.finishWf("boss", { wfId, outcome: "cancelled", summary: "test cancel" });
+	expect(cancelled.ok, "failed worktree drop keeps the cancel incomplete").toBe(false);
+	expect(cancelled.message).toContain("awaiting_settlement");
+	const live = readWorkflowLedger(fixture.paths).workflows[wfId];
+	expect(live?.status).toBe("awaiting_settlement");
+	expect(live?.nodes.step2?.state).toBe("cancelled");
+	expect(live?.nodes.step2?.pausedDispatch, "cancelled deferred node must not keep pausedDispatch").toBeUndefined();
+	releaseStep();
 });

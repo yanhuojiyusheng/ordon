@@ -453,6 +453,63 @@ describe("state reconciliation, doctor preview/apply, and terminal propagation",
 		expect(notifications[2]!.text).toContain("all clear");
 	});
 
+	it("skips GHOST_RUNNING_NODE for paused-deferred agent nodes while still reporting plain unbound running nodes", async () => {
+		const { paths, rt } = makeRuntime("reconcile-paused-deferred-ghost");
+		const now = Date.now();
+		const seedRunningAgentWf = (wfId: string, opts: { pausedDispatch?: boolean } = {}) => {
+			mutateWorkflowLedger(paths, (ledger, markDirty) => {
+				ledger.workflows[wfId] = {
+					version: 3,
+					id: wfId,
+					name: "paused-deferred",
+					owner: "boss",
+					ownerDepartment: "",
+					round: 1,
+					reworkCount: 0,
+					contributors: [],
+					entryNodes: ["step"],
+					outputNodes: ["step"],
+					status: "running",
+					nodes: {
+						step: {
+							id: "step",
+							kind: "agent",
+							state: "running",
+							pipe: "summary",
+							target: "w1",
+							readOnly: true,
+							activations: 1,
+							...(opts.pausedDispatch ? { pausedDispatch: { feedback: "wait for resume" } } : {}),
+							updatedAt: now - 5_000,
+						},
+					},
+					nodeOrder: ["step"],
+					edges: [],
+					edgeStates: {},
+					edgeSeq: 0,
+					activitySeq: 1,
+					createdAt: now - 30_000,
+					roundStartedAt: now - 30_000,
+					updatedAt: now - 5_000,
+				};
+				markDirty();
+			});
+		};
+
+		seedRunningAgentWf("wf-paused-deferred", { pausedDispatch: true });
+		const pausedReport = rt.inspectState();
+		expect(pausedReport.counts.total, JSON.stringify(pausedReport.findings)).toBe(0);
+		const reconciled = await rt.reconcileState({ apply: true });
+		expect(reconciled.applied).toBe(false);
+		expect(reconciled.after.counts.total).toBe(0);
+
+		seedRunningAgentWf("wf-plain-unbound");
+		const ghostReport = rt.inspectState();
+		const ghost = ghostReport.findings.find((f) => f.code === "GHOST_RUNNING_NODE");
+		expect(ghost?.subjectId).toBe("wf-plain-unbound/step");
+		expect(ghost?.severity).toBe("error");
+	});
+
 	it("fails closed across orphan cleanup, doctor, temporary member/pool release, worktree prune, and Boss get_wf when workflows.json is corrupt", async () => {
 		const { paths, rt } = makeRuntime("reconcile-corrupt-wf-ledger");
 		const team = loadTeam(paths);

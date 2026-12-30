@@ -384,6 +384,8 @@ export function inspectRuntimeStateForHost(host: RuntimeHost): StateReconcileRep
 
 		for (const node of Object.values(wf.nodes)) {
 			if (node.kind === "agent" && node.state === "running") {
+				// A paused-deferred dispatch has no bound task by design; `/ordon resume` dispatches it.
+				if (!node.taskId && node.pausedDispatch) continue;
 				const tid = node.taskId;
 				const liveRow = tid ? liveTasks.get(tid) : undefined;
 				const inPending = Boolean(tid && host.pending.has(tid));

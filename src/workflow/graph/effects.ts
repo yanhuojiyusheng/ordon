@@ -292,6 +292,7 @@ function markNodeBlocked(
 			delete node.taskId;
 		}
 		delete node.pendingHandoff;
+		delete node.pausedDispatch;
 		node.state = "blocked";
 		node.blockReason = reason;
 		node.updatedAt = Date.now();
@@ -429,6 +430,27 @@ function canActorAttachToParentTask(host: RuntimeHost, actor: string, parentTask
 	}
 }
 
+function deferAgentDispatchForPause(
+	host: RuntimeHost,
+	wfId: string,
+	item: { nodeId: string; feedback?: string },
+): void {
+	try {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, wfId);
+			const cur = liveWf ? ownNode(liveWf, item.nodeId) : undefined;
+			if (!liveWf || liveWf.status !== "running" || !cur || cur.kind !== "agent" || cur.state !== "running" || cur.taskId) {
+				return;
+			}
+			cur.pausedDispatch = item.feedback ? { feedback: item.feedback } : {};
+			cur.updatedAt = Date.now();
+			markDirty();
+		});
+	} catch {
+		// Best-effort durable deferral marker; if the ledger cannot be updated right now, resume reconciles from disk.
+	}
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -444,7 +466,10 @@ async function dispatchAgent(
 	warnings?: string[];
 	parallelNotes?: string[];
 }> {
-	if (host.isPaused) return {};
+	if (host.isPaused) {
+		deferAgentDispatchForPause(host, wfId, item);
+		return {};
+	}
 	const wf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 	const node = wf ? ownNode(wf, item.nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
@@ -474,8 +499,10 @@ async function dispatchAgent(
 		const liveWf = ownWorkflow(ledger, wfId);
 		const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
 		if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+		if (cur.taskId && cur.taskId !== preallocatedTaskId) return false;
 		const now = Date.now();
 		cur.taskId = preallocatedTaskId;
+		delete cur.pausedDispatch;
 		recordNodeAttemptStart(cur, {
 			taskId: preallocatedTaskId,
 			boundTarget: cur.target ?? "",
@@ -1196,7 +1223,6 @@ export async function executeEffects(
 		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
 	} = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[]; dispatchedCount: number }> {
-	if (host.isPaused) return { notes: [], warnings: [], parallelNotes: [], dispatchedCount: 0 };
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {
@@ -1225,6 +1251,7 @@ export async function executeEffects(
 				const n = ownNode(wf, nodeId);
 				if (!n || n.state !== "running" || n.taskId) continue;
 				n.state = "waiting";
+				delete n.pausedDispatch;
 				n.activations = Math.max(0, n.activations - 1);
 				n.updatedAt = Date.now();
 				dirty = true;
@@ -1233,6 +1260,7 @@ export async function executeEffects(
 				const n = ownNode(wf, f.nodeId);
 				if (!n) continue;
 				n.state = "blocked";
+				delete n.pausedDispatch;
 				n.blockReason = failureReason;
 				n.updatedAt = Date.now();
 				dirty = true;
@@ -1240,6 +1268,14 @@ export async function executeEffects(
 			if (dirty) markDirty();
 		});
 		for (const f of cancelFailures) blocked.push({ nodeId: f.nodeId, reason: failureReason });
+	} else if (host.isPaused) {
+		// While paused, never allocate new worktrees, launch `{ run }` gates, dispatch new agent turns, or push
+		// sibling/rework chatter. Mark any newly runnable agent nodes so `/ordon resume` dispatches them instead of
+		// treating them as crash ghosts; cleanup (`abortRuns`, `cancelTasks`, `cleanupSnapshotIds`) and quiescence
+		// settlement still run below.
+		for (const item of fx.dispatch) {
+			deferAgentDispatchForPause(host, wfId, item);
+		}
 	} else {
 		// Allocate the pipeline worktree before starting run nodes or dispatching write steps so every effect of this
 		// batch resolves the same workflow worktree. Pure read-only steps of a write pipeline stay lazy (no worktree
@@ -1270,11 +1306,12 @@ export async function executeEffects(
 		for (const item of fx.dispatch) {
 			const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
 			if (dispatched.failure) blocked.push(dispatched.failure);
-			else dispatchedCount += 1;
+			else if (!host.isPaused) dispatchedCount += 1;
 			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
 		}
 		for (const item of fx.siblingNotices) {
+			if (host.isPaused) break;
 			const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			if (!liveWf || liveWf.status !== "running") continue;
 			let recipient: string | undefined;
@@ -1295,6 +1332,7 @@ export async function executeEffects(
 			void host.pool.say(recipient, notice, { spawn: false }).catch(() => {});
 		}
 		for (const item of fx.lateDrainFeedback) {
+			if (host.isPaused) break;
 			const liveWf = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
 			const card = formatLateDrainFeedbackCard(host, wfId, liveWf, item);
 			if (item.liveReworkTaskId) {

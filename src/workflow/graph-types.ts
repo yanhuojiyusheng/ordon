@@ -301,6 +301,8 @@ export interface GraphNodeRecord {
 	pendingHandoff?: GraphNodeHandoffState;
 	/** Transient M13-redacted handoff context injected once into the next attempt's prompt, then cleared. */
 	handoffContext?: string;
+	/** Set when an agent node became runnable while the team was paused; dispatched and cleared on resume. */
+	pausedDispatch?: { feedback?: string };
 	activations: number;
 	evaluatedVersion?: number;
 	verdict?: "pass" | "fail";

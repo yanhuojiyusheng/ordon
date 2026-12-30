@@ -108,6 +108,11 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 				...(node.pendingHandoff.note ? { note: redactCommandSecrets(node.pendingHandoff.note) } : {}),
 			}
 		: undefined;
+	const safePausedDispatch = node.pausedDispatch
+		? {
+				...(node.pausedDispatch.feedback ? { feedback: redactCommandSecrets(node.pausedDispatch.feedback) } : {}),
+			}
+		: undefined;
 	return {
 		...node,
 		...(node.goal ? { goal: redactCommandSecrets(node.goal) } : {}),
@@ -117,6 +122,7 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		...(node.handoffContext ? { handoffContext: redactCommandSecrets(node.handoffContext) } : {}),
 		...(safePendingHandoff ? { pendingHandoff: safePendingHandoff } : {}),
+		...(safePausedDispatch ? { pausedDispatch: safePausedDispatch } : {}),
 		...(safeAttempts ? { attempts: safeAttempts } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
 		...(node.selfVerifySummary ? { selfVerifySummary: redactCommandSecrets(node.selfVerifySummary) } : {}),

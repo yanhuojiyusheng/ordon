@@ -169,6 +169,7 @@ export function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: Workfl
 	};
 	for (const node of runningAgents) {
 		const taskId = node.taskId;
+		if (!taskId && node.pausedDispatch) continue;
 		if (taskId && (host.assignedTasks.has(taskId) || host.pending.has(taskId))) continue;
 		try {
 			const liveRow = [...host.assignedTasks.values()].find(
@@ -309,6 +310,7 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 		}
 		if (wf.status !== "running") continue;
 		const runFailures: Array<{ nodeId: string; reason: string }> = [];
+		const deferredAgents: Array<{ nodeId: string; feedback?: string }> = [];
 		for (const node of Object.values(wf.nodes)) {
 			if (node.kind === "run" && node.state === "running") {
 				try {
@@ -319,7 +321,32 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 						`workflow ${wf.id} run-node resume for "${node.id}" skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
 					);
 				}
+			} else if (node.kind === "agent" && node.state === "running" && !node.taskId && node.pausedDispatch) {
+				deferredAgents.push({
+					nodeId: node.id,
+					...(node.pausedDispatch.feedback ? { feedback: node.pausedDispatch.feedback } : {}),
+				});
 			}
+		}
+		if (deferredAgents.length > 0) {
+			const deferredFx = newEffects();
+			deferredFx.dispatch.push(...deferredAgents);
+			host.markWorkflowEffectInFlight?.(wf.id, wf.owner, true);
+			void executeEffects(host, hooks, wf.id, deferredFx)
+				.catch((error) => {
+					host.onWarning(
+						`workflow ${wf.id} deferred agent dispatch on resume skipped: ${error instanceof Error ? error.message : String(error)}`,
+					);
+					appendCrashLog({
+						source: "workflow-resume-dispatch",
+						cwd: host.cwd,
+						summary: `workflow resume deferred dispatch failed for ${wf.id}: ${(error as Error).message}`,
+						error,
+					});
+				})
+				.finally(() => {
+					host.markWorkflowEffectInFlight?.(wf.id, wf.owner, false);
+				});
 		}
 		reconcileGhostAgentNodesForHost(host, hooks, wf);
 		reconcileRunningWorkflowEdgesForHost(host, hooks, wf.id);

@@ -772,6 +772,7 @@ export function reenterLoop(
 			delete n.assignedMember;
 			delete n.pendingHandoff;
 		}
+		delete n.pausedDispatch;
 		n.state = "waiting";
 		clearRoundOutcome(n);
 		delete n.enteredVia;
@@ -2401,6 +2402,7 @@ export function applyTaskSettledInLock(
 			node.blockReason = `Cancelled: task ${taskId} was cancelled`;
 			node.updatedAt = ctx.now;
 			delete node.pendingHandoff;
+			delete node.pausedDispatch;
 			finalizeNodeAttempt(node, taskId, {
 				status: "cancelled",
 				finishedAt: ctx.now,
@@ -2540,6 +2542,7 @@ export function applyCancelWorkflowInLock(
 			n.blockReason = reason;
 			n.updatedAt = now;
 			delete n.pendingHandoff;
+			delete n.pausedDispatch;
 			if (n.taskId) {
 				finalizeNodeAttempt(n, n.taskId, {
 					status: "cancelled",
@@ -2599,6 +2602,8 @@ export function revertCancelWorkflowInLock(
 			cur.updatedAt = prev.updatedAt;
 			if (prev.pendingHandoff) cur.pendingHandoff = structuredClone(prev.pendingHandoff);
 			else delete cur.pendingHandoff;
+			if (prev.pausedDispatch) cur.pausedDispatch = structuredClone(prev.pausedDispatch);
+			else delete cur.pausedDispatch;
 			if (prev.attempts) cur.attempts = structuredClone(prev.attempts);
 			else delete cur.attempts;
 		}

@@ -311,6 +311,11 @@ function sanitizeStoredNode(
 	if (typeof n.handoffContext === "string" && n.handoffContext.trim()) {
 		node.handoffContext = n.handoffContext;
 	}
+	if (storedIsPlainObject(n.pausedDispatch)) {
+		const pd = n.pausedDispatch as { feedback?: unknown };
+		node.pausedDispatch =
+			typeof pd.feedback === "string" && pd.feedback ? { feedback: pd.feedback } : {};
+	}
 	if (storedIsPlainObject(n.pendingHandoff)) {
 		const ph = n.pendingHandoff as Partial<GraphNodeHandoffState>;
 		if (typeof ph.fromTaskId === "string" && ph.fromTaskId && typeof ph.toTarget === "string" && ph.toTarget) {
