@@ -2997,6 +2997,17 @@ it("ops-counters: persists durably and increments from live runtime notification
 	expect(afterNotice.notificationsEmitted).toBeGreaterThanOrEqual(1);
 	expect(afterNotice.notificationsDelivered).toBeGreaterThanOrEqual(1);
 
+	// Boss receipts routed via deliverReceipt("boss", ...) must also increment emitted so delivered + suppressed <= emitted holds.
+	const delivery = (rt as unknown as { delivery: { deliverReceipt(route: string, text: string, meta?: Record<string, unknown>): string } }).delivery;
+	expect(delivery.deliverReceipt("boss", "task completed", { urgent: true })).toBe("delivered");
+	const afterBossReceipt = rt.opsCounters();
+	expect(afterBossReceipt.notificationsEmitted).toBe(afterNotice.notificationsEmitted + 1);
+	expect(afterBossReceipt.notificationsDelivered).toBe(afterNotice.notificationsDelivered + 1);
+	expect(
+		afterBossReceipt.notificationsDelivered + afterBossReceipt.notificationsSuppressed,
+		"delivered + suppressed must never exceed emitted",
+	).toBeLessThanOrEqual(afterBossReceipt.notificationsEmitted);
+
 	// Clearing a non-empty verification ledger increments verificationsExpired.
 	recordTaskVerification(rt.paths, "wf-exp-1", {
 		command: "pnpm test",

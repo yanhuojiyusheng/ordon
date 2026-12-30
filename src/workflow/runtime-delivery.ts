@@ -1103,7 +1103,6 @@ export class DeliveryController {
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const { live } = this.filterLiveNotifications(owner, items);
 		if (live.length === 0) return;
-		incrementOpsCounters(this.host.paths, { notificationsDelivered: live.length });
 		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live), {
 			mergedCount: live.length,
 		});
@@ -1115,6 +1114,7 @@ export class DeliveryController {
 				decorated.commit();
 				settleInFlight();
 				this.markReceiptsDoneFor(live);
+				incrementOpsCounters(this.host.paths, { notificationsDelivered: live.length });
 			},
 			(error: unknown) => {
 				decorated.release();
@@ -1946,7 +1946,7 @@ export class DeliveryController {
 			filterLiveBarrierReceipts: (owner, collected) => this.filterLiveBarrierReceipts(owner, collected),
 			barrierReceiptsDone: (collected) => this.barrierReceiptsDone(collected),
 			markReceiptsDoneFor: (items) => this.markReceiptsDoneFor(items),
-			routeReceipt: (route, text, meta) => this.routeReceipt(route, text, meta),
+			routeReceipt: (route, text, meta) => this.routeReceipt(route, text, meta, { alreadyCountedEmitted: true }),
 		};
 	}
 
@@ -2017,14 +2017,20 @@ export class DeliveryController {
 		text: string,
 		meta: ReceiptMeta = {},
 	): ReceiptDelivery {
-		return this.routeReceipt(route, text, meta);
+		incrementOpsCounters(this.host.paths, { notificationsEmitted: 1 });
+		return this.routeReceipt(route, text, meta, { alreadyCountedEmitted: true });
 	}
 
 	/**
 	 * Where the receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book,
 	 * `unroutable`=not even the handover book could be written (warning only). Callers emit afterwards so the receipt text never claims "out" falsely.
 	 */
-	private routeReceipt(route: string, text: string, meta: ReceiptMeta = {}): ReceiptDelivery {
+	private routeReceipt(
+		route: string,
+		text: string,
+		meta: ReceiptMeta = {},
+		options: { alreadyCountedEmitted?: boolean } = {},
+	): ReceiptDelivery {
 		const urgent = meta.urgent === true;
 		const intercepted = this.host.waitBarriers.intercept(route, {
 			taskId: meta.taskId,
@@ -2077,15 +2083,18 @@ export class DeliveryController {
 				...(flushedDone.length ? { receiptsDone: flushedDone } : {}),
 				...(mergedParts ? { mergedItems: mergedParts, guard: undefined } : singleGuard ? { guard: singleGuard } : {}),
 			};
-			return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent });
+			return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent }, { alreadyCountedEmitted: true });
 		}
-		return this.deliverMemberDirect(route, text, { ...meta, urgent: isUrgent });
+		return this.deliverMemberDirect(route, text, { ...meta, urgent: isUrgent }, {
+			alreadyCountedEmitted: options.alreadyCountedEmitted === true,
+		});
 	}
 
 	deliverMemberDirect(
 		route: string,
 		text: string,
 		meta: ReceiptMeta = {},
+		options: { alreadyCountedEmitted?: boolean } = {},
 	): ReceiptDelivery {
 		const team = this.host.reload();
 		let effectiveRoute = route;
@@ -2128,7 +2137,9 @@ export class DeliveryController {
 			...(meta.guard ? { guard: meta.guard } : {}),
 			...(meta.mergedItems?.length ? { mergedItems: meta.mergedItems } : {}),
 		};
-		incrementOpsCounters(this.host.paths, { notificationsEmitted: 1 });
+		if (!options.alreadyCountedEmitted) {
+			incrementOpsCounters(this.host.paths, { notificationsEmitted: 1 });
+		}
 		const filtered = this.filterLiveNotifications(effectiveRoute || route, [rawItem]);
 		if (filtered.live.length === 0) return "delivered";
 		const liveItem = filtered.live[0]!;
