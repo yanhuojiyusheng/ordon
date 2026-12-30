@@ -2246,8 +2246,8 @@ describe("workflow reuse: partial-patch rework, [PRIOR ROUND] injection, fromWfI
 		expect(bypassMgr.ok).toBe(false);
 		expect(bypassMgr.message).toMatch(/sitting manager|overrideManager|m1/i);
 
-		// - Cannot mix graph edit with single-node fields or batch wfId array
-		expect((await h.rt.updateWf("boss", { wfId, nodes: { C: { context: "x" } }, context: "mixed" })).ok).toBe(false);
+		// - Cannot mix graph edit with single-node-only fields or batch wfId array
+		expect((await h.rt.updateWf("boss", { wfId, nodes: { C: { context: "x" } }, files: ["a.ts"] })).ok).toBe(false);
 		expect((await h.rt.updateWf("boss", { wfId: [wfId, "wf-other"], nodes: { C: { context: "x" } } })).ok).toBe(false);
 
 		// 1c) Omit `edges` to partial-patch waiting node `C` while inheriting existing edges

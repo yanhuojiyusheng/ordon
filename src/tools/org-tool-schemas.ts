@@ -389,7 +389,7 @@ export function talkToolDocs(
 			? `peers (parent "${parentDept}" colleagues and sibling managers)`
 			: "peers (boss-direct colleagues and sibling managers)";
 		return {
-			description: `[model-only] Live message needing a reply (<= ${TALK_MAX_CHARS} chars; wakes idle recipients; no workflow/worktree changes — use note/board for silent rules, update_wf to amend steps, create_wf/finish_wf for workflows, report/deliver upward). Allowed: ${superiorReach}, direct subordinates (including sub-managers and vacant sub-dept staff), and ${peerReach}.`,
+			description: `[model-only] Live message needing a reply (<= ${TALK_MAX_CHARS} chars; wakes idle recipients; no workflow/worktree changes — use note/board for silent rules, update_wf to amend steps, create_wf/finish_wf for workflows, report/deliver upward). Allowed: ${superiorReach}, direct subordinates (including direct sub-department managers and vacant sub-dept staff), and ${peerReach}.`,
 			promptSnippet: `Send a live message needing a reply to authorized superiors, subordinates, and peers (<= ${TALK_MAX_CHARS} chars; wakes idle recipients).`,
 		};
 	}
