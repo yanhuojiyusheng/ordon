@@ -140,6 +140,9 @@ export function recordTaskVerification(
 				sanitized.repeatCount = (priorSameContent.repeatCount ?? 0) + 1;
 				sanitized.repeatDurationMs = (priorSameContent.repeatDurationMs ?? 0) + sanitized.durationMs;
 				sanitized.durationMs = priorSameContent.durationMs;
+				// Preserve when this content was first verified even though `at` advances to the latest repeat.
+				const firstAt = priorSameContent.firstAt ?? priorSameContent.at;
+				if (firstAt > 0) sanitized.firstAt = firstAt;
 			}
 			const deduped = current.entries.filter((existing) => !sameKey(existing));
 			deduped.push(sanitized);

@@ -1,4 +1,6 @@
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	extractAssistantAction,
@@ -21,6 +23,7 @@ import {
 	BOSS_SCHEDULING_CATEGORY_ORDER,
 	classifyBossTurnCategory,
 	isNoopBossWake,
+	summarizeDuplicateVerifications,
 } from "../../src/workflow/scheduling-cost.ts";
 import { readTaskHistoryAll, type TaskHistoryRecord } from "../../src/workflow/task-history.ts";
 import {
@@ -311,6 +314,77 @@ describe("verification-store repeat execution tracking", () => {
 		expect(newContent?.repeatCount).toBeUndefined();
 		expect(newContent?.repeatDurationMs).toBeUndefined();
 		expect(newContent?.durationMs).toBe(4000);
+	});
+
+	it("keeps cross-task duplicate duration stable when an earlier ledger repeats later", () => {
+		const proj = freshProject("sched-verify-cross-duplicate");
+		const record = (taskId: string, durationMs: number, at: number) =>
+			recordTaskVerification(proj.paths, taskId, {
+				command: "pnpm exec tsc --noEmit",
+				relCwd: ".",
+				fingerprint: "fp-shared",
+				ok: true,
+				exitCode: 0,
+				durationMs,
+				source: "worker",
+				at,
+			});
+		record("t-a", 1000, 10_000);
+		record("t-b", 5000, 20_000);
+		const initial = summarizeDuplicateVerifications(readAllTaskVerifications(proj.paths), []);
+		expect(initial.duplicateVerifyRuns).toBe(1);
+		expect(initial.duplicateVerifyDurationMs).toBe(5000);
+
+		// A repeats on the same content after B: A keeps its first run's timestamp and duration,
+		// so B stays the cross-task duplicate while A's repeat is counted as an intra-task duplicate.
+		record("t-a", 2000, 30_000);
+		const entryA = readTaskVerification(proj.paths, "t-a").entries[0]!;
+		expect(entryA.at).toBe(30_000);
+		expect(entryA.durationMs).toBe(1000);
+		expect(entryA.repeatCount).toBe(1);
+		expect(entryA.repeatDurationMs).toBe(2000);
+		expect(entryA.firstAt).toBe(10_000);
+
+		const after = summarizeDuplicateVerifications(readAllTaskVerifications(proj.paths), []);
+		expect(after.duplicateVerifyRuns).toBe(2);
+		expect(after.duplicateVerifyDurationMs).toBe(7000);
+		expect(after.totalVerifyRuns).toBe(3);
+		expect(after.totalVerifyDurationMs).toBe(8000);
+	});
+
+	it("reads legacy verification ledgers without firstAt and keeps repeat aggregates", () => {
+		const proj = freshProject("sched-verify-legacy");
+		mkdirSync(join(proj.paths.root, "verification"), { recursive: true });
+		writeFileSync(
+			join(proj.paths.root, "verification", "t-legacy.json"),
+			JSON.stringify({
+				version: 1,
+				taskId: "t-legacy",
+				entries: [
+					{
+						command: "pnpm test",
+						normalizedCommand: "pnpm test",
+						relCwd: ".",
+						fingerprint: "fp-legacy",
+						ok: true,
+						exitCode: 0,
+						durationMs: 1000,
+						source: "worker",
+						repeatCount: 1,
+						repeatDurationMs: 2000,
+						at: 30_000,
+					},
+				],
+			}),
+		);
+		const ledger = readTaskVerification(proj.paths, "t-legacy");
+		expect(ledger.entries).toHaveLength(1);
+		expect(ledger.entries[0]!.firstAt).toBeUndefined();
+		const stats = summarizeDuplicateVerifications([ledger], []);
+		expect(stats.totalVerifyRuns).toBe(2);
+		expect(stats.totalVerifyDurationMs).toBe(3000);
+		expect(stats.duplicateVerifyRuns).toBe(1);
+		expect(stats.duplicateVerifyDurationMs).toBe(2000);
 	});
 
 	it("keeps prior run counts and durations when the same command re-runs on changed content", () => {

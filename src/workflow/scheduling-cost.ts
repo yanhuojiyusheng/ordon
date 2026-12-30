@@ -428,7 +428,7 @@ export function summarizeDuplicateVerifications(
 				list = [];
 				byContentAndCmd.set(key, list);
 			}
-			list.push({ at: entry.at, durationMs: Math.max(0, entry.durationMs) });
+			list.push({ at: entry.firstAt && entry.firstAt > 0 ? entry.firstAt : entry.at, durationMs: Math.max(0, entry.durationMs) });
 		}
 	}
 

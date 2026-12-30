@@ -53,6 +53,8 @@ export interface WorktreeVerificationEntry {
 	repeatCount?: number;
 	/** Cumulative wall-clock duration (ms) spent on those redundant re-executions on the unchanged `fingerprint`. */
 	repeatDurationMs?: number;
+	/** Timestamp (ms) of the first run when later repeats advance `at`; absent on legacy and non-repeated entries. */
+	firstAt?: number;
 	at: number;
 }
 
@@ -1095,6 +1097,9 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 				: {}),
 			...(typeof e.repeatDurationMs === "number" && Number.isFinite(e.repeatDurationMs) && e.repeatDurationMs > 0
 				? { repeatDurationMs: Math.floor(e.repeatDurationMs) }
+				: {}),
+			...(typeof e.firstAt === "number" && Number.isFinite(e.firstAt) && e.firstAt > 0
+				? { firstAt: Math.floor(e.firstAt) }
 				: {}),
 			at: typeof e.at === "number" && Number.isFinite(e.at) && e.at > 0 ? Math.floor(e.at) : 0,
 		});
