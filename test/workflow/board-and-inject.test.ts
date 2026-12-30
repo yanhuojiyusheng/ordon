@@ -1009,6 +1009,7 @@ it("cache optimization: entering boss mode syncs codemode and injects it via a s
 	}
 	const customSystem = { role: "system", content: "", sections: { preamble: "Custom user persona" }, timestamp: 1 };
 	expect(overrideSystemPreambleSections([customSystem], ROLE_PREAMBLES.boss)[0], "an explicit customPrompt must not be overridden").toBe(customSystem);
+	expect(ROLE_PREAMBLES.manager).toContain("build and steer");
 	expect(ROLE_PREAMBLES.reviewer).toContain("context-aware evaluator");
 	expect(ROLE_PREAMBLES.reviewer).not.toContain("code reviewer");
 	for (const [roleName, preamble] of Object.entries(ROLE_PREAMBLES)) {

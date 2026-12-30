@@ -46,7 +46,8 @@ function makeWaitParameters(role: "boss" | "member") {
 		),
 		mode: Type.Optional(
 			stringEnum(["any", "all"], {
-				description: "any (default: wake on first meaningful event) or all (converge all watched targets)",
+				description:
+					"any (default: wake on first meaningful event to advance incrementally) or all (barrier only when the next step strictly requires every watched target)",
 			}),
 		),
 	});

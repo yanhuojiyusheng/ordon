@@ -92,6 +92,8 @@ it("prompts: members use the unified role prompt, appending a supplement only wh
 	hireMembers(team, paths, [{ name: "m1", codename: "Ada", role: "manager", department: "core" }]);
 	const mgrPrompt = rolePrompt(team, team.members["m1"]!, paths);
 	expect(mgrPrompt.startsWith('You are the manager of the "core" department, answering to your superior:'), `manager prompt should lead with manager identity:\n${mgrPrompt.slice(0, 160)}`).toBe(true);
+	expect(mgrPrompt).toContain("build and steer direct echelons");
+	expect(mgrPrompt).toContain("Department lifecycle");
 	expect(mgrPrompt, "manager prompt must not duplicate a generic member opening").not.toContain('You are a member of the "core" department.');
 	expect(mgrPrompt, "manager prompt must expand all template placeholders").not.toMatch(/\{\{(?:leadRolePrompt|rolePrompt|identity)\}\}/);
 	const authIdx = mgrPrompt.indexOf("## 1. Role and Organization");
@@ -432,7 +434,7 @@ it("stop: cancel running and queued tasks by member or everyone, keeping session
 
 it("prompts: boss keeps stable resident org axioms across /ordon start, /ordon <task>, and roster growth while empty-team guidance flows through tail [NOW]", async () => {
 	const { default: install } = __load3;
-	const { buildOrdonState } = __load4;
+	const { buildMemberState, buildOrdonState } = __load4;
 	const dir = mkdtempSync(join(tmpdir(), "ordon-staffing-hook-"));
 	const paths = ordonPaths(dir);
 	type BeforeResult = { message?: { customType?: string; display?: boolean; content: string }; systemPrompt?: string };
@@ -528,6 +530,19 @@ it("prompts: boss keeps stable resident org axioms across /ordon start, /ordon <
 		const populatedState = buildOrdonState({ team, statuses: [] });
 		expect(populatedState?.state).toContain("[TEAM]");
 		expect(populatedState?.state).not.toContain("The team is currently empty");
+
+		const soloTeam = loadTeam(paths);
+		hireMembers(soloTeam, paths, [{ name: "m2", codename: "Sol", role: "manager", department: "audit" }]);
+		soloTeam.departments.push({ name: "audit", manager: "m2", members: ["m2"] });
+		const soloMgrState = buildMemberState({
+			member: soloTeam.members["m2"]!,
+			team: soloTeam,
+			statuses: [],
+			tasks: [],
+		});
+		expect(soloMgrState.state).toContain(
+			"Reports · audit: none yet (beyond tiny edits, recruit staff, pools, or sub-departments via hire and delegate)",
+		);
 
 		await sessionShutdown({ reason: "exit" }, ctx);
 	} finally {
@@ -724,12 +739,14 @@ it("prompts & tools: context-aware evaluation goes to reviewers, standing explor
 		expect(text, `${label} must define explorer as zero-bias`).toContain("zero-bias");
 		expect(text, `${label} must not keep the retired standing-explorer cap`).not.toContain("<=1 standing explorer");
 		expect(text, `${label} must default to standing staffing for recurring work`).toMatch(/default to standing/i);
+		expect(text, `${label} must guide manager-led staffing for departments`).toContain("Manager-led staffing");
 	}
 	for (const [label, text] of [
 		["boss hire tool", bossHire],
 		["member hire tool", memberHire],
 	] as const) {
 		expect(text, `${label} must not keep the retired standing-explorer cap`).not.toContain("<=1 standing explorer");
+		expect(text, `${label} must make manager-only department creation prominent`).toContain("omit members to let the");
 		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("context-aware");
 		expect(text, `${label} must not duplicate org-axioms role essays (vertical SSOT)`).not.toContain("zero-bias");
 		expect(!text.includes("isolated deep root-cause"), `${label} must not keep the old explorer wording that invites one explorer per shard`).toBeTruthy();
@@ -787,6 +804,13 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 		expect(text, `${label} must frame leaf worker vs department node granularity`).toContain("Route coupled or rework-heavy steps to a department");
 		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("run parallel sub-workflows, and integrate inside `wt/<wfId>`");
 		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("fill idle capacity before calling `wait`");
+		expect(text, `${label} must prioritize dispatching settled work first`).toContain("Dispatch settled work first");
+		expect(text, `${label} must require incremental streaming progress without global barrier stalls`).toContain(
+			"never wait for everyone to return",
+		);
+		expect(text, `${label} must require decomposing complex work or handing it to a department`).toContain(
+			"Split complex work into bounded steps/subgraphs or hand it to a department",
+		);
 		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("escalate a repeatedly failing step to a department with `update_wf` (keeping `wt/<wfId>`)");
 	}
 	// Shared orchestrator verify-before-merge rule across Boss & Manager; read-only explorers still see [WORKFLOW WORKTREE] vs [CWD]

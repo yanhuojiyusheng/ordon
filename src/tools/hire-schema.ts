@@ -18,7 +18,7 @@ export const HIRE_ROLE_DESCRIPTION = 'Default "worker" (see Roles in system prom
 export const HIRE_POOLS_DESCRIPTION = "Create or expand homogeneous leaf pools in one call";
 
 export const HIRE_DEPARTMENTS_DESCRIPTION =
-	'Create or expand functional (sub-)departments in one call (e.g. [{ name: "delivery", manager: { name: "m1" }, members: [{ name: "w1" }] }]; supports existingMembers and temporary: true)';
+	'Create or expand functional (sub-)departments in one call (e.g. [{ name: "delivery", manager: { name: "m1" } }] — omit members to let the manager hire its own team; also supports members, existingMembers, and temporary: true)';
 
 function makeBaseIdentityFields(describe: boolean, scope: HireToolScope) {
 	const d = (description: string) => (describe ? { description } : {});
@@ -89,7 +89,9 @@ export const bossHireParametersSchema = Type.Object({
 					Type.Boolean({ description: "Temporary task-force department (auto-dissolves on manager completion)" }),
 				),
 				manager: Type.Optional(Type.Object(barePersonFields, { description: "New manager (required for new department)" })),
-				members: Type.Optional(Type.Array(bareStaffSchema, { description: "New staff under this department" })),
+				members: Type.Optional(
+					Type.Array(bareStaffSchema, { description: "Optional initial staff (omit to let the manager hire its own team)" }),
+				),
 				existingMembers: Type.Optional(
 					Type.Array(Type.String({ minLength: 1 }), { description: "Seated members to move in after hiring" }),
 				),
@@ -129,7 +131,9 @@ export const memberHireParametersSchema = Type.Object({
 				manager: Type.Optional(
 					Type.Object(barePersonFields, { description: "New sub-manager (required for new sub-department)" }),
 				),
-				members: Type.Optional(Type.Array(bareStaffSchema, { description: "New staff under this sub-department" })),
+				members: Type.Optional(
+					Type.Array(bareStaffSchema, { description: "Optional initial staff (omit to let the sub-manager hire its own team)" }),
+				),
 				existingMembers: Type.Optional(
 					Type.Array(Type.String({ minLength: 1 }), { description: "Direct non-manager members to move in after hiring" }),
 				),
@@ -298,14 +302,14 @@ export function flattenHireParams(
 			return {
 				ok: false,
 				message:
-					'Refused: members[].parentDepartment is removed; create sub-departments via hire({ departments: [{ name, parent, manager, members }] }).',
+					'Refused: members[].parentDepartment is removed; create sub-departments via hire({ departments: [{ name, parent, manager }] }).',
 			};
 		}
 		const dept = scope === "boss" ? (m as NonNullable<BossHireParams["members"]>[number]).department : undefined;
 		if (scope === "boss" && m.role === "manager" && !dept?.trim()) {
 			return {
 				ok: false,
-				message: `Refused: role "manager" on "${m.name}" requires a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${m.name}" }, members: [...] }] }).`,
+				message: `Refused: role "manager" on "${m.name}" requires a department; create a department in one call via hire({ departments: [{ name, manager: { name: "${m.name}" } }] }) (members optional).`,
 			};
 		}
 		inputs.push({

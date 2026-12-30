@@ -513,12 +513,12 @@ export function buildOrdonState(input: InjectInput): OrdonState | undefined {
 			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
 		} else {
 			next.push(
-				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): answer casual chat directly; for a substantive request, thoroughly inspect the workspace read-only first, call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then recruit your initial team in one hire batch (using members, departments, and/or pools as needed; hires within maxTeamSize join directly).",
+				"The team is currently empty (edits and dispatch are blocked; bash runs in a read-only sandbox): answer casual chat directly; for substantive work, inspect read-only first, open a root workflow via create_wf({ target: \"boss\", goal: \"...\" }) (use plan for ≥3 steps), then recruit your initial team in one hire batch (direct members, pools, and/or manager-only departments whose managers hire their own staff; ≤ maxTeamSize joins directly).",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
-			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (use update_wf({ wfId, ... }) when requirements change), then delegate down the direct chain via create_wf workflows and settle with finish_wf once all workflows are closed.",
+			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (use update_wf({ wfId, ... }) when requirements change), then delegate down the direct chain via create_wf workflows and close the root workflow with finish_wf once all work is integrated.",
 		);
 	}
 	for (const stall of stalled) next.push(stall);
@@ -1037,6 +1037,11 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 		}
 		for (const tier of secondTier) {
 			teamLines.push(formatSecondTierDepartmentLine(team, tier, dups, member.name));
+		}
+		if (ownDirectStaff.length === 0 && !ownPoolsLine && ownChildManagers.length === 0 && secondTier.length === 0) {
+			teamLines.push(
+				`Reports · ${deptDisplayTag(team, dept)}: none yet (beyond tiny edits, recruit staff, pools, or sub-departments via hire and delegate)`,
+			);
 		}
 	}
 	if (spanHint) teamLines.push(spanHint);
