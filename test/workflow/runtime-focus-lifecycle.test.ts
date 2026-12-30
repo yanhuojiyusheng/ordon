@@ -9,6 +9,7 @@ import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 function makeRuntime(
 	tag: string,
 	members: Array<{ name: string; codename: string; role: "manager" | "worker"; department: string }>,
+	onChange: () => void = () => {},
 ): { dir: string; paths: ReturnType<typeof ordonPaths>; runtime: OrdonRuntime } {
 	const dir = mkdtempSync(join(tmpdir(), `ordon-focus-${tag}-`));
 	const paths = ordonPaths(dir);
@@ -16,7 +17,7 @@ function makeRuntime(
 	const team = loadTeam(paths);
 	hireMembers(team, paths, members);
 	saveTeam(paths, team);
-	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange });
 	return { dir, paths, runtime };
 }
 
@@ -98,6 +99,30 @@ it("same-name rehire with a new generation does not inherit the previous member'
 		const reloaded = entry.runtime.reload();
 		expect(reloaded.members.w1?.generation, "precondition: the replacement is generation 2").toBe(2);
 		expect(entry.runtime.focus).toBeUndefined();
+	} finally {
+		cleanup(entry);
+	}
+});
+
+it("an externally invalidated focus schedules a deferred change notification instead of notifying inside the getter", async () => {
+	let changes = 0;
+	const entry = makeRuntime("notify", [{ name: "w1", codename: "Ada", role: "worker", department: "core" }], () => {
+		changes += 1;
+	});
+	try {
+		entry.runtime.focusOn("w1");
+		const live = loadTeam(entry.paths);
+		const members = Object.fromEntries(Object.entries(live.members).filter(([name]) => name !== "w1")) as typeof live.members;
+		saveTeamNow(entry.paths, { ...live, members });
+
+		const before = changes;
+		expect(entry.runtime.focus).toBeUndefined();
+		expect(changes, "the getter must not re-enter onChange synchronously").toBe(before);
+		await Promise.resolve();
+		expect(changes, "the cleared focus must still refresh the UI once").toBe(before + 1);
+		expect(entry.runtime.focus).toBeUndefined();
+		await Promise.resolve();
+		expect(changes, "an already-cleared focus must not notify again").toBe(before + 1);
 	} finally {
 		cleanup(entry);
 	}

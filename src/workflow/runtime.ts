@@ -1793,6 +1793,9 @@ export class OrdonRuntime {
 		if (!member || (member.generation ?? 1) !== (this.targetGeneration ?? 1)) {
 			this.target = undefined;
 			this.targetGeneration = undefined;
+			// Focus can be invalidated from the `focus` getter during rendering; defer the change notification so the UI
+			// refreshes to the boss view without re-entering the render that triggered the reconcile.
+			queueMicrotask(() => this.options.onChange?.());
 		}
 	}
 
