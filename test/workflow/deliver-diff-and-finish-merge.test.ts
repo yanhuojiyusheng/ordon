@@ -5,7 +5,7 @@ import { expect, it } from "vitest";
 import { acquireProjectLock } from "../../src/project/lock.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
+import { readFacts } from "../../src/workflow/facts.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readPendingWorktreeMergeMarker, readTaskHistory, writePendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
@@ -817,7 +817,7 @@ it("finish_task({ merge: true }): refuses an unreported shared-turn ticket befor
 	expect(cancelled.ok, cancelled.message).toBe(true);
 });
 
-it("finish_task: a merged worktree's fact has no pending-merge marker and a dropped worktree's fact stays removed", async () => {
+it("finish_task: merged and dropped worktrees settle cleanly without writing facts.json", async () => {
 	const bossPayloads: string[] = [];
 	const { dir, rt } = setupRuntime("finish-merge-facts", bossPayloads);
 	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
@@ -847,7 +847,7 @@ it("finish_task: a merged worktree's fact has no pending-merge marker and a drop
 		expect(del.ok, del.text).toBe(true);
 	};
 
-	// 1) finish_task(merge: true) writes the shared fact without the pending-merge branch marker.
+	// 1) finish_task(merge: true) lands the worktree and does not write shared facts.
 	const tMerge = await rt.createTask("w1", "Merge facts task", "boss", undefined, { isolate: true });
 	await rt.settlePending(5_000);
 	const mergeBranch = rt.worktreeOf(tMerge.taskId)?.branch;
@@ -855,37 +855,21 @@ it("finish_task: a merged worktree's fact has no pending-merge marker and a drop
 	await deliverTask(tMerge.taskId, "del-facts-merge");
 	const merged = await rt.finishTask("boss", tMerge.taskId, { outcome: "done", merge: true });
 	expect(merged.ok, merged.message).toBe(true);
-	const factsAfterMerge = readFacts(rt.paths);
-	const mergedFact = factsAfterMerge.find((fact) => fact.taskId === tMerge.taskId);
-	expect(mergedFact, "the merged task still writes its shared fact").toBeTruthy();
-	expect(mergedFact?.worktreeBranch, "a merged worktree must not keep the pending-merge branch marker").toBeUndefined();
-	expect(formatFacts(factsAfterMerge), "[FACTS] must not show a merged task as pending merge").not.toContain("(pending merge)");
+	expect(existsSync(join(dir, "facts-1.ts")), "merged worktree file must land in main dir").toBe(true);
+	expect(readFacts(rt.paths)).toEqual([]);
 
-	// 2) A worktree dropped before closeout keeps its fact removed; closing the task must not restore it.
+	// 2) Dropping a worktree before closeout cleans up the worktree and writes no facts.
 	const tDrop = await rt.createTask("w1", "Drop facts task", "boss", undefined, { isolate: true });
 	await rt.settlePending(5_000);
 	const dropBranch = rt.worktreeOf(tDrop.taskId)?.branch;
 	expect(dropBranch, "the isolated drop task must start with a worktree").toBeTruthy();
 	await deliverTask(tDrop.taskId, "del-facts-drop");
-	recordFact(rt.paths, {
-		taskId: tDrop.taskId,
-		member: "w1",
-		codename: "Aria",
-		goal: "drop facts goal",
-		summary: "drop facts summary",
-		report: `${tDrop.taskId}.md`,
-		worktreeBranch: dropBranch,
-		at: 1,
-	});
-	expect(readFacts(rt.paths).some((fact) => fact.taskId === tDrop.taskId), "the pre-drop fact must exist").toBe(true);
 	const dropped = await rt.settleWorktree(tDrop.taskId, "drop", { force: true });
 	expect(dropped.ok, dropped.message).toBe(true);
-	expect(!readFacts(rt.paths).some((fact) => fact.taskId === tDrop.taskId), "drop removes the shared fact").toBe(true);
 	const closed = await rt.finishTask("boss", tDrop.taskId, { outcome: "done", summary: "closed after drop" });
 	expect(closed.ok, closed.message).toBe(true);
-	const factsAfterDropClose = readFacts(rt.paths);
-	expect(!factsAfterDropClose.some((fact) => fact.taskId === tDrop.taskId), "closing a dropped-worktree task must not restore its fact").toBe(true);
-	expect(formatFacts(factsAfterDropClose), "[FACTS] must not show a dropped worktree").not.toContain(tDrop.taskId);
+	expect(existsSync(join(dir, "facts-2.ts")), "dropped worktree file must not land in main dir").toBe(false);
+	expect(readFacts(rt.paths)).toEqual([]);
 });
 
 it("finish_task({ merge: true }): post-merge settlement failure reports the merge as already applied, never rolls Git back, and retry closes", async () => {
@@ -950,7 +934,7 @@ expect(failed.message, "must give the already-settled retry hint when the worktr
 	expect(mergeCommits.length, `expected exactly one merge commit, got ${JSON.stringify(mergeCommits)}`).toBe(1);
 });
 
-it("finish_task({ merge: true }): a post-merge shutdown persists a pending marker so a restarted retry archives mergedAt, clears FACTS pending-merge, and releases downstream `merged` dependents", async () => {
+it("finish_task({ merge: true }): a post-merge shutdown persists a pending marker so a restarted retry archives mergedAt and releases downstream `merged` dependents", async () => {
 	const bossPayloads: string[] = [];
 	const { dir, rt } = setupRuntime("finish-merge-shutdown-marker", bossPayloads);
 	hireMembers(rt.team, rt.paths, [
@@ -1030,10 +1014,7 @@ it("finish_task({ merge: true }): a post-merge shutdown persists a pending marke
 	expect(retried.ok, retried.message).toBe(true);
 	const history = readTaskHistory(restarted.paths).find((h) => h.taskId === upstream.taskId);
 	expect(history?.mergedAt, "restart retry must archive the mergedAt recovered from the pending marker").toBeTypeOf("number");
-	const fact = readFacts(restarted.paths).find((item) => item.taskId === upstream.taskId);
-	expect(fact, "closeout must write the merged task fact").toBeTruthy();
-	expect(fact?.worktreeBranch, "the recovered merged fact must not keep a pending-merge branch marker").toBeUndefined();
-	expect(formatFacts(readFacts(restarted.paths))).not.toContain("(pending merge)");
+	expect(readFacts(restarted.paths)).toEqual([]);
 	expect(readPendingWorktreeMergeMarker(restarted.paths, upstream.taskId), "the marker must be cleared after close").toBeUndefined();
 	const waitW2 = Date.now() + 5_000;
 	while (Date.now() < waitW2 && !restartedStarted.includes("w2")) await new Promise((r) => setTimeout(r, 15));

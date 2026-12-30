@@ -13,7 +13,6 @@ import { isSuperiorOf } from "../../team/authz.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../../team/types.js";
 import { normalizeWriteScopeList } from "../brief.js";
 import { parseReviewVerdict, resolveReviewVerdict } from "../deliverable.js";
-import { buildSharedFact, recordFact } from "../facts.js";
 import type { TaskLifecycleState } from "../inject.js";
 import {
 	enrichMemberTaskMetrics,
@@ -38,13 +37,10 @@ import { bumpTaskStateRevision, toRunSnapshot } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
 import { resolveWaitSeconds, type NotificationGuard } from "../wait-barrier.js";
 import {
-	diffWorkingTreeSnapshot,
 	headCommitOf,
 	isSnapshotWorktree,
-	listChangedFiles,
 	pendingGitState,
 	repoRoot,
-	reviewBaseOf,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
 } from "../worktree.js";
@@ -1273,11 +1269,9 @@ export function settleTaskOutcomeForHost(
 	const {
 		record: assigned,
 		reported: alreadyReportedDone,
-		text: settledText,
 		autoClosed,
 		keptActiveOnApiError,
 		refused,
-		workflowStepUndelivered,
 	} = mutation.value;
 	void host.syncMemberContext(target, true).catch(() => {});
 	if (refused !== undefined) {
@@ -1327,34 +1321,6 @@ export function settleTaskOutcomeForHost(
 		timeoutDetail,
 	);
 	const who = host.codenameOf(target);
-	const factReply = alreadyReportedDone && settledText.trim() ? settledText : reply;
-	if (!host.closing && !error && factReply.trim() && !workflowStepUndelivered) {
-		try {
-			const touchedFiles = record
-				? listChangedFiles(record.path, reviewBaseOf(record))
-				: input.beforeMainTree
-					? diffWorkingTreeSnapshot(host.cwd, input.beforeMainTree)
-					: undefined;
-			const relFactReport =
-				relative(host.paths.projectRoot, effectiveReportPath) || basename(effectiveReportPath);
-			recordFact(
-				host.paths,
-				buildSharedFact({
-					taskId,
-					member: target,
-					codename: who,
-					taskText: assigned.goal?.trim() || text,
-					reply: factReply,
-					reportFileName: relFactReport,
-					worktreeBranch: record?.branch,
-					touchedFiles,
-				}),
-			);
-			host.broadcastMemberContexts(false);
-		} catch {
-			// A failed shared-fact write does not block receipt delivery.
-		}
-	}
 	const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(effectiveReportPath)}` : "";
 	const routeNote = route === "boss" ? "" : `, receipt goes to you ${host.codenameOf(route)}: summarize and report to boss`;
 	const autoClosedTag = autoClosed

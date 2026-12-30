@@ -327,8 +327,8 @@ export async function createTaskForHost(
 		}
 		headerLines.push(
 			anchorNode
-				? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited."
-				: `Verify live code and behavior fresh from scratch and report any missing ${unresolvedKind} requirement above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.`,
+				? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, or [BOARD] are inherited."
+				: `Verify live code and behavior fresh from scratch and report any missing ${unresolvedKind} requirement above explicitly; no prior review verdicts, fix suggestions, or [BOARD] are inherited.`,
 		);
 		const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
 		effectiveBrief = {

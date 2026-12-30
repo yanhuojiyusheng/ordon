@@ -1163,7 +1163,7 @@ it("scoped-board: layered board reads/writes, scheme A injection (leaves get no 
 	}
 });
 
-it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [NOTES]/[FACTS] -> [TASKS] -> [PLAN], and [PLAN] never enters scope", () => {
+it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [NOTES] -> [TASKS] -> [PLAN], and [PLAN] never enters scope", () => {
 	const team: Team = {
 		version: 1,
 		createdAt: "",
@@ -1228,12 +1228,12 @@ it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [
 	const mTeam = mText.indexOf("[TEAM]");
 	const mBoard = mText.indexOf("[BOARD]");
 	const mNotes = mText.indexOf("[NOTES]");
-	const mFacts = mText.indexOf("[FACTS]");
 	const mTasks = mText.indexOf("[TASKS");
 	const mPlan = mText.indexOf("[PLAN]");
+	expect(mText.includes("[FACTS]"), `retired [FACTS] must not render in member state:\n${mText}`).toBe(false);
 	expect(
-		mTeam >= 0 && mTeam < mBoard && mBoard < mNotes && mNotes < mFacts && mFacts < mTasks && mTasks < mPlan,
-		`member ordering must be [TEAM] -> [BOARD] -> [NOTES] -> [FACTS] -> [TASKS] -> [PLAN]:\n${mText}`,
+		mTeam >= 0 && mTeam < mBoard && mBoard < mNotes && mNotes < mTasks && mTasks < mPlan,
+		`member ordering must be [TEAM] -> [BOARD] -> [NOTES] -> [TASKS] -> [PLAN]:\n${mText}`,
 	).toBeTruthy();
 
 	// Updating [PLAN] must not drift scope or lazyScope for Boss or Member

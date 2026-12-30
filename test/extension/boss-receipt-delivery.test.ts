@@ -324,8 +324,8 @@ it("boss-buffer persistence: persisted receipts really land in boss-buffer.json 
 	}
 });
 
-it("shared facts: member completion auto-deposits facts, later delegations inject them and a new task clears them", async () => {
-	const { formatFacts, readFacts } = __load3;
+it("shared facts retired: member completion does not write facts.json or inject [FACTS], while setTask still clears legacy facts", async () => {
+	const { formatFacts, readFacts, recordFact } = __load3;
 	const dir = mkdtempSync(join(tmpdir(), "ordon-facts-"));
 	try {
 		const paths = ordonPaths(dir);
@@ -350,15 +350,13 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 		};
 
 		await runtime.executeTask("t-fact-1", "w1", "extract the auth module\n[Task brief]\n- entry path: src/auth.ts", reportFile(paths, "t-fact-1", "w1"));
-		const stored = readFacts(paths);
-		expect(stored.length === 1 && stored[0]?.taskId === "t-fact-1" && stored[0]?.codename === "Alex", `should write shared facts: ${JSON.stringify(stored)}`).toBeTruthy();
-		expect(stored[0]?.summary.includes("verifyToken") && stored[0]?.goal === "extract the auth module", `fact goal and summary should stay compact: ${JSON.stringify(stored[0])}`).toBeTruthy();
+		expect(readFacts(paths), "automatic shared fact writing is retired").toEqual([]);
 
 		await runtime.executeTask("t-fact-2", "w2", "wire up the auth middleware", reportFile(paths, "t-fact-2", "w2"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
-		expect(w2State.includes("[FACTS]") && w2State.includes("[Alex · t-fact-1]") && w2State.includes("verifyToken"), `a later member state block should carry shared facts automatically: ${w2State}`).toBeTruthy();
+		expect(w2State.includes("[FACTS]"), `member state block must no longer inject [FACTS]: ${w2State}`).toBe(false);
 
-		// Entry-count and closing-tag protection
+		// Legacy pure formatter helpers still preserve entry-count and closing-tag protection.
 		const many = Array.from({ length: 8 }, (_, idx) => ({
 			taskId: `t-${idx}`,
 			member: "w1",
@@ -372,9 +370,11 @@ it("shared facts: member completion auto-deposits facts, later delegations injec
 		expect(!formatted.includes("t-0") && !formatted.includes("t-6") && formatted.includes("t-7"), `should keep only recent entries and exclude itself: ${formatted}`).toBeTruthy();
 		expect(!formatted.includes("</ordon-facts>"), `should neutralize closing tags to prevent early closing: ${formatted}`).toBeTruthy();
 
-		// Starting a brand-new task clears the previous task's shared facts
+		// Starting a brand-new task still clears any legacy facts.json on disk.
+		recordFact(paths, many[0]!);
+		expect(readFacts(paths).length).toBe(1);
 		runtime.setTask("start the second task");
-		expect(readFacts(paths).length, "starting a new task via setTask should clear the old task's shared facts").toBe(0);
+		expect(readFacts(paths).length, "starting a new task via setTask should clear legacy facts.json").toBe(0);
 		await runtime.executeTask("t-fact-3", "w2", "new task step", reportFile(paths, "t-fact-3", "w2"));
 		const freshPrompt = sent.at(-1)?.prompt ?? "";
 		expect(!freshPrompt.includes("t-fact-1"), `a new-task delegation should not leak old task facts: ${freshPrompt}`).toBeTruthy();
@@ -421,10 +421,10 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 		const state1 = runtime.memberContextOf("w1")?.state ?? "";
 		expect(state1.includes("board v1: keep compatibility") && state1.includes("notes v1: do not touch export names"), `the state block should inject the full board and notes: ${state1}`).toBeTruthy();
 
-		// 2nd dispatch: the new fact written by t-d1 enters the state block [FACTS] automatically.
+		// 2nd dispatch: automatic [FACTS] injection is retired, so state stays clean of [FACTS].
 		await runtime.executeTask("t-d2", "w1", "step 2", reportFile(paths, "t-d2", "w1"));
 		const state2 = runtime.memberContextOf("w1")?.state ?? "";
-		expect(state2.includes("[FACTS]") && state2.includes("t-d1"), `new facts should enter the state block [FACTS]: ${state2}`).toBeTruthy();
+		expect(state2.includes("[FACTS]"), `retired [FACTS] must not enter the state block: ${state2}`).toBe(false);
 
 		// 3rd dispatch: after a board change the dynamic state block reads the latest board, so it need not be repeated inside the task body.
 		writeFileSync(paths.board, "board v2: new constraints", "utf8");
@@ -449,7 +449,7 @@ it("dedup injection: consecutive jobs reuse lightweight placeholders for unchang
 	}
 });
 
-it("shared facts: collect real changed files from git in both the worktree and the main dir and inject them via <ordon-facts>", async () => {
+it("shared facts retired: git-changed files are not auto-written to facts.json or broadcast via [FACTS]", async () => {
 	const { readFacts } = __load3;
 	const { execFileSync } = await import("node:child_process");
 	const dir = mkdtempSync(join(tmpdir(), "ordon-facts-git-"));
@@ -482,15 +482,12 @@ it("shared facts: collect real changed files from git in both the worktree and t
 			return { status: "done", text: "got it" };
 		};
 
-		// Single-writer task in the main dir: the git-measured changed file src/feature.ts is collected automatically.
 		await runtime.executeTask("t-git-main", "w1", "add a feature file", reportFile(paths, "t-git-main", "w1"));
-		const mainFact = readFacts(paths).find((f) => f.taskId === "t-git-main");
-		expect(mainFact?.touchedFiles?.includes("src/feature.ts"), `a main-dir task should record the real changed files: ${JSON.stringify(mainFact)}`).toBeTruthy();
+		expect(readFacts(paths)).toEqual([]);
 
-		// When the next task goes to w2, the member state block [FACTS] should carry the changed-file list directly.
 		await runtime.executeTask("t-git-next", "w2", "write tests", reportFile(paths, "t-git-next", "w2"));
 		const w2State = runtime.memberContextOf("w2")?.state ?? "";
-		expect(w2State.includes("Changed files: src/feature.ts"), `shared facts should inject the changed-files list into later member state blocks: ${w2State}`).toBeTruthy();
+		expect(w2State.includes("[FACTS]"), `later member state block must not inject [FACTS]: ${w2State}`).toBe(false);
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

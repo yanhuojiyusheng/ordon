@@ -1047,7 +1047,7 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 	if (spanHint) teamLines.push(spanHint);
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
-	// Explorer stays strictly clean-room: withhold both [BOARD] (working notes/rework logs, including workflow boards) and [FACTS] (other members' conclusions)
+	// Explorer stays strictly clean-room: withhold [BOARD] (working notes/rework logs, including workflow boards)
 	// so every investigation and independent acceptance pass starts with zero inherited verdicts.
 	const board = isExplorer ? "" : (input.board ?? "").trim();
 	const superiorBoard = isExplorer ? "" : isHead ? (input.parentBoard ?? "").trim() : "";
@@ -1143,11 +1143,6 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
-	const facts = isExplorer ? "" : (input.facts ?? "").trim();
-	if (facts) {
-		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
-	}
-
 	lines.push(
 		formatMemberTasks(tasks, input.paths, { fault: tasksFault, stale: staleSnapshot, loadedOnce: ledgerLoadedOnce }),
 	);
@@ -1162,7 +1157,7 @@ export function buildMemberState(input: MemberInjectInput): OrdonState {
  // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, ALL [BOARD] views (superior/team/dept/workflow boards plus a sitting manager's own department board — so superior board edits never broadcast-pierce every in-flight subordinate's hot prefix cache; newly dispatched tasks still re-anchor immediately via [TASKS]), and pending_review ids ride along on free windows plus the 33-round fallback;
  // - taskScopeBase / taskScopeEntries: only record the slot-independent contract fingerprint of the non-task baseline and active/queued tasks,
  // letting LiveContext recognize "report(done) / finish_wf(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
- // - [FACTS] and [PLAN] enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
+ // - [PLAN] enters no scope (refreshes naturally on the next re-anchor/task switch).
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");
 	const reviewTasks = tasks.filter((t) => t.state === "pending_review");

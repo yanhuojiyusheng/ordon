@@ -115,7 +115,7 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		expect(text).toContain("Parent context: Backend recovery only; web dashboard belongs to another department");
 		expect(text).toContain("Constraints: Stay within src/workflow/");
 		expect(text).not.toContain("redesign web dashboard");
-		expect(text).toContain("no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited");
+		expect(text).toContain("no prior review verdicts, fix suggestions, or [BOARD] are inherited");
 		if (rec) {
 			expect(rec.target).toBe("qing");
 			expect(rec.readOnly).toBe(true);

@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { basename, dirname, relative } from "node:path";
+import { dirname } from "node:path";
 import { reportFile, sessionFile } from "../../project/paths.js";
 import { redactCommandSecrets } from "../../rack/host.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
@@ -13,7 +13,6 @@ import {
 	type DismissedFinding,
 } from "../brief.js";
 import { resolveReviewVerdict } from "../deliverable.js";
-import { buildSharedFact, markFactMerged, recordFact, removeFact } from "../facts.js";
 import { removeHandoverByTaskId } from "../handover.js";
 import {
 	profileStorageOf,
@@ -403,11 +402,6 @@ function recoverClosedTaskPendingMerge(
 				};
 			}
 		}
-		try {
-			markFactMerged(host.paths, cleanId);
-		} catch {
-			// Best-effort FACTS cleanup on recovery.
-		}
 		clearPendingWorktreeMergeMarker(host.paths, cleanId);
 		hooks.reconcileDependentTasks(cleanId);
 		return {
@@ -416,7 +410,7 @@ function recoverClosedTaskPendingMerge(
 			target: historyRow.target,
 			codename: historyRow.targetLabel,
 			outcome: historyRow.outcome === "cancelled" ? "cancelled" : "done",
-			message: `Recovered landed merge for already-closed task ${cleanId}: restored mergedAt in task history, cleared the FACTS pending-merge marker, and re-evaluated downstream merged dependencies.`,
+			message: `Recovered landed merge for already-closed task ${cleanId}: restored mergedAt in task history and re-evaluated downstream merged dependencies.`,
 		};
 	}
 	if (marker.historyRecord) {
@@ -439,11 +433,6 @@ function recoverClosedTaskPendingMerge(
 				ok: false,
 				message: `Landed merge recovery for already-closed task ${cleanId} could not append task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_wf({ wfId: "${cleanId}", outcome: "done" }) later.`,
 			};
-		}
-		try {
-			markFactMerged(host.paths, cleanId);
-		} catch {
-			// Best-effort FACTS cleanup on recovery.
 		}
 		clearPendingWorktreeMergeMarker(host.paths, cleanId);
 		hooks.reconcileDependentTasks(cleanId);
@@ -1609,50 +1598,6 @@ async function finishTaskLocked(
 			}
 		} catch {
 			// A failed task-history persist does not block finish.
-		}
-	}
-
-	// Worktree-settled tasks must not advertise a pending-merge marker in FACTS: a merge already landed
-	// (`merge: true` in this call or an earlier `mergedAt`) writes the fact without its branch marker, while a
-	// worktree dropped unmerged keeps its fact removed instead of resurrecting it at closeout.
-	const factWorktreeMerged = finalRec.mergedAt !== undefined || mergeApplied;
-	const factWorktreeDropped = !factWorktreeMerged && finalRec.droppedUnmergedAt !== undefined;
-	if (!host.closing && factWorktreeMerged) {
-		try {
-			markFactMerged(host.paths, cleanId);
-		} catch {
-			// A failed shared-fact cleanup does not block closeout.
-		}
-	}
-	if (!host.closing && outcome === "done" && finalReply.trim()) {
-		try {
-			if (factWorktreeDropped) {
-				removeFact(host.paths, cleanId);
-			} else {
-				const factReportTarget =
-					finalRec.reportedDone === true &&
-					finalRec.deliverablePath &&
-					finalRec.reportPath === finalRec.deliverablePath &&
-					existsSync(finalRec.deliverablePath)
-						? finalRec.deliverablePath
-						: fallbackCloseReportPath;
-				const relFactReport =
-					relative(host.paths.projectRoot, factReportTarget) || basename(factReportTarget);
-				recordFact(
-					host.paths,
-					buildSharedFact({
-						taskId: cleanId,
-						member: target,
-						codename,
-						taskText: finalRec.text ?? pendingJob?.text ?? "",
-						reply: finalReply,
-						reportFileName: relFactReport,
-						worktreeBranch: factWorktreeMerged ? undefined : finalRec.worktreeBranch,
-					}),
-				);
-			}
-		} catch {
-			// A failed shared-fact write does not block finish.
 		}
 	}
 

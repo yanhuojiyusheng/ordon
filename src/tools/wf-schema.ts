@@ -109,7 +109,7 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 		),
 		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
 		independent: Type.Optional(
-			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/[FACTS]/refs, forces pipe="none" & fresh context')),
+			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/refs, forces pipe="none" & fresh context')),
 		),
 	};
 }

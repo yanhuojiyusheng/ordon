@@ -956,7 +956,7 @@ describe("workflow step auto-close outcome and FACTS", () => {
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 
-	it("keeps implicit read-only/explorer deliveries recorded as done with a completion FACT", async () => {
+	it("keeps implicit read-only/explorer deliveries recorded as done without writing facts.json", async () => {
 		const h = makeHarness("ordon-v3-implicit-readonly-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "e1", codename: "Eli", role: "explorer" },
@@ -979,9 +979,9 @@ describe("workflow step auto-close outcome and FACTS", () => {
 			const hist = readTaskHistory(h.paths).find((r) => r.taskId === stepTask);
 			expect(hist?.outcome, `${member} implicit read-only delivery must stay done`).toBe("done");
 			expect(
-				readFacts(h.paths).some((f) => f.taskId === stepTask),
-				`${member} implicit read-only delivery must still write a completion FACT`,
-			).toBe(true);
+				readFacts(h.paths),
+				`${member} implicit read-only delivery must not write retired facts.json`,
+			).toEqual([]);
 		}
 	});
 });

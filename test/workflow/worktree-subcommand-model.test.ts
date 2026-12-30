@@ -5,7 +5,6 @@ import * as hostModule from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import * as __load3 from "../../src/tools/boss/create-wf.ts";
 import * as __load1 from "../../src/tools/boss/worktree.ts";
-import * as __load2 from "../../src/workflow/facts.ts";
 import * as wt from "../../src/workflow/worktree.ts";
 import {
 	contentText,
@@ -31,11 +30,9 @@ it("worktree: the /ordon worktree subcommand is parsed (list/show/merge/drop)", 
 	expect(parseOrdonCommand("fix the worktree").sub, "a first word that is not a subcommand is treated as a task").toBe("");
 });
 
-it("worktree: boss worktree tools support list/show/merge/drop with the draft gate and sync the fact state", async () => {
+it("worktree: boss worktree tools support list/show/merge/drop with the draft gate", async () => {
 	const { createWorktreeTool } = __load1;
-	const { recordFact, readFacts } = __load2;
 	const dir = freshRepo("wt-boss-tool");
-	const paths = ordonPaths(dir);
 	try {
 		const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 			runtime.setTask("acceptance worktree");
@@ -44,27 +41,6 @@ it("worktree: boss worktree tools support list/show/merge/drop with the draft ga
 		const recDrop = wt.createWorktree({ root: dir, taskId: "t-wt-drop", allowDirty: true });
 		writeFileSync(join(recMerge.path, "feature.txt"), "ready to merge\n", "utf8");
 		writeFileSync(join(recDrop.path, "scratch.txt"), "discard me\n", "utf8");
-
-		recordFact(paths, {
-			taskId: "t-wt-merge",
-			member: "w1",
-				codename: "Abe",
-				goal: "implement the feature",
-				summary: "added feature.txt",
-			report: "t-wt-merge.md",
-			worktreeBranch: recMerge.branch,
-			at: 1,
-		});
-		recordFact(paths, {
-			taskId: "t-wt-drop",
-			member: "w1",
-				codename: "Abe",
-				goal: "experimental change",
-				summary: "added scratch.txt",
-			report: "t-wt-drop.md",
-			worktreeBranch: recDrop.branch,
-			at: 2,
-		});
 
 		const tool = createWorktreeTool(() => runtime);
 		const ctx = toolCtx(dir);
@@ -94,11 +70,6 @@ it("worktree: boss worktree tools support list/show/merge/drop with the draft ga
 		const dropped = await tool.execute("6", { action: "drop", id: "t-wt-drop", force: true }, undefined, undefined, ctx);
 			expect(!dropped.isError && detailOf(dropped).ok === true, `after confirming with force: true the drop should succeed: ${contentText(dropped)}`).toBeTruthy();
 			expect(!existsSync(join(dir, "scratch.txt")) && !existsSync(recDrop.path), "after drop both the change and the isolated directory should be cleared").toBeTruthy();
-
-		const factsAfter = readFacts(paths);
-		const mergeFact = factsAfter.find((f) => f.taskId === "t-wt-merge");
-			expect(mergeFact && !mergeFact.worktreeBranch, `after merge the fact should no longer carry a pending-merge branch marker: ${JSON.stringify(mergeFact)}`).toBeTruthy();
-			expect(!factsAfter.some((f) => f.taskId === "t-wt-drop"), "after drop the discarded shared fact should be removed").toBeTruthy();
 
 		const listAfter = await tool.execute("7", { action: "list" }, undefined, undefined, ctx);
 			expect(contentText(listAfter).includes("No task has an isolated worktree"), "after everything is handled list should be empty").toBeTruthy();

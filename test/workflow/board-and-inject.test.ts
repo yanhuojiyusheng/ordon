@@ -594,7 +594,7 @@ it("facts: missing or malformed goal/report fields degrade to safe text instead 
 	expect(rendered.includes("t-good.md")).toBe(true);
 });
 
-it("facts: deliver-closed tasks record the formal deliverable summary rather than turn-1 orientation chatter or dropping silent completions", async () => {
+it("facts retired: deliver-closed tasks do not write facts.json", async () => {
 	const { dir, paths, team } = freshProject("facts-deliver-summary-");
 	const { readFacts } = __load4;
 	hireMembers(team, paths, [
@@ -647,19 +647,12 @@ it("facts: deliver-closed tasks record the formal deliverable summary rather tha
 	try {
 		const t1 = await rt.createTask("e1", "Inspect focus cleanup paths", "boss", undefined, { readOnly: true });
 		const t2 = await rt.createTask("e2", "Inspect pool replacement handoff", "boss", undefined, { readOnly: true });
-		// Both tasks settle asynchronously and recordFact runs during settlement, so wait for the actual completion
-		// condition (both facts on disk) instead of a one-shot settlePending snapshot.
-		let facts = readFacts(paths);
-		for (let i = 0; i < 20 && !(facts.some((f) => f.taskId === t1.taskId) && facts.some((f) => f.taskId === t2.taskId)); i += 1) {
+		for (let i = 0; i < 20 && (rt.assignedTasks.has(t1.taskId) || rt.assignedTasks.has(t2.taskId)); i += 1) {
 			await rt.settlePending(200);
-			facts = readFacts(paths);
 		}
-
-		const f1 = facts.find((f) => f.taskId === t1.taskId);
-		const f2 = facts.find((f) => f.taskId === t2.taskId);
-		expect(f1?.summary).toContain("Confirmed zero dangling focus references");
-		expect(f1?.summary).not.toContain("orienting myself");
-		expect(f2?.summary).toContain("Verified pool queue handoff");
+		expect(rt.assignedTasks.has(t1.taskId)).toBe(false);
+		expect(rt.assignedTasks.has(t2.taskId)).toBe(false);
+		expect(readFacts(paths)).toEqual([]);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

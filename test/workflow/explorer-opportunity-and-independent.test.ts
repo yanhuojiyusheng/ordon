@@ -61,7 +61,7 @@ describe("explorer clean-room context: omits both [BOARD] and [FACTS]", () => {
 			facts: factsText,
 		});
 		expect(workerState.state).toContain("[BOARD]");
-		expect(workerState.state).toContain("[FACTS]");
+		expect(workerState.state).not.toContain("[FACTS]");
 
 		const reviewerState = buildMemberState({
 			member: team.members.chen!,
@@ -72,7 +72,7 @@ describe("explorer clean-room context: omits both [BOARD] and [FACTS]", () => {
 			facts: factsText,
 		});
 		expect(reviewerState.state).toContain("[BOARD]");
-		expect(reviewerState.state).toContain("[FACTS]");
+		expect(reviewerState.state).not.toContain("[FACTS]");
 	});
 });
 
@@ -148,7 +148,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			expect(text).toContain(`Original requirement (root ${root.taskId}): Build reliable session recovery across restarts`);
 			expect(text).toContain("Acceptance criteria: pnpm vitest run test/workflow/recovery-autoclose.test.ts");
 			expect(text).toContain("Constraints: Keep tasks.json v2 schema backwards-compatible | Never hold state lock across await");
-			expect(text).toContain("no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited");
+			expect(text).toContain("no prior review verdicts, fix suggestions, or [BOARD] are inherited");
 
 			if (rec) {
 				expect(rec.readOnly).toBe(true);

@@ -473,8 +473,8 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 			"Verify edge cases",
 		]);
 		expect(JSON.stringify(hist?.plan), "a refused pending_review rewrite must never be archived").not.toContain("Guard malformed input");
-		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
-		expect(fact?.report).toBe(`.pi/ordon/teams/default/members/worker-Lin-w1/deliverables/${t1.taskId}.v2.md`);
+		expect(hist?.deliverablePath).toBe(v2Path);
+		expect(readFacts(paths)).toEqual([]);
 
 		// Write-failure resilience: when the deliverable write itself fails, the ledger records no dangling deliverablePath
 		const t2 = await rt.createTask("w2", "Test write failure fallback");

@@ -113,7 +113,7 @@ import { incrementOpsCounters, readOpsCounters, type TeamOpsCounters } from "./o
 import type { BoardMutationInput } from "./board-edit.js";
 import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
-import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
+import { clearFacts } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type OrdonState } from "./inject.js";
 import type { CostReportRow, TaskMetricRecord } from "./metrics.js";
@@ -3228,12 +3228,6 @@ export class OrdonRuntime {
 		// // The ledger's unreadable state must be refreshed from disk every turn: the member block's task area must also say "unreadable" explicitly, and revert to the normal block as soon as it is repaired.
 		this.tasks.reloadAssignedTasks();
 		const notes = this.readNotes(name);
-		let factsText = "";
-		try {
-			factsText = formatFacts(readFacts(this.paths));
-		} catch {
-			factsText = "";
-		}
 		let historyById: ReadonlyMap<string, { title?: string; text: string }> | undefined;
 		const resolveParentSummary = (parentTaskId: string | undefined): { parentTitle?: string; parentTaskFile?: string } => {
 			if (!parentTaskId) return {};
@@ -3303,7 +3297,6 @@ export class OrdonRuntime {
 			...(parentBoard !== undefined ? { parentBoard, parentBoardLabel, parentBoardPath } : {}),
 			...(workflowBoards.length > 0 ? { workflowBoards } : {}),
 			notes,
-			facts: factsText,
 			tasks,
 			reanchor,
 			tasksReadFault: this.taskStore.readFault !== undefined,
@@ -4297,11 +4290,6 @@ export class OrdonRuntime {
 		if (result.ok) {
 			const tainted = this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);
 			if (tainted > 0) incrementOpsCounters(this.paths, { verificationsExpired: tainted });
-			try {
-				markFactMerged(this.paths, taskId);
-			} catch {
-				// ignore
-			}
 			// // The merge target may be the root repo or a nested department worktree: refresh the map by the directory actually merged into,
 			// // so new files on department main branches do not stay out of the repo map skeleton forever because only the root repo is refreshed.
 			try {
@@ -4341,11 +4329,6 @@ export class OrdonRuntime {
 			if (wasSnapshot) {
 				incrementOpsCounters(this.paths, { snapshotsCleaned: 1 });
 			}
-			try {
-				removeFact(this.paths, taskId);
-			} catch {
-				// ignore
-			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 			if (!this.closing) {
 				this.onWorkflowTaskSettled(taskId, "done");
@@ -4365,11 +4348,6 @@ export class OrdonRuntime {
 	} {
 		const result = this.worktrees.discardAllWorktrees(options);
 		for (const taskId of result.droppedIds) {
-			try {
-				removeFact(this.paths, taskId);
-			} catch {
-				// ignore
-			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 			if (!this.closing) {
 				this.onWorkflowTaskSettled(taskId, "done");
@@ -4394,13 +4372,6 @@ export class OrdonRuntime {
 			(taskId) => this.settleWorktree(taskId, "drop", { force }),
 			options,
 		);
-		for (const taskId of result.droppedIds) {
-			try {
-				removeFact(this.paths, taskId);
-			} catch {
-				// ignore
-			}
-		}
 		return {
 			ok: result.ok,
 			dropped: result.dropped,
@@ -4432,11 +4403,6 @@ export class OrdonRuntime {
 			let prunedSnapshots = 0;
 			for (const taskId of result.prunedIds) {
 				if (taskId.startsWith("snap-")) prunedSnapshots += 1;
-				try {
-					removeFact(this.paths, taskId);
-				} catch {
-					// ignore
-				}
 				if (!this.closing) {
 					this.onWorkflowTaskSettled(taskId, "done");
 				}
