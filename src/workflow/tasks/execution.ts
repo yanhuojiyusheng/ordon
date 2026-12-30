@@ -1841,6 +1841,42 @@ export async function executeTaskBodyForHost(
 			}
 			outcome = await runOrHoldWait();
 		}
+		// When a write workflow step ends cleanly with plain text right after a superior `talk` or `report(blocker)`
+		// (e.g. replying "Got it" to a manager update without re-calling `deliver`), give the worker one in-turn nudge
+		// while the worktree is still bound instead of immediately failing the workflow step.
+		const liveBeforeSettle = host.assignedTasks.get(taskId);
+		const needsTalkOrBlockerDeliverNudge = Boolean(
+			outcome.status === "done" &&
+			!cancellation.signal.aborted &&
+			!pending.settledByFinish &&
+			!host.closing &&
+			!host.stopped &&
+			!host.isPaused &&
+			liveBeforeSettle &&
+			!liveBeforeSettle.reportedDone &&
+			liveBeforeSettle.workflowId &&
+			liveBeforeSettle.workflowNodeId &&
+			liveBeforeSettle.readOnly !== true &&
+			memberRole !== "explorer" &&
+			(pending.hadSuperiorTalk === true ||
+				(liveBeforeSettle.lastBlockerAt !== undefined && liveBeforeSettle.lastBlockerAt >= startedAt)),
+		);
+		if (needsTalkOrBlockerDeliverNudge && liveBeforeSettle) {
+			pending.hadSuperiorTalk = false;
+			const nudgePrompt = `[ordon] Your turn ended without calling deliver for active workflow step ${liveBeforeSettle.workflowId}/${liveBeforeSettle.workflowNodeId} (task ${taskId}). If your changes are ready, call deliver({ taskId: "${taskId}", ... }) now; if still blocked, call report({ kind: "blocker", ... }) and wait(). Ending again without deliver will fail this step.`;
+			try {
+				outcome = await host.pool.runTask(
+					target,
+					nudgePrompt,
+					host.config.taskTimeoutMs,
+					cancellation.signal,
+					host.config.maxTaskDurationMs,
+					"steer",
+				);
+			} catch (error) {
+				outcome = { status: "failed", text: "", error: (error as Error).message };
+			}
+		}
 		if (outcome.status !== "failed") {
 			host.memberSnapshots.set(target, nextSnapshot);
 		}

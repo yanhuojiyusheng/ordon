@@ -134,9 +134,24 @@ export async function sendTalkForHost(
 	}
 
 	const talkTaskHeader = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
-	const talkMessage = `[talk from ${fromLabel}]${talkTaskHeader}\n${cleanText}`;
 	// The delivery style is decided on a fresh roster: the team snapshot from before the lock may already show another manager as incumbent.
 	const superior = isSuperiorOf(host.reload(), from, target);
+	const targetTasks = hooks.assignedTasksOf(target.name);
+	const activeWriteStep =
+		superior && target.role !== "manager"
+			? targetTasks.find(
+					(r) =>
+						r.state === "active" &&
+						!r.reportedDone &&
+						Boolean(r.workflowId && r.workflowNodeId) &&
+						r.readOnly !== true &&
+						(!explicitTaskId || r.taskId === explicitTaskId || r.workflowId === explicitTaskId),
+				)
+			: undefined;
+	const activeStepReminder = activeWriteStep
+		? `\n\n[ordon] Workflow step ${activeWriteStep.workflowId}/${activeWriteStep.workflowNodeId} (task ${activeWriteStep.taskId}) is still active — call deliver({ taskId: "${activeWriteStep.taskId}", ... }) when ready to hand off, or wait() if still blocked; ending this turn with plain text without deliver will fail the step.`
+		: "";
+	const talkMessage = `[talk from ${fromLabel}]${talkTaskHeader}\n${cleanText}${activeStepReminder}`;
 	const pendingReviewIds: string[] = [];
 	const recordPendingReviewId = (record: AssignedTaskRecord) => {
 		const id = record.workflowId ?? record.taskId;
@@ -149,7 +164,6 @@ export async function sendTalkForHost(
 				recordPendingReviewId(linked);
 			}
 		} else {
-			const targetTasks = hooks.assignedTasksOf(target.name);
 			const hasActiveOrQueued = targetTasks.some((r) => r.state === "active" || r.state === "queued");
 			if (!hasActiveOrQueued) {
 				for (const r of targetTasks) {
@@ -174,6 +188,13 @@ export async function sendTalkForHost(
 			},
 		});
 	} else {
+		if (superior) {
+			for (const pendingJob of host.pending.values()) {
+				if (pendingJob.target === target.name && !pendingJob.cancellation.signal.aborted && !pendingJob.settledByFinish) {
+					pendingJob.hadSuperiorTalk = true;
+				}
+			}
+		}
 		host.markTalkDeliveryInFlight(target.name, true);
 		try {
 			await raceAbort(host.pool.insert(target.name, talkMessage, undefined, talkStreaming), signal);

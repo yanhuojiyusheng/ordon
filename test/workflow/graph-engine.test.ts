@@ -4937,4 +4937,62 @@ describe("blocked round-ceiling unlock guards", () => {
 		);
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("nudges an active write workflow step once after superior talk instead of immediately failing when the worker replies with text", async () => {
+		const h = makeHarness("ordon-talk-deliver-nudge-", [{ name: "w1", codename: "Milo", role: "worker" }]);
+		const insertedTalks: string[] = [];
+		h.rt.pool.insert = async (_member, text) => {
+			insertedTalks.push(text);
+			return "";
+		};
+
+		let runCount = 0;
+		let releaseFirstTurn: (() => void) | undefined;
+		const nudgedPrompts: string[] = [];
+		h.rt.pool.runTask = async (member, prompt) => {
+			runCount += 1;
+			if (runCount === 1) {
+				await new Promise<void>((resolve) => {
+					releaseFirstTurn = resolve;
+				});
+				// Simulate a worker replying "Understood" after a manager talk without calling deliver yet.
+				return { status: "done", text: "Understood, ready!" };
+			}
+			nudgedPrompts.push(prompt);
+			// On the in-turn recovery nudge, the worktree is still mounted and the worker delivers cleanly.
+			const wfIdLive = Object.keys(readWorkflowLedger(h.paths).workflows)[0]!;
+			const liveWf = readWorkflowLedger(h.paths).workflows[wfIdLive]!;
+			const stepTaskId = liveWf.nodes.work!.taskId!;
+			const wt = h.rt.worktreeOf(wfIdLive)!;
+			writeFileSync(join(wt.path, "a.ts"), "export const a = 42;\n");
+			expect(h.deliverAs(member, stepTaskId, "Delivered after nudge").ok).toBe(true);
+			return { status: "done", text: "Delivered." };
+		};
+
+		const created = await h.rt.createWf("boss", {
+			name: "Talk nudge recovery",
+			nodes: { work: { target: "w1", goal: "Implement fix", writeScope: ["a.ts"] } },
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await waitFor(() => releaseFirstTurn !== undefined, 5_000, "w1 turn started");
+
+		// Superior sends a talk message while the write workflow step is active.
+		const talkRes = await h.rt.sendTalk("boss", "w1", "Gate command is now fixed, please proceed.");
+		expect(talkRes.ok, talkRes.message).toBe(true);
+		expect(insertedTalks.length).toBe(1);
+		expect(insertedTalks[0], "talk to an active write workflow step must remind the worker to call deliver").toContain("call deliver(");
+
+		// Ending the first turn with plain text triggers one in-turn nudge instead of failing the workflow step.
+		releaseFirstTurn!();
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"workflow reached awaiting_settlement after in-turn deliver nudge",
+		);
+		expect(nudgedPrompts.length).toBe(1);
+		expect(nudgedPrompts[0]).toContain("Your turn ended without calling deliver");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]?.nodes.work?.state).toBe("done");
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });

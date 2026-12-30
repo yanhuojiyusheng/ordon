@@ -231,6 +231,8 @@ export type QueuedTask = PendingTask &
 	resumeWait?: { seconds: number; notifyHost: boolean; taskId: string };
 	/** /** The superior already called finish_task(done) before the original turn ended, so wrap-up must not overwrite the report or send an extra receipt. */
 	settledByFinish?: boolean;
+	/** Set when a superior sent `talk` while this task's turn was in flight (allows a single in-turn delivery nudge if the reply ends without `deliver`). */
+	hadSuperiorTalk?: boolean;
 	/** Deliverables registered during this run for **other** tasks (the member may deliver a task other than the job it is running); the turn-end receipt for this job must not claim that body. */
 	foreignDeliveries?: { taskId: string; version?: number }[];
 	/** /** Metric baseline for this run, memory only, used to record metrics when finish_task(done) arrives early. */
