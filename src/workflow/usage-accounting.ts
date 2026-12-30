@@ -6,10 +6,10 @@
  */
 
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
-import type { OrdonPaths } from "../project/paths.js";
+import { listTeamNames, ordonPaths, type OrdonPaths } from "../project/paths.js";
 import { isThinkingLevel, resolveMemberModelConfig } from "../rack/model-spec.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
-import { bareRecord, loadTeam, saveTeamNow } from "../team/team.js";
+import { bareRecord, loadRosterForRead, loadTeam, saveTeamNow } from "../team/team.js";
 import {
 	maxUsage,
 	ZERO_COST,
@@ -63,6 +63,79 @@ export function sumUsage(a: MemberUsage, b: MemberUsage): MemberUsage {
 		cacheWrite: a.cacheWrite + b.cacheWrite,
 		total: a.total + b.total,
 	};
+}
+
+/**
+ * Seed a zero-delta session watermark for a foreground session entering a team after a team switch.
+ *
+ * The foreground session's usage snapshot is cumulative across teams, so the first sync in the new team would book the whole
+ * session again. Seeding the watermark records the already-billed snapshot as the starting point: the incoming team only
+ * counts growth from here on, and a returning team keeps its monotonic max watermark so switch-back never re-books what the
+ * other team produced. Called from the extension switch seam before the new runtime exists, so no render can sync first.
+ */
+export function seedBossSessionBaseline(
+	paths: OrdonPaths,
+	sessionId: string | undefined,
+	sessionStats: { usage: MemberUsage; cost: number } | undefined,
+): void {
+	if (!sessionId || !sessionStats) return;
+	const incoming = normalizeUsage(sessionStats.usage);
+	const incomingCost = Number.isFinite(sessionStats.cost) && sessionStats.cost >= 0 ? sessionStats.cost : 0;
+	if (incoming.total <= 0 && incomingCost <= 0) return;
+	withStateLock(paths, () => {
+		const team = loadTeam(paths);
+		const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
+		// Compatible with older team.json: merge the single latest-session watermark into the table first.
+		const legacy = team.bossSession;
+		if (legacy && !sessions[legacy.id]) sessions[legacy.id] = legacy;
+		const wm = sessions[sessionId];
+		const watermark = {
+			id: sessionId,
+			usage: maxUsage(wm?.usage, incoming),
+			cost: Math.max(wm?.cost ?? 0, incomingCost),
+		};
+		sessions[sessionId] = watermark;
+		team.bossSession = watermark;
+		team.bossSessions = sessions;
+		saveTeamNow(paths, team);
+	});
+}
+
+/**
+ * Seed the incoming team's watermark when a foreground session binds to a team that has not billed this session yet,
+ * while another team already holds its watermark (for example another session switched the active team while this
+ * session was closed). Reopening on the same team keeps normal delta accounting so unreported growth is still billed.
+ */
+export function seedBossSessionBaselineOnSessionBind(
+	root: string,
+	teamName: string,
+	sessionId: string | undefined,
+	sessionStats: { usage: MemberUsage; cost: number } | undefined,
+): void {
+	if (!sessionId || !sessionStats) return;
+	const incoming = normalizeUsage(sessionStats.usage);
+	const incomingCost = Number.isFinite(sessionStats.cost) && sessionStats.cost >= 0 ? sessionStats.cost : 0;
+	if (incoming.total <= 0 && incomingCost <= 0) return;
+	const hasWatermark = (paths: OrdonPaths): boolean => {
+		try {
+			const team = loadRosterForRead(paths);
+			const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
+			const legacy = team.bossSession;
+			if (legacy && !Object.hasOwn(sessions, legacy.id)) sessions[legacy.id] = legacy;
+			return Object.hasOwn(sessions, sessionId) && Boolean(sessions[sessionId]);
+		} catch {
+			return false;
+		}
+	};
+	const targetPaths = ordonPaths(root, teamName);
+	if (hasWatermark(targetPaths)) return;
+	const siblingBilled = listTeamNames(root).some((name) => name !== teamName && hasWatermark(ordonPaths(root, name)));
+	if (!siblingBilled) return;
+	try {
+		seedBossSessionBaseline(targetPaths, sessionId, sessionStats);
+	} catch {
+		// Best-effort on bind: a busy/corrupt lock leaves the existing accounting path to report or refuse later.
+	}
 }
 
 export class UsageAccountant {
@@ -315,6 +388,7 @@ export class UsageAccountant {
 	syncBossUsage(
 		sessionId: string | undefined,
 		sessionStats: { usage: MemberUsage; cost: number } | undefined,
+		options?: { throwOnBusy?: boolean },
 	): { usage: MemberUsage; cost: number } | undefined {
 		this.host.reload();
 		if (!sessionId) {
@@ -387,6 +461,7 @@ export class UsageAccountant {
 			});
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) throw error;
+			if (options?.throwOnBusy) throw error;
 			// Another Ordon process holds the state lock: this round neither persists nor counts as success, and the watermark stays put;
 			// the next round that gets the lock makes up this increment from the old watermark, and the view keeps using the committed total for now.
 			const committed = normalizeUsage(this.host.team.bossUsage);

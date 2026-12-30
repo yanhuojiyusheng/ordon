@@ -388,6 +388,304 @@ it("usage: the extension entry also splits usage by real session ID for an in-me
 	}
 });
 
+it("usage: switching teams charges each team only for what the foreground session produced on it", async () => {
+	const { OrdonRuntime, freshProject } = __ctx;
+	const { readFileSync, rmSync, mkdirSync } = await import("node:fs");
+	const { DatabaseSync } = await import("node:sqlite");
+	const { join } = await import("node:path");
+	const install = (__load7).default;
+	const { dir, paths } = freshProject("boss-usage-team-switch");
+	const handlers = new Map();
+	const notices: string[] = [];
+	const pi = {
+		on: (name: string, fn: unknown) => handlers.set(name, fn),
+		registerCommand: (name: string, def: { handler: unknown }) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	const originalStart = OrdonRuntime.prototype.start;
+	let activeRuntime: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
+		activeRuntime = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total: number) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	const ctxFor = (sessionId: string, total: number) => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: (message: unknown) => { if (typeof message === "string") notices.push(message); }, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c: string, t: string) => t } },
+		sessionManager: { getEntries: () => [{ type: "message", message: turnMessage(total) }], getSessionId: () => sessionId, getSessionFile: () => undefined },
+	});
+	const endTurn = async (sessionId: string, total: number) => {
+		await handlers.get("message_end")({ message: turnMessage(total) }, ctxFor(sessionId, total));
+	};
+	const ordon = (args: string, sessionId: string, total: number) => handlers.get("cmd:ordon")(args, ctxFor(sessionId, total));
+	const betaPaths = __load11.ordonPaths(dir, "beta");
+	const readTeam = (teamPaths: ReturnType<typeof __load11.ordonPaths>) => JSON.parse(readFileSync(teamPaths.team, "utf8"));
+	const totals = (team: { bossUsage?: { total?: number }; bossCost?: number }) => ({
+		total: team.bossUsage?.total ?? 0,
+		cost: team.bossCost ?? 0,
+	});
+	const expectTotals = (team: { bossUsage?: { total?: number }; bossCost?: number }, expected: { total: number; cost: number }, message: string) => {
+		const actual = totals(team);
+		expect(actual.total, message).toBe(expected.total);
+		expect(Math.abs(actual.cost - expected.cost) < 1e-9, `${message}: ${JSON.stringify(actual)}`).toBe(true);
+	};
+	try {
+		install(pi as unknown as Parameters<typeof install>[0]);
+		await handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-switch", 0));
+		await ordon("status", "mem-switch", 0);
+		await endTurn("mem-switch", 100);
+		await ordon("team create beta", "mem-switch", 100);
+		expectTotals(readTeam(betaPaths), { total: 0, cost: 0 }, "the incoming team must start at zero instead of re-booking the whole session");
+		await endTurn("mem-switch", 150);
+		expectTotals(readTeam(betaPaths), { total: 50, cost: 0.005 }, "beta must only be charged the 50 tokens produced on it");
+		await endTurn("mem-switch", 170);
+		expectTotals(readTeam(betaPaths), { total: 70, cost: 0.007 }, "a second billing sync on beta must add only the 20-token delta");
+		await ordon("team use default", "mem-switch", 170);
+		expectTotals(readTeam(paths), { total: 100, cost: 0.01 }, "switching back must not re-book beta's usage on default");
+		await endTurn("mem-switch", 190);
+		expectTotals(readTeam(paths), { total: 120, cost: 0.012 }, "default resumes from its own watermark plus the 20 new tokens");
+		await endTurn("mem-switch", 200);
+		expectTotals(readTeam(paths), { total: 130, cost: 0.013 }, "a second billing sync on default must add only the 10-token delta");
+		await ordon("team use beta", "mem-switch", 200);
+		expectTotals(readTeam(betaPaths), { total: 70, cost: 0.007 }, "switching back to beta keeps its earlier total");
+		await endTurn("mem-switch", 230);
+		expectTotals(readTeam(betaPaths), { total: 100, cost: 0.01 }, "beta books only the 30 tokens after its seeded baseline");
+		expectTotals(readTeam(paths), { total: 130, cost: 0.013 }, "default keeps its own total after beta's turn");
+		await ordon("team use default", "mem-switch", 230);
+		expectTotals(readTeam(paths), { total: 130, cost: 0.013 }, "switching to default seeds its watermark without re-booking");
+		// Hold beta's state lock while switching in: the busy lock must abort the switch instead of silently dropping the baseline.
+		mkdirSync(betaPaths.locks, { recursive: true });
+		const lockDb = new DatabaseSync(join(betaPaths.locks, "state.sqlite"));
+		lockDb.exec("BEGIN EXCLUSIVE");
+		try {
+			notices.length = 0;
+			await ordon("team use beta", "mem-switch", 230);
+			expect(__load11.readActiveTeam(dir), "a busy lock must refuse the switch").toBe("default");
+			expect(notices.join("\n"), "the refusal must explain the busy state lock").toMatch(/busy|状态锁繁忙/i);
+			expectTotals(readTeam(paths), { total: 130, cost: 0.013 }, "the outgoing team keeps its settled total");
+			expectTotals(readTeam(betaPaths), { total: 100, cost: 0.01 }, "the incoming team is untouched when the switch is refused");
+		} finally {
+			lockDb.exec("ROLLBACK");
+			lockDb.close();
+		}
+		await ordon("team use beta", "mem-switch", 230);
+		expect(__load11.readActiveTeam(dir), "retry after lock release succeeds").toBe("beta");
+		await endTurn("mem-switch", 260);
+		expectTotals(readTeam(betaPaths), { total: 130, cost: 0.013 }, "beta books only the 30 tokens after its seeded baseline");
+		const defaultFinal = totals(readTeam(paths));
+		const betaFinal = totals(readTeam(betaPaths));
+		expectTotals(readTeam(paths), { total: 130, cost: 0.013 }, "default stays at its own total");
+		expect(defaultFinal.total + betaFinal.total, "team totals must conserve the session's cumulative 260 tokens").toBe(260);
+	} finally {
+		OrdonRuntime.prototype.start = originalStart;
+		activeRuntime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("usage: a busy state lock refuses a team switch before pausing a bg-only team", async () => {
+	const { OrdonRuntime, freshProject } = __ctx;
+	const { existsSync, mkdirSync, rmSync } = await import("node:fs");
+	const { DatabaseSync } = await import("node:sqlite");
+	const { join } = await import("node:path");
+	const install = (__load7).default;
+	const { dir, paths } = freshProject("boss-usage-bg-only-busy");
+	const handlers = new Map();
+	const notices: string[] = [];
+	const pi = {
+		on: (name: string, fn: unknown) => handlers.set(name, fn),
+		registerCommand: (name: string, def: { handler: unknown }) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	const originalStart = OrdonRuntime.prototype.start;
+	let activeRuntime: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
+		activeRuntime = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total: number) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	const ctxFor = (sessionId: string, total: number) => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: (message: unknown) => { if (typeof message === "string") notices.push(message); }, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c: string, t: string) => t } },
+		sessionManager: { getEntries: () => [{ type: "message", message: turnMessage(total) }], getSessionId: () => sessionId, getSessionFile: () => undefined },
+	});
+	const ordon = (args: string, sessionId: string, total: number) => handlers.get("cmd:ordon")(args, ctxFor(sessionId, total));
+	const betaPaths = __load11.createTeamDir(dir, "beta");
+	let lockDb: InstanceType<typeof DatabaseSync> | undefined;
+	try {
+		install(pi as unknown as Parameters<typeof install>[0]);
+		await handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-bg", 0));
+		await ordon("status", "mem-bg", 0);
+		expect(activeRuntime, "the extension-internal runtime must be reachable").toBeTruthy();
+		// Give the session a non-zero snapshot so the incoming-team baseline write actually touches its state lock.
+		await handlers.get("message_end")({ message: turnMessage(100) }, ctxFor("mem-bg", 100));
+		const bg = activeRuntime!.bgTasks.start({ owner: "boss", command: 'node -e "setTimeout(() => {}, 60000)"', dir, dirLabel: "root" });
+		expect(bg.ok, bg.text).toBe(true);
+		expect(activeRuntime!.bgTasks.hasRunning("boss"), "the bg task must be running before the switch").toBe(true);
+		mkdirSync(betaPaths.locks, { recursive: true });
+		lockDb = new DatabaseSync(join(betaPaths.locks, "state.sqlite"));
+		lockDb.exec("BEGIN EXCLUSIVE");
+		notices.length = 0;
+		await ordon("team use beta", "mem-bg", 100);
+		expect(__load11.readActiveTeam(dir), "a busy lock must refuse the switch").toBe("default");
+		expect(notices.join("\n"), "the refusal must explain the busy state lock").toMatch(/busy|状态锁繁忙/i);
+		expect(activeRuntime!.isPaused, "the original team must not be paused when the switch is refused").toBe(false);
+		expect(existsSync(__load11.pauseStateFile(paths)), "no auto-pause state may be persisted on a refused switch").toBe(false);
+		expect(activeRuntime!.bgTasks.hasRunning("boss"), "the original team's bg task must stay alive").toBe(true);
+		const bgView = activeRuntime!.bgTasks.allTasks().find((task) => task.id === bg.task?.id);
+		expect(bgView?.status, "the bg task must not be cancelled by a refused switch").toBe("running");
+	} finally {
+		try {
+			lockDb?.exec("ROLLBACK");
+		} catch {
+			// The lock may already be rolled back.
+		}
+		lockDb?.close();
+		activeRuntime?.bgTasks.cancelOwner("boss", "test cleanup");
+		OrdonRuntime.prototype.start = originalStart;
+		activeRuntime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("usage: a restarted session binding to a team switched by another session seeds that team instead of recounting the whole session", async () => {
+	const { OrdonRuntime, freshProject } = __ctx;
+	const { readFileSync, rmSync } = await import("node:fs");
+	const install = (__load7).default;
+	const { dir, paths } = freshProject("boss-usage-cross-session-switch");
+	const betaPaths = __load11.createTeamDir(dir, "beta");
+	const turnMessage = (total: number) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	const ctxFor = (sessionId: string, total: number) => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c: string, t: string) => t } },
+		sessionManager: { getEntries: () => [{ type: "message", message: turnMessage(total) }], getSessionId: () => sessionId, getSessionFile: () => undefined },
+	});
+	const mount = () => {
+		const handlers = new Map();
+		const pi = {
+			on: (name: string, fn: unknown) => handlers.set(name, fn),
+			registerCommand: (name: string, def: { handler: unknown }) => handlers.set(`cmd:${name}`, def.handler),
+			registerTool: () => {},
+			registerShortcut: () => {},
+			appendEntry: () => {},
+			sendUserMessage: () => true,
+		};
+		install(pi as unknown as Parameters<typeof install>[0]);
+		return {
+			handlers,
+			ordon: (args: string, sessionId: string, total: number) => handlers.get("cmd:ordon")(args, ctxFor(sessionId, total)),
+		};
+	};
+	const originalStart = OrdonRuntime.prototype.start;
+	const runtimes: OrdonRuntime[] = [];
+	OrdonRuntime.prototype.start = function patched(...args) {
+		runtimes.push(this);
+		return originalStart.apply(this, args);
+	};
+	try {
+		const first = mount();
+		await first.handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-cross", 0));
+		await first.ordon("status", "mem-cross", 0);
+		await first.handlers.get("message_end")({ message: turnMessage(100) }, ctxFor("mem-cross", 100));
+		expect(JSON.parse(readFileSync(paths.team, "utf8")).bossUsage?.total, "the original team bills the first 100").toBe(100);
+		await first.handlers.get("session_shutdown")({ reason: "exit" }, ctxFor("mem-cross", 100));
+		// Another foreground session switches the shared active team while this session is closed.
+		__load11.writeActiveTeam(dir, "beta");
+		const second = mount();
+		await second.handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-cross", 100));
+		await second.ordon("status", "mem-cross", 100);
+		await second.handlers.get("message_end")({ message: turnMessage(130) }, ctxFor("mem-cross", 130));
+		const betaTeam = JSON.parse(readFileSync(betaPaths.team, "utf8"));
+		expect(
+			betaTeam.bossUsage?.total,
+			"the incoming team bills only growth after the session bound, not the whole session",
+		).toBe(30);
+		expect(JSON.parse(readFileSync(paths.team, "utf8")).bossUsage?.total, "the outgoing team keeps its earlier 100").toBe(100);
+	} finally {
+		OrdonRuntime.prototype.start = originalStart;
+		for (const rt of runtimes) rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("usage: switching teams with no active runtime lets the incoming team count the full session", async () => {
+	const { OrdonRuntime, freshProject } = __ctx;
+	const { readFileSync, rmSync, writeFileSync } = await import("node:fs");
+	const install = (__load7).default;
+	const { dir, paths } = freshProject("boss-usage-no-runtime-switch");
+	const handlers = new Map();
+	const pi = {
+		on: (name: string, fn: unknown) => handlers.set(name, fn),
+		registerCommand: (name: string, def: { handler: unknown }) => handlers.set(`cmd:${name}`, def.handler),
+		registerTool: () => {},
+		registerShortcut: () => {},
+		appendEntry: () => {},
+		sendUserMessage: () => true,
+	};
+	const originalStart = OrdonRuntime.prototype.start;
+	let activeRuntime: OrdonRuntime | undefined;
+	OrdonRuntime.prototype.start = function patched(...args) {
+		activeRuntime = this;
+		return originalStart.apply(this, args);
+	};
+	const turnMessage = (total: number) => ({
+		role: "assistant",
+		content: [{ type: "text", text: "hi" }],
+		usage: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: total, cost: { total: total / 10_000 } },
+	});
+	const ctxFor = (sessionId: string, total: number) => ({
+		cwd: dir,
+		hasUI: false,
+		ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, theme: { fg: (_c: string, t: string) => t } },
+		sessionManager: { getEntries: () => [{ type: "message", message: turnMessage(total) }], getSessionId: () => sessionId, getSessionFile: () => undefined },
+	});
+	const ordon = (args: string, sessionId: string, total: number) => handlers.get("cmd:ordon")(args, ctxFor(sessionId, total));
+	const betaPaths = __load11.ordonPaths(dir, "beta");
+	try {
+		install(pi as unknown as Parameters<typeof install>[0]);
+		await handlers.get("session_start")({ reason: "startup" }, ctxFor("mem-no-runtime", 0));
+		await ordon("status", "mem-no-runtime", 0);
+		await ordon("team create beta", "mem-no-runtime", 0);
+		await ordon("team use default", "mem-no-runtime", 0);
+		await handlers.get("session_shutdown")({ reason: "exit" }, ctxFor("mem-no-runtime", 0));
+		// Corrupt the default team so the switch enters the recovery lane with no active runtime to settle or seed from.
+		writeFileSync(paths.team, "{broken", "utf8");
+		await ordon("team use beta", "mem-no-runtime", 0);
+		expect(__load11.readActiveTeam(dir), "the recovery switch reaches the healthy target team").toBe("beta");
+		await handlers.get("message_end")({ message: turnMessage(120) }, ctxFor("mem-no-runtime", 120));
+		const betaTeam = JSON.parse(readFileSync(betaPaths.team, "utf8"));
+		expect(
+			betaTeam.bossUsage?.total,
+			"with no outgoing runtime, no team booked the session yet, so the incoming team counts it in full",
+		).toBe(120);
+	} finally {
+		OrdonRuntime.prototype.start = originalStart;
+		activeRuntime?.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("usage: while the session ID is temporarily unavailable the same snapshot is not charged twice and no unattributed watermark is persisted", async () => {
 	const { OrdonRuntime, freshProject } = __ctx;
 	const { readFileSync, rmSync } = await import("node:fs");

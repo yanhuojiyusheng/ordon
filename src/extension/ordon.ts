@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createWorkflowViewReader } from "../workflow/graph-store.js";
+import { ProjectBusyError } from "../project/lock.js";
 import {
 	agentFile,
 	bossBufferFile,
@@ -49,6 +50,7 @@ import {
 } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
+import { seedBossSessionBaseline, seedBossSessionBaselineOnSessionBind } from "../workflow/usage-accounting.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import {
@@ -1740,6 +1742,12 @@ export default function (pi: ExtensionAPI) {
 		if (!runtime) {
 			const teamName = resolveSessionTeam(ctx.cwd);
 			runtimeSessionId = savedSessionId(ctx);
+			seedBossSessionBaselineOnSessionBind(
+				ctx.cwd,
+				teamName,
+				liveSessionId(ctx),
+				bossSessionUsageCache(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry),
+			);
 			// Warnings may fire during construction (e.g. a corrupt ledger): paths must be prepared ahead of time, not only once runtime is assigned.
 			const warnPaths = ordonPaths(ctx.cwd, teamName);
 			runtime = new OrdonRuntime({
@@ -1847,6 +1855,27 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 		const wasInMode = Boolean(ui?.inMode);
+		// Settle the outgoing team's share of the foreground session and seed the incoming team's watermark at the same
+		// snapshot before pausing or detaching: a busy state lock refuses the switch with zero side effects on either team
+		// (the original team stays unpaused and its background tasks keep running), instead of silently losing the watermark.
+		const outgoing = runtime;
+		const bossUsageSnapshot = bossSessionUsageCache(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
+		const bossSessionId = liveSessionId(ctx);
+		if (outgoing) {
+			try {
+				outgoing.syncBossUsage(bossSessionId, bossUsageSnapshot, { throwOnBusy: true });
+				seedBossSessionBaseline(ordonPaths(ctx.cwd, normalized), bossSessionId, bossUsageSnapshot);
+			} catch (error) {
+				if (!(error instanceof ProjectBusyError)) throw error;
+				return {
+					ok: false,
+					message: t(
+						`State is busy; could not settle usage before switching to team "${normalized}". Try again.`,
+						`状态锁繁忙，无法在切换到团队「${normalized}」前结算用量，请重试。`,
+					),
+				};
+			}
+		}
 		let pausedNote = "";
 		if (!options?.skipPause && runtime) {
 			cancelBossWait();
@@ -1863,6 +1892,7 @@ export default function (pi: ExtensionAPI) {
 				// A pause exception does not block the team switch; the shutdown below wraps it up as a fallback.
 			}
 		}
+		// No outgoing runtime means no team has booked this session yet, so the incoming team will count it in full.
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
 		// Persist undelivered boss buffered receipts before switching teams, so they are restored and replayed automatically when switching back.

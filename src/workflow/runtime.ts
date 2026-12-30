@@ -4490,8 +4490,9 @@ export class OrdonRuntime {
 	syncBossUsage(
 		sessionId: string | undefined,
 		sessionStats: { usage: MemberUsage; cost: number } | undefined,
+		options?: { throwOnBusy?: boolean },
 	): { usage: MemberUsage; cost: number } | undefined {
-		return this.usage.syncBossUsage(sessionId, sessionStats);
+		return this.usage.syncBossUsage(sessionId, sessionStats, options);
 	}
 
 	costReport(): CostReportRow[] {
