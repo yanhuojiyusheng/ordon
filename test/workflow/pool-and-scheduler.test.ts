@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.ts";
+import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, mergeTeam, saveTeam } from "../../src/team/team.ts";
@@ -62,6 +63,10 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<b
 		await new Promise((r) => setTimeout(r, 15));
 	}
 	return predicate();
+}
+
+function emitMemberEvent(rt: OrdonRuntime, member: string, event: RackEvent): void {
+	for (const handler of rt.pool.eventHandlers) handler(member, event);
 }
 
 it("pool homogeneity & preflight validation: rejects managers/explorers, cross-role, cross-dept, name collisions, and temp mismatch without orphan hires", async () => {
@@ -344,6 +349,68 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	expect(readTaskLedger(paths).get(t4.taskId)?.target).toBe("w3");
 
 	// Release all gates for clean teardown
+	for (const resolve of gates.values()) resolve();
+});
+
+it("a pool member settling a non-task turn drains its pool queue", async () => {
+	const dir = initGitRepo("ordon-pool-settled-drain-");
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	let runStarted = 0;
+	rt.pool.runTask = async (member) => {
+		runStarted += 1;
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	rt.start();
+
+	const pool = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "fixers",
+		role: "worker",
+		members: ["w1"],
+	});
+	expect(pool.ok, pool.message).toBe(true);
+
+	// A non-task turn (talk reply / interactive message) holds the member busy with no host.pending job.
+	emitMemberEvent(rt, "w1", { kind: "agent_start", generation: 1 });
+	expect(rt.tracker.get("w1")?.state).toBe("running");
+	const queued = await rt.createTask("fixers", "Queued pool work", "boss", undefined, { isolate: true });
+	expect(queued.waitingPool).toBe(true);
+	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+	expect(runStarted).toBe(0);
+
+	// Ending that non-task turn must immediately drain the pool queue onto the now-idle member.
+	emitMemberEvent(rt, "w1", { kind: "settled", generation: 1 });
+	const claimed = readTaskLedger(paths).get(queued.taskId);
+	expect(claimed?.waitingPool).toBeUndefined();
+	expect(claimed?.target).toBe("w1");
+	expect(await waitUntil(() => runStarted === 1 && gates.has(`w1:${queued.taskId}`))).toBe(true);
+
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-settled-drain",
+		generation: 1,
+		taskId: queued.taskId,
+		fields: { summary: "Queued pool work done." },
+		body: "## Summary\n\nQueued pool work done.",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
 	for (const resolve of gates.values()) resolve();
 });
 

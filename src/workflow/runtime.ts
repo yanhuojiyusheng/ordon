@@ -1221,6 +1221,13 @@ export class OrdonRuntime {
 			) {
 				this.checkWaitStalls();
 			}
+			// A non-task turn (talk reply, interactive message) can be the turn that leaves a pool member idle after a
+			// task-settlement drain was skipped while it was busy. When follow-ups were flushed, the new turn will emit
+			// its own settled event, so avoid racing that insert with a pool dispatch.
+			if (event.kind === "settled" && typeof event.id !== "string" && !flushedOnEvent) {
+				const poolName = this.reload().members[member]?.pool;
+				if (poolName) this.drainPoolQueue(poolName);
+			}
 		}));
 		this.pool.onRackCrash((members) => this.handleRackCrash(members));
 		this.pool.onMemberRecovered((member) => {
