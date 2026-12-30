@@ -368,10 +368,10 @@ it("crash-log: captures stderr into the global crash log when a rack child exits
 		// R-04a: within one generation's lifetime, repeated "internal self-report of death" counts only the first time.
 		const waitChildChange = async (
 			prev: ChildProcess | undefined,
-		): Promise<void> => {
+		): Promise<ChildProcess> => {
 			const deadline = Date.now() + 5_000;
 			while (Date.now() < deadline) {
-				if (rack.child && rack.child !== prev) return;
+				if (rack.child && rack.child !== prev) return rack.child;
 				await new Promise((resolve) => setTimeout(resolve, 20));
 			}
 			throw new Error("timed out waiting for the rack to respawn");
@@ -409,8 +409,10 @@ it("crash-log: captures stderr into the global crash log when a rack child exits
 			dyingChild.exitCode !== null || dyingChild.signalCode !== null,
 			"the Promise returned by reportCrashBeforeDeath should resolve after the OS reaps the process",
 		).toBeTruthy();
-		const generationA = rack.child;
-		await waitChildChange(generationA);
+		// `reportCrashBeforeDeath` schedules the respawn on `exited`, so by the time `await reaped` resumes, `rack.child` may already be
+		// the next generation; wait precisely for `dyingChild`'s successor instead of capturing the new child and waiting for yet another respawn.
+		const generationA = await waitChildChange(dyingChild);
+		expect(generationA !== dyingChild, "the respawned generation must replace the dying child").toBeTruthy();
 		// exit dispatched after that generation was killed: `announced` already covers it, so a second report must not be sent.
 		expect(
 			dedupeA.length,
