@@ -1019,7 +1019,14 @@ function getWfJsonForHost(
 	const now = Date.now();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const isBoss = actor === "boss";
-	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role);
+	const hasActiveIndependentTask =
+		!isBoss &&
+		[...host.assignedTasks.values()].some(
+			(r) => r.target === actor && r.independent === true && (r.state === "active" || r.state === "queued"),
+		);
+	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role, {
+		hasActiveIndependentTask,
+	});
 	const ownerDept = actorScope.ownerDept;
 	const scope = {
 		actor,
@@ -1032,7 +1039,7 @@ function getWfJsonForHost(
 	if (invalidSelection) return invalidSelection;
 	const detail = normalizeGetWfDetail(params.detail);
 	const maxChars = normalizeGetWfMaxChars(params.maxChars);
-	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
+	const includeDeliverables = params.deliverables === true || Boolean(params.include?.includes("deliverables"));
 	const includeDiff = Boolean(params.include?.includes("diff"));
 	const includeIntegration = Boolean(params.include?.includes("integration"));
 	if (
@@ -1041,7 +1048,12 @@ function getWfJsonForHost(
 		(params.section === "profiles" || params.member?.trim() || params.module?.trim())
 	) {
 		// Delegate profile errors/filtering verbatim for now (keep error prefixes intact).
-		const profileText = hooks.getTaskText({ section: "profiles", member: params.member, module: params.module });
+		const profileText = hooks.getTaskText({
+			section: "profiles",
+			member: params.member,
+			module: params.module,
+			...(detail === "full" ? { detailed: true } : {}),
+		});
 		return formatProfilesJsonEnvelope({
 			scope,
 			now,
@@ -1330,18 +1342,30 @@ export function getWfTextForHost(
 	}
 	const team = host.reload();
 	host.reloadAssignedTasks();
-	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role);
+	const hasActiveIndependentTask =
+		actor !== "boss" &&
+		[...host.assignedTasks.values()].some(
+			(r) => r.target === actor && r.independent === true && (r.state === "active" || r.state === "queued"),
+		);
+	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role, {
+		hasActiveIndependentTask,
+	});
 	const detail = normalizeGetWfDetail(params.detail);
 	const maxChars = normalizeGetWfMaxChars(params.maxChars);
 	const includeIntegration = Boolean(params.include?.includes("integration"));
-	const includeDeliverables = Boolean(params.include?.includes("deliverables"));
+	const includeDeliverables = params.deliverables === true || Boolean(params.include?.includes("deliverables"));
 	if (
 		!wfId &&
 		!wfIds &&
 		(params.section === "profiles" || params.member?.trim() || params.module?.trim())
 	) {
 		return applyTextMaxCharsBudget(
-			hooks.getTaskText({ section: "profiles", member: params.member, module: params.module }),
+			hooks.getTaskText({
+				section: "profiles",
+				member: params.member,
+				module: params.module,
+				...(detail === "full" ? { detailed: true } : {}),
+			}),
 			maxChars,
 		);
 	}
@@ -1581,7 +1605,12 @@ export function getWfTextForHost(
 	const section = params.section;
 	if (section === "profiles" || params.member?.trim() || params.module?.trim()) {
 		return applyTextMaxCharsBudget(
-			hooks.getTaskText({ section: "profiles", member: params.member, module: params.module }),
+			hooks.getTaskText({
+				section: "profiles",
+				member: params.member,
+				module: params.module,
+				...(detail === "full" ? { detailed: true } : {}),
+			}),
 			maxChars,
 		);
 	}

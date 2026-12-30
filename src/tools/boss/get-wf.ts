@@ -5,7 +5,14 @@ import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../wor
 import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
 import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.js";
-import { bossGetWfParametersSchema, getWfOutputSchema, getWfToolDocs } from "../wf-schema.js";
+import {
+	bossGetWfParametersSchema,
+	getWfOutputSchema,
+	getWfToolDocs,
+	prepareGetWfArguments,
+	type BossGetWfParams,
+	type GetWfIncludeItem,
+} from "../wf-schema.js";
 
 type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
 
@@ -19,12 +26,22 @@ export function createGetWfTool(
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
 		parameters: bossGetWfParametersSchema,
+		prepareArguments: (args) => prepareGetWfArguments(args, { leaf: false }),
 		outputSchema: getWfOutputSchema,
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, rawParams, _signal, _onUpdate, ctx) {
+			const params = rawParams as BossGetWfParams;
 			const runtime = getRuntime(ctx);
 			const wfId = params.wfId?.trim();
 			const wfIds = params.wfIds?.map((id) => id.trim()).filter(Boolean);
-			const text = runtime.getWfText("boss", params);
+			const mergedInclude: GetWfIncludeItem[] | undefined =
+				params.deliverables === true
+					? [...new Set<GetWfIncludeItem>([...(params.include ?? []), "deliverables"])]
+					: params.include;
+			const effectiveParams: BossGetWfParams = {
+				...params,
+				...(mergedInclude?.length ? { include: mergedInclude } : {}),
+			};
+			const text = runtime.getWfText("boss", effectiveParams);
 			const missing =
 				((Boolean(wfId) || Boolean(wfIds?.length)) &&
 					(text.startsWith(WF_NOT_FOUND_PREFIX) || text.startsWith(TASK_NOT_FOUND_PREFIX))) ||

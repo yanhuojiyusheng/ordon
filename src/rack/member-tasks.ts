@@ -1095,7 +1095,13 @@ export function readMemberTasksFromDisk(
 		});
 	}
 	if (!taskId?.trim() && !wfIds?.length && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
-		const profileText = formatDiskMemberProfiles(ordonRoot, memberName, role, filter, resolveContextWindow);
+		const profileText = formatDiskMemberProfiles(
+			ordonRoot,
+			memberName,
+			role,
+			{ ...filter, ...(detail === "full" ? { detailed: true } : {}) },
+			resolveContextWindow,
+		);
 		if (format === "json") {
 			const selfDept = (readDiskTeamJson(ordonRoot).members?.[memberName]?.department ?? "").trim();
 			return formatProfilesJsonEnvelope({
@@ -1127,8 +1133,6 @@ export function readMemberTasksFromDisk(
 	}
 	const diskTeam = readDiskTeamJson(ordonRoot);
 	const projectRoot = projectRootFromOrdonRoot(ordonRoot);
-	const actorScope = computeActorReadScope(diskTeam, memberName, role);
-	const actingVacantDepts = actorScope.actingVacantDepts;
 	// Generation isolation: the predecessor's unclosed rows must not be presented as "your tasks" to a rehired generation (they stay visible
 	// in the shared ledger and to the superior, who can still accept the earlier deliverable by task id).
 	// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are also hidden from the target until activated.
@@ -1138,6 +1142,11 @@ export function readMemberTasksFromDisk(
 			r.waitingDependency !== true &&
 			(generation === undefined || r.generation === undefined || r.generation === generation),
 	);
+	const hasActiveIndependentTask = own.some(
+		(r) => r.independent === true && (r.state === "active" || r.state === "queued"),
+	);
+	const actorScope = computeActorReadScope(diskTeam, memberName, role, { hasActiveIndependentTask });
+	const actingVacantDepts = actorScope.actingVacantDepts;
 	const delegated =
 		role === "manager" ? all.filter((r) => isDelegatedDiskTask(r, memberName, actingVacantDepts)) : [];
 	const directParentIds = new Set(
@@ -1276,7 +1285,7 @@ export function readMemberTasksFromDisk(
 			return withDiagnostics(baseDetail);
 		}
 		if (resolved.kind === "out_of_scope") {
-			return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);
+			return withDiagnostics(`Workflow not found: "${taskId}" (outside your visibility scope).`);
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {

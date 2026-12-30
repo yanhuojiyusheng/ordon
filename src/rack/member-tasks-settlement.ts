@@ -1207,7 +1207,7 @@ export function formatDiskMemberProfiles(
 	ordonRoot: string,
 	memberName: string,
 	role: string,
-	filter?: { member?: string; module?: string },
+	filter?: { member?: string; module?: string; detailed?: boolean },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 ): string {
 	const store = readMemberProfilesFromRoot(ordonRoot);
@@ -1329,7 +1329,7 @@ export function formatDiskMemberProfiles(
 		}
 		return formatMemberProfilesView([toSubject(memberName, selfRec)], store, {
 			moduleFilter: filter?.module,
-			detailed: Boolean(memberQuery),
+			detailed: Boolean(memberQuery || filter?.detailed),
 			lang: "en",
 		});
 	}
@@ -1342,7 +1342,7 @@ export function formatDiskMemberProfiles(
 		}
 		return formatMemberProfilesView([toSubject(memberName, selfRec)], store, {
 			moduleFilter: filter?.module,
-			detailed: Boolean(memberQuery),
+			detailed: Boolean(memberQuery || filter?.detailed),
 			lang: "en",
 		});
 	}
@@ -1398,7 +1398,7 @@ export function formatDiskMemberProfiles(
 	return formatMemberProfilesView(
 		visibleEntries.map(([name, m]) => toSubject(name, m)),
 		store,
-		{ moduleFilter: filter?.module, detailed: false, lang: "en" },
+		{ moduleFilter: filter?.module, detailed: Boolean(filter?.detailed), lang: "en" },
 	);
 }
 

@@ -717,7 +717,7 @@ describe("pool-prefixed-target-visibility", () => {
 			"No unclosed tasks you can view",
 		);
 		expect(readMemberTasksFromDisk(paths.root, "other", "worker", "wf-pool-visible")).toContain(
-			"No unclosed tasks you can view",
+			"outside your visibility scope",
 		);
 
 		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });

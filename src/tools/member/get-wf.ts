@@ -9,9 +9,12 @@ import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.ts";
 import {
 	getWfOutputSchema,
 	getWfToolDocs,
+	leafGetWfParametersSchema,
 	memberGetWfParametersSchema,
+	prepareGetWfArguments,
 	type GetWfDetailLevel,
 	type GetWfIncludeItem,
+	type MemberGetWfParams,
 } from "../wf-schema.ts";
 
 type ToolStructuredContent = NonNullable<Awaited<ReturnType<ToolDefinition["execute"]>>["structuredContent"]>;
@@ -27,16 +30,20 @@ export function createMemberGetWfTool(
 		detail?: GetWfDetailLevel,
 		maxChars?: number,
 	) => string | Promise<string>,
-): ToolDefinition<typeof memberGetWfParametersSchema> {
-	const docs = getWfToolDocs("member");
+	role?: string,
+): ToolDefinition<typeof memberGetWfParametersSchema | typeof leafGetWfParametersSchema> {
+	const isLeaf = Boolean(role && role !== "manager");
+	const docs = getWfToolDocs(isLeaf ? "leaf" : "member");
 	return {
 		name: "get_wf",
 		label: "Get Workflow",
 		description: docs.description,
 		promptSnippet: docs.promptSnippet,
-		parameters: memberGetWfParametersSchema,
+		parameters: isLeaf ? leafGetWfParametersSchema : memberGetWfParametersSchema,
+		prepareArguments: (args) => prepareGetWfArguments(args, { leaf: isLeaf }),
 		outputSchema: getWfOutputSchema,
-		async execute(_id, params) {
+		async execute(_id, rawParams) {
+			const params = rawParams as MemberGetWfParams;
 			const wfId = params.wfId?.trim() || undefined;
 			const wfIds = params.wfIds?.map((id) => id.trim()).filter(Boolean);
 			const filter =
@@ -47,12 +54,17 @@ export function createMemberGetWfTool(
 						}
 					: undefined;
 			const effectiveFormat = params.format ?? "text";
+			const mergedInclude: GetWfIncludeItem[] | undefined =
+				params.deliverables === true
+					? [...new Set<GetWfIncludeItem>([...(params.include ?? []), "deliverables"])]
+					: params.include;
+			const rawSection = params.section === "assigned" || params.section === "plan" ? undefined : params.section;
 			const text = await readWorkflows(
 				wfId,
-				params.section,
+				rawSection,
 				filter,
 				effectiveFormat,
-				params.include,
+				mergedInclude,
 				wfIds,
 				params.detail,
 				params.maxChars,

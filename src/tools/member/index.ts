@@ -60,7 +60,7 @@ export function createMemberTools(
 	return [
 		...(tools.includes("create_wf") ? [createMemberCreateWfTool(generation, emit, callHost)] : []),
 		...(tools.includes("update_wf") ? [createMemberUpdateWfTool(generation, emit, callHost)] : []),
-		...(tools.includes("get_wf") ? [createMemberGetWfTool(readTasks)] : []),
+		...(tools.includes("get_wf") ? [createMemberGetWfTool(readTasks, role)] : []),
 		...(tools.includes("finish_wf") ? [createMemberFinishWfTool(generation, emit, callHost)] : []),
 		...(tools.includes("plan")
 			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone, getLanguage, callHost)]

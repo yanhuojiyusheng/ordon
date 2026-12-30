@@ -91,7 +91,7 @@ export function summarizeTaskProfileMetrics(
  */
 export function getMemberProfilesTextForHost(
 	host: RuntimeHost,
-	options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
+	options: { member?: string; module?: string; detailed?: boolean; lang?: "en" | "zh"; includeAll?: boolean } = {},
 ): string {
 	host.reload();
 	const team = host.team;
@@ -184,7 +184,7 @@ export function getMemberProfilesTextForHost(
 
 	return formatMemberProfilesView(subjects, store, {
 		moduleFilter: options.module,
-		detailed: false,
+		detailed: options.detailed === true,
 		lang,
 	});
 }
@@ -323,6 +323,7 @@ export function getTaskTextForHost(
 		section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
 		member?: string;
 		module?: string;
+		detailed?: boolean;
 		lang?: "en" | "zh";
 		/** Tier-2 overview mode: fold plain `available` members already summarized in `[ORG]` and suppress empty `[ASSIGNED TASKS]`. */
 		compactOverview?: boolean;
@@ -336,6 +337,7 @@ export function getTaskTextForHost(
 		return getMemberProfilesTextForHost(host, {
 			member: options.member,
 			module: options.module,
+			detailed: options.detailed,
 			lang: "en",
 			includeAll: false,
 		});

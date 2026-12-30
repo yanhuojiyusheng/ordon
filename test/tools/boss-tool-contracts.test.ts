@@ -25,11 +25,14 @@ import {
 	bossGetWfParametersSchema,
 	bossUpdateWfParametersSchema,
 	EDGE_DSL_GRAMMAR,
+	leafGetWfParametersSchema,
 	memberCreateWfParametersSchema,
 	memberFinishWfParametersSchema,
 	memberGetWfParametersSchema,
 	memberUpdateWfParametersSchema,
+	ownerGetWfParametersSchema,
 	prepareCreateWfArguments,
+	prepareGetWfArguments,
 	prepareUpdateWfArguments,
 	WF_REF_GRAMMAR,
 } from "../../src/tools/wf-schema.ts";
@@ -402,7 +405,43 @@ describe("render-result-context-is-error", () => {
 						`${role} tool "${def.name}" description (${def.description.length} chars) exceeds 600-char anti-truncation cap`,
 					).toBeLessThanOrEqual(600);
 				}
+				const getWfDef = memberDefs.find((d) => d.name === "get_wf");
+				expect(getWfDef).toBeDefined();
+				const getWfKeys = Object.keys(
+					((getWfDef?.parameters as unknown as { properties?: Record<string, unknown> })?.properties ?? {}),
+				).sort();
+				if (role === "manager") {
+					expect(getWfKeys).toEqual(["deliverables", "detail", "format", "section", "wfId"]);
+				} else {
+					expect(getWfKeys).toEqual(["deliverables", "detail", "format", "wfId"]);
+				}
 			}
+
+			// Role-layered get_wf schemas stay minimal, and prepareGetWfArguments self-heals common model mistakes.
+			expect(Object.keys(ownerGetWfParametersSchema.properties).sort()).toEqual([
+				"deliverables",
+				"detail",
+				"format",
+				"section",
+				"wfId",
+			]);
+			expect(Object.keys(leafGetWfParametersSchema.properties).sort()).toEqual([
+				"deliverables",
+				"detail",
+				"format",
+				"wfId",
+			]);
+			expect(prepareGetWfArguments({ wfId: "wf-1", detail: "json" })).toEqual({ wfId: "wf-1", format: "json" });
+			expect(prepareGetWfArguments({ wfId: "wf-1", detail: "definition" })).toEqual({ wfId: "wf-1", detail: "full" });
+			expect(prepareGetWfArguments({ wfId: "wf-1", include: ["deliverables"] })).toEqual({
+				wfId: "wf-1",
+				deliverables: true,
+			});
+			expect(prepareGetWfArguments({ section: "assigned" })).toEqual({});
+			expect(prepareGetWfArguments({ section: "all" })).toEqual({});
+			expect(prepareGetWfArguments({ section: "ready" })).toEqual({ section: "decisions" });
+			expect(prepareGetWfArguments({ section: "changes" })).toEqual({ section: "decisions" });
+			expect(prepareGetWfArguments({ section: "decisions" }, { leaf: true })).toEqual({});
 		});
 
 		it("types every string enum across all registered Boss and Member tool schemas and preserves accepted values", () => {

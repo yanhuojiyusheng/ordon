@@ -617,108 +617,143 @@ export type GetWfDetailLevel = (typeof GET_WF_DETAIL_VALUES)[number];
 export const GET_WF_MIN_MAX_CHARS = 400;
 export const GET_WF_MAX_MAX_CHARS = 32_000;
 
-export const bossGetWfParametersSchema = Type.Object({
+export type GetWfSection =
+	| "all"
+	| "assigned"
+	| "changes"
+	| "plan"
+	| "ready"
+	| "decisions"
+	| "profiles"
+	| "capabilities"
+	| "templates";
+
+/** Minimal 4-param `get_wf` schema for leaf roles (`worker` / `reviewer` / `explorer`). */
+const _leafGetWfRawSchema = Type.Object({
 	wfId: Type.Optional(
 		Type.String({
-			description:
-				'Inspect one workflow ("wf-xxxx") or a single node ("wf-xxxx/<nodeId>" / "wf-xxxx#<nodeId>") for targeted triage',
-		}),
-	),
-	wfIds: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			minItems: 1,
-			description:
-				'Ordered batch lookup of live or archived workflow IDs (mutually exclusive with wfId; plain reads report unknown/inaccessible IDs in `missing`, while include=["integration"] stays strict fail-closed; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
-		}),
-	),
-	section: Type.Optional(
-		stringEnum(["all", "assigned", "changes", "plan", "ready", "decisions", "profiles", "capabilities", "templates"], {
-			description:
-				'Without wfId: assigned (default), changes (incremental delta since last overview/decisions/changes read), ready (settlement dossiers: diff, checks, eval, drift & overlaps), decisions (one-shot triage dashboard: team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies for fromWfId), plan, profiles, capabilities, or all',
-		}),
-	),
-	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
-	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
-	format: Type.Optional(
-		stringEnum(["text", "json", "definition"], {
-			description:
-				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
+			description: 'Inspect one visible workflow ("wf-xxxx") or single node ("wf-xxxx/<nodeId>"); omit to list your current/queued tasks',
 		}),
 	),
 	detail: Type.Optional(
 		stringEnum([...GET_WF_DETAIL_VALUES], {
-			description:
-				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
+			description: 'Verbosity: "compact", "standard" (default), or "full"',
 		}),
 	),
-	maxChars: Type.Optional(
-		Type.Integer({
-			minimum: GET_WF_MIN_MAX_CHARS,
-			maximum: GET_WF_MAX_MAX_CHARS,
-			description:
-				"Optional output budget (400..32000 chars): text truncates cleanly by section priority; json degrades structurally (strips bodies -> rosters -> node details) while staying 100% valid JSON",
+	deliverables: Type.Optional(
+		Type.Boolean({
+			description: "Include deliverable bodies and structured fields",
 		}),
 	),
-	include: Type.Optional(
-		Type.Array(stringEnum([...GET_WF_INCLUDE_VALUES]), {
-			description:
-				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
+	format: Type.Optional(
+		stringEnum(["text", "json"], {
+			description: 'Output format: "text" (default) or "json" (structured object in codemode)',
 		}),
 	),
 });
 
-export const memberGetWfParametersSchema = Type.Object({
+export const leafGetWfParametersSchema = Type.Unsafe<MemberGetWfParams>(_leafGetWfRawSchema) as ReturnType<
+	typeof Type.Unsafe<MemberGetWfParams>
+> & { properties: typeof _leafGetWfRawSchema.properties };
+
+const _ownerGetWfRawSchema = Type.Object({
 	wfId: Type.Optional(
 		Type.String({
-			description:
-				'Inspect one owned workflow ("wf-xxxx"), single node ("wf-xxxx/<nodeId>"), step assignment, or direct parent',
-		}),
-	),
-	wfIds: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			minItems: 1,
-			description:
-				'Ordered batch lookup of visible live or archived workflow IDs (mutually exclusive with wfId; plain reads report unknown/inaccessible IDs in `missing`, while include=["integration"] stays strict fail-closed; ideal in codemode with format="json" and include=["deliverables","diff","integration"])',
+			description: 'Inspect one workflow ("wf-xxxx") or single node ("wf-xxxx/<nodeId>"); omit for overview',
 		}),
 	),
 	section: Type.Optional(
-		stringEnum(["all", "changes", "ready", "decisions", "profiles", "capabilities", "templates"], {
+		stringEnum(["decisions", "profiles"], {
 			description:
-				'Without wfId: all (default), changes (incremental delta since last all/decisions/changes read), ready (managers: settlement dossiers), decisions (managers: one-shot triage dashboard of team capacity, blockers, ready deliveries, bg_tasks & recent changes; detail="compact" for concise view), templates (reusable recent topologies in scope for fromWfId), profiles, or capabilities',
-		}),
-	),
-	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
-	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
-	format: Type.Optional(
-		stringEnum(["text", "json", "definition"], {
-			description:
-				'Output format: "text" (default, string), "json" (structured scoped snapshot; resolves directly to an object in codemode), or "definition" (owner-only static create_wf definition for wfId; resolves to an object in codemode)',
+				'Without wfId: omit for active workflow list, "decisions" (triage dashboard: capacity, blockers, ready deliveries, recent changes), or "profiles" (member history & familiar modules; detail="full" expands)',
 		}),
 	),
 	detail: Type.Optional(
 		stringEnum([...GET_WF_DETAIL_VALUES], {
-			description:
-				'Output verbosity: "compact" (1-line triage summary / flat JSON without node lists), "standard" (default: deduplicated, folds long boards/notes/stale checks), or "full" (expands boards, notes, full node briefs, and all verification rows)',
+			description: 'Verbosity: "compact", "standard" (default), or "full"',
 		}),
 	),
-	maxChars: Type.Optional(
-		Type.Integer({
-			minimum: GET_WF_MIN_MAX_CHARS,
-			maximum: GET_WF_MAX_MAX_CHARS,
-			description:
-				"Optional output budget (400..32000 chars): text truncates cleanly by section priority; json degrades structurally while staying 100% valid JSON",
+	deliverables: Type.Optional(
+		Type.Boolean({
+			description: "Include deliverable bodies and structured fields",
 		}),
 	),
-	include: Type.Optional(
-		Type.Array(stringEnum([...GET_WF_INCLUDE_VALUES]), {
-			description:
-				'Opt-in read-only enrichments: "deliverables" (deliverable bodies + structured fields), "diff" (worktree diff & drift stats across all live workflows), "integration" (zero-side-effect git merge-tree conflict preview)',
+	format: Type.Optional(
+		stringEnum(["text", "json"], {
+			description: 'Output format: "text" (default) or "json" (structured object in codemode)',
 		}),
 	),
 });
 
-export type BossGetWfParams = Static<typeof bossGetWfParametersSchema>;
-export type MemberGetWfParams = Static<typeof memberGetWfParametersSchema>;
+/** Isomorphic 5-param `get_wf` schema for orchestrators (`boss` and sitting `manager`). */
+export const ownerGetWfParametersSchema = Type.Unsafe<BossGetWfParams>(_ownerGetWfRawSchema) as ReturnType<
+	typeof Type.Unsafe<BossGetWfParams>
+> & { properties: typeof _ownerGetWfRawSchema.properties };
+
+export const bossGetWfParametersSchema = ownerGetWfParametersSchema;
+export const memberGetWfParametersSchema = ownerGetWfParametersSchema;
+
+/**
+ * Full internal parameter shape accepted by `OrdonRuntime.getWfText` and disk readers (retains legacy internal
+ * fields alongside the slimmed model-facing `ownerGetWfParametersSchema` / `leafGetWfParametersSchema`).
+ */
+export interface BossGetWfParams {
+	wfId?: string;
+	wfIds?: string[];
+	section?: GetWfSection;
+	member?: string;
+	module?: string;
+	format?: "text" | "json" | "definition";
+	detail?: GetWfDetailLevel;
+	maxChars?: number;
+	include?: GetWfIncludeItem[];
+	deliverables?: boolean;
+}
+export type MemberGetWfParams = BossGetWfParams;
+
+/**
+ * Pre-validation compatibility & self-healing shim for `get_wf`:
+ * - self-heals `detail: "json"` -> `format: "json"` and `detail: "definition"` -> `detail: "full"`;
+ * - maps legacy `include: ["deliverables"]` -> `deliverables: true`;
+ * - maps legacy `section: "assigned" | "all"` -> omitted default overview, and `section: "ready" | "changes"` -> `"decisions"`.
+ */
+export function prepareGetWfArguments(
+	args: unknown,
+	options: { leaf?: boolean } = {},
+): Record<string, unknown> {
+	if (!args || typeof args !== "object" || Array.isArray(args)) {
+		return args as Record<string, unknown>;
+	}
+	const out: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+	if (typeof out.detail === "string") {
+		const d = out.detail.trim().toLowerCase();
+		if (d === "json") {
+			if (out.format === undefined) out.format = "json";
+			delete out.detail;
+		} else if (d === "definition") {
+			out.detail = "full";
+		}
+	}
+	if (Array.isArray(out.include)) {
+		if (out.include.includes("deliverables") && out.deliverables === undefined) {
+			out.deliverables = true;
+		}
+		const nonDeliverables = out.include.filter((item) => item !== "deliverables");
+		if (nonDeliverables.length === 0) delete out.include;
+	}
+	if (typeof out.section === "string") {
+		const sec = out.section.trim().toLowerCase();
+		if (sec === "assigned" || sec === "all") {
+			delete out.section;
+		} else if (sec === "ready" || sec === "changes") {
+			if (options.leaf) delete out.section;
+			else out.section = "decisions";
+		} else if (options.leaf) {
+			delete out.section;
+		}
+	}
+	return out;
+}
 
 /**
  * Codemode programmatic output schema for `get_wf`:
@@ -954,15 +989,24 @@ export function finishWfToolDocs(scope: WfToolScope): { description: string; pro
 			};
 }
 
-export function getWfToolDocs(scope: WfToolScope): { description: string; promptSnippet: string } {
+export function getWfToolDocs(scope: WfToolScope | "leaf"): { description: string; promptSnippet: string } {
+	if (scope === "leaf") {
+		return {
+			description:
+				"[model + codemode] Inspect your current/queued tasks or one visible workflow/node via wfId (set deliverables=true for bodies; codemode: tools.getWf(...)).",
+			promptSnippet: "Inspect your tasks or one visible workflow/node (wfId, detail, deliverables, format).",
+		};
+	}
 	return scope === "boss"
 		? {
-				description: "[model + codemode] Inspect live workflows, queues, team plans, capabilities, or member profiles (codemode: tools.getWf(...)).",
-				promptSnippet: "Inspect workflows, queues, plans, capabilities, or member profiles.",
+				description:
+					'[model + codemode] Inspect active workflows, one wfId/node, triage dashboard (section="decisions"), or member profiles & familiar modules (section="profiles"); codemode: tools.getWf(...).',
+				promptSnippet: "Inspect workflows, triage dashboard (decisions), or member profiles.",
 			}
 		: {
-				description: "[model + codemode] Inspect your assignments, owned workflows, queues, capabilities, or visible member profiles (codemode: tools.getWf(...)).",
-				promptSnippet: "Inspect assignments, owned workflows, queues, capabilities, or visible member profiles.",
+				description:
+					'[model + codemode] Inspect owned/visible workflows, one wfId/node, department triage dashboard (section="decisions"), or visible member profiles (section="profiles"); codemode: tools.getWf(...).',
+				promptSnippet: "Inspect department workflows, triage dashboard (decisions), or visible member profiles.",
 			};
 }
 

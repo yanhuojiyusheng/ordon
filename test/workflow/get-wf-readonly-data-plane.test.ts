@@ -11,6 +11,7 @@ import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
 import { formatPoolHeldBySummary, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
 import { computeWorktreeContentFingerprint, probeWorktreeCleanState } from "../../src/workflow/worktree-fingerprint.js";
@@ -1554,5 +1555,94 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		});
 		expect(held).toBe("1 active bg_task");
 		expect(held).not.toContain("running bg_task");
+	});
+
+	it("allows reviewers and non-independent explorers to read same-tier archived workflows while isolating active independent explorers and cross-dept scopes", async () => {
+		const dir = initRepo();
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "rev_root", codename: "Mei", role: "reviewer", department: "" },
+			{ name: "exp_root", codename: "Scout", role: "explorer", department: "" },
+			{ name: "w_root", codename: "Ada", role: "worker", department: "" },
+			{ name: "mgr_eng", codename: "Lead", role: "manager", department: "eng" },
+			{ name: "rev_eng", codename: "Kai", role: "reviewer", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-arch-root",
+			name: "Root archived fix",
+			owner: "boss",
+			ownerDepartment: "",
+			status: "completed",
+			round: 1,
+			reworkCount: 0,
+			nodeCount: 1,
+			edgeCount: 0,
+			contributors: ["w_root"],
+			createdAt: now - 5_000,
+			finishedAt: now - 1_000,
+			nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1, outputSummary: "Fixed root bug" }],
+		});
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-arch-eng",
+			name: "Eng archived fix",
+			owner: "mgr_eng",
+			ownerDepartment: "eng",
+			status: "completed",
+			round: 1,
+			reworkCount: 0,
+			nodeCount: 1,
+			edgeCount: 0,
+			contributors: [],
+			createdAt: now - 5_000,
+			finishedAt: now - 1_000,
+			nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1, outputSummary: "Fixed eng bug" }],
+		});
+
+		// 1) Boss-direct reviewer reads Boss archived wf, but is blocked from eng archived wf with an explicit scope error.
+		expect(readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "wf-arch-root")).toContain("Root archived fix");
+		expect(readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "wf-arch-eng")).toContain("outside your visibility scope");
+
+		// 2) Eng reviewer reads eng archived wf, but is blocked from Boss archived wf.
+		expect(readMemberTasksFromDisk(paths.root, "rev_eng", "reviewer", "wf-arch-eng")).toContain("Eng archived fix");
+		expect(readMemberTasksFromDisk(paths.root, "rev_eng", "reviewer", "wf-arch-root")).toContain("outside your visibility scope");
+
+		// 3) Ordinary worker stays blocked from archived workflows it does not own.
+		expect(readMemberTasksFromDisk(paths.root, "w_root", "worker", "wf-arch-root")).toContain("outside your visibility scope");
+
+		// 4) Non-independent explorer reads same-tier archived wf; once holding an active `independent: true` task it is strictly isolated.
+		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-root")).toContain("Root archived fix");
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					"t-ind-1",
+					{
+						taskId: "t-ind-1",
+						target: "exp_root",
+						assigner: "boss",
+						assignerLabel: "boss",
+						text: "Clean-room acceptance",
+						reportPath: "",
+						state: "active",
+						readOnly: true,
+						independent: true,
+						createdAt: now,
+					},
+				],
+			]),
+		);
+		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-root")).toContain("outside your visibility scope");
+
+		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
+		runtimes.push(rt);
+		expect(rt.getWfText("rev_root", { wfId: "wf-arch-root", deliverables: true })).toContain("Root archived fix");
+		expect(rt.getWfText("exp_root", { wfId: "wf-arch-root" })).toContain("outside your visibility scope");
 	});
 });

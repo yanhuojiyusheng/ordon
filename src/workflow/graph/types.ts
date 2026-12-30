@@ -168,6 +168,7 @@ export interface WorkflowEngineHooks {
 		section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
 		member?: string;
 		module?: string;
+		detailed?: boolean;
 		compactOverview?: boolean;
 		excludeWorkflowIds?: ReadonlySet<string>;
 	}): string;

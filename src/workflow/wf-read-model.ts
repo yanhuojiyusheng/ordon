@@ -149,7 +149,12 @@ export function resolveWorkflowEffectiveActor(team: TeamLike, wf: WorkflowOwnerL
  *   descendant department they currently backstop (`actingVacantDepts`).
  * - Any participant (direct target, `assignedMember`, or member of a targeted pool) may view a workflow.
  */
-export function computeActorReadScope(team: TeamLike, actor: string, explicitRole?: string): ActorReadScope {
+export function computeActorReadScope(
+	team: TeamLike,
+	actor: string,
+	explicitRole?: string,
+	options?: { hasActiveIndependentTask?: boolean },
+): ActorReadScope {
 	const isBoss = actor === "boss";
 	const selfMeta = isBoss ? undefined : team.members?.[actor];
 	const role = isBoss ? "boss" : (explicitRole ?? selfMeta?.role ?? "member");
@@ -192,8 +197,14 @@ export function computeActorReadScope(team: TeamLike, actor: string, explicitRol
 	};
 
 	const canViewArchivedWorkflow = (wf: ArchivedWorkflowVisibilityLike): boolean => {
-		// Preserve strict owner-isolation for archived workflow history (Boss + owning/acting-vacant Manager only).
-		return canOwnWorkflow(wf);
+		if (canOwnWorkflow(wf)) return true;
+		// Allow reviewers (and non-independent explorers) to inspect archived workflows in their direct superior's tier
+		// so post-merge follow-up audits stay on `get_wf`; active clean-room `independent: true` explorers remain isolated.
+		if (role === "reviewer" || (role === "explorer" && options?.hasActiveIndependentTask !== true)) {
+			const dept = (wf.ownerDepartment ?? "").trim();
+			return dept === ownerDept;
+		}
+		return false;
 	};
 
 	return {

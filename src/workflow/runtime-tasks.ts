@@ -634,7 +634,7 @@ export class TaskController {
 	}
 
 	getMemberProfilesText(
-		options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
+		options: { member?: string; module?: string; detailed?: boolean; lang?: "en" | "zh"; includeAll?: boolean } = {},
 	): string {
 		return getMemberProfilesTextForHost(this.host, options);
 	}
@@ -650,6 +650,7 @@ export class TaskController {
 			section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
 			member?: string;
 			module?: string;
+			detailed?: boolean;
 			lang?: "en" | "zh";
 			compactOverview?: boolean;
 			excludeWorkflowIds?: ReadonlySet<string>;

@@ -75,6 +75,7 @@ export interface DiskTaskRecord {
 	worktreeId?: string;
 	reportPath?: string;
 	readOnly?: boolean;
+	independent?: boolean;
 	reportedDone?: boolean;
 	requireVerdict?: boolean;
 	reworkCount?: number;
