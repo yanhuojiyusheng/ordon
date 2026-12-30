@@ -608,15 +608,15 @@ it("facts: deliver-closed tasks record the formal deliverable summary rather tha
 	rt.pool.insert = async () => "";
 	rt.pool.setContext = async () => {};
 
-	const taskIdsByMember = new Map<string, string>();
 	rt.pool.runTask = async (member) => {
-		const taskId = taskIdsByMember.get(member)!;
+		const taskId = [...rt.assignedTasks.values()].find((rec) => rec.target === member)?.taskId;
+		expect(taskId, `assigned task must already exist before runTask executes for ${member}`).toBeTruthy();
 		if (member === "e1") {
-			await rt.handleMemberRpc("e1", {
+			const res = await rt.handleMemberRpc("e1", {
 				kind: "deliver",
 				requestId: "del-e1",
 				generation: 1,
-				taskId,
+				taskId: taskId!,
 				fields: {
 					summary: "Confirmed zero dangling focus references after fire and recall.",
 					verification: "vitest run runtime-focus-lifecycle (12/12 passed)",
@@ -624,27 +624,27 @@ it("facts: deliver-closed tasks record the formal deliverable summary rather tha
 				body: "## Summary\n\nConfirmed zero dangling focus references after fire and recall.\n\n## Verification\n\nvitest run runtime-focus-lifecycle (12/12 passed)",
 				expectedVersion: 1,
 			});
+			expect(res.ok, res.text).toBe(true);
 			return { status: "done", text: "I'll start by orienting myself in the repo and reading the task context." };
 		}
-		await rt.handleMemberRpc("e2", {
+		const res = await rt.handleMemberRpc("e2", {
 			kind: "deliver",
 			requestId: "del-e2",
 			generation: 1,
-			taskId,
+			taskId: taskId!,
 			fields: {
 				summary: "Verified pool queue handoff under same-batch replacement.",
 			},
 			body: "## Summary\n\nVerified pool queue handoff under same-batch replacement.",
 			expectedVersion: 1,
 		});
+		expect(res.ok, res.text).toBe(true);
 		return { status: "done", text: "" };
 	};
 
 	try {
 		const t1 = await rt.createTask("e1", "Inspect focus cleanup paths", "boss", undefined, { readOnly: true });
-		taskIdsByMember.set("e1", t1.taskId);
 		const t2 = await rt.createTask("e2", "Inspect pool replacement handoff", "boss", undefined, { readOnly: true });
-		taskIdsByMember.set("e2", t2.taskId);
 		await rt.settlePending(5_000);
 
 		const facts = readFacts(paths);

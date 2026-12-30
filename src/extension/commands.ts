@@ -1234,6 +1234,9 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 
 	const scopeConfigOf = (scope?: ConfigScope): OrdonConfig => {
 		if (!scope) return fullConfigOf(runtime.config);
+		if (scope === "team" || (!isNamedTeam && scope === "project" && !existsSync(runtime.paths.config))) {
+			return fullConfigOf(runtime.config);
+		}
 		try {
 			return fullConfigOf(loadConfigForScope(runtime.paths, scope).config);
 		} catch {
@@ -1243,14 +1246,15 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 
 	const head = (rest[0] ?? "").toLowerCase();
 	if (head === "--plain" || head === "plain" || head === "list" || head === "show") {
-		let scope: ConfigScope = defaultScope;
+		let explicitScope: ConfigScope | undefined;
 		for (const token of rest.slice(1)) {
-			if (token === "--global" || token === "-g") scope = "global";
-			else if (token === "--project" || token === "-p") scope = "project";
-			else if (token === "--team" || token === "-t") scope = "team";
+			if (token === "--global" || token === "-g") explicitScope = "global";
+			else if (token === "--project" || token === "-p") explicitScope = "project";
+			else if (token === "--team" || token === "-t") explicitScope = "team";
 		}
-		const path = resolveConfigScopePath(runtime.paths, scope);
-		const text = formatSettingsSummary(scopeConfigOf(scope), path);
+		const targetScope = explicitScope ?? defaultScope;
+		const path = resolveConfigScopePath(runtime.paths, targetScope);
+		const text = formatSettingsSummary(explicitScope ? scopeConfigOf(explicitScope) : fullConfigOf(runtime.config), path);
 		notify(ctx, text, "info");
 		if (ctx.hasUI === false) process.stderr.write(`${text}\n`);
 		return;
