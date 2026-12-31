@@ -122,7 +122,8 @@ it("rack-subprocess: release-dir detaches a real child's session so a later stat
 	}
 });
 
-it("rack-subprocess: SIGTERM releases the live session's worktree checkout lock and exits 0, a second SIGTERM changing nothing", async () => {
+it("rack-subprocess: SIGTERM releases the live session's worktree checkout lock and exits 0, a second SIGTERM changing nothing", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("win32 does not deliver catchable SIGTERM signals");
 	const { pool, rack, close } = await bootMember("sigterm");
 	// A real git worktree: `spawnSession` opens the checkout lock only when `<cwd>/.git` really exists, so a plain directory would pass the check vacuously.
 	const repo = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-rack-subprocess-sigterm-repo-")));

@@ -737,8 +737,8 @@ export function readContainedDeliverableBody(
 	try {
 		const st = lstatSync(cleanPath);
 		if (st.isSymbolicLink() || !st.isFile()) return undefined;
-		const resolvedFile = realpathSync(cleanPath);
-		const resolvedRoot = realpathSync(membersRoot);
+		const resolvedFile = realpathSync.native(cleanPath);
+		const resolvedRoot = realpathSync.native(membersRoot);
 		if (!resolvedFile.startsWith(`${resolvedRoot}${sep}`)) return undefined;
 		return readDeliverableDocumentBody(resolvedFile, maxChars);
 	} catch {
@@ -947,8 +947,8 @@ export function verifyDeliverableFile(
 	let resolvedFile: string;
 	let resolvedRoot: string;
 	try {
-		resolvedFile = realpathSync(filePath);
-		resolvedRoot = realpathSync(options.membersRoot);
+		resolvedFile = realpathSync.native(filePath);
+		resolvedRoot = realpathSync.native(options.membersRoot);
 	} catch {
 		return { ok: false, reason: "cannot be resolved on disk" };
 	}

@@ -213,7 +213,7 @@ it("crash-log: appendCrashLog writes structured crash records, rotates when over
 		);
 		expect(silent, "an unwritable path should silently degrade and return undefined").toBe(undefined);
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
@@ -304,7 +304,7 @@ it("crash-log: extractErrorHeadline accurately extracts the first error line, an
 	} finally {
 		if (prevEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
 		else process.env.PI_ORDON_CRASH_LOG = prevEnv;
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
@@ -448,7 +448,7 @@ it("crash-log: captures stderr into the global crash log when a rack child exits
 		pool.shutdown();
 		if (prevEnv === undefined) delete process.env.PI_ORDON_CRASH_LOG;
 		else process.env.PI_ORDON_CRASH_LOG = prevEnv;
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
@@ -489,7 +489,7 @@ it("crash-log: M13 - credentials in summary/detail/error must be redacted before
 			`the error reason and stack must be preserved verbatim:\n${content}`,
 		).toBeTruthy();
 	} finally {
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 

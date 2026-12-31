@@ -27,7 +27,6 @@ const runtimeInner = (target: unknown) => peek<RuntimeInternals>(target);
 const feedInner = (target: unknown) => peek<FeedInternals>(target);
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { UUID_RE, fakeTheme, makeTeamFixture, makeSnapshotSource } from "./_view-helpers.js";
 
 it("view/tasks-persistence: in-flight and done/stopped history survives restart and keeps dispatch direction", async () => {
@@ -856,7 +855,7 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 	const WINDOW_BUDGET_MS = 3_000;
 	const HOLD_AFTER_GO_MS = 40;
 	// Child processes run the latest `src/` sources directly (`--experimental-strip-types` + ts-loader), with no build artifacts.
-	const loaderPath = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
+	const loaderPath = new URL("../helpers/ts-loader.mjs", import.meta.url).href;
 	const feedUrl = new URL("../../src/tui/view/feed.ts", import.meta.url).href;
 	const childScript = [
 		'import { existsSync, writeFileSync } from "node:fs";',

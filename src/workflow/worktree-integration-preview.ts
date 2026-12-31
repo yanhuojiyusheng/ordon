@@ -549,7 +549,7 @@ export interface IntegrationTargetItem {
 function canonicalizeDir(dir: string): string {
 	const abs = resolve(dir);
 	try {
-		return realpathSync(abs);
+		return realpathSync.native(abs);
 	} catch {
 		return abs;
 	}

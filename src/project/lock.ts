@@ -157,7 +157,7 @@ const LOCK_BUSY = Symbol("lock-busy");
 function canonicalLockKey(target: string): string {
 	const abs = resolve(target);
 	try {
-		return realpathSync(abs);
+		return realpathSync.native(abs);
 	} catch {
 		const suffix: string[] = [];
 		let cur = abs;
@@ -167,7 +167,7 @@ function canonicalLockKey(target: string): string {
 			suffix.unshift(basename(cur));
 			cur = parent;
 			try {
-				return join(realpathSync(cur), ...suffix);
+				return join(realpathSync.native(cur), ...suffix);
 			} catch {
 				// Keep walking up until an existing ancestor is found.
 			}

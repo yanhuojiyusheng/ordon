@@ -224,7 +224,7 @@ export function copyTemplateRepoInto(destDir: string, options: TemplateRepoOptio
  * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
  */
 export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
 	copyTemplateRepoInto(dir, options);
 	return trackTempDir(dir);
 }
@@ -234,7 +234,7 @@ export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}
  * up automatically when the test ends.
  */
 export function freshProject(tag: string): { dir: string; paths: OrdonPaths; team: Team } {
-	const dir = trackTempDir(realpathSync(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
+	const dir = trackTempDir(realpathSync.native(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };
@@ -264,7 +264,7 @@ export async function cleanupTracked(options: { keepTempDirs?: boolean } = {}): 
 	if (!options.keepTempDirs) {
 		for (const dir of tempDirs) {
 			try {
-				rmSync(dir, { recursive: true, force: true });
+				rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 			} catch (error) {
 				failures.push(`temp dir cleanup failed ${dir}: ${error instanceof Error ? error.message : String(error)}`);
 			}

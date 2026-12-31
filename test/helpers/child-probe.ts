@@ -8,10 +8,9 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { trackChild } from "./fixture.ts";
 
-const loaderPath = fileURLToPath(new URL("./ts-loader.mjs", import.meta.url));
+const loaderPath = new URL("./ts-loader.mjs", import.meta.url).href;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 export interface ProbeResult {

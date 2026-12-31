@@ -1161,9 +1161,9 @@ function legacySessionWithinTeam(paths: Pick<OrdonPaths, "root">, candidate: str
 	let sessionsReal: string;
 	let fileReal: string;
 	try {
-		teamReal = realpathSync(teamRoot);
-		sessionsReal = realpathSync(sessionsDir);
-		fileReal = realpathSync(candidate);
+		teamReal = realpathSync.native(teamRoot);
+		sessionsReal = realpathSync.native(sessionsDir);
+		fileReal = realpathSync.native(candidate);
 	} catch {
 		return false;
 	}
@@ -1485,7 +1485,7 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
 	let probe = candidate;
 	while (true) {
 		try {
-			return realpathSync(probe);
+			return realpathSync.native(probe);
 		} catch (error) {
 			const code = (error as { code?: string }).code;
 			// `ENOTDIR` means an ancestor is a plain file (e.g. a deliverables directory blocked on purpose): climb past it
@@ -1519,14 +1519,14 @@ function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded
 	if (!strictlyWithin(membersRoot, candidate)) return false;
 	let membersReal: string;
 	try {
-		membersReal = realpathSync(membersRoot);
+		membersReal = realpathSync.native(membersRoot);
 	} catch (error) {
 		if ((error as { code?: string }).code !== "ENOENT") return false;
 		return realPathOfExistingAncestor(membersRoot) !== undefined;
 	}
 	let teamReal: string;
 	try {
-		teamReal = realpathSync(resolve(paths.root));
+		teamReal = realpathSync.native(resolve(paths.root));
 	} catch {
 		return false;
 	}
@@ -1544,7 +1544,7 @@ function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded
 		return ancestor !== undefined && (ancestor === membersReal || strictlyWithin(membersReal, ancestor));
 	}
 	try {
-		const candidateReal = realpathSync(candidate);
+		const candidateReal = realpathSync.native(candidate);
 		return candidateReal !== membersReal && strictlyWithin(membersReal, candidateReal);
 	} catch {
 		return false;

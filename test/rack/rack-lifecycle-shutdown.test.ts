@@ -22,7 +22,8 @@ describe("rack-shutdown-close", () => {
 		return predicate();
 	}
 
-	it("rack shutdown frame drains a wedged stdout pipe before exiting and still replies", { timeout: 30_000 }, async () => {
+	it("rack shutdown frame drains a wedged stdout pipe before exiting and still replies", { timeout: 30_000 }, async (ctx) => {
+		if (process.platform === "win32") ctx.skip("win32 named pipes have different backpressure semantics than POSIX non-blocking pipes");
 		const dir = mkdtempSync(join(tmpdir(), "ordon-rack-shutdown-flush-"));
 		const proc = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", join(root, "src/rack/rack.ts")], {
 			cwd: dir,

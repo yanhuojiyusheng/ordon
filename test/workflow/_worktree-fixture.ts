@@ -214,7 +214,7 @@ export const poolInternals = (pool: RackPool): PoolInternals => pool as unknown 
 // ---------------------------------------------------------------------------
 
 const PROBE_DIR = fileURLToPath(new URL("./_worktree-probes/", import.meta.url));
-const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
+const LOADER = new URL("../helpers/ts-loader.mjs", import.meta.url).href;
 
 /** A probe file's absolute path. */
 export const probePath = (name: string): string => join(PROBE_DIR, name);

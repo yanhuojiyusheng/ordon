@@ -272,7 +272,7 @@ export function hasCheckoutOrIndexForSlug(root: string, slugName: string, teamNa
 export function canonicalDir(dir: string): string {
 	const abs = resolve(dir);
 	try {
-		return realpathSync(abs);
+		return realpathSync.native(abs);
 	} catch {
 		return abs;
 	}

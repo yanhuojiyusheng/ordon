@@ -101,7 +101,7 @@ afterEach(() => {
 });
 
 /** Run a `.ts` file directly in a child process: strip-types + the `.js`->`.ts` resolution fallback inside `src/` (same loader as `test/helpers/child-probe`). */
-const LOADER = fileURLToPath(new URL("../helpers/ts-loader.mjs", import.meta.url));
+const LOADER = new URL("../helpers/ts-loader.mjs", import.meta.url).href;
 const SRC_ROOT = fileURLToPath(new URL("../../src", import.meta.url));
 
 it("receipts use the codename, not the internal name", async () => {

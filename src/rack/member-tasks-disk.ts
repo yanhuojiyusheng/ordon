@@ -1204,9 +1204,9 @@ function resolveDiskIndexProjectRoot(ordonRoot: string, rawRoot: unknown): strin
 	const candidate = typeof rawRoot === "string" && rawRoot.trim() ? resolve(ordonRoot, rawRoot.trim()) : undefined;
 	if (candidate) {
 		try {
-			const candidateReal = realpathSync(candidate);
+			const candidateReal = realpathSync.native(candidate);
 			if (!trusted) return candidate;
-			const trustedReal = realpathSync(trusted);
+			const trustedReal = realpathSync.native(trusted);
 			if (candidateReal === trustedReal) return candidate;
 			const rel = relative(candidateReal, trustedReal);
 			const containsProject = rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -1220,7 +1220,7 @@ function resolveDiskIndexProjectRoot(ordonRoot: string, rawRoot: unknown): strin
 
 export function canonicalDiskPath(dir: string): string {
 	try {
-		return realpathSync(dir);
+		return realpathSync.native(dir);
 	} catch {
 		return resolve(dir);
 	}
@@ -1307,9 +1307,9 @@ export function diskMemberPathInside(ordonRoot: string, candidate: string): stri
  */
 export function diskStatePathInside(ordonRoot: string, candidate: string): string | undefined {
 	try {
-		const stateReal = realpathSync(ordonRoot);
+		const stateReal = realpathSync.native(ordonRoot);
 		const resolved = resolve(ordonRoot, candidate);
-		const candidateReal = realpathSync(resolved);
+		const candidateReal = realpathSync.native(resolved);
 		const rel = relative(stateReal, candidateReal);
 		if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
 		return resolved;

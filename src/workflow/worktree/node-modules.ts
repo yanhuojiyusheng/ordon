@@ -144,7 +144,7 @@ function ensureIsolatedWorktreeCacheDirs(dstNm: string, pruneExistingSymlinks = 
 function resolveProjectedTarget(srcEntry: string, repoReal: string, checkoutReal: string): string | undefined {
 	if (!existsSync(srcEntry)) return undefined;
 	try {
-		const targetReal = realpathSync(srcEntry);
+		const targetReal = realpathSync.native(srcEntry);
 		const rel = relative(repoReal, targetReal);
 		if (rel === "") {
 			return checkoutReal;
@@ -426,8 +426,8 @@ export function projectWorktreeNodeModules(repo: string, checkoutPath: string): 
 	let repoReal: string;
 	let checkoutReal: string;
 	try {
-		repoReal = realpathSync(repo);
-		checkoutReal = realpathSync(checkoutPath);
+		repoReal = realpathSync.native(repo);
+		checkoutReal = realpathSync.native(checkoutPath);
 	} catch {
 		repoReal = resolve(repo);
 		checkoutReal = resolve(checkoutPath);

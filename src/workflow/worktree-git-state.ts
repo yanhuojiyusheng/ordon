@@ -102,7 +102,7 @@ export function verifyLinkedWorktreeGitIntegrity(
 	try {
 		const abs = resolve(dir);
 		if (!existsSync(abs)) return { ok: true };
-		realDir = realpathSync(abs);
+		realDir = realpathSync.native(abs);
 	} catch {
 		return { ok: true };
 	}
@@ -175,7 +175,7 @@ export function verifyLinkedWorktreeGitIntegrity(
 				reasonZh: `拒绝执行 git：工作树 gitdir ${candidateAbs} 必须是非符号链接目录`,
 			};
 		}
-		gitDirReal = realpathSync(candidateAbs);
+		gitDirReal = realpathSync.native(candidateAbs);
 	} catch {
 		return {
 			ok: false,
@@ -209,10 +209,10 @@ export function verifyLinkedWorktreeGitIntegrity(
 
 	if (inferredRoot) {
 		try {
-			const rootGitPath = join(realpathSync(resolve(inferredRoot)), ".git");
+			const rootGitPath = join(realpathSync.native(resolve(inferredRoot)), ".git");
 			const rootGitSt = lstatSync(rootGitPath);
 			if (!rootGitSt.isSymbolicLink() && rootGitSt.isDirectory()) {
-				const rootGitReal = realpathSync(rootGitPath);
+				const rootGitReal = realpathSync.native(rootGitPath);
 				if (expectedCommonGitDir !== rootGitReal) {
 					return {
 						ok: false,
@@ -246,7 +246,7 @@ export function verifyLinkedWorktreeGitIntegrity(
 		}
 		const backTargetDir = dirname(resolve(gitDirReal, backRaw));
 		if (existsSync(backTargetDir)) {
-			if (realpathSync(backTargetDir) !== realDir) {
+			if (realpathSync.native(backTargetDir) !== realDir) {
 				return {
 					ok: false,
 					reason: `refused to run git: worktree back-pointer ${backPtrFile} points to a different worktree (${backTargetDir}) instead of ${realDir}`,
@@ -279,7 +279,7 @@ export function verifyLinkedWorktreeGitIntegrity(
 			};
 		}
 		const commonRaw = readFileSync(commonPtrFile, "utf8").trim();
-		const commonReal = commonRaw ? realpathSync(resolve(gitDirReal, commonRaw)) : "";
+		const commonReal = commonRaw ? realpathSync.native(resolve(gitDirReal, commonRaw)) : "";
 		if (!commonReal || commonReal !== expectedCommonGitDir || isPathInsideDir(realDir, commonReal)) {
 			return {
 				ok: false,
