@@ -1383,7 +1383,11 @@ export function compileWorkflowComponents(
 		const fromId = validateNodeId(p.from);
 		const toId = validateNodeId(p.to);
 		if (!nodes[toId]) {
-			throw new Error(`Edge "${label}" references unknown target "${toId}".${suggest(toId, nodeOrder)}`);
+			const terminalHint =
+				toId === "return" || toId === "done" || toId === "end"
+					? ' Exit nodes return automatically to the workflow owner — omit edges to "return"/"done".'
+					: "";
+			throw new Error(`Edge "${label}" references unknown target "${toId}".${suggest(toId, nodeOrder)}${terminalHint}`);
 		}
 		const fromNode = nodes[fromId];
 		const externalSource = fromNode ? undefined : ctx.resolveExternalWf?.(fromId);

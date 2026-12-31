@@ -6,10 +6,11 @@ import { memberDeliverableFile, memberDeliverablesDir, reportFile, ordonPaths } 
 import { ROLE_TOOLS, type ClosingTurnSeal, type MemberRpcReply, type RackEvent, memberRpcCancelReply, memberRpcNotSentReply, sealClosingTurn, sealDeliveredTurn } from "../../src/rack/rack-protocol.ts";
 import { classifyTriggerFromMessages } from "../../src/rack/trace-extract.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createDeliverTool } from "../../src/tools/member/deliver.ts";
+import { createDeliverTool, prepareDeliverArguments } from "../../src/tools/member/deliver.ts";
 import { createMemberTools } from "../../src/tools/member/index.ts";
 import { createReportTool } from "../../src/tools/member/report.ts";
 import { readFacts } from "../../src/workflow/facts.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-compiler.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readReportDigest } from "../../src/workflow/suspend.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
@@ -861,4 +862,32 @@ it("deliver: the rack's member_rpc seal obeys the sole-task condition, so a seco
 	).toBe(false);
 	expect(idleSeal.doneSealedTaskId).toBeUndefined();
 	expect(sealDeliveredTurn({ generation: 2 }, 1, "t-1", { busy: true, openTasks: [] }), "a foreign generation never seals").toBe(false);
+});
+
+it("prepareDeliverArguments coerces changes: string[] into a newline-joined string, and create_wf edges targeting 'return'/'done' give a clear hint", () => {
+	expect(
+		prepareDeliverArguments({
+			summary: "Audited module",
+			changes: ["src/a.ts:10 checked", "  ", "src/b.ts:20 verified"],
+		}),
+	).toEqual({
+		summary: "Audited module",
+		changes: "src/a.ts:10 checked\nsrc/b.ts:20 verified",
+	});
+	expect(prepareDeliverArguments({ summary: "Keep string", changes: "src/a.ts:10" })).toEqual({
+		summary: "Keep string",
+		changes: "src/a.ts:10",
+	});
+
+	expect(() =>
+		compileWorkflowGraph(
+			{
+				nodes: {
+					check: { run: "echo ok" },
+				},
+				edges: ["check -> return"],
+			},
+			{ now: Date.now() },
+		),
+	).toThrow(/Exit nodes return automatically to the workflow owner — omit edges to "return"\/"done"/);
 });

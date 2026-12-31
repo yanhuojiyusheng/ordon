@@ -1,5 +1,5 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	DELIVERABLE_MAX_CHARS,
@@ -94,6 +94,21 @@ const DELIVER_DESCRIPTION =
 	`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes any isolated task worktree read-only until a new round or settlement.`;
 const DELIVER_SNIPPET = `Call alone to submit versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars); ends turn on sole task.`;
 
+type DeliverParams = Static<typeof parameters>;
+
+/** Pre-validation shim for `deliver`: coerces `changes: string[]` into a newline-joined string. */
+export function prepareDeliverArguments(args: unknown): DeliverParams {
+	if (!args || typeof args !== "object" || Array.isArray(args)) {
+		return (args ?? {}) as DeliverParams;
+	}
+	const raw = args as Record<string, unknown>;
+	if (!Array.isArray(raw.changes)) return raw as DeliverParams;
+	const lines = raw.changes
+		.map((item) => (typeof item === "string" ? item.trim() : item === null || item === undefined ? "" : String(item).trim()))
+		.filter(Boolean);
+	return { ...raw, changes: lines.join("\n") } as DeliverParams;
+}
+
 export function createDeliverTool(
 	generation: number,
 	role: string | undefined,
@@ -110,6 +125,7 @@ export function createDeliverTool(
 		description: DELIVER_DESCRIPTION,
 		promptSnippet: DELIVER_SNIPPET,
 		parameters,
+		prepareArguments: prepareDeliverArguments,
 		async execute(_id, params) {
 			let taskId = params.taskId?.trim() || undefined;
 			const openTasks = listOwnOpenTasks ? listOwnOpenTasks().filter((t) => Boolean(t.taskId?.trim())) : [];
