@@ -96,7 +96,7 @@ function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 		snapshotId: Type.Optional(
 			Type.String({
 				minLength: 1,
-				...d('Bind existing "snap-*" snapshot to a read-only Agent or { run } step (mounts [CWD] & records provenance)'),
+				...d('Bind "snap-*" snapshot to read-only Agent or { run } step'),
 			}),
 		),
 		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
@@ -104,10 +104,9 @@ function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/refs, forces pipe="none" & fresh context')),
 		),
 		outputSchema: Type.Optional(
-			Type.Record(
-				Type.String(),
+			stringMapSchema(
 				Type.Unknown(),
-				d('Optional JSON Schema (type:"object" root) validated on deliver({ data })'),
+				d('JSON Schema (object root) validated on deliver({ data })'),
 			),
 		),
 	};
@@ -143,7 +142,7 @@ const joinPolicySchema = Type.Union(
 	],
 	{
 		description:
-			'Join barrier policy: "all", "any", "settle" (wait all, pass if >=1 succeeded), or integer K (K-of-N quorum); omit target & run for 0-token join',
+			'Join policy: "all", "any", "settle" (wait all, >=1 pass), or K quorum; omit target & run for 0-token join',
 	},
 );
 
@@ -195,11 +194,10 @@ export const wfPresetSchema = Type.Object(
 		pipe: Type.Optional(barePipeSchema),
 		isolate: Type.Optional(Type.Boolean()),
 		snapshotId: Type.Optional(Type.String({ minLength: 1 })),
-		outputSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+		outputSchema: Type.Optional(stringMapSchema(Type.Unknown())),
 	},
 	{
-		description:
-			"Reusable Agent preset for nodes[id].use (defaults for target/context/files/refs/readOnly/independent/contextMode/pipe/isolate/snapshotId/outputSchema; no writeScope/run)",
+		description: "Reusable Agent preset for nodes[id].use (no writeScope/run)",
 	},
 );
 
@@ -336,14 +334,12 @@ const commonCreateWfProps = {
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description:
-				"Workflow goal (in graph mode, shown to all agent nodes as overall reference while each completes its step; on 1-node shortcut, the step goal)",
+			description: "Workflow goal (graph: overall reference for all agents; 1-node shortcut: step goal)",
 		}),
 	),
 	context: Type.Optional(
 		Type.String({
-			description:
-				"Shared workflow context (in graph mode, prepended to non-independent agent nodes; on 1-node shortcut, the step's extra facts)",
+			description: "Shared context (graph: prepended to non-independent agents; 1-node: extra facts)",
 		}),
 	),
 	parentWfId: Type.Optional(

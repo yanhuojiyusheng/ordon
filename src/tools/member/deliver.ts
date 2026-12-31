@@ -88,9 +88,13 @@ const parameters = Type.Object({
 		}),
 	),
 	data: Type.Optional(
-		Type.Record(Type.String(), Type.Unknown(), {
-			description: "Structured JSON object (required when the task specifies [OUTPUT SCHEMA])",
-		}),
+		Type.Object(
+			{},
+			{
+				additionalProperties: true,
+				description: "Structured JSON object (required when the task specifies [OUTPUT SCHEMA])",
+			},
+		),
 	),
 });
 
