@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-31
+
 ### Added
 
 - **Structured workflow delivery (`outputSchema` + `deliver.data`) and best-effort fan-in (`join: "settle"`)**:
