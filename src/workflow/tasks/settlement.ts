@@ -1217,7 +1217,12 @@ async function finishTaskLocked(
 							error: outcome === "cancelled" ? "cancelled by assigner" : undefined,
 							startedAt: snap.createdAt ?? pendingJob?.acceptedAt ?? finishedAt,
 							finishedAt,
-							sessionFile: target === "boss" ? "boss" : (host.pool.sessionOf(target) ?? sessionFile(host.paths, target, targetGen, targetSessionFile)),
+							sessionFile:
+								target === "boss"
+									? "boss"
+									: target.startsWith("pool:")
+										? target
+										: (host.pool.sessionOf(target) ?? sessionFile(host.paths, target, targetGen, targetSessionFile)),
 							selfEdits: host.planState.selfEditCount,
 							planMarkdown: renderPlanMarkdownSection(snap.plan),
 							outcome: {

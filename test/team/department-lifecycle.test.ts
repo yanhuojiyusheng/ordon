@@ -1183,12 +1183,12 @@ it("Department creation and move task transfer: both Boss/manager department cre
 			bossDeliveries.push(text);
 		},
 	});
-	rt.start();
 	const recordSay = async (name: string, text: string) => {
 		const list = notices.get(name) ?? [];
 		list.push(text);
 		notices.set(name, list);
 	};
+	inner(rt).pool.rebindRole = async () => true;
 	inner(rt).pool.say = recordSay;
 	inner(rt).pool.insert = async (name, text) => {
 		await recordSay(name, text);

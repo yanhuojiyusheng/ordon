@@ -1574,6 +1574,7 @@ describe("report-redaction-json-yaml", () => {
 		it("preserves review verdict PASS: prose and quoted Authorization: test titles while still redacting real pass/Authorization credentials", () => {
 			const reviewProse = [
 				"PASS: all 84 vitest cases pass; fresh probe passes on fix and fails on baseline 55eb7be69.",
+				"Pass: keeps every locked/marked behavior intact, touches no other file.",
 				"- Item 1 PASS: src/workflow/tasks/pool-scheduler.ts:1045 matches set semantics; fix passes.",
 				"- Item 3 PASS: src/workflow/graph-render.ts:46 appends clipped blockReason.",
 				'it("Authorization: only the sitting manager\'s ordinary-member hires are allowed", () => {})',
@@ -1612,6 +1613,8 @@ describe("report-redaction-json-yaml", () => {
 				"costCount=4/costTokens=6000\uFF0Cpurge \u540E raw=4/list=4",
 				"count=3\u3001inputTokens=100\u3001responseId=reply-1",
 				"totalTokens=500\uFF0Camount>0",
+				"totalTokens=400*100\uFF08full backfill\uFF09",
+				"metrics backfill skipped; so totalTokens=12000. Let's verify",
 				"effectiveTokens=100\u7684 reasoning \u9879",
 				"costCount=4/tokens=6000/raw=4",
 				"tokens: 6000\uFF0Ccost: 0.12",

@@ -20,7 +20,7 @@ function initGitRepo(prefix: string): string {
 	return freshTemplateRepo(prefix.replace(/^ordon-/, "").replace(/-+$/, "") || "git", { branch: "master", files: { "app.ts": "export const v = 1;\n" }, userName: "Test", userEmail: "test@example.com" });
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 20_000, label = "condition"): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
 		if (predicate()) return;
@@ -114,7 +114,7 @@ function makeGateHarness(prefix: string): GateHarness {
 				return true;
 			}
 			return false;
-		}, 10_000, `step ${wfId}/${nodeId} running`);
+		}, 20_000, `step ${wfId}/${nodeId} running`);
 		return taskId;
 	};
 

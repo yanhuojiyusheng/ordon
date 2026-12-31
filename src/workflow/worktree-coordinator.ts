@@ -420,6 +420,7 @@ export class WorktreeCoordinator {
 			requester?: string;
 			mainWriter?: string;
 			isMemberActive?: (member: string) => boolean;
+			isReadOnlyResident?: (member: string) => boolean;
 			snapshotVerification?: SnapshotMergeVerification;
 		} = {},
 	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {

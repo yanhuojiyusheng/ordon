@@ -53,6 +53,8 @@ export function precheckSettle(
 		targetDir?: string;
 		strategy?: WorktreeMergeStrategy;
 		isMemberActive?: (member: string) => boolean;
+		/** Read-only roles (`explorer`/`reviewer`) never mutate a merge target worktree and do not block target-branch merges. */
+		isReadOnlyResident?: (member: string) => boolean;
 		/**
 		 * The **verified member identity** of this operation's initiator, limited to entries where "that member's session synchronously waits for the receipt"
 		 * (`runtime-delivery`'s member RPC: roster generation already verified).
@@ -189,8 +191,11 @@ export function precheckSettle(
 		) {
 			// The initiator itself is not an "other resident": a manager merging a subordinate workflow into its
 			// department branch or inherited parent pipeline worktree issues it synchronously and waits for the receipt,
-			// never writing the directory concurrently; every other active holder is still refused.
-			const otherHolders = activeHoldersOf(targetRecord.path).filter((member) => member !== options.requester);
+			// never writing the directory concurrently; read-only residents (`explorer`/`reviewer`) never mutate the target
+			// checkout either; every other active writable holder is still refused.
+			const otherHolders = activeHoldersOf(targetRecord.path).filter(
+				(member) => member !== options.requester && !options.isReadOnlyResident?.(member),
+			);
 			if (otherHolders.length > 0) {
 				const note = residentHoldersNote(otherHolders, MERGE_VERB);
 				return {
@@ -246,6 +251,7 @@ export async function executeSettleWorktree(
 		targetDir?: string;
 		strategy?: WorktreeMergeStrategy;
 		isMemberActive?: (member: string) => boolean;
+		isReadOnlyResident?: (member: string) => boolean;
 		requester?: string;
 		keepWorktree?: boolean;
 		commit?: string;
@@ -435,6 +441,7 @@ export function linearMergeDepartmentWorktree(
 		requester?: string;
 		mainWriter?: string;
 		isMemberActive?: (member: string) => boolean;
+		isReadOnlyResident?: (member: string) => boolean;
 		snapshotVerification?: SnapshotMergeVerification;
 	} = {},
 ): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
@@ -473,6 +480,7 @@ export function linearMergeDepartmentWorktree(
 		...(options.requester ? { requester: options.requester } : {}),
 		...(options.mainWriter ? { mainWriter: options.mainWriter } : {}),
 		...(options.isMemberActive ? { isMemberActive: options.isMemberActive } : {}),
+		...(options.isReadOnlyResident ? { isReadOnlyResident: options.isReadOnlyResident } : {}),
 	});
 	if (precheck) return fail(precheck.en, precheck.zh);
 	const resolved = resolveMergeTarget(record, {

@@ -586,9 +586,12 @@ function redactSecretAssignment(
 	if (!isCredentialKeyName(key)) return match;
 	if (isStatisticalCredentialKey(key)) {
 		if (isNumericColonValue(value)) return match;
-		// Preserve numeric statistical counters followed by prose/code separators like `/` or `,` (`tokens=6000/raw=4`,
-		// `costTokens=6000,`) while still recursively redacting any real secret that might follow the separator.
-		const numWithRest = /^(\d[\d,]*(?:\.\d+)?[kKmMbB]?)([/,)\]}:]+)(.*)$/.exec(value);
+		// Preserve numeric statistical counters & simple arithmetic/prose forms (`tokens=6000/raw=4`, `totalTokens=400*100`,
+		// `totalTokens=12000.`) while still recursively redacting any real secret that might follow a separator.
+		if (/^\d[\d,]*(?:\.\d+)?[kKmMbB]?(?:\s*[*+/x×-]\s*\d[\d,]*(?:\.\d+)?[kKmMbB]?)+[.,;!?)\]}]*$/.test(value)) {
+			return match;
+		}
+		const numWithRest = /^(\d[\d,]*(?:\.\d+)?[kKmMbB]?)([/,)\]}:.;!?]+)(.*)$/.exec(value);
 		if (numWithRest) {
 			const [, numPart, sep, rest] = numWithRest;
 			return `${prefix}${numPart}${sep}${rest ? redactCommandSecrets(rest) : ""}`;
@@ -854,10 +857,10 @@ function redactColonSecrets(text: string): string {
 			}
 		}
 		const isQuoted = isColonValueQuoted(text, valueStart);
-		// Bare unquoted all-caps `PASS:` in markdown/review prose (`PASS: all 84 tests pass`, `- Item 1 PASS: foo.ts:42`)
+		// Bare unquoted `PASS:` / `Pass:` in markdown/review prose (`PASS: all 84 tests pass`, `Pass: keeps behavior`)
 		// is a verdict/status label, not a password key; keep lowercase `pass: hunter2`, compound keys (`db_pass:`,
-		// `DB_PASS:`, `SSHPASS:`), quoted `"PASS": "secret"`, and structured `{ PASS: ... }` redacted.
-		if (key === "PASS" && !quotedKey && !structured && !isQuoted) continue;
+		// `DB_PASS:`, `SSHPASS:`), quoted `"PASS": "secret"` / `"Pass": "secret"`, and structured `{ PASS: ... }` redacted.
+		if ((key === "PASS" || key === "Pass") && !quotedKey && !structured && !isQuoted) continue;
 		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
 		// inline prose and structured JSON/object literals stop at whitespace so surrounding text is never swallowed.
 		const allowSpaces = lineStart && !structured;

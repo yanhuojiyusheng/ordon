@@ -626,6 +626,7 @@ export class OrdonRuntime {
 			codenameOf: (name) => rt.codenameOf(name),
 			hasIdleCoalesce: (owner) => rt.delivery.hasIdleCoalesce(owner),
 			deliverBossStallNotice: (payload, receiptsDone) => {
+				incrementOpsCounters(rt.paths, { notificationsEmitted: 1 });
 				rt.delivery.deliverBossDirect(payload, true, receiptsDone ? { receiptsDone } : undefined);
 			},
 			deliverMemberStallNotice: (target, payload, department, receiptsDone) => {
@@ -861,7 +862,10 @@ export class OrdonRuntime {
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
 			isolationVerdict: (target, forceIsolate) => rt.isolationVerdict(target, forceIsolate),
 			isolateFor: (taskId, target, verdict, existing, assigner) => rt.isolateFor(taskId, target, verdict, existing, assigner),
-			deliverBossDirect: (text, urgent, meta) => rt.delivery.deliverBossDirect(text, urgent, meta),
+			deliverBossDirect: (text, urgent, meta) => {
+				incrementOpsCounters(rt.paths, { notificationsEmitted: 1 });
+				return rt.delivery.deliverBossDirect(text, urgent, meta);
+			},
 			takeReplayedBoss: () => rt.takeReplayedBoss(),
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
 			peekReplayedBoss: () => rt.peekReplayedBoss(),
@@ -3689,6 +3693,12 @@ export class OrdonRuntime {
 		return this.worktrees.releaseWorktreeHolders(taskId);
 	}
 
+	/** Read-only roles (`explorer`/`reviewer`) never write to a merge target directory and must not block target merges. */
+	private isReadOnlyResident(member: string): boolean {
+		const role = this.team.members[member]?.role ?? this.reload().members[member]?.role;
+		return role === "explorer" || role === "reviewer";
+	}
+
 	/** Unified member-activity predicate for worktree settlement/linear prechecks. */
 	private isMemberActiveForSettlement(member: string): boolean {
 		const st = this.tracker.get(member)?.state;
@@ -3802,6 +3812,7 @@ export class OrdonRuntime {
 					? { busySnapshotIds: snapshotLiveness.busy, workflowSnapshotIds: snapshotLiveness.workflow }
 					: {}),
 				isMemberActive,
+				isReadOnlyResident: (member) => this.isReadOnlyResident(member),
 				shouldRebind: (member, record) => {
 					try {
 						this.reload();
@@ -3979,6 +3990,7 @@ export class OrdonRuntime {
 			...options,
 			...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 			isMemberActive: (member) => this.isMemberActiveForSettlement(member),
+			isReadOnlyResident: (member) => this.isReadOnlyResident(member),
 		});
 		if (!res.ok) {
 			if (/conflict/i.test(res.message)) {
