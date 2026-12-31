@@ -718,13 +718,14 @@ it("pool remove refuses clearing the last member while waitingPool tasks remain"
 	expect(partial.ok, partial.message).toBe(true);
 	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual(["w2"]);
 
-	// Once the queued task is gone (cancelled/settled), removing the last member succeeds.
+	// Once the queued task is gone (cancelled/settled), removing the last member succeeds and auto-dissolves the now-empty pool.
 	const ledger = readTaskLedger(paths);
 	ledger.delete(queued.taskId);
 	writeTaskLedger(paths, ledger);
 	const last = await rt.handlePoolAction("boss", { action: "remove", name: "fixers", members: ["w2"] });
 	expect(last.ok, last.message).toBe(true);
-	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual([]);
+	expect(last.message).toContain("auto-dissolved");
+	expect(poolBy(loadTeam(paths), "fixers")).toBeUndefined();
 
 	for (const resolve of gates.values()) resolve();
 });
@@ -857,12 +858,12 @@ it("dept move/create/lead refuse removing a pool's last member while waitingPool
 	expect(after.members.w2?.role).toBe("worker");
 	expect(poolBy(after, "opspool")?.members).toEqual(["w2"]);
 
-	// Without queued tasks, the same legitimate move is allowed.
+	// Without queued tasks, the same legitimate move is allowed and auto-dissolves the emptied standing pool.
 	clearQueued();
 	const allowed = await rt.moveMembers("other", ["w2"]);
 	expect(allowed.ok, allowed.message).toBe(true);
 	expect(loadTeam(paths).members.w2?.department).toBe("other");
-	expect(poolBy(loadTeam(paths), "opspool")?.members).toEqual([]);
+	expect(poolBy(loadTeam(paths), "opspool")).toBeUndefined();
 
 	for (const resolve of gates.values()) resolve();
 });

@@ -4,6 +4,7 @@ import { withStateLock } from "../../project/lock.js";
 import { assertSafeName, reportFile, reportFileIfInside } from "../../project/paths.js";
 import { authorize, locate } from "../../team/authz.js";
 import { childDepartments, departmentBy, departmentOf, membersOf } from "../../team/department.js";
+import { alignPools } from "../../team/pool.js";
 import {
 	addRecall,
 	dissolveDepartment,
@@ -36,7 +37,7 @@ import {
 } from "../suspend.js";
 import { appendTaskHistory } from "../task-history.js";
 import { readTasks } from "../task-journal.js";
-import { queuedPoolTasksInDepartments, type QueuedPoolTasksInDepartment } from "../tasks/pool-scheduler.js";
+import { autoDissolveEmptyPools, queuedPoolTasksInDepartments, type QueuedPoolTasksInDepartment } from "../tasks/pool-scheduler.js";
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
 import { inspectWorktreeValidity, type WorktreeRecord } from "../worktree.js";
 import { scheduleTemporaryDepartmentReleaseSweep } from "./temporary-release.js";
@@ -174,7 +175,14 @@ export function commitRosterChangeForHost(
 	const next = withStateLock(paths, () => {
 		// Must read from disk inside the lock, not the stat cache: `host.team` outside may already be a stale snapshot.
 		const disk = loadTeam(paths);
+		const nonEmptyPoolsBefore = new Set(
+			(disk.pools ?? []).filter((p) => p.members.some((m) => Boolean(disk.members[m]))).map((p) => p.name),
+		);
 		apply(disk);
+		alignPools(disk);
+		if (nonEmptyPoolsBefore.size > 0) {
+			autoDissolveEmptyPools(disk, paths, nonEmptyPoolsBefore);
+		}
 		saveTeamNow(paths, disk);
 		// Actions after "roster committed successfully" (irreversible ledger cleanup) hang here: still inside this lock,
 		// but strictly after `saveTeamNow`. Doing it outside the lock would reopen a window between verification and cleanup.

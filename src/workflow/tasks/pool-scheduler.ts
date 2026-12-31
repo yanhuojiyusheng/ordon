@@ -4,7 +4,7 @@
  */
 
 import { withStateLock } from "../../project/lock.js";
-import { assertSafeName, reportFile } from "../../project/paths.js";
+import { assertSafeName, reportFile, type OrdonPaths } from "../../project/paths.js";
 import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
 import { authorize, locate, verifyActorGeneration } from "../../team/authz.js";
 import { departmentAncestors, departmentBy, departmentOf } from "../../team/department.js";
@@ -713,7 +713,7 @@ export async function handlePoolActionForHost(
 			if (!toRemove.includes(found.name)) toRemove.push(found.name);
 		}
 		let removeErr: string | undefined;
-		let autoDissolvedEmptyTempPool = false;
+		let autoDissolvedEmptyPool = false;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
 			const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
@@ -739,28 +739,9 @@ export async function handlePoolActionForHost(
 				const m = disk.members[mName];
 				if (m && m.pool === livePool.name) delete m.pool;
 			}
-			if (
-				remaining.length === 0 &&
-				livePool.temporary === true &&
-				!isPoolInsideTemporaryDepartment(disk, livePool)
-			) {
-				let referencedByLiveWf = false;
-				try {
-					const workflows = readWorkflowLedgerStrict(host.paths).workflows;
-					referencedByLiveWf = Object.values(workflows).some(
-						(wf) =>
-							(wf.status === "running" || wf.status === "awaiting_settlement" || wf.status === "blocked") &&
-							Object.values(wf.nodes).some(
-								(n) => n.kind === "agent" && n.target && poolBy(disk, n.target)?.name === livePool.name,
-							),
-					);
-				} catch {
-					referencedByLiveWf = true;
-				}
-				if (!referencedByLiveWf) {
-					dissolvePoolRecord(disk, livePool.name);
-					autoDissolvedEmptyTempPool = true;
-				}
+			if (remaining.length === 0) {
+				const dissolved = autoDissolveEmptyPools(disk, host.paths, new Set([livePool.name]));
+				autoDissolvedEmptyPool = dissolved.includes(livePool.name);
 			}
 			alignPools(disk);
 			saveTeamNow(host.paths, disk);
@@ -768,7 +749,7 @@ export async function handlePoolActionForHost(
 		host.reload();
 		if (removeErr) return { ok: false, message: removeErr };
 		// Removing a member can invalidate a queued row pinned to them; re-drain so an idle peer claims it immediately.
-		const drained = autoDissolvedEmptyTempPool
+		const drained = autoDissolvedEmptyPool
 			? { claimed: [] }
 			: drainPoolQueueForHost(host, hooks, existingPool.name);
 		hooks.onChange();
@@ -776,8 +757,10 @@ export async function handlePoolActionForHost(
 			drained.claimed.length > 0
 				? ` Immediately claimed ${drained.claimed.length} queued task(s): ${drained.claimed.map((c) => `${c.taskId}->${c.member}`).join(", ")}.`
 				: "";
-		const dissolveNote = autoDissolvedEmptyTempPool
-			? ` Temporary pool "${existingPool.name}" is now empty and auto-dissolved.`
+		const dissolveNote = autoDissolvedEmptyPool
+			? existingPool.temporary === true
+				? ` Temporary pool "${existingPool.name}" is now empty and auto-dissolved.`
+				: ` Pool "${existingPool.name}" is now empty and auto-dissolved.`
 			: "";
 		return {
 			ok: true,
@@ -1481,6 +1464,56 @@ export function isPoolInsideTemporaryDepartment(team: Team, pool: MemberPool): b
 	if (!dept) return false;
 	if (departmentBy(team, dept)?.temporary === true) return true;
 	return departmentAncestors(team, dept).some((anc) => anc.temporary === true);
+}
+
+/**
+ * Auto-dissolve any pool (standing or temporary) that now has zero live members, provided:
+ * - it is not inside a temporary department (which manages its own lifecycle on dept dissolve),
+ * - it has no queued unclaimed tasks in the task ledger, and
+ * - no live workflow (`running` / `awaiting_settlement` / `blocked`) still has an agent node targeting it.
+ */
+export function autoDissolveEmptyPools(
+	disk: Team,
+	paths: OrdonPaths,
+	candidateNames?: ReadonlySet<string>,
+): string[] {
+	const pools = disk.pools ?? [];
+	if (pools.length === 0) return [];
+	const emptyCandidates = pools.filter((pool) => {
+		if (candidateNames && !candidateNames.has(pool.name)) return false;
+		if (isPoolInsideTemporaryDepartment(disk, pool)) return false;
+		return !pool.members.some((m) => Boolean(disk.members[m]));
+	});
+	if (emptyCandidates.length === 0) return [];
+
+	let liveLedger: ReturnType<typeof readTaskLedger>;
+	try {
+		liveLedger = readTaskLedger(paths);
+	} catch {
+		return [];
+	}
+	let liveWorkflows: Record<string, GraphWorkflowRecord>;
+	try {
+		liveWorkflows = readWorkflowLedgerStrict(paths).workflows;
+	} catch {
+		return [];
+	}
+
+	const dissolved: string[] = [];
+	for (const pool of emptyCandidates) {
+		if (countWaitingPoolTasks(liveLedger, pool.name) > 0) continue;
+		const referencedByLiveWf = Object.values(liveWorkflows).some(
+			(wf) =>
+				(wf.status === "running" || wf.status === "awaiting_settlement" || wf.status === "blocked") &&
+				Object.values(wf.nodes).some(
+					(n) => n.kind === "agent" && n.target && poolBy(disk, n.target)?.name === pool.name,
+				),
+		);
+		if (referencedByLiveWf) continue;
+		dissolvePoolRecord(disk, pool.name);
+		dissolved.push(pool.name);
+	}
+	return dissolved;
 }
 
 /**
