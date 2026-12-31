@@ -76,10 +76,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: node scripts/check-repo-hygiene.mjs
 
-      - name: Docs & prompt contracts
-        if: ${{ !cancelled() }}
-        run: node scripts/check-docs.mjs
-
       - name: Verify version metadata
         if: ${{ !cancelled() }}
         run: node scripts/sync-version.mjs --check
@@ -91,40 +87,44 @@ jobs:
 
       - name: Install dependencies
         id: install
-        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' }}
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/retry
         with:
           command: pnpm install --frozen-lockfile
 
-      - name: Typecheck (src & test)
+      - name: Docs & prompt contracts
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm check:docs
+
+      - name: Typecheck (src & test)
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: pnpm typecheck
 
       - name: Lint (Biome)
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: pnpm lint
 
       - name: Strip-types direct-run gate
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: pnpm check:strip-types
 
       - name: Build dist
         id: build
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: pnpm build
 
       - name: Smoke-test dist/rack & verify npm pack tarball
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.build.outcome == 'success' }}
         run: pnpm verify:pack
 
       - name: Run offline contract and subprocess probes
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: |
           node scripts/role-probe.mjs --selfcheck
           pnpm probe:bili
 
       - name: Offline TUI E2E self-check and preflight
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' && steps.install.outcome == 'success' }}
         run: |
           python3 scripts/e2e-tui.py --selfcheck
           python3 scripts/e2e-tui.py --preflight

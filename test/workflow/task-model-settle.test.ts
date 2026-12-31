@@ -842,6 +842,9 @@ describe("task-model-settle-a", () => {
 					liveRt.tracker.begin("w1");
 					await new Promise((resolve) => setTimeout(resolve, 20));
 					liveRt.delivery.deliverReceipt("w1", "[from ordon] normal receipt: run it", { from: "m1", department: "core" });
+					// Non-urgent leaf receipts buffer on host while a turn is running; flushing once settled delivers directly.
+					liveRt.tracker.observe("w1", { kind: "settled" });
+					liveRt.flushFollowUps("w1");
 					await new Promise((resolve) => setTimeout(resolve, 40));
 					console.log(`[E2 not-paused control] pausedTarget(w1)=${liveRt.pausedTarget("w1")} state=${liveRt.tracker.get("w1")?.state} inserts=${JSON.stringify(liveInserts)}`);
 					expect(liveInserts.some((entry) => entry.name === "w1"), `when not paused the receipt must be injected directly (the gate is not always true), actual ${JSON.stringify(liveInserts)}`).toBeTruthy();
