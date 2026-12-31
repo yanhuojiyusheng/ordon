@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { createWorkflowViewReader } from "../workflow/graph-store.js";
 import { ProjectBusyError } from "../project/lock.js";
 import {
@@ -51,7 +52,7 @@ import {
 } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
-import { seedBossSessionBaseline, seedBossSessionBaselineOnSessionBind } from "../workflow/usage-accounting.js";
+import { seedBossSessionBaseline, seedBossSessionBaselineOnSessionBind, sumUsage } from "../workflow/usage-accounting.js";
 import { shellJoin } from "../workflow/readonly.js";
 import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import {
@@ -587,6 +588,8 @@ export interface OrdonCommandDeps {
 	openCost?(tab?: CostTab): boolean;
 	/** Open the half-screen background task output overlay (optionally pre-selecting one bg task id); returns false when no TUI is available. */
 	openBg?(initialTaskId?: string): boolean;
+	/** Memoized session-usage reader shared with the render path so `/ordon cost` does not re-summarize every frame. */
+	bossUsageCache?: ReturnType<typeof createSessionUsageCache>;
 	/** Record plan state onto the current session branch. */
 	writePlanEntry?(entry: PlanEntry): void;
 	/** Notify the Boss to re-anchor immediately next turn when the user rewrites external state via a `/ordon` subcommand. */
@@ -988,7 +991,8 @@ export async function runOrdonCommand(args: string, deps: OrdonCommandDeps): Pro
 				return;
 			}
 			const rows = runtime.costReport();
-			const rawBoss = extractSessionUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
+			const readBossUsage = deps.bossUsageCache ?? ((entries, registry) => extractSessionUsage(entries, registry));
+			const rawBoss = readBossUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
 			const sid = liveSessionId(ctx);
 			const boss = runtime.syncBossUsage ? runtime.syncBossUsage(sid, rawBoss) : rawBoss;
 			const metrics = runtime.taskMetrics?.() ?? [];
@@ -1293,6 +1297,41 @@ const reloadState = globalThis as typeof globalThis & {
 };
 
 const inRackState = globalThis as typeof globalThis & { __piOrdonInRack?: boolean };
+
+/**
+ * Settle the snapshot for a `message_end` event.
+ *
+ * Pi emits the extension `message_end` event BEFORE `sessionManager.appendMessage` persists the message
+ * (`agent-session.js`), so the cached `getEntries()` snapshot does not yet contain the just-finished message.
+ * Add only that single message's usage to the cached entries snapshot (O(1) instead of re-summarizing the whole
+ * session); when a caller already persisted the message, the cached snapshot is reused as-is so it is never counted twice.
+ */
+function bossUsageWithEndedMessage(
+	entries: readonly unknown[] | undefined,
+	message: unknown,
+	modelRegistry: import("../rack/model-cost.js").ModelCostRegistry | undefined,
+	cached: { usage: import("../team/types.js").MemberUsage; cost: number } | undefined,
+): { usage: import("../team/types.js").MemberUsage; cost: number } | undefined {
+	if (!message || typeof message !== "object") return cached;
+	const list = Array.isArray(entries) ? entries : [];
+	// Compare the trailing message entry by value, not object identity: a rehydrated/cloned entries array can hold an
+	// equivalent copy of the just-persisted turn. Only the latest message entry is compared so an identical earlier
+	// turn cannot mask a new assistant message that Pi has not persisted yet.
+	let alreadyIncluded = false;
+	for (let index = list.length - 1; index >= 0; index -= 1) {
+		const entry = list[index];
+		if (!entry || typeof entry !== "object") continue;
+		const record = entry as { type?: unknown; message?: unknown };
+		if (record.type !== "message") continue;
+		alreadyIncluded = isDeepStrictEqual(record.message, message);
+		break;
+	}
+	if (alreadyIncluded) return cached;
+	const single = extractSessionUsage([{ type: "message", message }], modelRegistry);
+	if (!single) return cached;
+	if (!cached) return single;
+	return { usage: sumUsage(cached.usage, single.usage), cost: cached.cost + single.cost };
+}
 
 export default function (pi: ExtensionAPI) {
 	// Skip ordon itself when the rack child process loads the user's global extensions, to prevent recursive nested loading.
@@ -2329,6 +2368,16 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		runtime?.flushPendingBossMetrics();
+		// Final settlement before the runtime detaches: catch any assistant usage that never reached message_end
+		// (for example an aborted turn or a reload mid-stream) so the last message cannot stay unbilled.
+		if (runtime) {
+			try {
+				const rawBoss = bossSessionUsageCache(ctx?.sessionManager?.getEntries?.(), ctx?.modelRegistry);
+				runtime.syncBossUsage(liveSessionId(ctx), rawBoss);
+			} catch (error) {
+				logRuntimeWarning(runtime.paths, t("Failed to settle Boss usage on session shutdown.", "会话关闭时结算 Boss 用量失败。"), { error });
+			}
+		}
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
@@ -2426,6 +2475,7 @@ export default function (pi: ExtensionAPI) {
 					runtime,
 					ui: commandUi,
 					ctx,
+					bossUsageCache: bossSessionUsageCache,
 					resetAll,
 					reviewPendingHire: () => reviewPendingHire(runtime, ctx),
 					onPause: () => {
@@ -3021,7 +3071,15 @@ export default function (pi: ExtensionAPI) {
 				stopReason: typeof msg.stopReason === "string" ? msg.stopReason : undefined,
 				errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,
 			};
-			const raw = extractSessionUsage(ctx.sessionManager?.getEntries?.(), ctx.modelRegistry);
+			// Pi emits message_end before appendMessage, so add this event's message usage to the cached entries snapshot
+			// (reusing bossSessionUsageCache instead of re-summarizing the whole session on every message).
+			const entries = ctx.sessionManager?.getEntries?.();
+			const raw = bossUsageWithEndedMessage(
+				entries,
+				event.message,
+				ctx.modelRegistry,
+				bossSessionUsageCache(entries, ctx.modelRegistry),
+			);
 			const sid = liveSessionId(ctx);
 			runtime?.syncBossUsage(sid, raw);
 			const trace = bossTrace.onAssistantMessageEnd(event.message, {

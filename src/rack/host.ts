@@ -2013,6 +2013,10 @@ const ACTIVITY_EVENTS = new Set([
 	"tool_update",
 	"tool_end",
 	"agent_end",
+	"retry_start",
+	"retry_end",
+	"compaction_start",
+	"compaction_end",
 ]);
 
 /**

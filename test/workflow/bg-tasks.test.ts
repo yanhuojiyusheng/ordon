@@ -2189,3 +2189,25 @@ it("exposes tailored leaf bg_task to worker/reviewer/explorer with cap=1 wait re
 	await waitFor(() => !rt.bgTasks.hasRunning("exp1"), 4_000);
 	expect(rt.bgTasks.status("exp1", expReadOnly.task!.id).task?.status).toBe("passed");
 });
+
+it("bg_task immediate spawn failure removes the orphan log file", () => {
+	const dir = freshGitRepo("bg-spawn-throw-orphan-log");
+	const paths = ordonPaths(dir);
+	const manager = new BgTaskManager(paths, () => {});
+	try {
+		// A NUL byte makes Node's spawn() throw synchronously (ERR_INVALID_ARG_VALUE) on the immediate start path.
+		const started = manager.start({
+			owner: "boss",
+			command: "echo\u0000hello",
+			dir,
+			dirLabel: "repo",
+		});
+		expect(started.ok).toBe(false);
+		expect(started.text).toContain("Failed to start bg_task");
+		const logDir = join(paths.logs, "bg-tasks");
+		const leftoverLogs = existsSync(logDir) ? readdirSync(logDir).filter((name) => name.startsWith("bg-") && name.endsWith(".log")) : [];
+		expect(leftoverLogs).toEqual([]);
+	} finally {
+		manager.cancelAll("test cleanup");
+	}
+});

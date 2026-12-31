@@ -10,7 +10,7 @@ import { mutateWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { TaskStore } from "../../src/workflow/task-store.ts";
 import type { GetWfChangesJsonSnapshot } from "../../src/workflow/wf-changes.ts";
-import { buildWfChangesJsonPayload } from "../../src/workflow/wf-changes.ts";
+import { buildWfChangesJsonPayload, summarizeDecisionChanges } from "../../src/workflow/wf-changes.ts";
 import { applyJsonMaxCharsBudget, applyWfChangesJsonMaxCharsBudget } from "../../src/workflow/wf-query-core.ts";
 import type { GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -633,5 +633,60 @@ describe("wf changes JSON maxChars budget (baseline snapshot & departments tags)
 		});
 		const outDropped = applyJsonMaxCharsBudget(droppedOne, expectedDropped.length);
 		expect(outDropped).toBe(expectedDropped);
+	});
+});
+
+describe("summarizeDecisionChanges verification completion deltas", () => {
+	const snap = (verifications: Record<string, string>) => ({
+		workflows: {},
+		members: {},
+		tasks: {},
+		departments: {},
+		pools: {},
+		verifications,
+	});
+
+	it("counts queued -> passed/failed/timed_out once each and keeps the completed line", () => {
+		const summary = summarizeDecisionChanges(
+			snap({ "bg-1": "queued", "bg-2": "queued", "bg-3": "queued" }),
+			snap({ "bg-1": "passed", "bg-2": "failed", "bg-3": "timed_out" }),
+		);
+		expect(summary?.verificationsCompleted).toBe(3);
+		expect(summary?.lines).toContain("+ 3 verifications completed");
+	});
+
+	it("keeps counting running -> terminal and absent -> terminal transitions", () => {
+		const summary = summarizeDecisionChanges(
+			snap({ "bg-1": "running" }),
+			snap({ "bg-1": "passed", "bg-2": "failed" }),
+		);
+		expect(summary?.verificationsCompleted).toBe(2);
+		expect(summary?.lines).toContain("+ 2 verifications completed");
+	});
+
+	it("does not count cancellations or repeat already-terminal verifications", () => {
+		const summary = summarizeDecisionChanges(
+			snap({
+				"bg-1": "queued",
+				"bg-2": "running",
+				"bg-3": "passed",
+				"bg-4": "failed",
+				"bg-5": "cancelled",
+			}),
+			snap({
+				"bg-1": "cancelled",
+				"bg-2": "cancelled",
+				"bg-3": "passed",
+				"bg-4": "timed_out",
+				"bg-5": "passed",
+			}),
+		);
+		expect(summary).toBeUndefined();
+
+		const cancelledOnly = summarizeDecisionChanges(
+			snap({ "bg-1": "queued", "bg-2": "running" }),
+			snap({ "bg-1": "cancelled", "bg-2": "cancelled" }),
+		);
+		expect(cancelledOnly).toBeUndefined();
 	});
 });

@@ -1248,7 +1248,7 @@ export async function executeMemberWorktree(
 				errors.set(id, targetVerdict.reason ?? "worktree refused");
 			}
 		}
-		if (event.units !== undefined && event.strategy === "no-ff") {
+		if (event.units !== undefined && event.strategy !== undefined && event.strategy !== "linear") {
 			return {
 				ok: false,
 				text: 'Refused: worktree snapshot with units requires strategy: "linear" (or omit strategy).',
@@ -1342,7 +1342,7 @@ export async function executeMemberWorktree(
 					errors.set(id, targetVerdict.reason ?? "worktree refused");
 				}
 			}
-			if (event.units !== undefined && event.strategy === "no-ff") {
+			if (event.units !== undefined && event.strategy !== undefined && event.strategy !== "linear") {
 				return {
 					ok: false,
 					text: 'Refused: worktree show integration preview with units requires strategy: "linear" (or omit strategy).',
@@ -1541,8 +1541,11 @@ export async function executeMemberWorktree(
 		const commit = event.commit?.trim() || undefined;
 		const wantsLinear = event.strategy === "linear" || event.units !== undefined;
 		if (wantsLinear) {
-			if (event.strategy === "no-ff") {
-				return { ok: false, text: 'Refused: worktree merge units requires strategy: "linear" (or omit strategy); cannot combine with no-ff.' };
+			if (event.strategy !== undefined && event.strategy !== "linear") {
+				return {
+					ok: false,
+					text: 'Refused: worktree merge units requires strategy: "linear" (or omit strategy); cannot combine units with squash or no-ff.',
+				};
 			}
 			if (commit) {
 				return { ok: false, text: 'Refused: worktree merge cannot combine strategy="linear"/units with commit.' };
@@ -1958,7 +1961,13 @@ export async function handleMemberRpcForHost(
 					},
 					actor.generation,
 				);
-				const resolvedAction = request.action ?? (request.command ? "start" : "list");
+				const resolvedAction =
+					request.action ??
+					(request.command?.trim()
+						? "start"
+						: host.reload().members[actor.name]?.role === "manager"
+							? "list"
+							: "status");
 				return {
 					ok: res.ok,
 					text: res.text,

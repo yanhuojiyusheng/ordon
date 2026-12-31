@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as hostModule from "../../src/rack/host.ts";
 import { RackPool, RackProcess } from "../../src/rack/host.ts";
 import {
@@ -73,6 +73,61 @@ describe("host-setdir-registration", () => {
 			expect(sent[0]?.label).toBe("setDir(cwd)");
 			expect(probe.dirs.get("w1")).toEqual({ cwd: wanted, worktreeLock: lockFile });
 		} finally {
+			rack.shutdown();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("setDir: retry and compaction events refresh live activity and keep the member busy until agent_end", async () => {
+		const dir = trackTempDir(
+			mkdtempSync(join(tmpdir(), "ordon-setdir-wait-retry-compaction-")),
+		);
+		const rack = new RackProcess("rack-1", dir);
+		const probe = rack as unknown as RackProbe;
+		const wanted = join(dir, "worktrees", "t-compact");
+		rackState(rack).spawned.add("w1");
+		probe.child = { exitCode: null, signalCode: null };
+		const sent: Array<{ frame: unknown; timeoutMs?: number; label?: string }> = [];
+		probe.send = async (frame, timeoutMs, label) => {
+			sent.push({ frame, timeoutMs, label });
+			return { ok: true };
+		};
+		vi.useFakeTimers();
+		try {
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "agent_start" } }));
+			let resolved = false;
+			const setDirPromise = rack.setDir("w1", wanted).then(() => {
+				resolved = true;
+			});
+
+			await vi.advanceTimersByTimeAsync(100_000);
+			expect(sent, "cwd frame must wait while the member is active").toHaveLength(0);
+
+			// Compaction and retry events are live activity: each one must refresh the 180s inactivity timer so the
+			// wait never trips while the member keeps making progress (700s elapsed across recurring events).
+			for (const kind of [
+				"compaction_start",
+				"compaction_end",
+				"retry_start",
+				"retry_end",
+				"compaction_start",
+				"retry_start",
+			]) {
+				probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind } }));
+				await vi.advanceTimersByTimeAsync(100_000);
+				expect(sent, `cwd frame must not be sent on ${kind}`).toHaveLength(0);
+				expect(resolved, `member must stay busy across ${kind}`).toBe(false);
+			}
+
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "agent_end" } }));
+			await setDirPromise;
+			expect(resolved).toBe(true);
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.timeoutMs).toBe(30_000);
+			expect(sent[0]?.label).toBe("setDir(cwd)");
+			expect(probe.dirs.get("w1")?.cwd).toBe(wanted);
+		} finally {
+			vi.useRealTimers();
 			rack.shutdown();
 			rmSync(dir, { recursive: true, force: true });
 		}

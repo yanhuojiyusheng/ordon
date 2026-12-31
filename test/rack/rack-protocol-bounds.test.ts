@@ -654,15 +654,17 @@ it("rack-protocol-bounds: the rack side rejects an over-limit frame itself (diag
 		rawStdin!.write(
 			`${JSON.stringify({ id: "raw-overflow", type: "hello", padding: "x".repeat(SHARED_MAX_PROTOCOL_FRAME_CHARS + 1_024) })}\n`,
 		);
+		// Wait budget stays above the 5s bounded-close deadline (src/rack/bounded-close.ts) so parallel load cannot make the
+		// deadline fallback look like a missing crash report; the elapsed bound keeps matching headroom.
 		expect(
-			await until(() => crashes.length > 0, 5_000),
+			await until(() => crashes.length > 0, 15_000),
 			"the rack's fatal frame must close the connection",
 		).toBe(true);
 		const elapsedMs = performance.now() - startedAt;
 		expect(
 			elapsedMs,
 			`the end-to-end rejection must be quick (${Math.round(elapsedMs)}ms)`,
-		).toBeLessThan(10_000);
+		).toBeLessThan(20_000);
 
 		expect(
 			scope.entries("rack-protocol-overflow").length,

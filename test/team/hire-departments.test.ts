@@ -469,7 +469,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		}
 	});
 
-	it("directSpanRemindThreshold is hot-configurable: a custom threshold of 4 reminds earlier, 0 disables all direct-report reminders, and the org guidance reflects it in sync", async () => {
+	it("directSpanRemindThreshold is hot-configurable: static org guidance stays threshold-agnostic while dynamic reminders follow thresholds 4 and 0", async () => {
 		const dir = makeTempDir("ordon-hire-span-config-");
 		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
@@ -483,10 +483,14 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		try {
 			const bossHire = createBossHireTool(() => rt);
 
-			// 1) Hot-swapped threshold 4: the 3rd person triggers no reminder, the 4th does
+			const basePrompt = buildBossPrompt(paths);
+			expect(basePrompt).not.toContain("8+ direct reports");
+			expect(basePrompt).not.toContain("Span of control");
+
+			// 1) Hot-swapped threshold 4: static prompt stays threshold-agnostic; the 3rd person triggers no reminder, the 4th does
 			rt.updateConfig({ directSpanRemindThreshold: 4 });
 			expect(rt.config.directSpanRemindThreshold).toBe(4);
-			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 4 })).toContain("4+ direct reports");
+			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 4 })).toBe(basePrompt);
 
 			const res3 = await bossHire.execute(
 				"cfg-3",
@@ -510,11 +514,12 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			expect(textOf(res4)).toContain("org span warning");
 			expect(textOf(res4)).toContain("have 4 direct members");
 
+			expect(rt.ordonState()?.state).toContain("4 direct reports");
 			expect(rt.ordonState()?.state).toContain("Before dispatch");
-			// 2) Hot-swapped threshold 0 (reminders off): hiring on up to the 5th person raises no org reminder at all
+			// 2) Hot-swapped threshold 0 (reminders off): static prompt stays identical; hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
-			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).not.toContain("8+ direct reports");
+			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).toBe(basePrompt);
 			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
 
 			const res5 = await bossHire.execute(

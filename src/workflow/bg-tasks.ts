@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -1594,6 +1594,7 @@ export class BgTaskManager {
 		const allocatedLog = allocateBgTaskLogFile(this.logDir(), id);
 		const logFile = allocatedLog.logFile;
 		const logFd = allocatedLog.logFd;
+		const exclusivelyCreatedLog = logFd !== undefined;
 
 		// Check shared host GateQueue: fast-path synchronous permit when idle/headroom exists, otherwise enqueue FIFO.
 		const queueKey = bgGateQueueKey(id);
@@ -1823,6 +1824,13 @@ export class BgTaskManager {
 		const launched = launchSpawnedProcess(immediatePermit, input.startFingerprint);
 		if (!launched.ok) {
 			this.tasks.delete(id);
+			if (exclusivelyCreatedLog) {
+				try {
+					unlinkSync(logFile);
+				} catch {
+					// Ignore unlink error.
+				}
+			}
 			return { ok: false, text: launched.errorText };
 		}
 		const snapshot = launched.snapshot;

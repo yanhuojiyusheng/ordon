@@ -698,9 +698,8 @@ export function summarizeDecisionChanges(
 	const prevVers = prev.verifications ?? {};
 	const currVers = curr.verifications ?? {};
 	for (const [id, status] of Object.entries(currVers)) {
-		if (!Object.hasOwn(currVers, id)) continue;
 		const prevSt = Object.hasOwn(prevVers, id) ? prevVers[id] : undefined;
-		if (terminalVer.has(status) && (!prevSt || prevSt === "running")) {
+		if (terminalVer.has(status) && (!prevSt || prevSt === "queued" || prevSt === "running")) {
 			verificationsCompleted += 1;
 		}
 	}
