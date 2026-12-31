@@ -777,12 +777,17 @@ interface NormalizedRosterMember {
 	hiredAt: string;
 }
 
-/** Look up a member's recorded roster entry (active or recall snapshot) from `team.json` when a caller omits `recordedSessionFile`. */
-function lookupRecordedMember(
+interface RawRoster {
+	baseRoot: string;
+	owners: SessionOwners;
+	ordered: NormalizedRosterMember[];
+	contestedRecordedDirs: Set<string>;
+}
+
+/** Parse `team.json` into a normalized `SessionOwners` view plus the ordered roster entries `normalizeSessionFiles` walks. */
+function readRecordedRoster(
 	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
-	name: string,
-	generation: number,
-): RecordedMemberLookup | undefined {
+): RawRoster | undefined {
 	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
 	try {
 		const teamText = readRegularFileSync(join(baseRoot, "team.json"));
@@ -903,77 +908,160 @@ function lookupRecordedMember(
 		};
 		const owners = buildOwners();
 		if (!owners) return undefined;
+		const ordered: NormalizedRosterMember[] = [];
+		for (const member of Object.values(owners.members)) ordered.push(member as NormalizedRosterMember);
+		for (const entry of owners.recalls ?? []) ordered.push(entry.member as NormalizedRosterMember);
 		const contestedRecordedDirs = new Set<string>();
-		// Mirror `normalizeSessionFiles` sequentially in place: each member's accepted recorded folder changes the
-		// `SessionOwners` view seen by later members (and by collision checks), so a single pass over the raw roster
-		// would reorder/duplicate canonical allocations compared with `loadTeam`.
-		const normalizeSessionPaths = (): void => {
-			const recordedClaimants = new Map<string, Set<string>>();
-			const noteClaimant = (who: string, sessionFilePath: string | undefined): void => {
-				const dir = recordedMemberDirName(sessionFilePath);
-				if (!dir) return;
-				let set = recordedClaimants.get(dir);
-				if (!set) {
-					set = new Set();
-					recordedClaimants.set(dir, set);
-				}
-				set.add(who);
-			};
-			for (const member of Object.values(owners.members)) noteClaimant(member.name, member.sessionFile);
-			for (const entry of owners.recalls ?? []) noteClaimant(entry.name, entry.member.sessionFile);
-			for (const [dir, claimants] of recordedClaimants) {
-				if (claimants.size > 1) contestedRecordedDirs.add(dir);
+		const recordedClaimants = new Map<string, Set<string>>();
+		const noteClaimant = (who: string, sessionFilePath: string | undefined): void => {
+			const dir = recordedMemberDirName(sessionFilePath);
+			if (!dir) return;
+			let set = recordedClaimants.get(dir);
+			if (!set) {
+				set = new Set();
+				recordedClaimants.set(dir, set);
 			}
-			const normalizeOne = (member: SessionOwners["members"][string]): void => {
-				const memberGeneration = member.generation ?? 1;
-				const recorded = member.sessionFile || undefined;
-				const recordedDir = recordedMemberDirName(recorded);
-				const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
-				try {
-					const legacy = legacySessionRecord({ root: baseRoot }, owners, member.name, memberGeneration, recorded);
-					member.sessionFile = memberSessionFile(
-						{ root: baseRoot, members: paths.members },
-						owners,
-						member.name,
-						memberGeneration,
-						legacy.kind === "legacy" || contested ? undefined : recorded,
-						undefined,
-						member.codename,
-						{ department: member.department ?? "", role: member.role ?? "worker" },
-					);
-				} catch {
-					// Mirror `normalizeMemberSessionFile`: an unusable canonical path is marked unavailable (empty path).
-					member.sessionFile = "";
-				}
-			};
-			for (const member of Object.values(owners.members)) normalizeOne(member);
-			for (const entry of owners.recalls ?? []) normalizeOne(entry.member);
+			set.add(who);
 		};
-		normalizeSessionPaths();
-		const toLookup = (member: SessionOwners["members"][string]): RecordedMemberLookup => ({
-			...(member.sessionFile?.trim() ? { sessionFile: member.sessionFile } : {}),
-			...(member.codename !== undefined ? { codename: member.codename } : {}),
-			...(member.department !== undefined || member.role !== undefined
-				? {
+		for (const member of ordered) noteClaimant(member.name, member.sessionFile);
+		for (const [dir, claimants] of recordedClaimants) {
+			if (claimants.size > 1) contestedRecordedDirs.add(dir);
+		}
+		return { baseRoot, owners, ordered, contestedRecordedDirs };
+	} catch {
+		// Roster absent or unreadable: fall back to deterministic `memberDirName(name, generation)`.
+	}
+	return undefined;
+}
+
+function findRecordedTarget(owners: SessionOwners, name: string, generation: number) {
+	const active = Object.hasOwn(owners.members, name) ? owners.members[name] : undefined;
+	if (active && (active.generation ?? 1) === generation) return active;
+	for (const entry of owners.recalls ?? []) {
+		if (entry.name !== name) continue;
+		if ((entry.member.generation ?? 1) === generation) return entry.member;
+	}
+	return undefined;
+}
+
+function normalizeRecordedMember(
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
+	rawRoster: RawRoster,
+	name: string,
+	generation: number,
+	containment?: MembershipContainment,
+): RecordedMemberLookup | undefined {
+	const { baseRoot, owners, ordered, contestedRecordedDirs } = rawRoster;
+	const target = findRecordedTarget(owners, name, generation);
+	if (!target) return undefined;
+	const ctx = containment ?? createMembershipContainment({ root: baseRoot, members: paths.members });
+	// Mirror `normalizeSessionFiles` sequentially in place: each member's accepted recorded folder changes the
+	// `SessionOwners` view seen by later members (and by collision checks), so a single pass over the raw roster
+	// would reorder/duplicate canonical allocations compared with `loadTeam`.
+	for (const member of ordered) {
+		const memberGeneration = member.generation ?? 1;
+		const recorded = member.sessionFile || undefined;
+		const recordedDir = recordedMemberDirName(recorded);
+		const contested = Boolean(recordedDir && contestedRecordedDirs.has(recordedDir));
+		try {
+			const legacy = legacySessionRecord({ root: baseRoot }, owners, member.name, memberGeneration, recorded);
+			const nextSession = resolveMemberSessionFile(
+				{ root: baseRoot, members: paths.members },
+				owners,
+				member.name,
+				memberGeneration,
+				legacy.kind === "legacy" || contested ? undefined : recorded,
+				undefined,
+				member.codename,
+				{ department: member.department ?? "", role: member.role ?? "worker" },
+				ctx,
+			);
+			member.sessionFile = nextSession;
+		} catch {
+			// Mirror `normalizeMemberSessionFile`: an unusable canonical path is marked unavailable (empty path).
+			member.sessionFile = "";
+		}
+	}
+	const toLookup = (member: SessionOwners["members"][string]): RecordedMemberLookup => ({
+		...(member.sessionFile?.trim() ? { sessionFile: member.sessionFile } : {}),
+		...(member.codename !== undefined ? { codename: member.codename } : {}),
+		...(member.department !== undefined || member.role !== undefined
+			? {
 					meta: {
 						...(member.department !== undefined ? { department: member.department } : {}),
 						...(member.role !== undefined ? { role: member.role } : {}),
 					},
 				}
-				: {}),
-			owners,
-			contestedRecordedDirs,
-		});
-		const active = Object.hasOwn(owners.members, name) ? owners.members[name] : undefined;
-		if (active && (active.generation ?? 1) === generation) return toLookup(active);
-		for (const entry of owners.recalls ?? []) {
-			if (entry.name !== name) continue;
-			if ((entry.member.generation ?? 1) === generation) return toLookup(entry.member);
-		}
-	} catch {
-		// Roster absent or unreadable: fall back to deterministic `memberDirName(name, generation)`.
+			: {}),
+		owners,
+		contestedRecordedDirs,
+	});
+	return toLookup(target);
+}
+
+
+function resolveRecordedDirInside(
+	baseRoot: string,
+	membersRoot: string,
+	name: string,
+	generation: number,
+	candidate: string | undefined,
+): { dir: string; dirName: string } | undefined {
+	if (!candidate) return undefined;
+	const parent = dirname(resolve(baseRoot, candidate));
+	if (dirname(parent) !== membersRoot) return undefined;
+	const dirName = basename(parent);
+	if (!isSafeMemberDirName(dirName) && !isGeneratedMemberDirName(dirName, name, generation)) return undefined;
+	return { dir: parent, dirName };
+}
+
+/**
+ * Resolve the normal, conflict-free roster case without re-normalizing every member on each call: every entry already
+ * sits in its own unique generated primary directory, and nothing can claim the target's directory once normalized.
+ * Returns `undefined` whenever any edge condition applies so the caller falls back to full sequential normalization.
+ */
+function tryFastMemberDir(
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
+	rawRoster: RawRoster,
+	name: string,
+	generation: number,
+	recordedSessionFile: string | undefined,
+	containment: MembershipContainment,
+): string | undefined {
+	const { baseRoot, owners, ordered } = rawRoster;
+	const membersRoot = resolve(paths.members);
+	const target = findRecordedTarget(owners, name, generation);
+	if (!target) return undefined;
+	const targetMeta =
+		target.department || target.role ? { department: target.department, role: target.role } : undefined;
+	const targetGeneration = target.generation ?? 1;
+	const targetPrimary = memberDirName(target.name, targetGeneration, target.codename, targetMeta);
+	if (recordedMemberDirName(target.sessionFile || undefined) !== targetPrimary) return undefined;
+	// Fast path only for a normal no-conflict roster: every entry already sits in its own unique generated primary dir.
+	const primaries = new Set<string>();
+	for (const member of ordered) {
+		const meta = member.department || member.role ? { department: member.department, role: member.role } : undefined;
+		const primary = memberDirName(member.name, member.generation ?? 1, member.codename, meta);
+		if (recordedMemberDirName(member.sessionFile || undefined) !== primary) return undefined;
+		if (primaries.has(primary)) return undefined;
+		primaries.add(primary);
 	}
-	return undefined;
+	const candidate = recordedSessionFile || target.sessionFile;
+	if (!candidate) return undefined;
+	const resolved = resolveRecordedDirInside(baseRoot, membersRoot, name, generation, candidate);
+	if (!resolved || resolved.dirName !== targetPrimary) return undefined;
+	if (!pathWithinMembersWith({ root: baseRoot, members: membersRoot }, candidate, containment)) return undefined;
+	if (retiredDirOwnedBeforeHire(owners, name, targetPrimary, generation, target.codename, targetMeta)) return undefined;
+	// Prove no other roster identity can claim this folder once its own recorded path is normalized: raw recorded dirs
+	// are unique primaries, so only a canonical fallback/counter allocation could ever land on it.
+	for (const member of ordered) {
+		if (member.name === name) continue;
+		const meta = member.department || member.role ? { department: member.department, role: member.role } : undefined;
+		const { safeName, safeDept, safeRole, safeCodename } = memberDirParts(member.name, member.codename, meta);
+		const build = (suffix: string) => buildMemberDirName(safeName, safeDept, safeRole, safeCodename, suffix);
+		if (matchesGeneratedMemberDir(build, member.generation ?? 1, targetPrimary)) return undefined;
+	}
+	return resolved.dir;
 }
 
 /** Per-member directory path (`members/<dir>`), honoring a recorded `sessionFile` directory (including `<codename>-<name>` and collision-disambiguated dirs) when supplied or persisted in `team.json`. */
@@ -985,17 +1073,20 @@ export function memberDir(
 ): string {
 	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
 	const membersRoot = resolve(paths.members);
-	const resolveInside = (candidate: string | undefined): string | undefined => {
-		if (!candidate) return undefined;
-		const parent = dirname(resolve(baseRoot, candidate));
-		if (dirname(parent) !== membersRoot) return undefined;
-		const dirName = basename(parent);
-		if (isSafeMemberDirName(dirName)) return parent;
-		// A directory generated before the length cap (very long `<codename>-<name>`) is still this member's own identity;
-		// honoring it keeps status/notes/deliverables next to the session file already recorded in the roster.
-		return isGeneratedMemberDirName(dirName, name, generation) ? parent : undefined;
-	};
-	const roster = lookupRecordedMember(paths, name, generation);
+	const containment = createMembershipContainment({ root: baseRoot, members: membersRoot });
+	const resolveInside = (candidate: string | undefined): string | undefined =>
+		resolveRecordedDirInside(baseRoot, membersRoot, name, generation, candidate)?.dir;
+	const rawRoster = readRecordedRoster(paths);
+	if (rawRoster) {
+		const fastDir = tryFastMemberDir(paths, rawRoster, name, generation, recordedSessionFile, containment);
+		if (fastDir !== undefined) {
+			if (!pathWithinMembersWith({ root: baseRoot, members: membersRoot }, fastDir, containment)) {
+				throw new MemberPathEscapeError(name, fastDir, membersRoot, "member directory");
+			}
+			return fastDir;
+		}
+	}
+	const roster = rawRoster ? normalizeRecordedMember(paths, rawRoster, name, generation, containment) : undefined;
 	const effectiveRecorded = (candidate: string | undefined): string | undefined => {
 		if (!candidate || !roster?.owners) return candidate;
 		const metadata = {
@@ -1005,7 +1096,7 @@ export function memberDir(
 		};
 		const recordedDir = recordedMemberDirName(candidate);
 		const contested = Boolean(recordedDir && roster.contestedRecordedDirs?.has(recordedDir));
-		return memberSessionFile(
+		return resolveMemberSessionFile(
 			{ root: baseRoot, members: paths.members },
 			roster.owners,
 			name,
@@ -1014,6 +1105,7 @@ export function memberDir(
 			undefined,
 			metadata.codename,
 			metadata.meta,
+			containment,
 		);
 	};
 	const deriveMemberDirName = (): string => {
@@ -1041,7 +1133,7 @@ export function memberDir(
 		join(paths.members, deriveMemberDirName());
 	// Exit check: a `members/<dir>` (or `members/`) symlink pointing outside the members root must fail loudly here, because
 	// every per-member artifact (status, notes, deliverables, worktrees) is derived from this directory.
-	if (!pathWithinMembers({ root: baseRoot, members: membersRoot }, dir)) {
+	if (!pathWithinMembersWith({ root: baseRoot, members: membersRoot }, dir, containment)) {
 		throw new MemberPathEscapeError(name, dir, membersRoot, "member directory");
 	}
 	return dir;
@@ -1287,12 +1379,32 @@ function retiredStemOwner(owners: SessionOwners, ownName: string, dirName: strin
 	for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
 		if (who === ownName) continue;
 		const limit = Math.max(1, Math.floor(maxGen));
-		for (let g = 1; g <= limit; g += 1) {
-			const stem = g > 1 ? `${who}-g${g}` : who;
-			if (dirName === stem || dirName.endsWith(`-${stem}`)) return who;
-		}
+		if (!(limit >= 1)) continue;
+		if (dirName === who || dirName.endsWith(`-${who}`)) return who;
+		// Generations 2+ spell `<who>-g<N>`; read N from the directory suffix instead of expanding 1..maxGen.
+		const marker = `${who}-g`;
+		const at = dirName.lastIndexOf(marker);
+		if (at === -1) continue;
+		const prefix = dirName.slice(0, at);
+		if (prefix !== "" && !prefix.endsWith("-")) continue;
+		const suffix = dirName.slice(at + marker.length);
+		if (!/^[1-9]\d*$/.test(suffix)) continue;
+		const generation = Number(suffix);
+		if (Number.isSafeInteger(generation) && generation >= 2 && generation <= limit) return who;
 	}
 	return undefined;
+}
+
+/** Whether `dirName` is `memberDirName(who, generation)` for some generation in `[1, maxGen]`, without iterating generations. */
+function retiredDirNameMatchesGeneration(who: string, dirName: string, maxGen: number): boolean {
+	const limit = Math.max(1, Math.floor(maxGen));
+	if (!(limit >= 1)) return false;
+	if (memberDirName(who, 1) === dirName) return true;
+	const match = /-g(\d+)$/.exec(dirName);
+	if (!match) return false;
+	const generation = Number(match[1]);
+	if (!Number.isSafeInteger(generation) || generation < 2 || generation > limit) return false;
+	return memberDirName(who, generation) === dirName;
 }
 
 function retiredDirSuffixCollision(owners: SessionOwners, ownName: string, dirName: string): boolean {
@@ -1421,10 +1533,7 @@ function memberDirTakenByOther(
 	if (mode === "allocate") {
 		for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
 			if (who === ownName) continue;
-			const limit = Math.max(1, Math.floor(maxGen));
-			for (let g = 1; g <= limit; g += 1) {
-				if (memberDirName(who, g) === dirName) return true;
-			}
+			if (retiredDirNameMatchesGeneration(who, dirName, maxGen)) return true;
 		}
 	}
 	return false;
@@ -1513,24 +1622,64 @@ function realPathOfExistingAncestor(candidate: string): string | undefined {
  * The check is lexical first (`..` escapes rejected even when missing), then realpath-verified against both the team root
  * and the `members` root, rejecting any outside symlink or dangling intermediate symlink.
  */
-function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded: string): boolean {
-	const membersRoot = resolve(paths.members);
-	const candidate = resolve(paths.root, recorded);
-	if (!strictlyWithin(membersRoot, candidate)) return false;
+type MembershipRealRoots =
+	| { kind: "resolved"; membersReal: string; teamReal: string }
+	| { kind: "membersMissingUsable" }
+	| { kind: "unusable" };
+
+interface MembershipContainment {
+	root: string;
+	membersRoot: string;
+	realRoots?: MembershipRealRoots;
+}
+
+function createMembershipContainment(paths: Pick<OrdonPaths, "root" | "members">): MembershipContainment {
+	return { root: resolve(paths.root), membersRoot: resolve(paths.members) };
+}
+
+function membershipRealRoots(containment: MembershipContainment): MembershipRealRoots {
+	if (containment.realRoots !== undefined) return containment.realRoots;
 	let membersReal: string;
 	try {
-		membersReal = realpathSync.native(membersRoot);
+		membersReal = realpathSync.native(containment.membersRoot);
 	} catch (error) {
-		if ((error as { code?: string }).code !== "ENOENT") return false;
-		return realPathOfExistingAncestor(membersRoot) !== undefined;
+		const code = (error as { code?: string }).code;
+		const result: MembershipRealRoots =
+			code === "ENOENT"
+				? realPathOfExistingAncestor(containment.membersRoot) !== undefined
+					? { kind: "membersMissingUsable" }
+					: { kind: "unusable" }
+				: { kind: "unusable" };
+		containment.realRoots = result;
+		return result;
 	}
 	let teamReal: string;
 	try {
-		teamReal = realpathSync.native(resolve(paths.root));
+		teamReal = realpathSync.native(containment.root);
 	} catch {
-		return false;
+		const result: MembershipRealRoots = { kind: "unusable" };
+		containment.realRoots = result;
+		return result;
 	}
-	if (!strictlyWithin(teamReal, membersReal)) return false;
+	const result: MembershipRealRoots = strictlyWithin(teamReal, membersReal)
+		? { kind: "resolved", membersReal, teamReal }
+		: { kind: "unusable" };
+	containment.realRoots = result;
+	return result;
+}
+
+function pathWithinMembersWith(
+	paths: Pick<OrdonPaths, "root" | "members">,
+	recorded: string,
+	containment?: MembershipContainment,
+): boolean {
+	const ctx = containment ?? createMembershipContainment(paths);
+	const candidate = resolve(ctx.root, recorded);
+	if (!strictlyWithin(ctx.membersRoot, candidate)) return false;
+	const roots = membershipRealRoots(ctx);
+	if (roots.kind === "membersMissingUsable") return true;
+	if (roots.kind === "unusable") return false;
+	const membersReal = roots.membersReal;
 	let leafExists = false;
 	try {
 		lstatSync(candidate);
@@ -1549,6 +1698,10 @@ function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded
 	} catch {
 		return false;
 	}
+}
+
+function pathWithinMembers(paths: Pick<OrdonPaths, "root" | "members">, recorded: string): boolean {
+	return pathWithinMembersWith(paths, recorded);
 }
 
 /** Whether a path resolves strictly inside the team's `members` root (absolute or root-relative, lexical + realpath; see `pathWithinMembers`). */
@@ -1626,6 +1779,20 @@ export function memberSessionFile(
 	codename?: string,
 	meta?: MemberDirMeta,
 ): string {
+	return resolveMemberSessionFile(paths, owners, name, generation, recorded, warnings, codename, meta);
+}
+
+function resolveMemberSessionFile(
+	paths: Pick<OrdonPaths, "root" | "members">,
+	owners: SessionOwners,
+	name: string,
+	generation: number,
+	recorded: string | undefined,
+	warnings: string[] | undefined,
+	codename: string | undefined,
+	meta: MemberDirMeta | undefined,
+	containment?: MembershipContainment,
+): string {
 	const ownerRec = owners.members[name];
 	const effectiveCodename = codename ?? ownerRec?.codename;
 	const effectiveMeta: MemberDirMeta | undefined =
@@ -1636,8 +1803,10 @@ export function memberSessionFile(
 				: undefined;
 	const dirName = resolveUniqueMemberDirName(owners, name, generation, effectiveCodename, effectiveMeta);
 	const canonical = join(paths.members, dirName, "session.jsonl");
+	const ctx = containment ?? createMembershipContainment(paths);
 	let chosen = canonical;
-	if (recorded && !pathWithinMembers(paths, recorded)) {
+	let chosenVerified = false;
+	if (recorded && !pathWithinMembersWith(paths, recorded, ctx)) {
 		warnings?.push(
 			`roster member "${name}": sessionFile ${JSON.stringify(recorded)} escapes the members root; using the canonical path ${canonical}`,
 		);
@@ -1653,9 +1822,12 @@ export function memberSessionFile(
 			);
 		} else if (!memberDirTakenByOther(owners, name, recordedDir, "recorded")) {
 			chosen = resolvedRecorded;
+			chosenVerified = true;
 		}
 	}
-	if (!pathWithinMembers(paths, chosen)) throw new SessionFileEscapeError(name, chosen, resolve(paths.members));
+	if (!chosenVerified && !pathWithinMembersWith(paths, chosen, ctx)) {
+		throw new SessionFileEscapeError(name, chosen, resolve(paths.members));
+	}
 	return chosen;
 }
 

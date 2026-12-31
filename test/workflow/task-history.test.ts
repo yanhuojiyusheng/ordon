@@ -31,6 +31,7 @@ import {
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import {
 	appendTaskHistory,
+	countHistoryNewlines,
 	MAX_TASK_HISTORY,
 	readTaskHistory,
 	readTaskHistoryAll,
@@ -1373,4 +1374,40 @@ process.exit(0);
 		JSON.stringify(all.map((row) => row.taskId)),
 		`the read-back order must match the file: ${JSON.stringify(all.map((row) => row.taskId))}`,
 	).toBe(JSON.stringify(ids));
+});
+
+it("history newline scan: threshold is inclusive and crossing it stops early without reading later chunks", () => {
+	const { paths } = freshProject("task-history-scan-threshold");
+	writeFileSync(paths.taskHistory, "line\n".repeat(5), "utf8");
+	expect(countHistoryNewlines(paths.taskHistory, 5), "exactly-at-threshold must still count the file").toBe(5);
+	expect(countHistoryNewlines(paths.taskHistory, 4), "crossing the threshold reports the chunk total").toBe(5);
+
+	// Sparse first chunk (one newline at its last byte) plus 100 newlines in the next chunk.
+	writeFileSync(paths.taskHistory, `${"a".repeat(65_535)}\n${"\n".repeat(100)}`, "utf8");
+	expect(countHistoryNewlines(paths.taskHistory, 0), "crossing the threshold must return after the first 64KB chunk").toBe(1);
+	expect(countHistoryNewlines(paths.taskHistory, 1), "threshold equal to the first-chunk count must continue scanning").toBe(101);
+
+	// Dense newline chunk: the byte-scan path still counts exactly and honors early stop at the chunk ceiling.
+	writeFileSync(paths.taskHistory, "\n".repeat(100_000), "utf8");
+	expect(countHistoryNewlines(paths.taskHistory, 100_000), "dense blank-line file must count every newline").toBe(
+		100_000,
+	);
+	expect(countHistoryNewlines(paths.taskHistory, 10), "dense blank-line file must stop after the first 64KB chunk").toBe(
+		64 * 1024,
+	);
+});
+
+it("history newline scan: counts the partial tail chunk and ignores stale bytes past the read length", () => {
+	const { paths } = freshProject("task-history-scan-chunk-boundary");
+	// First chunk ends with two newlines (the reused chunk buffer now holds them near its end); the 10-byte tail has none.
+	writeFileSync(paths.taskHistory, `${"x".repeat(64 * 1024 - 2)}\n\n${"y".repeat(10)}`, "utf8");
+	expect(
+		countHistoryNewlines(paths.taskHistory, 10),
+		"a short tail read must not count newlines left in the reused 64KB buffer past its bytes",
+	).toBe(2);
+
+	// Newlines only in the partial tail chunk are counted, including crossing the threshold there.
+	writeFileSync(paths.taskHistory, `${"x".repeat(64 * 1024)}\n\n\n`, "utf8");
+	expect(countHistoryNewlines(paths.taskHistory, 10), "newlines in the partial tail chunk must be counted").toBe(3);
+	expect(countHistoryNewlines(paths.taskHistory, 2), "threshold crossing inside the partial tail chunk must be reported").toBe(3);
 });

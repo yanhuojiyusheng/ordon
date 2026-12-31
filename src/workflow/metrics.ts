@@ -253,11 +253,61 @@ function sanitizeIntervals(raw: unknown): Array<[number, number]> {
 	return out;
 }
 
-/** Read the rollup tolerantly: a missing, truncated or malformed sidecar degrades to "no folded rows" instead of throwing. */
-export function readMetricsRollup(paths: Pick<OrdonPaths, "logs">): MetricsRollup | undefined {
-	// Non-blocking read: a FIFO/special file at the rollup path degrades to "no folded rows" instead of hanging.
-	const raw = readRegularFileSync(metricsRollupFile(paths));
-	if (raw === undefined) return undefined;
+/** Bounded fingerprint cache entry for the rollup sidecar (same fingerprint/reliability contract as the detail-file cache). */
+interface MetricsRollupCache {
+	key: string;
+	/** The file's actual byte count when cached (= the length of the content read), used for resident-byte accounting. */
+	bytes: number;
+	rollup: MetricsRollup;
+}
+
+/** Keyed by the rollup file's absolute path: teams/custom paths stay independent. */
+const metricsRollupCache = new Map<string, MetricsRollupCache>();
+/** Entry-count ceiling: normally one rollup per team, so multiple teams still stay bounded. */
+const METRICS_ROLLUP_CACHE_MAX_ENTRIES = 32;
+/** Resident-byte ceiling (counted by the cached source files' byte sizes). */
+const METRICS_ROLLUP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+let metricsRollupCacheBytes = 0;
+
+/** Drop a single rollup cache entry (releasing its resident-byte quota). */
+function forgetMetricsRollup(cacheKey: string): void {
+	const entry = metricsRollupCache.get(cacheKey);
+	if (!entry) return;
+	metricsRollupCache.delete(cacheKey);
+	metricsRollupCacheBytes -= entry.bytes;
+}
+
+/** Write (or rebuild) a rollup cache entry, first evicting the earliest-inserted entries by entry-count and resident-byte ceilings. */
+function rememberMetricsRollup(cacheKey: string, entry: MetricsRollupCache): void {
+	forgetMetricsRollup(cacheKey);
+	metricsRollupCache.set(cacheKey, entry);
+	metricsRollupCacheBytes += entry.bytes;
+	while (
+		metricsRollupCache.size > METRICS_ROLLUP_CACHE_MAX_ENTRIES ||
+		metricsRollupCacheBytes > METRICS_ROLLUP_CACHE_MAX_BYTES
+	) {
+		const oldest = metricsRollupCache.keys().next();
+		if (oldest.done) break;
+		forgetMetricsRollup(oldest.value);
+	}
+}
+
+/** Copy one rollup task so callers editing `usage`/`intervals` in place cannot dirty the cached parse. */
+function cloneRollupTask(task: RollupTask): RollupTask {
+	return {
+		...task,
+		usage: { ...task.usage },
+		intervals: task.intervals.map(([start, end]) => [start, end] as [number, number]),
+	};
+}
+
+/** Hand every caller its own copy of the rollup tree (the cached entry is never exposed by reference). */
+function cloneMetricsRollup(rollup: MetricsRollup): MetricsRollup {
+	return { version: 1, tasks: rollup.tasks.map(cloneRollupTask) };
+}
+
+/** Parse rollup text tolerantly (malformed JSON/version/shape degrades to `undefined`, never throws). */
+function parseMetricsRollupText(raw: string): MetricsRollup | undefined {
 	try {
 		const parsed = JSON.parse(raw) as Partial<MetricsRollup>;
 		if (parsed.version !== 1 || !Array.isArray(parsed.tasks)) return undefined;
@@ -301,6 +351,38 @@ export function readMetricsRollup(paths: Pick<OrdonPaths, "logs">): MetricsRollu
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Read the rollup tolerantly: a missing, truncated or malformed sidecar degrades to "no folded rows" instead of throwing.
+ *
+ * A bounded fingerprint cache (`ino:mtimeMs:ctimeMs:size`) skips the full JSON.parse + per-row title redaction on
+ * unchanged files, with the same reliability rules as the detail-file cache:
+ * - reuse only when the pre-read fingerprint exactly equals the cached one, and cache only when the pre-read and
+ *   post-read fingerprints are identical with `size` matching the bytes actually read (external rewrites, truncation,
+ *   inode swaps and concurrent writes all miss and re-parse; a failed or malformed read returns `undefined` and caches
+ *   nothing, and drops any stale entry first);
+ * - every caller receives a deep copy of the cached tree, so in-place edits to `usage`/`intervals` never pollute the
+ *   cache;
+ * - parsed titles are redacted before caching, so both cache hits and legacy unredacted rollups keep M13 redaction.
+ */
+export function readMetricsRollup(paths: Pick<OrdonPaths, "logs">): MetricsRollup | undefined {
+	const filePath = metricsRollupFile(paths);
+	const cacheKey = resolve(filePath);
+	const before = metricFingerprint(filePath);
+	const cached = before ? metricsRollupCache.get(cacheKey) : undefined;
+	if (before && cached && cached.key === before.key) return cloneMetricsRollup(cached.rollup);
+	// Miss: drop any stale entry first, then load the file non-blocking (FIFO/special/missing/error degrade to `undefined`).
+	forgetMetricsRollup(cacheKey);
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) return undefined;
+	const rollup = parseMetricsRollupText(read.text);
+	if (!rollup) return undefined;
+	const after = metricFingerprint(filePath);
+	if (before && after && after.key === before.key && after.size === read.bytes.length) {
+		rememberMetricsRollup(cacheKey, { key: after.key, bytes: read.bytes.length, rollup });
+	}
+	return cloneMetricsRollup(rollup);
 }
 
 /** Materialize folded tasks as one synthetic detail row each, so `summarizeTaskMetrics` and cost reporting consume them unchanged. */

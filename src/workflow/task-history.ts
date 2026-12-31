@@ -887,8 +887,23 @@ function fileEndsWithNewline(filePath: string): boolean {
 	}
 }
 
-/* Counts the newline bytes of the history file (stops early at that ceiling): the compaction decision must not decode and split the whole history. */
-function countHistoryNewlines(filePath: string, threshold: number): number {
+/* Bytes sampled from the head of each 64KB chunk to classify it as sparse JSONL or dense newline runs. */
+const HISTORY_SCAN_PROBE_BYTES = 256;
+/* Probe newline count (>= 1 per 32 sampled bytes) that switches the chunk to a plain byte scan. */
+const HISTORY_SCAN_DENSE_NEWLINES = 8;
+/* Per-chunk `indexOf` hit ceiling: a sparse head followed by a dense tail falls back to the byte scan mid-chunk. */
+const HISTORY_SCAN_INDEXOF_HIT_LIMIT = 2_048;
+
+/*
+ * Counts the newline bytes of the history file (stops early at that ceiling): the compaction decision must not decode and split the whole history.
+ *
+ * Scans in fixed 64KB chunks with O(1) extra memory. Sparse JSONL (the production shape: 5,000 lines / ~3.2MB at the compaction threshold) is counted
+ * with native `Buffer.indexOf` (memchr) instead of a per-byte JS loop; on a synthetic 5,000-line / 3.19MB file the median full scan drops from ~2.5ms
+ * to ~0.34ms. Dense newline floods regress under repeated `indexOf` calls (~150ms vs ~4ms for 3MB of `\n`), so each chunk probes its first 256 bytes
+ * and uses the byte loop when they hold >= 8 newlines (~1 per 32 bytes); a per-chunk hit ceiling additionally bounds a sparse head plus dense tail.
+ * The chunk buffer is reused, so `indexOf` results must be checked against `read` (stale bytes past a short tail read may contain newlines).
+ */
+export function countHistoryNewlines(filePath: string, threshold: number): number {
 	const fd = openSync(filePath, "r");
 	try {
 		const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -896,7 +911,31 @@ function countHistoryNewlines(filePath: string, threshold: number): number {
 		for (;;) {
 			const read = readSync(fd, chunk, 0, chunk.length, null);
 			if (read <= 0) return count;
-			for (let i = 0; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
+			const probe = Math.min(HISTORY_SCAN_PROBE_BYTES, read);
+			let probeHits = 0;
+			for (let i = 0; i < probe; i += 1) {
+				if (chunk[i] === 0x0a) {
+					probeHits += 1;
+					if (probeHits >= HISTORY_SCAN_DENSE_NEWLINES) break;
+				}
+			}
+			if (probeHits >= HISTORY_SCAN_DENSE_NEWLINES) {
+				for (let i = 0; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
+			} else {
+				let pos = 0;
+				let hits = 0;
+				for (;;) {
+					const idx = chunk.indexOf(0x0a, pos);
+					if (idx === -1 || idx >= read) break;
+					count += 1;
+					pos = idx + 1;
+					hits += 1;
+					if (hits >= HISTORY_SCAN_INDEXOF_HIT_LIMIT) {
+						for (let i = pos; i < read; i += 1) if (chunk[i] === 0x0a) count += 1;
+						break;
+					}
+				}
+			}
 			if (count > threshold) return count;
 		}
 	} finally {

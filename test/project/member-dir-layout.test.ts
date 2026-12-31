@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import {
 	departmentWorktreePath,
 	isSafeMemberDirName,
+	MemberPathEscapeError,
 	memberDeliverableFile,
 	memberDir,
 	memberDirName,
@@ -309,6 +310,60 @@ it("member-dir layout: a current 4-segment directory ending in an earlier-retire
 		join(ownDir, "deliverables", "t-old.v1.md"),
 	);
 	expect(readFileSync(join(ownDir, "notes.md"), "utf8"), "the old notes stay untouched").toContain("# ada notes");
+});
+
+it("member-dir layout: a retired generation suffix with leading zeros is not treated as the canonical generation", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-leading-zero-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const paddedDir = join(paths.members, "alice-g02");
+	const canonicalRetiredDir = join(paths.members, "alice-g2");
+	mkdirSync(paddedDir, { recursive: true });
+	mkdirSync(canonicalRetiredDir, { recursive: true });
+	writeFileSync(join(paddedDir, "session.jsonl"), '{"type":"session","id":"bob"}\n', "utf8");
+	writeFileSync(join(canonicalRetiredDir, "session.jsonl"), '{"type":"session","id":"carol"}\n', "utf8");
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				bob: {
+					name: "bob",
+					codename: "Robert",
+					role: "worker",
+					department: "",
+					generation: 1,
+					hiredAt: "2025-02-01T00:00:00.000Z",
+					sessionFile: "members/alice-g02/session.jsonl",
+				},
+				carol: {
+					name: "carol",
+					codename: "Caroline",
+					role: "worker",
+					department: "",
+					generation: 1,
+					hiredAt: "2025-02-01T00:00:00.000Z",
+					sessionFile: "members/alice-g2/session.jsonl",
+				},
+			},
+			retired: { alice: 2 },
+			tombstones: { alice: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	expect(team.members.bob?.sessionFile, "`alice-g02` is not the canonical `alice-g2` generation stem").toBe(
+		join(paddedDir, "session.jsonl"),
+	);
+	expect(team.members.carol?.sessionFile, "canonical `alice-g2` must still be rejected as a retired directory").toBe(
+		join(paths.members, "worker-Caroline-carol", "session.jsonl"),
+	);
+	expect(warnings.join("\n"), "only the canonical retired suffix triggers the refusal").toContain("retired identity");
+	expect(warnings.join("\n")).not.toContain('member "bob"');
+	expect(memberDir(paths, "bob", 1)).toBe(paddedDir);
+	expect(memberDir(paths, "carol", 1)).toBe(join(paths.members, "worker-Caroline-carol"));
 });
 
 it("member-dir layout: an over-long `<codename>-<name>` directory is capped, and a recorded pre-cap directory still anchors status/notes/deliverables", () => {
@@ -1138,5 +1193,285 @@ it("member-dir layout: Object.prototype keys are not mistaken for roster members
 		expect(memberDir(paths, ghost, 1), `ghost prototype key ${ghost} must fall back to members/${ghost}, not a worker- prefixed phantom directory`).toBe(
 			join(paths.members, ghost),
 		);
+	}
+});
+
+it("member-dir layout: normal roster fast path matches loadTeam and reflects roster or symlink changes on every call", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-fast-path-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const people = [
+		{ name: "w1", codename: "Ada" },
+		{ name: "w2", codename: "Bo" },
+		{ name: "w3", codename: "Cy" },
+	];
+	const canonical = (person: { name: string; codename: string }) => ({
+		name: person.name,
+		codename: person.codename,
+		role: "worker",
+		department: "eng",
+		generation: 1,
+		sessionFile: `members/eng-worker-${person.codename}-${person.name}/session.jsonl`,
+	});
+	const writeRoster = (members: Record<string, unknown>): void => {
+		writeFileSync(
+			paths.team,
+			`${JSON.stringify({ departments: [{ name: "eng", manager: "", members: [] }], members })}\n`,
+			"utf8",
+		);
+	};
+	const members: Record<string, unknown> = {};
+	for (const person of people) {
+		const memberPath = join(paths.members, `eng-worker-${person.codename}-${person.name}`);
+		mkdirSync(memberPath, { recursive: true });
+		writeFileSync(join(memberPath, "session.jsonl"), "{}\n", "utf8");
+		members[person.name] = canonical(person);
+	}
+	writeRoster(members);
+	const team = loadTeam(paths);
+	for (const person of people) {
+		const expected = join(paths.members, `eng-worker-${person.codename}-${person.name}`);
+		expect(memberDir(paths, person.name, 1)).toBe(expected);
+		expect(memberDirOf(paths, team.members[person.name]!)).toBe(expected);
+		expect(statusFile(paths, person.name, 1)).toBe(join(expected, "status.json"));
+	}
+	// No process-global cache keyed only on team.json: editing the roster is visible on the next call.
+	const pinned = join(paths.members, "pinned-w1");
+	mkdirSync(pinned, { recursive: true });
+	writeFileSync(join(pinned, "session.jsonl"), "{}\n", "utf8");
+	writeRoster({ ...members, w1: { ...canonical(people[0]!), sessionFile: "members/pinned-w1/session.jsonl" } });
+	expect(memberDir(paths, "w1", 1)).toBe(pinned);
+	expect(memberDir(paths, "w2", 1)).toBe(join(paths.members, "eng-worker-Bo-w2"));
+	// Restore the normal roster so the remaining assertions start from the fast-path shape again.
+	writeRoster(members);
+	// Deterministic file-access check: the normal roster resolves through the fast path with fewer realpath lookups than
+	// the full sequential fallback forced by adding a legacy flat sibling.
+	const originalRealpathNative = realpathSync.native;
+	let realpathCalls = 0;
+	realpathSync.native = ((path: string) => {
+		realpathCalls += 1;
+		return originalRealpathNative(path);
+	}) as typeof realpathSync.native;
+	try {
+		realpathCalls = 0;
+		expect(memberDir(paths, "w2", 1)).toBe(join(paths.members, "eng-worker-Bo-w2"));
+		const fastCalls = realpathCalls;
+		writeRoster({
+			...members,
+			legacy: { name: "legacy", codename: "Old", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/legacy.jsonl" },
+		});
+		realpathCalls = 0;
+		expect(memberDir(paths, "w2", 1)).toBe(join(paths.members, "eng-worker-Bo-w2"));
+		const fallbackCalls = realpathCalls;
+		expect(fastCalls, "fast path must avoid the fallback's per-member realpath verification").toBeLessThan(fallbackCalls);
+	} finally {
+		realpathSync.native = originalRealpathNative;
+		writeRoster(members);
+	}
+	// Turning a recorded directory into an outside symlink must still fail loudly on the normal roster: the fast-path
+	// containment check rejects it and the fallback exit check throws MemberPathEscapeError.
+	const outside = mkdtempSync(join(tmpdir(), "ordon-layout-fast-path-outside-"));
+	tmpDirs.push(outside);
+	const w3Dir = join(paths.members, "eng-worker-Cy-w3");
+	rmSync(w3Dir, { recursive: true, force: true });
+	symlinkSync(outside, w3Dir);
+	expect(() => memberDir(paths, "w3", 1)).toThrow(MemberPathEscapeError);
+});
+
+it("member-dir layout: huge retired.maxGen values are matched without generation expansion", () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-retired-huge-gen-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const huge = 1_000_000_000;
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				w1: {
+					name: "w1",
+					codename: "Ada",
+					role: "worker",
+					department: "",
+					generation: 1,
+					hiredAt: "2025-02-01T00:00:00.000Z",
+					sessionFile: "members/x-ghost-g999999999/session.jsonl",
+				},
+				w2: { name: "w2", codename: "Ada", role: "worker", department: "", generation: 2 },
+			},
+			retired: { ghost: huge, "worker-Ada-w2": huge },
+			tombstones: { ghost: Date.parse("2025-01-01T00:00:00.000Z") },
+		})}\n`,
+		"utf8",
+	);
+	const warnings: string[] = [];
+	const team = loadTeam(paths, warnings);
+	expect(team.members.w1?.sessionFile, "retired generation suffix must be rejected without expanding 1..maxGen").toBe(
+		join(paths.members, "worker-Ada-w1", "session.jsonl"),
+	);
+	expect(warnings.join("\n")).toContain("retired identity");
+	expect(team.members.w2?.sessionFile, "allocation must avoid a retired generation's exact directory").toBe(
+		join(paths.members, "worker-Ada-w2--g2", "session.jsonl"),
+	);
+	expect(memberDir(paths, "w1", 1)).toBe(join(paths.members, "worker-Ada-w1"));
+	expect(memberDir(paths, "w2", 2)).toBe(join(paths.members, "worker-Ada-w2--g2"));
+	expect(memberDirOf(paths, team.members.w2!)).toBe(join(paths.members, "worker-Ada-w2--g2"));
+	expect(statusFile(paths, "w2", 2)).toBe(join(paths.members, "worker-Ada-w2--g2", "status.json"));
+});
+
+it("member-dir layout: fast path and sequential fallback agree with loadTeam across normal and edge rosters", () => {
+	const scenarios: Array<{ tag: string; roster: Record<string, unknown>; extra?: Record<string, unknown> }> = [
+		{
+			tag: "normal",
+			roster: {
+				w1: {
+					name: "w1",
+					codename: "Ada",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "members/worker-Ada-w1/session.jsonl",
+				},
+				w2: {
+					name: "w2",
+					codename: "Bo",
+					role: "worker",
+					department: "",
+					generation: 2,
+					sessionFile: "members/worker-Bo-w2-g2/session.jsonl",
+				},
+				w3: {
+					name: "w3",
+					codename: "Cy",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "members/worker-Cy-w3/session.jsonl",
+				},
+			},
+		},
+		{
+			tag: "contested",
+			roster: {
+				w1: {
+					name: "w1",
+					codename: "Ada",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "members/shared/session.jsonl",
+				},
+				w2: {
+					name: "w2",
+					codename: "Bo",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "members/shared/session.jsonl",
+				},
+			},
+		},
+		{
+			tag: "legacy-flat",
+			roster: {
+				w1: {
+					name: "w1",
+					codename: "Ada",
+					role: "worker",
+					department: "",
+					generation: 1,
+					sessionFile: "sessions/w1.jsonl",
+				},
+				w2: { name: "w2", codename: "Bo", role: "worker", department: "", generation: 1 },
+			},
+		},
+		{
+			tag: "retired",
+			roster: {
+				"B-C-a": {
+					name: "B-C-a",
+					codename: "B-C-a",
+					role: "worker",
+					department: "",
+					generation: 1,
+					hiredAt: "2025-02-01T00:00:00.000Z",
+					sessionFile: "members/B-C-a/session.jsonl",
+				},
+			},
+			extra: { retired: { a: 1 }, tombstones: { a: Date.parse("2025-01-01T00:00:00.000Z") } },
+		},
+	];
+	for (const scenario of scenarios) {
+		const dir = mkdtempSync(join(tmpdir(), `ordon-layout-equivalence-${scenario.tag}-`));
+		tmpDirs.push(dir);
+		const paths = ordonPaths(dir);
+		ensureDirs(paths);
+		for (const member of Object.values(scenario.roster) as Array<Record<string, unknown>>) {
+			const sessionFile = typeof member.sessionFile === "string" ? member.sessionFile : undefined;
+			if (!sessionFile) continue;
+			if (sessionFile.startsWith("members/")) {
+				mkdirSync(join(paths.members, sessionFile.split("/")[1]!), { recursive: true });
+			} else if (sessionFile.startsWith("sessions/")) {
+				const legacyPath = join(paths.root, sessionFile);
+				mkdirSync(dirname(legacyPath), { recursive: true });
+				writeFileSync(legacyPath, "{}\n", "utf8");
+			}
+		}
+		writeFileSync(
+			paths.team,
+			`${JSON.stringify({ departments: [], members: scenario.roster, ...scenario.extra })}\n`,
+			"utf8",
+		);
+		const team = loadTeam(paths);
+		for (const [name, member] of Object.entries(team.members)) {
+			const generation = member.generation ?? 1;
+			const expectedDir = dirname(member.sessionFile!);
+			expect(memberDir(paths, name, generation), `${scenario.tag}: memberDir must equal loadTeam for ${name}`).toBe(expectedDir);
+			expect(memberDirOf(paths, member), `${scenario.tag}: memberDirOf must equal loadTeam for ${name}`).toBe(expectedDir);
+			expect(statusFile(paths, name, generation), `${scenario.tag}: statusFile must follow loadTeam for ${name}`).toBe(
+				join(expectedDir, "status.json"),
+			);
+			expect(notesFile(paths, name, generation), `${scenario.tag}: notesFile must follow loadTeam for ${name}`).toBe(
+				join(expectedDir, "notes.md"),
+			);
+			expect(reportFile(paths, "t-1", name, generation), `${scenario.tag}: reportFile must follow loadTeam for ${name}`).toBe(
+				join(expectedDir, "deliverables", "t-1.md"),
+			);
+		}
+	}
+	// Forcing fallback on a normal roster by adding a legacy flat sibling must not change any existing member's paths.
+	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-equivalence-fallback-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const normal = scenarios[0]!.roster;
+	for (const member of Object.values(normal) as Array<Record<string, unknown>>) {
+		const sessionFile = member.sessionFile as string;
+		mkdirSync(join(paths.members, sessionFile.split("/")[1]!), { recursive: true });
+	}
+	writeFileSync(paths.team, `${JSON.stringify({ departments: [], members: normal })}\n`, "utf8");
+	const fastTeam = loadTeam(paths);
+	const fastDirs = Object.fromEntries(
+		Object.entries(fastTeam.members).map(([name, member]) => [name, dirname(member.sessionFile!)]),
+	);
+	writeFileSync(
+		paths.team,
+		`${JSON.stringify({
+			departments: [],
+			members: {
+				...normal,
+				legacy: { name: "legacy", codename: "Old", role: "worker", department: "", generation: 1, sessionFile: "sessions/legacy.jsonl" },
+			},
+		})}\n`,
+		"utf8",
+	);
+	const fallbackTeam = loadTeam(paths);
+	for (const [name, expectedDir] of Object.entries(fastDirs)) {
+		expect(memberDir(paths, name, fallbackTeam.members[name]!.generation ?? 1), `fallback must agree with fast path for ${name}`).toBe(
+			expectedDir,
+		);
+		expect(dirname(fallbackTeam.members[name]!.sessionFile!), `loadTeam fallback must agree for ${name}`).toBe(expectedDir);
 	}
 });
