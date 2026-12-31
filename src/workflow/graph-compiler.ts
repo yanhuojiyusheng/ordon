@@ -514,7 +514,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	const kinds = [hasRun, Boolean(target)].filter(Boolean).length;
 	if (kinds > 1) {
 		throw new Error(
-			`Node "${id}" mixes node kinds; use either target (agent) or run (commands) — split into two nodes linked by edges: ["work -> gate", "gate -> work (fail, max=2)"].`,
+			`Node "${id}" mixes node kinds; use gate: [...] on the Agent step for an auto max=2 check loop, or split into two nodes linked by edges: ["work -> gate", "gate -> work (fail, max=2)"].`,
 		);
 	}
 	const base = { id, state: "waiting" as const, activations: 0, updatedAt: ctx.now };
@@ -533,6 +533,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 				"refs",
 				"goal",
 				"integration",
+				"gate",
 			] as const).filter((k) => input[k] !== undefined);
 			if (stray.length) {
 				throw new Error(
@@ -568,6 +569,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			"refs",
 			"goal",
 			"outputSchema",
+			"gate",
 		] as const).filter((k) => input[k] !== undefined);
 		const strayWithReadOnly = input.readOnly === false ? [...stray, "readOnly"] : stray;
 		if (strayWithReadOnly.length) {

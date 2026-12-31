@@ -230,7 +230,7 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(d.length, `${scope} create_wf description must stay well under the 1,024-char provider cap`).toBeLessThanOrEqual(600);
 		expect(d).not.toContain("Patterns:");
 		expect(d).not.toContain("Building blocks:");
-		const iGraph = d.indexOf("{ nodes, edges?, output?, presets? }");
+		const iGraph = d.indexOf("{ nodes, edges? }");
 		const iRework = d.indexOf("rework a returned/blocked wfId");
 		const iShortcut = d.indexOf("1-node shortcut");
 		expect(iGraph).toBeGreaterThan(-1);
@@ -245,8 +245,14 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	expect(nodeProps.refs?.description).toBeTruthy();
 	for (const schema of [bossCreateWfParametersSchema, memberCreateWfParametersSchema]) {
 		const keys = Object.keys(schema.properties);
-		expect(keys.slice(0, 3)).toEqual(["nodes", "edges", "output"]);
+		expect(keys.slice(0, 2)).toEqual(["nodes", "edges"]);
 		expect(keys).not.toContain("fromWfId");
+		expect(keys).not.toContain("presets");
+		expect(keys).not.toContain("output");
+		expect(keys).not.toContain("includeDeptChanges");
+		expect(keys).not.toContain("overrideManager");
+		expect(keys).not.toContain("isolate");
+		expect(keys).not.toContain("contextMode");
 		const props = schema.properties as Record<string, { description?: string }>;
 		expect(props.target?.description).toContain("[single]");
 		expect(props.title?.description).toBeTruthy();

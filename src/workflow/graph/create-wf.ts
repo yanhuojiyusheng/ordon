@@ -10,6 +10,7 @@ import { findMember } from "../../team/team.js";
 import type { Team } from "../../team/types.js";
 import {
 	applyWorkflowTopSharedContext,
+	expandAgentGates,
 	expandNodesWithPresets,
 	normalizeCreateWfRequest,
 	type BossCreateWfParams,
@@ -935,6 +936,19 @@ export async function createWfForHost(
 				nodeUses: undefined,
 				workflowGoal: undefined,
 				workflowContext: undefined,
+			};
+		} catch (error) {
+			return { ok: false, message: `Refused: ${(error as Error).message}` };
+		}
+	}
+	if (Object.values(req.nodes).some((n) => n.gate !== undefined)) {
+		try {
+			const expanded = expandAgentGates(req.nodes, req.edges ?? [], req.output);
+			req = {
+				...req,
+				nodes: expanded.nodes,
+				...(expanded.edges.length ? { edges: expanded.edges } : {}),
+				...(expanded.output?.length ? { output: expanded.output } : {}),
 			};
 		} catch (error) {
 			return { ok: false, message: `Refused: ${(error as Error).message}` };

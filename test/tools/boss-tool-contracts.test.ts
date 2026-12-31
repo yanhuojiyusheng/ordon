@@ -324,7 +324,9 @@ describe("render-result-context-is-error", () => {
 					expect(props.removeEdges?.type, `${name}.removeEdges must be a flat array`).toBe("array");
 					expect(props.removeEdges?.items?.type, `${name}.removeEdges.items must be string`).toBe("string");
 				}
-				expect(props.output?.type, `${name}.output must be a flat array`).toBe("array");
+				if ("output" in props) {
+					expect(props.output?.type, `${name}.output must be a flat array`).toBe("array");
+				}
 
 				let maxDescLen = 0;
 				const walk = (node: unknown, path: string = name): void => {

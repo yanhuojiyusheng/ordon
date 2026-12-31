@@ -151,6 +151,7 @@ export interface GraphNodeInput {
 	pipe?: GraphPipeMode;
 	refs?: string[];
 	outputSchema?: Record<string, unknown>;
+	gate?: string | string[];
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
 	onFail?: GraphJoinOnFailMode;

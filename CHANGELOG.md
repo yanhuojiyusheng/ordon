@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Slimmed `create_wf` model schema (~-32% chars), single-Agent self-healing, and `gate` shorthand**:
+  - Hid 9 zero-use/redundant parameters from the model-facing `create_wf` schema (`presets`, `nodes[*].use`, `output`, `cancelRest`, `onFail`, `integration`, `includeDeptChanges`, `isolate`, `contextMode`, `overrideManager`) and simplified the model-facing `EDGE_DSL_GRAMMAR` description while preserving 100% backend normalizer/compiler compatibility for legacy callers and scripts (`bossCreateWf` dropped from 6,374 to 4,339 chars).
+  - Added single-Agent ergonomics: when a `nodes` graph has exactly one Agent node (e.g. alongside `{ run }` / `{ join }` nodes), omitted node `goal` inherits top-level `goal` cleanly, and `prepareCreateWfArguments` auto-sinks unambiguous top-level step fields (`writeScope`, `files`, `readOnly`, `independent`, `refs`, `snapshotId`, `outputSchema`, `gate`) onto that sole Agent node.
+  - Added `gate: string | string[]` shorthand on 1-node shortcuts and Agent graph nodes, auto-expanding into a companion 0-token `<id>_gate: { run }` node with `max=2` fail-back loop and automatic rewiring of downstream non-`fail` edges.
+
 ## [0.9.2] - 2026-12-31
 
 ### Added

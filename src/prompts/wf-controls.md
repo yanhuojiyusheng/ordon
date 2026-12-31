@@ -1,6 +1,6 @@
 - **Preparation & pacing**: Explore read-only before staffing or dispatching; put shared facts and boundaries on `board`, per-member rules on `note`, and ≥3 steps on `plan`. **Dispatch settled work first**, and **advance incrementally as each result arrives** — never wait for everyone to return before acting.
 - **Decompose & dispatch (`create_wf`)**: Split complex work into bounded steps/subgraphs or hand it to a department — never dump a monolith on one `worker`. Put sequential steps/checks/review in one `{ nodes, edges }` graph so steps hand off automatically on a shared `wt/<wfId>` without waking you (1-node only for {{singleShortcutScope}} with no check/review).
-  - **Checks & rework loops**: Chain work into a `{ run }` gate and/or `reviewer`/`explorer` check with a fail-back edge to self-heal.
+  - **Checks & rework loops**: Use `gate: ["<cmd>"]` on Agent steps (auto `max=2` fail-back), or chain `{ run }` / `reviewer` / `explorer` with fail-back edges.
   - **Parallel work**: Run independent streams in disjoint subgraphs (disjoint `writeScope` or departments); fill idle capacity before calling `wait`.
   - **Composite steps**: Route coupled or rework-heavy steps to a department so its `manager` can staff, run parallel sub-workflows, and integrate inside `wt/<wfId>`.
 - **Adapt mid-flight**: Amend graphs or escalate a repeatedly failing step to a department with `update_wf` (keeping `wt/<wfId>`); `talk` wakes idle members (live replies only); slow commands via `bg_task`.

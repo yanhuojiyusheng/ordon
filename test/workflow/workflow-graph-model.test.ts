@@ -1722,4 +1722,142 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(dedupedInherit.files).toEqual(["src/a.ts"]);
 		expect(dedupedInherit.refs).toEqual(["wf-base:brief"]);
 	});
+
+	it("slims create_wf model schema below 4.5k chars while keeping legacy hidden fields compatible", () => {
+		const bossLen = JSON.stringify(bossCreateWfParametersSchema).length;
+		const memberLen = JSON.stringify(memberCreateWfParametersSchema).length;
+		expect(bossLen).toBeLessThanOrEqual(4500);
+		expect(memberLen).toBeLessThanOrEqual(4500);
+
+		const topProps = Object.keys(bossCreateWfParametersSchema.properties);
+		for (const hidden of ["presets", "output", "includeDeptChanges", "overrideManager", "isolate", "contextMode"]) {
+			expect(topProps).not.toContain(hidden);
+		}
+		const nodeProps = Object.keys(
+			((bossCreateWfParametersSchema.properties.nodes as unknown as { additionalProperties: { properties: Record<string, unknown> } })
+				.additionalProperties.properties),
+		);
+		for (const hidden of ["use", "isolate", "contextMode", "integration", "cancelRest", "onFail"]) {
+			expect(nodeProps).not.toContain(hidden);
+		}
+		expect(nodeProps).toContain("gate");
+
+		// Hidden legacy fields still validate and normalize cleanly.
+		const legacy = normalizeCreateWfRequest(
+			{
+				nodes: { a: { target: "w1", goal: "Fix", isolate: false } },
+				output: ["a"],
+				includeDeptChanges: false,
+				overrideManager: true,
+			},
+			{ allowBossRoot: true },
+		);
+		expect(legacy.mode).toBe("graph");
+		if (legacy.mode === "graph") {
+			expect(legacy.output).toEqual(["a"]);
+			expect(legacy.includeDeptChanges).toBe(false);
+			expect(legacy.overrideManager).toBe(true);
+			expect(legacy.nodes.a?.isolate).toBe(false);
+		}
+	});
+
+	it("inherits top-level goal onto a sole Agent node when its goal is omitted, and sinks top-level step fields in prepareCreateWfArguments", () => {
+		// 1) Sole Agent node + { run } gate inherits top-level goal cleanly without duplicating into context.
+		const prepared = prepareCreateWfArguments({
+			goal: "Fix auth token refresh",
+			writeScope: ["src/auth.ts"],
+			files: ["src/auth.test.ts"],
+			nodes: {
+				work: { target: "w1" },
+				check: { run: "pnpm test" },
+			},
+			edges: ["work -> check", "check -> work (fail, max=2)"],
+		});
+		expect(Value.Check(bossCreateWfParametersSchema, prepared)).toBe(true);
+		const norm = normalizeCreateWfRequest(prepared, { allowBossRoot: true });
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+		expect(norm.nodes.work).toEqual({
+			target: "w1",
+			goal: "Fix auth token refresh",
+			writeScope: ["src/auth.ts"],
+			files: ["src/auth.test.ts"],
+		});
+		expect(norm.nodes.check).toEqual({ run: ["pnpm test"] });
+
+		// 2) Multi-Agent graph does NOT sink ambiguous top-level writeScope and still fails closed.
+		const multiPrepared = prepareCreateWfArguments({
+			writeScope: ["src/auth.ts"],
+			nodes: {
+				work: { target: "w1", goal: "Fix" },
+				review: { target: "r1", goal: "Review" },
+			},
+			edges: ["work -> review"],
+		});
+		expect(() => normalizeCreateWfRequest(multiPrepared, { allowBossRoot: true })).toThrow(
+			/cannot combine nodes with top-level single-node field\(s\) \(writeScope\)/,
+		);
+	});
+
+	it("expands gate shorthand on single-node shortcuts and Agent graph nodes, rewiring downstream edges", () => {
+		// 1) Single-node shortcut with bare string gate -> step + step_gate + max=2 fail-back loop
+		const singlePrepared = prepareCreateWfArguments({
+			target: "w1",
+			goal: "Fix parser bug",
+			writeScope: ["src/parser.ts"],
+			gate: "pnpm test",
+		});
+		expect(Value.Check(bossCreateWfParametersSchema, singlePrepared)).toBe(true);
+		const singleNorm = normalizeCreateWfRequest(singlePrepared, { allowBossRoot: true });
+		expect(singleNorm.mode).toBe("graph");
+		if (singleNorm.mode !== "graph") return;
+		expect(singleNorm.isSingleShortcut).toBeUndefined();
+		expect(singleNorm.nodes.step).toEqual({
+			target: "w1",
+			goal: "Fix parser bug",
+			writeScope: ["src/parser.ts"],
+		});
+		expect(singleNorm.nodes.step_gate).toEqual({ run: ["pnpm test"] });
+		expect(singleNorm.edges).toEqual(["step -> step_gate", "step_gate -> step (fail, max=2)"]);
+
+		// 2) Multi-node graph with gate rewires downstream non-fail edges from work -> review to work_gate -> review
+		const multiNorm = normalizeCreateWfRequest(
+			{
+				nodes: {
+					work: { target: "w1", goal: "Implement feature", gate: ["pnpm typecheck", "pnpm test"] },
+					review: { target: "r1", goal: "Review feature" },
+				},
+				edges: ["work -> review", "review -> work (fail, max=2)"],
+			},
+			{ allowBossRoot: true },
+		);
+		expect(multiNorm.mode).toBe("graph");
+		if (multiNorm.mode !== "graph") return;
+		expect(multiNorm.nodes.work).toEqual({ target: "w1", goal: "Implement feature" });
+		expect(multiNorm.nodes.work_gate).toEqual({ run: ["pnpm typecheck", "pnpm test"] });
+		expect(multiNorm.edges).toEqual([
+			"work_gate -> review",
+			"review -> work (fail, max=2)",
+			"work -> work_gate",
+			"work_gate -> work (fail, max=2)",
+		]);
+		const compiled = compileWorkflowComponents(
+			{ nodes: multiNorm.nodes, edges: multiNorm.edges ?? [] },
+			compileOpts(),
+		);
+		expect(compiled).toHaveLength(1);
+		expect(compiled[0]!.entryNodes).toEqual(["work"]);
+		expect(compiled[0]!.outputNodes).toEqual(["review"]);
+
+		// 3) Rejects gate on target: "boss", { run }, and { join }
+		expect(() =>
+			normalizeCreateWfRequest({ target: "boss", goal: "Ship", gate: ["pnpm test"] }, { allowBossRoot: true }),
+		).toThrow(/forbids.*gate/);
+		expect(() =>
+			normalizeCreateWfRequest({ nodes: { check: { run: ["echo ok"], gate: ["echo 2"] } } }, { allowBossRoot: true }),
+		).toThrow(/cannot set gate on a \{ run \} node/);
+		expect(() =>
+			normalizeCreateWfRequest({ nodes: { j: { join: "all", gate: ["echo 2"] } } }, { allowBossRoot: true }),
+		).toThrow(/cannot set gate on a \{ join \} node/);
+	});
 });

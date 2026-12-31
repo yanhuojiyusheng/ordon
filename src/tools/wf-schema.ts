@@ -15,6 +15,7 @@ import {
 	MAX_RUN_COMMANDS,
 	MAX_WORKFLOW_REFS,
 	levenshtein,
+	parseGraphEdge,
 	type GraphEdgeInput,
 	type GraphJoinOnFailMode,
 	type GraphJoinPolicy,
@@ -32,7 +33,7 @@ export const WF_REF_GRAMMAR = '"<wfId>[/<nodeId>][@<round>][#<itemId>][:<brief|r
 
 /** Shared SSOT Arrow DSL grammar for directed workflow edges. */
 export const EDGE_DSL_GRAMMAR =
-	'Arrow DSL: "a -> b -> c", "{a, b} -> c", "src#item -> fix (pass|fail|always, max=1..5, failFast|drain, pipe=summary|full|none, group=id)", or "<wfId> -> b"';
+	'Arrow DSL: "a -> b -> c", "{a, b} -> c", "a -> b (pass|fail|always, max=1..5)", or "<wfId> -> b"';
 
 /**
  * Standard JSON Schema string-keyed map (`{ type: "object", additionalProperties: value }`).
@@ -64,12 +65,23 @@ const pipeSchema = stringEnum(["summary", "full", "none"], {
 });
 const barePipeSchema = stringEnum(["summary", "full", "none"]);
 
-const contextModeSchema = stringEnum(["continue", "fresh", "distilled"], {
-	description: "Session context policy at idle boundary",
-});
 const bareContextModeSchema = stringEnum(["continue", "fresh", "distilled"]);
 
-// Shared Agent fields (11 total, 100% isomorphic between `nodes[nodeId]` and top-level 1-node shortcut).
+const gateCommandsSchema = Type.Unsafe<string | string[]>(
+	Type.Array(Type.String({ minLength: 1 }), {
+		minItems: 1,
+		maxItems: MAX_RUN_COMMANDS,
+		description: "Auto-expands to 0-token { run } gate with max=2 fail-back loop on this Agent step",
+	}),
+);
+const bareGateCommandsSchema = Type.Unsafe<string | string[]>(
+	Type.Array(Type.String({ minLength: 1 }), {
+		minItems: 1,
+		maxItems: MAX_RUN_COMMANDS,
+	}),
+);
+
+// Shared Agent fields (isomorphic between `nodes[nodeId]` and top-level 1-node shortcut).
 // Documented once inside `wfNodeInputSchema` (`describe=true`) so graph mode carries primary schema weight;
 // top-level shortcut fields stay bare (`describe=false`) aside from a concise `[single]` target hint.
 function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
@@ -92,14 +104,12 @@ function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 				d(`Cross-wf deliverable refs: ${WF_REF_GRAMMAR} (default :brief; no independent)`),
 			),
 		),
-		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
 		snapshotId: Type.Optional(
 			Type.String({
 				minLength: 1,
 				...d('Bind "snap-*" snapshot to read-only Agent or { run } step'),
 			}),
 		),
-		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
 		independent: Type.Optional(
 			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/refs, forces pipe="none" & fresh context')),
 		),
@@ -152,28 +162,39 @@ const wfNodeInputProps = {
 		'Member, pool, or department (composite node: manager runs internal sub-workflows in wt/<wfId>; no "owner"/"boss")',
 	),
 	run: Type.Optional(runCommandsSchema),
-	integration: Type.Optional(
-		stringEnum(["on-overlap", "always", "never"], {
-			description: "[run] Trial-merge check if base branch advanced",
-		}),
-	),
 	join: Type.Optional(joinPolicySchema),
-	cancelRest: Type.Optional(
-		Type.Boolean({
-			description: "With join: cancel remaining upstream branches once join passes/fails",
-		}),
-	),
-	onFail: Type.Optional(
-		stringEnum(["collect", "cancel", "drain"], {
-			description: 'With join: sibling failure policy — "collect" (wait), "cancel", or "drain" (re-enter rework & steer late findings)',
-		}),
-	),
 	pipe: Type.Optional(pipeSchema),
 };
 
-export const wfNodeInputSchema = Type.Object(wfNodeInputProps, {
+const wfCreateNodeInputProps = {
+	...makeAgentStepProps(
+		true,
+		'Member, pool, or department (composite node: manager runs internal sub-workflows in wt/<wfId>; no "owner"/"boss")',
+	),
+	gate: Type.Optional(gateCommandsSchema),
+	run: Type.Optional(runCommandsSchema),
+	join: Type.Optional(joinPolicySchema),
+	pipe: Type.Optional(pipeSchema),
+};
+
+type HiddenWfNodeCompat = {
+	isolate?: boolean;
+	contextMode?: ContextMode;
+	integration?: "on-overlap" | "always" | "never";
+	cancelRest?: boolean;
+	onFail?: GraphJoinOnFailMode;
+};
+
+type HiddenWfCreateNodeCompat = HiddenWfNodeCompat & {
+	use?: string;
+};
+
+const _wfNodeInputRawSchema = Type.Object(wfNodeInputProps, {
 	description: 'Agent step ({ target, goal, ... }), 0-token shell gate ({ run }), or join gate ({ join }).',
 });
+export const wfNodeInputSchema = Type.Unsafe<WfNodeInput>(_wfNodeInputRawSchema) as ReturnType<
+	typeof Type.Unsafe<WfNodeInput>
+> & { properties: typeof _wfNodeInputRawSchema.properties };
 
 // Preset fields inherit the exact same Agent step types as `nodes[id]` without repeating 10 field descriptions.
 export const wfPresetSchema = Type.Object(
@@ -201,22 +222,14 @@ export const wfPresetSchema = Type.Object(
 	},
 );
 
-export const wfCreateNodeInputSchema = Type.Object(
-	{
-		use: Type.Optional(
-			Type.String({
-				minLength: 1,
-				description: "Preset name from presets{} (Agent only; node > preset > template; files/refs prepend, [] clears all)",
-			}),
-		),
-		...wfNodeInputProps,
-	},
-	{
-		description: 'Agent step ({ target, goal, use?, ... }), 0-token shell gate ({ run }), or join gate ({ join }).',
-	},
-);
+const _wfCreateNodeInputRawSchema = Type.Object(wfCreateNodeInputProps, {
+	description: 'Agent step ({ target, goal, gate?, ... }), 0-token shell gate ({ run }), or join gate ({ join }).',
+});
+export const wfCreateNodeInputSchema = Type.Unsafe<WfCreateNodeInput>(_wfCreateNodeInputRawSchema) as ReturnType<
+	typeof Type.Unsafe<WfCreateNodeInput>
+> & { properties: typeof _wfCreateNodeInputRawSchema.properties };
 
-export const wfUpdateNodeInputSchema = Type.Object(
+const _wfUpdateNodeInputRawSchema = Type.Object(
 	{
 		delete: Type.Optional(
 			Type.Boolean({
@@ -229,6 +242,9 @@ export const wfUpdateNodeInputSchema = Type.Object(
 		description: 'Waiting node to add/patch ({ target, goal, ... } | { run } | { join }), or { delete: true } to remove.',
 	},
 );
+export const wfUpdateNodeInputSchema = Type.Unsafe<WfUpdateNodeInput>(_wfUpdateNodeInputRawSchema) as ReturnType<
+	typeof Type.Unsafe<WfUpdateNodeInput>
+> & { properties: typeof _wfUpdateNodeInputRawSchema.properties };
 
 export const wfEdgeObjectSchema = Type.Object({
 	from: Type.String({ minLength: 1 }),
@@ -305,12 +321,6 @@ const commonCreateWfProps = {
 			true,
 		),
 	),
-	output: Type.Optional(outputSchema),
-	presets: Type.Optional(
-		stringMapSchema(wfPresetSchema, {
-			description: "[graph] Reusable Agent presets referenced via nodes[id].use.",
-		}),
-	),
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
@@ -345,11 +355,6 @@ const commonCreateWfProps = {
 	parentWfId: Type.Optional(
 		Type.String({ minLength: 1, description: "Explicit parent wfId (required if multiple active parents)" }),
 	),
-	includeDeptChanges: Type.Optional(
-		Type.Boolean({
-			description: "Auto-checkpoint uncommitted dept worktree changes before branching (default: config.deptAutoCheckpoint)",
-		}),
-	),
 	preview: Type.Optional(
 		Type.Boolean({
 			description: "Dry-run compile & validate without creating workflows, worktrees, or dispatching tasks",
@@ -357,40 +362,58 @@ const commonCreateWfProps = {
 	),
 };
 
-export const bossCreateWfParametersSchema = Type.Object({
+type HiddenCreateWfTopCompat = {
+	/** Explicit exit node id(s); auto-inferred from zero-out-degree nodes when omitted. */
+	output?: string | string[];
+	/** Reusable Agent presets referenced via `nodes[id].use` (kept for backward compatibility). */
+	presets?: Record<string, WfPresetInput>;
+	/** Auto-checkpoint uncommitted dept worktree changes before branching. */
+	includeDeptChanges?: boolean;
+	/** Git worktree isolation override for 1-node shortcut (write default: true). */
+	isolate?: boolean;
+	/** Session context policy override at idle boundary. */
+	contextMode?: ContextMode;
+	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
+	fromWfId?: string;
+	/** Legacy alias for top-level `title` (kept silently for backwards compatibility). */
+	name?: string;
+};
+
+const _bossCreateWfRawSchema = Type.Object({
 	...commonCreateWfProps,
 	...makeAgentStepBaseProps(
 		false,
 		'[single] "boss" (root goal), member, department, or pool (1-hop shortcut; accepts same step fields as nodes[id])',
 	),
-	overrideManager: Type.Optional(
-		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
-	),
+	gate: Type.Optional(bareGateCommandsSchema),
 });
+export const bossCreateWfParametersSchema = Type.Unsafe<BossCreateWfParams>(_bossCreateWfRawSchema) as ReturnType<
+	typeof Type.Unsafe<BossCreateWfParams>
+> & { properties: typeof _bossCreateWfRawSchema.properties };
 
-export const memberCreateWfParametersSchema = Type.Object({
+const _memberCreateWfRawSchema = Type.Object({
 	...commonCreateWfProps,
 	...makeAgentStepBaseProps(
 		false,
 		"[single] Direct subordinate, dept, peer, or pool (1-hop shortcut; accepts same step fields as nodes[id])",
 	),
+	gate: Type.Optional(bareGateCommandsSchema),
 });
+export const memberCreateWfParametersSchema = Type.Unsafe<MemberCreateWfParams>(_memberCreateWfRawSchema) as ReturnType<
+	typeof Type.Unsafe<MemberCreateWfParams>
+> & { properties: typeof _memberCreateWfRawSchema.properties };
 
-export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema> & {
-	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
-	fromWfId?: string;
-	/** Legacy alias for top-level `title` (kept silently for backwards compatibility). */
-	name?: string;
-};
-export type MemberCreateWfParams = Static<typeof memberCreateWfParametersSchema> & {
-	/** Temporarily hidden from model-facing schema — evaluate whether to re-introduce Mode 5 (`fromWfId`). */
-	fromWfId?: string;
-	/** Legacy alias for top-level `title` (kept silently for backwards compatibility). */
-	name?: string;
-};
-export type WfNodeInput = Static<typeof wfNodeInputSchema>;
-export type WfCreateNodeInput = Static<typeof wfCreateNodeInputSchema>;
-export type WfUpdateNodeInput = Static<typeof wfUpdateNodeInputSchema>;
+export type BossCreateWfParams = Omit<Static<typeof _bossCreateWfRawSchema>, "nodes"> & {
+	nodes?: Record<string, WfCreateNodeInput>;
+	/** Emergency bypass of sitting manager's direct-chain gate (kept for internal/legacy callers). */
+	overrideManager?: boolean;
+} & HiddenCreateWfTopCompat;
+export type MemberCreateWfParams = Omit<Static<typeof _memberCreateWfRawSchema>, "nodes"> & {
+	nodes?: Record<string, WfCreateNodeInput>;
+} & HiddenCreateWfTopCompat;
+export type WfNodeInput = Static<typeof _wfNodeInputRawSchema> & HiddenWfNodeCompat;
+export type WfCreateNodeInput = Static<typeof _wfCreateNodeInputRawSchema> & HiddenWfCreateNodeCompat;
+export type WfUpdateNodeInput = Static<typeof _wfUpdateNodeInputRawSchema> & HiddenWfNodeCompat;
 export type WfPresetInput = Static<typeof wfPresetSchema>;
 export type WfEdgeObjectInput = Static<typeof wfEdgeObjectSchema>;
 export type WfEdgeInput = Static<typeof wfEdgeInputSchema>;
@@ -788,8 +811,8 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {
 		description:
-			`[model-only] Launch ${noun}: default { nodes, edges?, output?, presets? } graph (no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups, disjoint subgraphs launch parallel workflows; targets may be member, pool, or composite department; amend mid-flight via update_wf), rework a returned/blocked wfId on wt/<wfId>, or use the 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
-		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (work->check { run }, work->eval, fail-back loops, parallel/join, composite depts, presets) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
+			`[model-only] Launch ${noun}: default { nodes, edges? } graph (no "owner"/"boss" nodes; connected steps share one wt/<wfId> with 0 superior wake-ups, disjoint subgraphs launch parallel workflows; targets may be member, pool, or composite department; pass gate: [...] on an Agent step for an auto max=2 check loop; amend mid-flight via update_wf), rework a returned/blocked wfId on wt/<wfId>, or use the 1-node shortcut { target, goal, ... } only for ${shortcutNote} needing no downstream check or review.`,
+		promptSnippet: `${snippetPrefix}: default { nodes, edges } graph (gate: [...] shorthand, work->check { run }, work->eval, fail-back loops, parallel/join, composite depts) or 1-node { target, goal } shortcut${snippetTail}; adapt mid-flight via update_wf.`,
 	};
 }
 
@@ -900,9 +923,15 @@ function normalizeNodeMapForSchema(rawNodes: unknown, convertNullToDelete: boole
 		}
 		if (def && typeof def === "object" && !Array.isArray(def)) {
 			const nodeRec = def as Record<string, unknown>;
-			if (typeof nodeRec.run === "string" && nodeRec.run.length > 0) {
+			const coerceRun = typeof nodeRec.run === "string" && nodeRec.run.length > 0;
+			const coerceGate = typeof nodeRec.gate === "string" && nodeRec.gate.length > 0;
+			if (coerceRun || coerceGate) {
 				changed = true;
-				next[nodeId] = { ...nodeRec, run: [nodeRec.run] };
+				next[nodeId] = {
+					...nodeRec,
+					...(coerceRun ? { run: [nodeRec.run] } : {}),
+					...(coerceGate ? { gate: [nodeRec.gate] } : {}),
+				};
 				continue;
 			}
 		}
@@ -911,28 +940,92 @@ function normalizeNodeMapForSchema(rawNodes: unknown, convertNullToDelete: boole
 	return changed ? next : rawNodes;
 }
 
+const SINGLE_AGENT_SINKABLE_KEYS = [
+	"writeScope",
+	"files",
+	"readOnly",
+	"independent",
+	"refs",
+	"snapshotId",
+	"outputSchema",
+	"gate",
+] as const;
+
 /**
  * Pre-validation shim for `create_wf` (`ToolDefinition.prepareArguments`):
- * keeps the LLM-facing JSON Schema 100% flat (`string[]` for `edges`/`run`/`output`) while
- * seamlessly accepting bare-string shorthands (`edges: "a -> b"`, `run: "cmd"`, `output: "end"`)
- * and legacy edge objects (`{ from, to, ... }`).
+ * - keeps the LLM-facing JSON Schema flat (`string[]` for `edges`/`run`/`gate`/`output`) while
+ *   accepting bare-string shorthands (`edges: "a -> b"`, `run: "cmd"`, `gate: "cmd"`, `output: "end"`)
+ *   and legacy edge objects (`{ from, to, ... }`);
+ * - when `nodes` contains exactly one Agent step (no top-level `target`/`fromWfId`), auto-sinks
+ *   unambiguous top-level step fields (`writeScope`, `files`, `readOnly`, `independent`, `refs`,
+ *   `snapshotId`, `outputSchema`, `gate`) into that sole Agent node if unset there.
  */
 export function prepareCreateWfArguments<T = BossCreateWfParams>(args: unknown): T {
 	if (!args || typeof args !== "object" || Array.isArray(args)) return args as T;
 	const rec = args as Record<string, unknown>;
-	const nodes = normalizeNodeMapForSchema(rec.nodes, false);
+	let nodes = normalizeNodeMapForSchema(rec.nodes, false);
 	const edges = rec.edges !== undefined ? normalizeEdgeInputForSchema(rec.edges) : undefined;
 	const output =
 		typeof rec.output === "string" && rec.output.length > 0 ? [rec.output] : rec.output;
-	if (nodes === rec.nodes && (edges === undefined || edges === rec.edges) && output === rec.output) {
+	const topGate = typeof rec.gate === "string" && rec.gate.length > 0 ? [rec.gate] : rec.gate;
+
+	let sunkKeys: string[] | undefined;
+	if (
+		nodes &&
+		typeof nodes === "object" &&
+		!Array.isArray(nodes) &&
+		rec.target === undefined &&
+		rec.fromWfId === undefined
+	) {
+		const nodeMap = nodes as Record<string, unknown>;
+		const agentIds: string[] = [];
+		for (const [id, def] of Object.entries(nodeMap)) {
+			if (!def || typeof def !== "object" || Array.isArray(def)) continue;
+			const d = def as Record<string, unknown>;
+			const isRun = d.run !== undefined;
+			const isPureJoin = d.run === undefined && d.target === undefined && d.join !== undefined;
+			if (!isRun && !isPureJoin) agentIds.push(id);
+		}
+		if (agentIds.length === 1) {
+			const soleId = agentIds[0]!;
+			const soleDef = nodeMap[soleId] as Record<string, unknown>;
+			const additions: Record<string, unknown> = {};
+			for (const key of SINGLE_AGENT_SINKABLE_KEYS) {
+				const topVal = key === "gate" ? topGate : rec[key];
+				if (topVal !== undefined && soleDef[key] === undefined) {
+					additions[key] = topVal;
+					(sunkKeys ??= []).push(key);
+				}
+			}
+			if (sunkKeys && sunkKeys.length > 0) {
+				nodes = {
+					...nodeMap,
+					[soleId]: { ...soleDef, ...additions },
+				};
+			}
+		}
+	}
+
+	if (
+		nodes === rec.nodes &&
+		(edges === undefined || edges === rec.edges) &&
+		output === rec.output &&
+		topGate === rec.gate &&
+		!sunkKeys
+	) {
 		return args as T;
 	}
-	return {
+	const out: Record<string, unknown> = {
 		...rec,
 		...(nodes !== rec.nodes ? { nodes } : {}),
 		...(edges !== undefined && edges !== rec.edges ? { edges } : {}),
 		...(output !== rec.output ? { output } : {}),
-	} as T;
+		...(topGate !== rec.gate ? { gate: topGate } : {}),
+	};
+	if (sunkKeys) {
+		for (const key of sunkKeys) delete out[key];
+	}
+	return out as T;
 }
 
 /**
@@ -1052,6 +1145,8 @@ const TOP_SINGLE_ONLY_KEYS = [
 	"snapshotId",
 	"contextMode",
 	"independent",
+	"outputSchema",
+	"gate",
 ] as const;
 
 export const WORKFLOW_GOAL_HEADER =
@@ -1059,35 +1154,182 @@ export const WORKFLOW_GOAL_HEADER =
 
 /**
  * Layer workflow-level `goal` and `context` onto Agent nodes in a `nodes` graph:
- * - `goal`: prepended with `WORKFLOW_GOAL_HEADER` to ALL Agent nodes (including `independent: true` clean-room nodes).
- * - `context`: prepended ONLY to non-`independent` Agent nodes (preserving clean-room isolation).
+ * - when `inheritSingleAgentGoal` is enabled and the graph has exactly 1 Agent node whose own `goal`
+ *   was omitted, inherit `topGoal` directly as that sole Agent node's `goal` (without duplicating it
+ *   into `context`);
+ * - otherwise `goal` is prepended with `WORKFLOW_GOAL_HEADER` to ALL Agent nodes (including `independent: true`);
+ * - `context` is prepended ONLY to non-`independent` Agent nodes (preserving clean-room isolation);
  * - `{ run }` and pure `{ join }` nodes are skipped untouched.
  */
 export function applyWorkflowTopSharedContext(
 	nodes: Record<string, GraphNodeInput>,
 	shared: { goal?: string; context?: string },
+	options: { inheritSingleAgentGoal?: boolean } = {},
 ): Record<string, GraphNodeInput> {
 	const topGoal = shared.goal?.trim() || undefined;
 	const topContext = shared.context?.trim() || undefined;
 	if (!topGoal && !topContext) return nodes;
+	const entries = Object.entries(nodes);
+	let singleAgentId: string | undefined;
+	if (options.inheritSingleAgentGoal && topGoal) {
+		const agentIds: string[] = [];
+		for (const [id, node] of entries) {
+			const isRun = node.run !== undefined;
+			const isPureJoin = node.run === undefined && node.target === undefined && node.join !== undefined;
+			if (!isRun && !isPureJoin) agentIds.push(id);
+		}
+		if (agentIds.length === 1) singleAgentId = agentIds[0];
+	}
 	const goalBlock = topGoal ? `${WORKFLOW_GOAL_HEADER}\n${topGoal}` : undefined;
 	const out: Record<string, GraphNodeInput> = Object.create(null);
-	for (const [id, node] of Object.entries(nodes)) {
+	for (const [id, node] of entries) {
 		const isRun = node.run !== undefined;
 		const isPureJoin = node.run === undefined && node.target === undefined && node.join !== undefined;
 		if (isRun || isPureJoin) {
 			out[id] = node;
 			continue;
 		}
+		const inheritedGoal = topGoal && id === singleAgentId && !node.goal?.trim() ? topGoal : undefined;
 		const existing = node.context?.trim() ?? "";
 		const segments: string[] = [];
-		if (goalBlock && !existing.includes(goalBlock)) segments.push(goalBlock);
+		if (goalBlock && !inheritedGoal && !existing.includes(goalBlock)) segments.push(goalBlock);
 		if (topContext && node.independent !== true && !existing.includes(topContext)) segments.push(topContext);
 		if (existing) segments.push(existing);
 		const merged = segments.join("\n\n") || undefined;
-		out[id] = merged !== undefined ? { ...node, context: merged } : node;
+		out[id] = {
+			...node,
+			...(inheritedGoal ? { goal: inheritedGoal } : {}),
+			...(merged !== undefined ? { context: merged } : {}),
+		};
 	}
 	return out;
+}
+
+function normalizeGateCommands(nodeId: string, rawGate: unknown): string[] {
+	const list = typeof rawGate === "string" ? [rawGate] : Array.isArray(rawGate) ? rawGate : null;
+	if (!list || list.length === 0) {
+		throw new Error(
+			`Node "${nodeId}": gate must be a non-empty command string or array of 1..${MAX_RUN_COMMANDS} commands.`,
+		);
+	}
+	if (list.length > MAX_RUN_COMMANDS) {
+		throw new Error(`Node "${nodeId}": gate accepts at most ${MAX_RUN_COMMANDS} commands (got ${list.length}).`);
+	}
+	const out: string[] = [];
+	for (const item of list) {
+		if (typeof item !== "string" || !item.trim()) {
+			throw new Error(`Node "${nodeId}": gate commands must be non-empty strings.`);
+		}
+		out.push(item.trim());
+	}
+	return out;
+}
+
+function allocateGateNodeId(baseId: string, taken: ReadonlySet<string>): string {
+	const prefix = baseId.slice(0, 42);
+	let cand = `${prefix}_gate`;
+	if (!taken.has(cand)) return cand;
+	for (let i = 2; i < 1000; i += 1) {
+		cand = `${prefix.slice(0, 42 - String(i).length)}_gate${i}`;
+		if (!taken.has(cand)) return cand;
+	}
+	return `${prefix.slice(0, 38)}_gate_${Date.now() % 1000}`;
+}
+
+/**
+ * Expand `gate: string | string[]` shorthand on Agent nodes into companion 0-token `{ run }` gate nodes:
+ * - creates `<nodeId>_gate: { run: commands }`;
+ * - adds `<nodeId> -> <nodeId>_gate` and `<nodeId>_gate -> <nodeId> (fail, max=2)`;
+ * - rewires any existing non-`fail` outgoing edges from `<nodeId>` to depart from `<nodeId>_gate` instead
+ *   (and updates explicit `output` references from `<nodeId>` to `<nodeId>_gate`).
+ */
+export function expandAgentGates(
+	nodes: Record<string, GraphNodeInput>,
+	edges: readonly GraphEdgeInput[],
+	output?: readonly string[],
+): {
+	nodes: Record<string, GraphNodeInput>;
+	edges: GraphEdgeInput[];
+	output?: string[];
+	expanded: boolean;
+} {
+	const entries = Object.entries(nodes);
+	if (!entries.some(([, def]) => def.gate !== undefined)) {
+		return {
+			nodes,
+			edges: [...edges],
+			...(output ? { output: [...output] } : {}),
+			expanded: false,
+		};
+	}
+	const takenIds = new Set<string>(Object.keys(nodes));
+	const gatedNodes = new Map<string, string>();
+	const nextNodes: Record<string, GraphNodeInput> = Object.create(null);
+
+	for (const [id, def] of entries) {
+		if (def.gate === undefined) {
+			nextNodes[id] = def;
+			continue;
+		}
+		if (def.run !== undefined) {
+			throw new Error(`Node "${id}": cannot set gate on a { run } node (gate is a shorthand on Agent steps).`);
+		}
+		if (def.target === undefined && def.join !== undefined) {
+			throw new Error(`Node "${id}": cannot set gate on a { join } node (gate is a shorthand on Agent steps).`);
+		}
+		const commands = normalizeGateCommands(id, def.gate);
+		const gateId = allocateGateNodeId(id, takenIds);
+		takenIds.add(gateId);
+		gatedNodes.set(id, gateId);
+		const { gate: _stripped, ...rest } = def;
+		nextNodes[id] = rest;
+		nextNodes[gateId] = { run: commands };
+	}
+
+	const nextEdges: GraphEdgeInput[] = [];
+	for (const rawEdge of edges) {
+		let parsed: ReturnType<typeof parseGraphEdge>;
+		try {
+			parsed = parseGraphEdge(rawEdge);
+		} catch {
+			nextEdges.push(rawEdge);
+			continue;
+		}
+		const needsRewrite = parsed.some((p) => gatedNodes.has(p.from) && p.when !== "fail");
+		if (!needsRewrite) {
+			nextEdges.push(rawEdge);
+			continue;
+		}
+		for (const p of parsed) {
+			const rewiredFrom = gatedNodes.has(p.from) && p.when !== "fail" ? gatedNodes.get(p.from)! : p.from;
+			const obj: Record<string, unknown> = {
+				from: rewiredFrom,
+				to: p.to,
+				...(p.when !== undefined ? { when: p.when } : {}),
+				...(p.max !== undefined ? { max: p.max } : {}),
+				...(p.pipe !== undefined ? { pipe: p.pipe } : {}),
+				...(p.ref !== undefined ? { ref: p.ref } : {}),
+				...(p.failFast !== undefined ? { failFast: p.failFast } : {}),
+				...(p.drain !== undefined ? { drain: p.drain } : {}),
+				...(p.loopGroup !== undefined ? { group: p.loopGroup } : {}),
+			};
+			const dsl = edgeObjectToArrowDsl(obj);
+			nextEdges.push(dsl ?? (obj as unknown as GraphEdgeInput));
+		}
+	}
+
+	for (const [agentId, gateId] of gatedNodes) {
+		nextEdges.push(`${agentId} -> ${gateId}`);
+		nextEdges.push(`${gateId} -> ${agentId} (fail, max=2)`);
+	}
+
+	const nextOutput = output?.map((id) => gatedNodes.get(id) ?? id);
+	return {
+		nodes: nextNodes,
+		edges: nextEdges,
+		...(nextOutput ? { output: nextOutput } : {}),
+		expanded: true,
+	};
 }
 
 const BOSS_SELF_TARGETS = new Set(["boss", "self", "me"]);
@@ -1478,6 +1720,7 @@ export function applyPresetToNode(
 			: effectiveBase?.writeScope
 				? [...effectiveBase.writeScope]
 				: undefined;
+	const gate = patch.gate !== undefined ? patch.gate : effectiveBase?.gate;
 	const join = patch.join !== undefined ? patch.join : effectiveBase?.join;
 	const cancelRest = patch.cancelRest !== undefined ? patch.cancelRest : effectiveBase?.cancelRest;
 	const onFail = patch.onFail !== undefined ? patch.onFail : effectiveBase?.onFail;
@@ -1494,6 +1737,7 @@ export function applyPresetToNode(
 		...(isolate !== undefined ? { isolate } : {}),
 		...(snapshotId !== undefined ? { snapshotId } : {}),
 		...(outputSchema !== undefined ? { outputSchema } : {}),
+		...(gate !== undefined ? { gate } : {}),
 		...(contextMode !== undefined ? { contextMode } : {}),
 		...(independent !== undefined ? { independent } : {}),
 		...(pipe !== undefined ? { pipe } : {}),
@@ -1559,10 +1803,12 @@ function parseCreateNodesWithPresets(
 			);
 		}
 		const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
+		const coercedGate = typeof def.gate === "string" ? [def.gate] : def.gate;
 		const nodeInput: GraphNodeInput = {
 			...(def.target !== undefined ? { target: def.target } : {}),
 			...(def.goal !== undefined ? { goal: def.goal } : {}),
 			...(coercedRun !== undefined ? { run: coercedRun } : {}),
+			...(coercedGate !== undefined ? { gate: coercedGate } : {}),
 			...(def.title !== undefined ? { title: def.title } : {}),
 			...(def.context !== undefined ? { context: def.context } : {}),
 			...(def.refs !== undefined ? { refs: def.refs } : {}),
@@ -1847,10 +2093,11 @@ export function normalizeCreateWfRequest(
 			raw.readOnly !== undefined ||
 			raw.isolate !== undefined ||
 			raw.contextMode !== undefined ||
-			raw.independent !== undefined
+			raw.independent !== undefined ||
+			raw.gate !== undefined
 		) {
 			throw new Error(
-				"create_wf({ fromWfId, ... }) without nodes only accepts name, parentWfId, title, goal, files, writeScope, context, refs, snapshotId, preview, and overrideManager; pass nodes to change execution mode.",
+				"create_wf({ fromWfId, ... }) without nodes only accepts name, parentWfId, title, goal, files, writeScope, context, refs, snapshotId, preview, and overrideManager; pass nodes to change topology or execution mode.",
 			);
 		}
 		return {
@@ -1900,9 +2147,13 @@ export function normalizeCreateWfRequest(
 		const parsed = parseCreateNodesWithPresets(rawNodes, normalizedPresets, deferForReworkPartialPatch);
 		const topGoal = raw.goal?.trim() || undefined;
 		const topContext = raw.context?.trim() || undefined;
-		const finalNodes = deferForReworkPartialPatch
+		const sharedNodes = deferForReworkPartialPatch
 			? parsed.nodes
-			: applyWorkflowTopSharedContext(parsed.nodes, { goal: topGoal, context: topContext });
+			: applyWorkflowTopSharedContext(
+					parsed.nodes,
+					{ goal: topGoal, context: topContext },
+					{ inheritSingleAgentGoal: true },
+				);
 		const coercedEdges: GraphEdgeInput[] =
 			typeof raw.edges === "string"
 				? raw.edges.trim()
@@ -1911,19 +2162,22 @@ export function normalizeCreateWfRequest(
 				: Array.isArray(raw.edges)
 					? (raw.edges as GraphEdgeInput[])
 					: [];
+		const gateExpanded = deferForReworkPartialPatch
+			? { nodes: sharedNodes, edges: coercedEdges, output, expanded: false }
+			: expandAgentGates(sharedNodes, coercedEdges, output);
 		return {
 			mode: "graph",
 			...(wfId ? { wfId } : {}),
 			...(name ? { name } : {}),
 			...(parentWfId ? { parentWfId } : {}),
-			nodes: finalNodes,
+			nodes: gateExpanded.nodes,
 			...(parsed.presets ? { presets: parsed.presets } : {}),
 			...(parsed.nodeUses ? { nodeUses: parsed.nodeUses } : {}),
 			...(deferForReworkPartialPatch && topGoal ? { workflowGoal: topGoal } : {}),
 			...(deferForReworkPartialPatch && topContext ? { workflowContext: topContext } : {}),
-			...(coercedEdges.length ? { edges: coercedEdges } : {}),
-			...(raw.edges !== undefined ? { hasExplicitEdges: true } : {}),
-			...(output?.length ? { output } : {}),
+			...(gateExpanded.edges.length ? { edges: gateExpanded.edges } : {}),
+			...(raw.edges !== undefined || gateExpanded.expanded ? { hasExplicitEdges: true } : {}),
+			...(gateExpanded.output?.length ? { output: gateExpanded.output } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
 			...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
@@ -1947,7 +2201,8 @@ export function normalizeCreateWfRequest(
 				raw.readOnly !== undefined ||
 				raw.isolate !== undefined ||
 				raw.contextMode !== undefined ||
-				raw.independent !== undefined
+				raw.independent !== undefined ||
+				raw.gate !== undefined
 			) {
 				throw new Error(
 					"create_wf({ wfId, ... }) topology-clone rework only accepts name, title, goal, files, writeScope, context, refs, snapshotId, preview, and overrideManager; pass nodes explicitly to change topology or execution mode.",
@@ -2015,10 +2270,11 @@ export function normalizeCreateWfRequest(
 			raw.snapshotId !== undefined ||
 			raw.contextMode !== undefined ||
 			raw.independent !== undefined ||
-			raw.refs !== undefined
+			raw.refs !== undefined ||
+			raw.gate !== undefined
 		) {
 			throw new Error(
-				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, snapshotId, contextMode, independent, refs).',
+				'create_wf({ target: "boss" }) only accepts goal, title (or name), files, and context (forbids wfId, parentWfId, writeScope, readOnly, isolate, snapshotId, contextMode, independent, refs, gate).',
 			);
 		}
 		if (!goal) throw new Error('create_wf({ target: "boss" }) requires a non-empty goal.');
@@ -2050,19 +2306,23 @@ export function normalizeCreateWfRequest(
 		...(raw.isolate !== undefined ? { isolate: raw.isolate } : {}),
 		...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
 		...(raw.outputSchema !== undefined ? { outputSchema: raw.outputSchema } : {}),
+		...(raw.gate !== undefined ? { gate: raw.gate } : {}),
 		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode as ContextMode } : {}),
 		...(independent ? { independent: true } : {}),
 	};
 	const singleWfName = legacyName || title;
+	const singleGateExpanded = expandAgentGates({ step: stepNode }, []);
 	return {
 		mode: "graph",
 		...(wfId ? { wfId } : {}),
 		...(singleWfName ? { name: singleWfName } : {}),
 		...(parentWfId ? { parentWfId } : {}),
-		nodes: { step: stepNode },
+		nodes: singleGateExpanded.nodes,
+		...(singleGateExpanded.edges.length ? { edges: singleGateExpanded.edges } : {}),
+		...(singleGateExpanded.expanded ? { hasExplicitEdges: true } : {}),
 		...(topOverride ? { overrideManager: true } : {}),
 		...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 		...(raw.preview === true ? { preview: true } : {}),
-		isSingleShortcut: true,
+		...(singleGateExpanded.expanded ? {} : { isSingleShortcut: true }),
 	};
 }
