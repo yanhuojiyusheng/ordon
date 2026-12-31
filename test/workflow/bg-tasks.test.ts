@@ -217,6 +217,19 @@ it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift a
 	expect(startText).toContain("Background task bg-1 started (quick check)");
 	expect(startText).toContain("Branch: master");
 	expect(startText).toContain(`Commit: ${startSha} (clean)`);
+	expect(startText).toContain('Results will be delivered automatically when finished; continue other work or call wait({ targets: ["bg-1"] }) if you need to wait.');
+
+	const runningStatusRes = await tool.execute(
+		"tc-status-running",
+		{ action: "status", id: "bg-1" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	const runningStatusText = (runningStatusRes.content[0] as { text: string }).text;
+	expect(runningStatusText).toContain(
+		'Still running — results will be delivered automatically when finished; continue other work or call wait({ targets: ["bg-1"] }) if you need to wait.',
+	);
 
 	// 2) While running (and with 0 active members), checkBossWait allows `wait()` and `[Capacity]` shows the running bg chip
 	expect(rt.checkBossWait({ mode: "any" }, false)).toEqual({ allowed: true });

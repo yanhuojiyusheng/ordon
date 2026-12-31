@@ -1810,7 +1810,7 @@ export class BgTaskManager {
 				`Dir: ${input.dirLabel}${useSandbox ? " (read-only sandbox)" : ""}`,
 				`Timeout: ${timeoutSec}s (starts when admitted to run)`,
 				`Log: ${this.displayPath(logFile)}`,
-				"(Host load or concurrency cap is currently active — your task will start automatically when headroom opens. Continue working or call wait().)",
+				`(Host load or concurrency cap is currently active — your task will start automatically when headroom opens. Results will be delivered automatically when finished; continue other work or call wait({ targets: ["${id}"] }) if you need to wait.)`,
 			];
 			return {
 				ok: true,
@@ -1838,7 +1838,7 @@ export class BgTaskManager {
 				: []),
 			`Timeout: ${timeoutSec}s`,
 			`Log: ${this.displayPath(logFile)}`,
-			"(Continue working or call wait() — you will be notified automatically when it finishes.)",
+			`(Results will be delivered automatically when finished; continue other work or call wait({ targets: ["${id}"] }) if you need to wait.)`,
 		];
 
 		return {
@@ -2282,6 +2282,11 @@ export class BgTaskManager {
 			lines.push(clipText(tail, 4_000, "\n… (truncated; read full log)"));
 		}
 		lines.push(`Log: ${this.displayPath(task.logFile)}`);
+		if (task.status === "running" || task.status === "queued") {
+			lines.push(
+				`(Still ${task.status} — results will be delivered automatically when finished; continue other work or call wait({ targets: ["${task.id}"] }) if you need to wait.)`,
+			);
+		}
 		return { ok: true, text: lines.join("\n"), task: view, runningIds };
 	}
 

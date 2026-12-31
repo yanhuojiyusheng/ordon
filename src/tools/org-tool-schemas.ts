@@ -218,7 +218,7 @@ export function bgTaskToolDocs(scope: ToolScope | "leaf"): { description: string
 	if (scope === "leaf") {
 		return {
 			description:
-				"[model-only] Run heavy/long-running commands (builds, full test suites, benchmarks) asynchronously in your bound workspace through the shared host load-aware queue (max 1 active; use bash for quick commands; never git push). Automatically wakes you on completion with summary; wait or cancel before deliver().",
+				'[model-only] Run heavy/long-running commands (builds, full test suites, benchmarks) asynchronously in your bound workspace through the shared host load-aware queue (max 1 active; use bash for quick commands; never git push). Results are delivered automatically on completion with summary; continue other work or call wait({ targets: ["bg-..."] }) if you need to wait (or cancel before deliver()).',
 			promptSnippet: "Run heavy/slow command asynchronously via host queue (start/status/cancel; max 1).",
 		};
 	}
