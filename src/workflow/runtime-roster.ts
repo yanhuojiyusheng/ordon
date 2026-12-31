@@ -967,9 +967,10 @@ export class RosterController {
 			persistPoolsBeforeMoves = replenishedPoolNames.size > 0;
 		}
 
-		// When pools are attached in this batch, defer the direct-span check until after `alignPools` commits `m.pool`
-		// so newly pooled permanent members are never miscounted as ungrouped direct staff.
-		const hireOpts = plannedPools.length > 0 ? { ...options, suppressDirectSpanCheck: true } : options;
+		// Defer the direct-span check whenever pools are attached OR existing members are moved into departments,
+		// so newly pooled members and moved-out direct members are never miscounted as ungrouped direct staff.
+		const deferDirectSpan = plannedPools.length > 0 || cleanedMoves.length > 0;
+		const hireOpts = deferDirectSpan ? { ...options, suppressDirectSpanCheck: true } : options;
 
 		const hireRes = await this.host.hire(effectiveInputs, applicant, hireOpts);
 		if (!hireRes.ok || hireRes.status !== "admitted" || (cleanedMoves.length === 0 && plannedPools.length === 0)) {
@@ -1115,7 +1116,7 @@ export class RosterController {
 
 		const extra = extraMessages.join("\n");
 		let finalMessage = extra ? `${hireRes.message}\n${extra}` : hireRes.message;
-		if (plannedPools.length > 0) {
+		if (deferDirectSpan) {
 			const hiredUnpooledPermanent = effectiveInputs.some(
 				(i) => i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
 			);

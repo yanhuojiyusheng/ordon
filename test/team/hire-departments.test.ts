@@ -43,14 +43,16 @@ function countOf(text: string, marker: string): number {
 
 function makeRuntime(
 	dir: string,
-	options: { approve?: boolean; autoApprove?: boolean } = {},
+	options: { approve?: boolean; autoApprove?: boolean; onBoss?: (msg: string) => void } = {},
 ): OrdonRuntime {
 	const rt = new OrdonRuntime({
 		cwd: dir,
 		...(options.autoApprove === false
 			? {}
 			: { requestHireApproval: async () => options.approve ?? true }),
-		deliverToBoss: () => {},
+		deliverToBoss: (msg) => {
+			options.onBoss?.(msg);
+		},
 		onChange: () => {},
 	});
 	const internal = rt as unknown as {
@@ -695,6 +697,49 @@ it("hire fails closed on departmentless managers and managerless new departments
 		);
 		expect(topup.isError, textOf(topup)).toBeFalsy();
 		expect(Object.keys(loadTeam(paths).members).sort()).toEqual(["m1", "w1", "w2"]);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("hire({ departments: [{ existingMembers }] }) defers direct-span check until after moving existingMembers into departments", async () => {
+	const dir = makeTempDir("ordon-hire-dept-span-defer-");
+	const paths = ordonPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "e1", codename: "E1", role: "explorer", department: "" },
+		{ name: "e2", codename: "E2", role: "explorer", department: "" },
+		{ name: "e3", codename: "E3", role: "explorer", department: "" },
+		{ name: "e4", codename: "E4", role: "explorer", department: "" },
+		{ name: "e5", codename: "E5", role: "explorer", department: "" },
+		{ name: "e6", codename: "E6", role: "explorer", department: "" },
+		{ name: "e7", codename: "E7", role: "explorer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossNotices: string[] = [];
+	const rt = makeRuntime(dir, { approve: true, onBoss: (msg) => bossNotices.push(msg) });
+	try {
+		const bossTool = createBossHireTool(() => rt);
+		// Boss has 7 direct staff; hiring 2 managers while moving 5 direct staff into those 2 new departments
+		// drops Boss's direct span from 7 to 4 (2 ungrouped + 2 L1 managers < 8). Must NOT emit a stale span reminder.
+		const res = await bossTool.execute(
+			"reorg-into-depts",
+			{
+				departments: [
+					{ name: "reliability", manager: { name: "wei", codename: "Wei" }, existingMembers: ["e1", "e2"] },
+					{ name: "quality", manager: { name: "an", codename: "An" }, existingMembers: ["e3", "e4", "e5"] },
+				],
+			},
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(res.isError, textOf(res)).toBeFalsy();
+		const text = textOf(res);
+		expect(text).not.toContain("[org suggestion]");
+		expect(text).not.toContain("[org span warning]");
+		expect(bossNotices.some((n) => n.includes("[span reminder]"))).toBe(false);
 	} finally {
 		rt.stop();
 	}
