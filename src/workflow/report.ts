@@ -743,13 +743,13 @@ function parseColonQuotedValue(text: string, start: number, quote: '"' | "'"): n
 	return undefined;
 }
 
-/** CJK/full-width punctuation (`、`, `，`, `；`, `（`, `）`, …) that terminates unquoted colon values even at line start. */
+/** CJK/full-width punctuation (U+3000-U+303F, U+FF00-U+FFEF) that terminates unquoted colon values even at line start. */
 function isCjkPunctChar(ch: string): boolean {
 	const code = ch.charCodeAt(0);
 	return (code >= 0x3000 && code <= 0x303f) || (code >= 0xff00 && code <= 0xffef);
 }
 
-/** CJK ideograph boundary that terminates unquoted inline colon values (`tokens: 6000后`). */
+/** CJK ideograph boundary (U+4E00-U+9FFF) that terminates unquoted inline colon values. */
 function isCjkIdeographChar(ch: string): boolean {
 	const code = ch.charCodeAt(0);
 	return code >= 0x4e00 && code <= 0x9fff;
