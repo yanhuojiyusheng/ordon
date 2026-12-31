@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.js";
@@ -19,14 +19,20 @@ import { createTalkTool } from "./talk.js";
 import { createUpdateWfTool } from "./update-wf.js";
 import { createWorktreeTool } from "./worktree.js";
 
+/**
+ * Register all foreground Boss tools with `defaultActive: false` so plain Pi sessions outside
+ * Ordon mode pay zero tool-schema tokens and cannot accidentally invoke Ordon tools. Returns the
+ * registered tool names so the extension host can activate/deactivate them atomically on mode transitions.
+ */
 export function registerBossTools(
 	pi: ExtensionAPI,
 	getRuntime: (ctx: ExtensionContext) => OrdonRuntime,
 	writePlanEntry: (entry: PlanEntry) => void,
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
 	onPause?: () => void,
-): void {
-	pi.registerTool(
+): string[] {
+	// biome-ignore lint/suspicious/noExplicitAny: ToolDefinition uses contravariant/invariant params across heterogeneous tool schemas.
+	const tools: Array<ToolDefinition<any, any, any>> = [
 		createWaitTool("boss", startWait, (ctx) => {
 			if (!ctx) return undefined;
 			try {
@@ -35,21 +41,25 @@ export function registerBossTools(
 				return undefined;
 			}
 		}),
-	);
-	pi.registerTool(createPauseTool(getRuntime, onPause));
-	pi.registerTool(createResumeTool(getRuntime));
-	pi.registerTool(createHireTool(getRuntime));
-	pi.registerTool(createFireTool(getRuntime));
-	pi.registerTool(createDeptTool(getRuntime));
-	pi.registerTool(createPoolTool(getRuntime));
-	pi.registerTool(createNoteTool(getRuntime));
-	pi.registerTool(createBoardTool(getRuntime));
-	pi.registerTool(createCreateWfTool(getRuntime));
-	pi.registerTool(createUpdateWfTool(getRuntime));
-	pi.registerTool(createGetWfTool(getRuntime));
-	pi.registerTool(createFinishWfTool(getRuntime, writePlanEntry));
-	pi.registerTool(createPlanTool(getRuntime, writePlanEntry));
-	pi.registerTool(createTalkTool(getRuntime));
-	pi.registerTool(createWorktreeTool(getRuntime));
-	pi.registerTool(createBgTaskTool(getRuntime));
+		createPauseTool(getRuntime, onPause),
+		createResumeTool(getRuntime),
+		createHireTool(getRuntime),
+		createFireTool(getRuntime),
+		createDeptTool(getRuntime),
+		createPoolTool(getRuntime),
+		createNoteTool(getRuntime),
+		createBoardTool(getRuntime),
+		createCreateWfTool(getRuntime),
+		createUpdateWfTool(getRuntime),
+		createGetWfTool(getRuntime),
+		createFinishWfTool(getRuntime, writePlanEntry),
+		createPlanTool(getRuntime, writePlanEntry),
+		createTalkTool(getRuntime),
+		createWorktreeTool(getRuntime),
+		createBgTaskTool(getRuntime),
+	];
+	for (const tool of tools) {
+		pi.registerTool({ ...tool, defaultActive: false });
+	}
+	return tools.map((tool) => tool.name);
 }

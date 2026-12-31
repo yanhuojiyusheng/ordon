@@ -1660,23 +1660,66 @@ export default function (pi: ExtensionAPI) {
 		return bgController;
 	};
 
-	/** Activate codemode for the foreground boss when entering ordon mode and the config allows it; restore the previous active set on exit or shutdown. */
-	const syncBossCodemode = (wantActive: boolean): void => {
+	let bossToolNames: readonly string[] = [];
+	const bossToolNameSet = new Set<string>();
+
+	/**
+	 * Synchronize foreground Boss tool activation with Ordon mode:
+	 * - Inside Ordon mode: activate all registered Ordon boss tools, plus `codemode` when enabled in config.
+	 * - Outside Ordon mode: deactivate all Ordon boss tools (including any restored from a previous session
+	 *   transcript via `pi --continue`), and only revoke `codemode` if Ordon itself activated it.
+	 */
+	const syncBossTools = (inMode: boolean, wantCodemode = false): void => {
 		try {
 			const active = pi.getActiveTools?.();
 			if (!Array.isArray(active)) return;
-			if (wantActive) {
-				const all = pi.getAllTools?.();
-				const registered = Array.isArray(all) && all.some((tool) => tool.name === "codemode");
-				if (registered && !active.includes("codemode")) {
-					pi.setActiveTools?.([...active, "codemode"]);
-					activatedBossCodemode = true;
+			const all = pi.getAllTools?.();
+			const registered = Array.isArray(all) ? new Set(all.map((tool) => tool.name)) : undefined;
+			const next = [...active];
+			let changed = false;
+
+			if (inMode) {
+				for (const name of bossToolNames) {
+					if (registered && !registered.has(name)) continue;
+					if (!next.includes(name)) {
+						next.push(name);
+						changed = true;
+					}
 				}
-			} else if (activatedBossCodemode) {
-				activatedBossCodemode = false;
-				if (active.includes("codemode")) {
-					pi.setActiveTools?.(active.filter((name) => name !== "codemode"));
+				if (wantCodemode) {
+					if (registered?.has("codemode") && !next.includes("codemode")) {
+						next.push("codemode");
+						activatedBossCodemode = true;
+						changed = true;
+					}
+				} else if (activatedBossCodemode) {
+					activatedBossCodemode = false;
+					const idx = next.indexOf("codemode");
+					if (idx !== -1) {
+						next.splice(idx, 1);
+						changed = true;
+					}
 				}
+			} else {
+				for (let i = next.length - 1; i >= 0; i -= 1) {
+					const name = next[i];
+					if (name !== undefined && bossToolNameSet.has(name)) {
+						next.splice(i, 1);
+						changed = true;
+					}
+				}
+				if (activatedBossCodemode) {
+					activatedBossCodemode = false;
+					const idx = next.indexOf("codemode");
+					if (idx !== -1) {
+						next.splice(idx, 1);
+						changed = true;
+					}
+				}
+			}
+
+			if (changed) {
+				pi.setActiveTools?.(next);
 			}
 		} catch {
 			// Test doubles may not fully implement getAllTools/setActiveTools.
@@ -1689,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 			active,
 			() => lastCtx,
 			(inMode) => {
-				syncBossCodemode(inMode && active.config.codemode !== false);
+				syncBossTools(inMode, inMode && active.config.codemode !== false);
 			},
 			() => Boolean(viewController?.isOpen || costController?.isOpen || bgController?.isOpen),
 		);
@@ -1703,7 +1746,7 @@ export default function (pi: ExtensionAPI) {
 		const previousLang = currentLang(previous?.config);
 		cancelBossWait();
 		clearBossWakingGuard();
-		syncBossCodemode(false);
+		syncBossTools(false, false);
 		const previousView = viewController;
 		const previousCost = costController;
 		const previousBg = bgController;
@@ -2296,6 +2339,8 @@ export default function (pi: ExtensionAPI) {
 		const bossModel = bossModelOf(ctx);
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
+		const inModeNow = Boolean(ui?.inMode);
+		syncBossTools(inModeNow, inModeNow && runtime?.config.codemode !== false);
 		const teamPaths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const hasPaused =
 			runtime?.isPaused ||
@@ -2570,7 +2615,10 @@ export default function (pi: ExtensionAPI) {
 					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? resolveSessionTeam(ctx.cwd) }),
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
-						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
+						if (codemodeChanged) {
+							const inModeNow = Boolean(commandUi.inMode);
+							syncBossTools(inModeNow, inModeNow && runtime.config.codemode !== false);
+						}
 						// `/ordon settings` can hot-switch `config.language`; keep the feed in sync so closed-view tool summaries follow it too.
 						viewFeed.setLanguage(currentLang(runtime.config));
 						commandUi.refresh();
@@ -2586,7 +2634,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	registerBossTools(
+	bossToolNames = registerBossTools(
 		pi,
 		(ctx) => {
 			lastCtx ??= ctx;
@@ -2634,6 +2682,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		cancelBossWait,
 	);
+	for (const name of bossToolNames) bossToolNameSet.add(name);
 
 	// After entering ordon mode, the boss control prompt (including permanent org axioms) is injected through Pi 1.6 structured sections; it is removed together with the diff on exit.
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -2643,7 +2692,7 @@ export default function (pi: ExtensionAPI) {
 		bossAwaitingReply = false;
 		runtime?.setBossState("running");
 		const activeInMode = Boolean(ui?.inMode);
-		syncBossCodemode(activeInMode && runtime?.config.codemode !== false);
+		syncBossTools(activeInMode, activeInMode && runtime?.config.codemode !== false);
 		if (!activeInMode) return;
 		const paths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const extra = buildBossPrompt(paths, {
@@ -3074,6 +3123,8 @@ export default function (pi: ExtensionAPI) {
 		runtime?.resetFooterDelta("boss");
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
+		const inModeNow = Boolean(ui?.inMode);
+		syncBossTools(inModeNow, inModeNow && runtime?.config.codemode !== false);
 		const trace = bossTrace.onBranchSummary(event?.summaryEntry, {
 			sessionId: ctx?.sessionManager?.getSessionId?.(),
 		});
