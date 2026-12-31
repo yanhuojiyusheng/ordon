@@ -20,6 +20,8 @@ pi install npm:ordon-core  # 从 npm 安装（内置已编译的 dist/index.js�
 pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行 pnpm build）
 ```
 
+> **按模式显式启用**：安装 `ordon` 后，在未进入 Ordon 模式（`/ordon <任务>`、`/ordon start` 或 `/ordon attach`）前，对普通 `pi` 会话**完全零影响**——不注入任何 Boss 工具、不注入 Boss 系统提示词、不拦截工具调用（0 额外工具定义 Token）。
+
 需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时可运行 `pnpm build`（按 `tsconfig.build.json` 编译并同步 `src/prompts/*.md` 到 `dist/`）基于 `dist/rack/rack.js` 运行，或换用官方 Node.js ≥ 22.19.0 / 24.x 构建。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
 
 ## 5 分钟上手体验
@@ -119,7 +121,7 @@ pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行
 - `/ordon delivery auto|steer|queue`：参数写错只提示当前值与用法，不会把半截词写进配置。
 - `/ordon plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/ordon bg` 打开半屏分栏后台任务输出查看器（`/ordon bg --plain` 输出纯文本）；`/ordon doctor`（别名 `/ordon reconcile`）默认只读检查本地运行环境就绪状态（传 `--env` 仅查环境）并预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全状态修复（绝不自动修改环境或用户配置）；`/ordon dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/ordon wipe` / `/ordon reset` 为 `/ordon team clear` 兼容别名。
 
-进入模式后所有输入都直接给 boss。退出后 boss 仍然在线、后台活继续跑完，报告照写。
+**必须进入 Ordon 模式才能使用 Ordon**：安装插件后，普通 `pi` 对话完全不受影响（不会向模型暴露 Boss 工具、不注入 Boss 提示词、不做工具拦截）。运行 `/ordon <任务>`、`/ordon start` 或 `/ordon attach` 进入模式后，才会向前台激活 Boss 工具、注入 Boss 系统提示词并挂上状态条；进入模式后所有输入都直接给 boss。用 `/ordon exit`（或在空闲空输入时按 `Esc`）退出模式会立即卸载 Ordon 工具并恢复普通 `pi` 会话，但已在跑的后台团队任务仍会继续完成并照常写回报告。
 
 无界面运行时，启动、恢复和停机告警也会写入全局崩溃日志的 `[runtime-warning]` 条目，可按项目目录和团队名定位。用 `PI_ORDON_CRASH_LOG` 指定路径，设为 `none` 可关闭写入。
 
@@ -167,7 +169,7 @@ boss 与所有成员均维护各自的 `[ORDON ACTIVE …]` 动态状态块，�
 
 - **boss**：统一采用 `[TEAM]` → `[BOARD]` → `[GOAL]`/`[TASKS]` → `[PLAN]` → `[NOW]` 排布：稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[BOARD]`（根看板 800 字内）、`[GOAL]`（未建根单时）或 `[TASKS]`（自身根任务精简游标）、`[PLAN]`（未完结步骤，零重锚），以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_wf()` 拉取。
 - **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/ordon/teams/<name>/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示 `No tasks for now; you may stay idle.`）及 `[PLAN]`。
-- **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带在 `[TASKS]` 下方附出未完结的 `[PLAN]` 段。成员吐字时聚焦日志随之刷新（16ms 节流）。
+- **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带在 `[TASKS]` 下方附出未完结的 `[PLAN]` 段。成员吐字时聚焦日志随之刷新（100ms 节流）。
 
 ## 协作原语与回执怎么回来
 
