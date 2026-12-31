@@ -249,34 +249,62 @@ function splitTraceByHire(
 }
 
 /**
+ * Per-member trace lookup index replacing the O(metrics × traces) nested scan: exact `taskId` coverage is a Set lookup,
+ * untasked timed coverage is a binary search over sorted `ts > 0` timestamps. Built once per member in O(T log T), so
+ * every metric query costs O(log T) instead of O(T).
+ */
+interface MemberTraceIndex {
+	taskIds: Set<string>;
+	/** Sorted `ts > 0` timestamps of untasked (falsy `taskId`) traces. */
+	untaskedTimedTs: number[];
+	/** Legacy fallback for metrics without a valid start/finish interval. */
+	hasTimedUntaskedTrace: boolean;
+}
+
+function buildMemberTraceIndex(records: readonly TokenTraceRecord[]): MemberTraceIndex {
+	const taskIds = new Set<string>();
+	const untaskedTimedTs: number[] = [];
+	for (const record of records) {
+		const taskId = record.taskId;
+		if (typeof taskId === "string") taskIds.add(taskId);
+		// Preserve legacy semantics: any falsy taskId (absent or empty string) counts as untasked.
+		if (!taskId && record.ts > 0) untaskedTimedTs.push(record.ts);
+	}
+	untaskedTimedTs.sort((a, b) => a - b);
+	return { taskIds, untaskedTimedTs, hasTimedUntaskedTrace: untaskedTimedTs.length > 0 };
+}
+
+/** Whether the sorted timestamp list contains a value inside the inclusive `[from, to]` range. */
+function hasTimestampInRange(sortedTs: readonly number[], from: number, to: number): boolean {
+	let lo = 0;
+	let hi = sortedTs.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (sortedTs[mid]! < from) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo < sortedTs.length && sortedTs[lo]! <= to;
+}
+
+/**
  * Whether at least one same-name trace record already accounts for this metric's task/interval.
  * Untimed (ts<=0) traces only ever match by taskId: real traces always carry ts>0, so an untimed record is legacy/corrupt
  * data and must never suppress backfill for the whole member. `taskIdOnly` restricts previous-generation metrics to
  * exact taskId matches instead of the looser time-interval heuristic.
  */
 function metricCoveredByTrace(
-	records: readonly TokenTraceRecord[],
+	index: MemberTraceIndex,
 	metric: { taskId: string; startedAt: number; finishedAt: number },
 	options?: { taskIdOnly?: boolean },
 ): boolean {
-	if (records.length === 0) return false;
-	let hasTimedUntaskedTrace = false;
-	for (const record of records) {
-		if (record.taskId === metric.taskId) return true;
-		if (record.taskId) continue;
-		if (record.ts > 0) hasTimedUntaskedTrace = true;
-	}
+	if (index.taskIds.has(metric.taskId)) return true;
 	if (options?.taskIdOnly) return false;
 	const start = metric.startedAt > 0 ? metric.startedAt : 0;
 	const finish = metric.finishedAt > 0 ? metric.finishedAt : 0;
-	if (start === 0 || finish === 0) return hasTimedUntaskedTrace;
+	if (start === 0 || finish === 0) return index.hasTimedUntaskedTrace;
 	const from = Math.min(start, finish);
 	const to = Math.max(start, finish);
-	for (const record of records) {
-		if (record.taskId || !(record.ts > 0)) continue;
-		if (record.ts >= from && record.ts <= to) return true;
-	}
-	return false;
+	return hasTimestampInRange(index.untaskedTimedTs, from, to);
 }
 
 function buildAgentRow(params: {
@@ -458,6 +486,15 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		if (records) records.push(rec);
 		else traceRecordsByAgent.set(name, [rec]);
 	}
+	const traceIndexByAgent = new Map<string, MemberTraceIndex>();
+	const traceIndexOf = (name: string): MemberTraceIndex => {
+		let index = traceIndexByAgent.get(name);
+		if (!index) {
+			index = buildMemberTraceIndex(traceRecordsByAgent.get(name) ?? []);
+			traceIndexByAgent.set(name, index);
+		}
+		return index;
+	};
 	const agentMap = new Map<string, CostAgentRow>();
 
 	const bossTrace = traceByAgent.get("boss");
@@ -565,8 +602,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		const activeMember = activeHiredAt.has(m.member);
 		if (activeMember && metricBelongsToActiveGeneration(m, activeHiredAt.get(m.member))) continue;
 		// A metric reaching here for an active member is from a previous hire generation: dedup only by taskId.
-		const traceRecords = traceRecordsByAgent.get(m.member);
-		if (traceRecords && metricCoveredByTrace(traceRecords, m, { taskIdOnly: activeMember })) continue;
+		if (metricCoveredByTrace(traceIndexOf(m.member), m, { taskIdOnly: activeMember })) continue;
 		let bucket = extraUsageByMember.get(m.member);
 		if (!bucket) {
 			bucket = { usage: { ...ZERO_USAGE }, cost: 0, latestAt: -Infinity };

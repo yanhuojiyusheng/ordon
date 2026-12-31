@@ -4,7 +4,7 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { messageFrom, type OrdonRuntime } from "../workflow/runtime.js";
 import { formatBossFaultLabel } from "../workflow/boss-fault.js";
 import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
-import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
+import { FOCUS_WINDOW_ROWS, FocusRowCountCache, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
 import { redactCommandSecrets } from "../workflow/report.js";
@@ -546,6 +546,8 @@ export class OrdonPanel implements Component {
 	private readonly bossBusy: () => boolean;
 	/** UI language: read every frame so a hot switch takes effect immediately (the language is never cached globally). */
 	private readonly lang: () => OrdonLanguage;
+	/** Per-panel cache of redacted row counts for scrolled-off focus log lines (bounded, never global). */
+	private readonly focusRowCache = new FocusRowCountCache();
 
 	constructor(
 		runtime: OrdonRuntime,
@@ -930,11 +932,13 @@ export class OrdonPanel implements Component {
 		const marker = "  ";
 		const room = Math.max(1, width - GUTTER.side.length - marker.length);
 		const win = focusWindow(
-			(focused.recent ?? []).map((line) => redactCommandSecrets(line)),
-			focused.lastText !== undefined ? redactCommandSecrets(focused.lastText) : undefined,
+			focused.recent ?? [],
+			focused.lastText,
 			Math.max(1, Math.min(FOCUS_WINDOW_ROWS, bodyBudget - planRows)),
 			room,
 			focused.state === "running" ? pickLang(lang, TEXT.thinking) : undefined,
+			redactCommandSecrets,
+			this.focusRowCache,
 		);
 		win.lines.forEach((text, index) => {
 			const isLive = win.live && index === win.lines.length - 1;

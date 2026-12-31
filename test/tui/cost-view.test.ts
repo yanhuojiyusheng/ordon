@@ -3429,3 +3429,140 @@ it("cost view: task-history cancelled terminal outcome overrides done metrics fo
 	const plainEn = costMod.renderMemberFactsPlain(snap.agents, "en").join("\n");
 	expect(plainEn).toContain("tasks 1 recv / 0 done");
 });
+
+it("cost view: metric trace coverage index preserves interval, fallback, taskId and per-member semantics", () => {
+	const t0 = 1_760_000_000_000;
+	const usageOf = (total: number) => ({ input: total - 100, output: 50, cacheRead: 50, cacheWrite: 0, total });
+	const mkTrace = (member: string, ts: number, taskId?: string): TokenTraceRecord => ({
+		version: 1,
+		kind: "turn",
+		ts,
+		agent: { name: member, codename: member, role: "worker", department: "core" },
+		model: { provider: "stub", id: "stub-model" },
+		trigger: { kind: "task_assign", from: "boss" },
+		action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+		usage: { ...usageOf(500), cost: 0.05 },
+		compression: { kind: "none" },
+		durationMs: 100,
+		...(taskId !== undefined ? { taskId } : {}),
+	});
+	const mkMetric = (member: string, taskId: string, startedAt: number, finishedAt: number): TaskMetricRecord => ({
+		version: 1,
+		taskId,
+		member,
+		codename: member,
+		role: "worker",
+		department: "core",
+		status: "done",
+		startedAt,
+		finishedAt,
+		durationMs: Math.abs(finishedAt - startedAt),
+		usage: usageOf(1_000),
+		cost: 0.1,
+		worktree: false,
+		retries: 0,
+	});
+	const snapWith = (metric: TaskMetricRecord, traces: TokenTraceRecord[]) =>
+		buildCostSnapshot({ now: t0 + 60_000, members: [], metrics: [metric], traces });
+
+	// Interval coverage is inclusive on both ends; timed untasked traces inside [from, to] suppress backfill.
+	const metric = mkMetric("wb", "t-b", t0 + 1_000, t0 + 2_000);
+	for (const [label, traceTs, suppressed] of [
+		["exact start", t0 + 1_000, true],
+		["exact end", t0 + 2_000, true],
+		["inside", t0 + 1_500, true],
+		["before start", t0 + 999, false],
+		["after end", t0 + 2_001, false],
+	] as const) {
+		const snap = snapWith(metric, [mkTrace("wb", traceTs)]);
+		expect(snap.totalTokens, label).toBe(suppressed ? 500 : 1_500);
+		expect(snap.agents.find((a) => a.name === "wb")?.usage.total, label).toBe(suppressed ? 500 : 1_500);
+	}
+
+	// Reversed start/finish still uses the normalized [min, max] interval.
+	expect(snapWith(mkMetric("wb", "t-rev", t0 + 2_000, t0 + 1_000), [mkTrace("wb", t0 + 1_500)]).totalTokens).toBe(500);
+
+	// TaskId match wins regardless of timestamps; a non-matching taskId never falls into the untasked interval scan.
+	expect(snapWith(metric, [mkTrace("wb", t0 + 9_999_999, "t-b")]).totalTokens).toBe(500);
+	expect(snapWith(metric, [mkTrace("wb", t0 + 1_500, "t-other")]).totalTokens).toBe(1_500);
+
+	// Any falsy taskId is treated as untasked (legacy semantics); an empty-string taskId still matches by taskId.
+	expect(snapWith(metric, [mkTrace("wb", t0 + 1_500, "")]).totalTokens).toBe(500);
+	expect(snapWith(mkMetric("wb", "", 0, 0), [mkTrace("wb", 0, "")]).totalTokens).toBe(500);
+
+	// Metrics without a valid start/finish fall back to "any untasked timed trace exists for this member".
+	const zeroMetric = mkMetric("wb", "t-zero", 0, 0);
+	expect(snapWith(zeroMetric, [mkTrace("wb", t0 + 9_999_999)]).totalTokens).toBe(500);
+	expect(snapWith(zeroMetric, [mkTrace("wb", 0)]).totalTokens).toBe(1_500);
+	expect(snapWith(mkMetric("wb", "t-half", t0 + 1_000, 0), [mkTrace("wb", t0 + 5_000)]).totalTokens).toBe(500);
+	expect(snapWith(zeroMetric, [mkTrace("wb", 0, "t-zero")]).totalTokens).toBe(500);
+
+	// Indexes are per member: another member's taskId must not suppress this member's backfill.
+	const otherMember = buildCostSnapshot({
+		now: t0 + 60_000,
+		members: [],
+		metrics: [mkMetric("wb", "t-shared", t0 + 1_000, t0 + 2_000)],
+		traces: [mkTrace("wother", t0 + 1_500, "t-shared")],
+	});
+	expect(otherMember.agents.find((a) => a.name === "wb")?.usage.total).toBe(1_000);
+	expect(otherMember.agents.find((a) => a.name === "wother")?.usage.total).toBe(500);
+	expect(otherMember.totalTokens).toBe(1_500);
+});
+
+it("cost view: metric trace coverage index reads trace taskId per record, not per metric", () => {
+	const t0 = 1_760_000_000_000;
+	const usageOf = (total: number) => ({ input: total - 20, output: 10, cacheRead: 10, cacheWrite: 0, total });
+	// Deterministic complexity probe: count every `taskId` read on trace records via an accessor. The indexed lookup
+	// reads it a constant number of times per trace (index build + activity/scheduling passes), while the old nested
+	// scan read it for every metric × record pair (3 × traces × metrics here).
+	let taskIdReads = 0;
+	const traces = Array.from({ length: 400 }, (_, i) => {
+		const record: TokenTraceRecord = {
+			version: 1,
+			kind: "turn",
+			ts: t0 + i * 10_000,
+			agent: { name: "w-departed", codename: "w-departed", role: "worker", department: "core" },
+			model: { provider: "stub", id: "stub-model" },
+			trigger: { kind: "task_assign", from: "boss" },
+			action: { stopReason: "stop", textChars: 10, thinkingChars: 0, toolCalls: [] },
+			usage: { ...usageOf(100), cost: 0.01 },
+			compression: { kind: "none" },
+			durationMs: 100,
+		};
+		Object.defineProperty(record, "taskId", {
+			enumerable: true,
+			configurable: true,
+			get() {
+				taskIdReads += 1;
+				return undefined;
+			},
+		});
+		return record;
+	});
+	const metrics = Array.from({ length: 400 }, (_, i): TaskMetricRecord => {
+		const startedAt = t0 + i * 20_000 + 1;
+		const finishedAt = t0 + i * 20_000 + 2;
+		return {
+			version: 1,
+			taskId: `t-gone-${i}`,
+			member: "w-departed",
+			codename: "w-departed",
+			role: "worker",
+			department: "core",
+			status: "done",
+			startedAt,
+			finishedAt,
+			durationMs: 1,
+			usage: usageOf(100),
+			cost: 0.01,
+			worktree: false,
+			retries: 0,
+		};
+	});
+	const snap = buildCostSnapshot({ now: t0 + 400_000_000, members: [], metrics, traces });
+	// No metric interval contains a trace timestamp, so every metric backfills: 400 traces + 400 metrics at 100 tok each.
+	expect(snap.agents.find((a) => a.name === "w-departed")?.usage.total).toBe(80_000);
+	expect(snap.totalTokens).toBe(80_000);
+	// A per-metric scan reads taskId 3 × 400 × 400 = 480_000 times; the indexed path stays within a small O(traces) bound.
+	expect(taskIdReads).toBeLessThanOrEqual(traces.length * 10);
+});

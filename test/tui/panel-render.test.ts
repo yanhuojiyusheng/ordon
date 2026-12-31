@@ -9,6 +9,7 @@ import { FOCUS_WINDOW_ROWS } from "../../src/tui/focus-log.js";
 import * as uiModule from "../../src/tui/ui.js";
 import { cleanGhost } from "../../src/tui/ui.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import { redactCommandSecrets } from "../../src/workflow/report.js";
 import * as statusModule from "../../src/workflow/status.js";
 import { visibleWidth, stripTerminalSequences as stripAnsi } from "@earendil-works/pi-tui";
 import { hireApproved } from "../helpers/team-factory.js";
@@ -362,6 +363,108 @@ it("scroll window: with no text but a running tool, the window shows the current
 	expect(last(win.lines), `last row should be the current action, actual "${last(win.lines)}"`).toBe("$ bash git status --short");
 	const idle = focusWindow([], undefined, 8, 60, undefined);
 	expect(idle.lines.every((l) => l === ""), "an empty window is allowed when nothing is happening").toBeTruthy();
+});
+
+it("scroll window: tail-first assembly keeps hidden rows and wrapped lines identical to wrapping the whole log", () => {
+	const { focusWindow, wrapDisplay, wrapDisplayRows } = focusLogModule;
+	const log = Array.from({ length: 40 }, (_, i) =>
+		i % 3 === 0 ? `\x1b[31mline ${i}\x1b[0m` : i % 3 === 1 ? `一二三四五六${i}` : `Sentence ${i}\tindented`,
+	);
+	const live = "live 一二 tail";
+	for (const width of [1, 5, 12, 40]) {
+		const expectedBody = [...log.flatMap((entry) => wrapDisplay(entry, width)), ...wrapDisplay(live, width)];
+		const expectedVisible = expectedBody.slice(-8);
+		const expectedLines = [
+			...Array.from({ length: 8 - expectedVisible.length }, () => ""),
+			...expectedVisible,
+		];
+		const win = focusWindow(log, live, 8, width);
+		expect(win.lines, `visible window must match full wrapping at width ${width}`).toEqual(expectedLines);
+		expect(win.hidden, `hidden row count must match full wrapping at width ${width}`).toBe(Math.max(0, expectedBody.length - 8));
+		for (const entry of log) {
+			expect(wrapDisplayRows(entry, width), `row count must match wrapDisplay for ${JSON.stringify(entry)} at width ${width}`).toBe(
+				wrapDisplay(entry, width).length,
+			);
+		}
+	}
+});
+
+it("scroll window: hidden row counts redact the prefix exactly like the original full-log assembly", () => {
+	const { focusWindow, wrapDisplay, FocusRowCountCache } = focusLogModule;
+	const hiddenSecret = String.fromCharCode(103, 104, 112, 95) + "A".repeat(60);
+	const visibleSecret = String.fromCharCode(103, 104, 112, 95) + "B".repeat(60);
+	const log = [
+		...Array.from({ length: 40 }, (_, i) => `第 ${i} 行 中文内容 ${i === 0 ? hiddenSecret : "[REDACTED]"}`),
+		`visible ${visibleSecret}`,
+	];
+	const live = `live ${visibleSecret}`;
+	const width = 24;
+	const expectedBody = [
+		...log.flatMap((entry) => wrapDisplay(redactCommandSecrets(entry), width)),
+		...wrapDisplay(redactCommandSecrets(live), width),
+	];
+	const expectedVisible = expectedBody.slice(-8);
+	const expectedLines = [
+		...Array.from({ length: 8 - expectedVisible.length }, () => ""),
+		...expectedVisible,
+	];
+	const expectedHidden = Math.max(0, expectedBody.length - 8);
+	expect(expectedHidden, "fixture must have a non-trivial hidden prefix").toBeGreaterThan(8);
+	const rawRows = wrapDisplay(at(log, 0), width).length;
+	const redactedRows = wrapDisplay(redactCommandSecrets(at(log, 0)), width).length;
+	expect(rawRows > redactedRows, "fixture must distinguish raw and redacted row counts").toBe(true);
+	for (const cache of [undefined, new FocusRowCountCache()]) {
+		const win = focusWindow(log, live, 8, width, undefined, redactCommandSecrets, cache);
+		expect(win.hidden, "hidden hint must match the original redacted full-log count").toBe(expectedHidden);
+		expect(win.lines, "visible lines must match the original redacted full-log window").toEqual(expectedLines);
+		const text = win.lines.join("\n");
+		expect(text.includes("AAAAAAAA"), "no hidden secret may leak").toBe(false);
+		expect(text.includes("BBBBBBBB"), "no visible secret may leak").toBe(false);
+	}
+});
+
+it("scroll window: per-panel row-count cache reuses redacted hidden counts across frames", () => {
+	const { focusWindow, FocusRowCountCache } = focusLogModule;
+	const cache = new FocusRowCountCache(512);
+	const log = Array.from({ length: 100 }, (_, i) => `第 ${i} 行 中文内容`);
+	const seen: string[] = [];
+	const redact = (text: string): string => {
+		seen.push(text);
+		return text;
+	};
+	const first = focusWindow(log, undefined, 8, 40, undefined, redact, cache);
+	expect(seen.length, "first frame redacts every log line once").toBe(100);
+	expect(cache.size, "only hidden lines are cached").toBe(92);
+	seen.length = 0;
+	const second = focusWindow(log, undefined, 8, 40, undefined, redact, cache);
+	expect(second.hidden).toBe(first.hidden);
+	expect(second.lines).toEqual(first.lines);
+	expect(seen.length, "next frame reuses hidden row counts and only redacts visible entries").toBe(8);
+	seen.length = 0;
+	const narrowed = focusWindow(log, undefined, 8, 20, undefined, redact, cache);
+	expect(seen.length, "a width change invalidates cached row counts").toBe(100);
+	expect(narrowed.lines.length, "window keeps its row count").toBe(8);
+
+	const bounded = new FocusRowCountCache(2);
+	const boundedWin = focusWindow(log, undefined, 8, 40, undefined, redact, bounded);
+	expect(bounded.size, "cache stays bounded").toBe(2);
+	expect(boundedWin.hidden).toBe(first.hidden);
+});
+
+it("scroll window: 400 Chinese lines render identically across consecutive frames and keep secrets redacted", () => {
+	const hiddenSecret = String.fromCharCode(103, 104, 112, 95) + "A".repeat(60);
+	const liveSecret = String.fromCharCode(103, 104, 112, 95) + "B".repeat(60);
+	const recent = Array.from({ length: 400 }, (_, i) => `第 ${i} 行 中文长内容${"测".repeat(40)} ${hiddenSecret}`);
+	const rows = [runRow("w1", "Alex", { state: "running", recent, lastText: `live 中文 ${liveSecret}` })];
+	const panel = panelOf(rows, "w1");
+	const firstFrame = panel.render(100);
+	for (let i = 0; i < 5; i += 1) {
+		expect(panel.render(100), `frame ${i + 1} must stay identical`).toEqual(firstFrame);
+	}
+	const text = firstFrame.join("\n");
+	expect(text.includes("AAAAAAAA"), "no secret from hidden lines may leak").toBe(false);
+	expect(text.includes("BBBBBBBB"), "no secret from the live line may leak").toBe(false);
+	expect(text.includes("↑"), "hidden hint is rendered").toBe(true);
 });
 
 it("tool detail: compressed to one human-readable line (otherwise the panel only shows `bash`)", () => {
