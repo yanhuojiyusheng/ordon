@@ -400,9 +400,13 @@ export class UsageAccountant {
 					}
 				}
 				const hasActiveTaskBucket = this.usageTracker.hasActiveBuckets(member, activeGen);
+				const hasReportedTailBucket = !hasActiveTaskBucket && this.usageTracker.hasReportedTailBucket(member, activeGen);
 				if (hasActiveTaskBucket) {
 					// Flush any earlier pre-task idle talk usage before attributing new usage to the active task.
 					this.flushUnboundTalkMetric(member, activeEntry);
+				} else if (hasReportedTailBucket) {
+					// Deliver/report(done) tail turn: belongs to the reported task bucket awaiting turn-end settlement,
+					// never to a synthetic idle `kind: "talk"` row (prevents double-counting across `metrics.jsonl`).
 				} else if (netAbsorbedDelta && (netAbsorbedDelta.usage.total > 0 || netAbsorbedDelta.cost > 0)) {
 					const now = Date.now();
 					const key = `${member}\0${activeGen}`;

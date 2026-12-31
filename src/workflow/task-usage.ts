@@ -398,7 +398,24 @@ export class TaskUsageTracker {
 	observeUsage(member: string, generation: number, current: UsageSnapshot, now = Date.now()): void {
 		const state = this.members.get(memberKey(member, generation));
 		if (!state) return;
-		this.syncState(state, current, now);
+		if (state.active.size > 0) {
+			this.syncState(state, current, now);
+			return;
+		}
+		// After `deliver` / `report(done)` calls `markReportedDone`, the closing turn's final `usage` arrives while
+		// `state.active` is empty and `lastReportedTaskId` sits in `state.reported`. Fold it into the reported bucket
+		// and advance the watermark right away so neither `unboundTalkUsage` nor `consumeTask` double-counts it.
+		if (state.lastReportedTaskId) {
+			const rep = state.reported.get(state.lastReportedTaskId);
+			if (rep) {
+				const delta = this.deltaAboveWatermark(state, current);
+				if (delta.usage.total > 0 || delta.cost > 0) {
+					addInto(rep.accumulated, delta.usage, delta.cost);
+					state.watermark = cloneSnapshot(current);
+					state.watermarkAt = now;
+				}
+			}
+		}
 	}
 
 	/** Advance the member's cumulative watermark by an already-rehydrated credit without distributing it again to active buckets. */
@@ -422,6 +439,12 @@ export class TaskUsageTracker {
 	hasActiveBuckets(member: string, generation: number): boolean {
 		const state = this.members.get(memberKey(member, generation));
 		return Boolean(state && state.active.size > 0);
+	}
+
+	/** Whether the member has a freshly reported task bucket awaiting turn-end `consumeTask` settlement (absorbs the deliver tail turn). */
+	hasReportedTailBucket(member: string, generation: number): boolean {
+		const state = this.members.get(memberKey(member, generation));
+		return Boolean(state && state.active.size === 0 && state.lastReportedTaskId && state.reported.has(state.lastReportedTaskId));
 	}
 
  /* Flushes the member's current cumulative usage into every active bucket right at a pause/switch boundary, so usage produced before suspension does not stay beyond the watermark. */

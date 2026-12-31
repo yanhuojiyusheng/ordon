@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.ts";
+import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE, type Member, type MemberUsage } from "../../src/team/types.ts";
 import { buildCostGoalRows, buildCostSnapshot } from "../../src/tui/cost/model.ts";
@@ -689,6 +690,94 @@ it("flushes idle talk-only turn usage into metrics.jsonl as kind=talk without in
 			expect(dax?.tasksCompleted).toBe(1);
 			expect(dax?.usage.total).toBe(6_861);
 		} finally {
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("deliver closing-turn usage after markReportedDone is absorbed once into the task metric and never double-counted as an Idle talk turn", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-deliver-tail-usage-"));
+	try {
+		const paths = ordonPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "e1", codename: "Orion", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-deliver-tail", deliverToBoss: () => true });
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setContext = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+
+		let memberEventHandler: ((member: string, ev: RackEvent) => void) | undefined;
+		const origOnMemberEvent = rt.pool.onMemberEvent.bind(rt.pool);
+		rt.pool.onMemberEvent = (handler) => {
+			memberEventHandler = handler;
+			return origOnMemberEvent(handler);
+		};
+		rt.pool.runTask = async (member) => {
+			const taskId = [...rt.assignedTasks.values()].find((r) => r.target === member)?.taskId!;
+			// Turn 1 usage while bucket is in `state.active`.
+			memberEventHandler?.(member, {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 2_500, output: 500, cacheRead: 0, cacheWrite: 0, total: 3_000 },
+				cost: 0.03,
+			});
+			// Turn 2 calls `deliver`, which calls `markReportedDone` and moves the bucket from `state.active` -> `state.reported`.
+			const res = await rt.handleMemberRpc(member, {
+				kind: "deliver",
+				requestId: "del-tail-1",
+				generation: 1,
+				taskId,
+				fields: { summary: "Verified target module cleanly." },
+				body: "## Summary\n\nVerified target module cleanly.",
+				expectedVersion: 1,
+			});
+			expect(res.ok, res.text).toBe(true);
+			// Milliseconds later, the deliver closing turn finishes and emits its final usage (+2,000 tokens / +$0.02)
+			// while `state.active` is empty and `state.reported` holds `taskId`.
+			memberEventHandler?.(member, {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 4_200, output: 800, cacheRead: 0, cacheWrite: 0, total: 5_000 },
+				cost: 0.05,
+			});
+			// Even if an untracked settled arrives right after, no synthetic Idle talk turn may be flushed.
+			memberEventHandler?.(member, { kind: "settled", generation: 1 });
+			return { status: "done", text: "Delivered." };
+		};
+
+		try {
+			rt.start();
+			const created = await rt.createTask("e1", "Audit auth cache", "boss", undefined, { readOnly: true });
+			for (let i = 0; i < 30 && rt.assignedTasks.has(created.taskId); i += 1) {
+				await rt.settlePending(100);
+			}
+			const afterDeliver = readTaskMetrics(paths);
+			expect(afterDeliver.filter((r) => r.kind === "talk")).toEqual([]);
+			expect(afterDeliver).toHaveLength(1);
+			expect(afterDeliver[0]?.taskId).toBe(created.taskId);
+			expect(afterDeliver[0]?.usage.total).toBe(5_000);
+			expect(afterDeliver[0]?.cost).toBeCloseTo(0.05, 6);
+
+			// After `consumeTask` has settled the task, a genuinely idle talk turn IS still captured accurately.
+			memberEventHandler!("e1", {
+				kind: "usage",
+				generation: 1,
+				usage: { input: 5_000, output: 1_000, cacheRead: 0, cacheWrite: 0, total: 6_000 },
+				cost: 0.06,
+			});
+			memberEventHandler!("e1", { kind: "settled", generation: 1 });
+			const allMetrics = readTaskMetrics(paths);
+			const talkRows = allMetrics.filter((r) => r.kind === "talk");
+			expect(talkRows).toHaveLength(1);
+			expect(talkRows[0]?.usage.total).toBe(1_000);
+			expect(talkRows[0]?.cost).toBeCloseTo(0.01, 6);
+		} finally {
+			await rt.stopAndWait();
 			rt.stop();
 		}
 	} finally {
