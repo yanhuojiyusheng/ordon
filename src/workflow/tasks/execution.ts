@@ -1953,4 +1953,20 @@ export async function executeTaskBodyForHost(
 	}
 	if (host.stopped || host.closing) return;
 	requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+	// Flush any remaining still-live follow-ups buffered during this tracked task turn (tracked turns emit `settled`
+	// with a string `event.id`, so the untracked `settled` listener in `runtime.ts` skips them). Stale `bg_complete`
+	// items for a delivered leaf task were already evicted on `deliver`, and released/busy members are skipped.
+	const hasQueuedTaskForTarget = [...host.pending.values()].some(
+		(entry) => entry !== pending && entry.target === target && !entry.cancellation.signal.aborted && !entry.settledByFinish,
+	);
+	if (
+		!hasQueuedTaskForTarget &&
+		!host.isPaused &&
+		!host.stoppingMembers.has(target) &&
+		host.followUpBatcher.has(target) &&
+		host.tracker.get(target)?.state !== "running" &&
+		host.reload().members[target] !== undefined
+	) {
+		host.flushFollowUps(target);
+	}
 }

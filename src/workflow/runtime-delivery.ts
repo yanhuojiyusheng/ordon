@@ -794,6 +794,58 @@ export class DeliveryController {
 	}
 
 	/**
+	 * Eagerly evict all queued `[BG TASK COMPLETE/FAILED/TIMED OUT]` notifications for a leaf member that just
+	 * delivered its work and has no remaining active tasks, preventing post-deliver zombie wakeups.
+	 */
+	evictOwnerBgCompleteNotifications(owner: string): number {
+		if (!owner || owner === "boss") return 0;
+		const emptyTasks = new Map<string, never>();
+		const matchesBg = (guard: NotificationGuard | undefined): boolean =>
+			Boolean(guard && guard.category === "bg_complete");
+		const bgIds = new Set<string>();
+		const collectBgIds = (item: QueuedFollowUp): void => {
+			if (item.mergedItems && item.mergedItems.length > 0) {
+				for (const part of item.mergedItems) collectBgIds(part);
+				return;
+			}
+			if (matchesBg(item.guard) && item.guard?.taskId) bgIds.add(item.guard.taskId);
+		};
+		for (const item of this.host.steerBatcher.items(owner)) collectBgIds(item);
+		for (const item of this.host.followUpBatcher.items(owner)) collectBgIds(item);
+		const validationOpts = {
+			acknowledgedBgTasks: bgIds,
+			onlyDropCategory: "bg_complete" as const,
+		};
+		const pruneEntry = (item: QueuedFollowUp) => {
+			if (item.mergedItems && item.mergedItems.length > 0) {
+				if (!item.mergedItems.some((part) => matchesBg(part.guard))) {
+					return { keep: item, dropped: [] };
+				}
+				return pruneQueuedNotification(item, emptyTasks, stripCapacityFooter, validationOpts);
+			}
+			if (!matchesBg(item.guard)) return { keep: item, dropped: [] };
+			return pruneQueuedNotification(item, emptyTasks, stripCapacityFooter, validationOpts);
+		};
+		let evicted = 0;
+		const droppedSteer = this.host.steerBatcher.prune(pruneEntry, owner);
+		const droppedFollow = this.host.followUpBatcher.prune(pruneEntry, owner);
+		const dropped = [...droppedSteer, ...droppedFollow];
+		if (dropped.length > 0) {
+			evicted += dropped.length;
+			this.settleDroppedNotifications(owner, dropped);
+		}
+		if (!this.host.steerBatcher.has(owner) && !this.host.followUpBatcher.has(owner)) {
+			this.cancelIdleCoalesce(owner);
+		}
+		const droppedBarrier = this.host.waitBarriers.evictCollected((receipt) => matchesBg(receipt.guard), owner);
+		if (droppedBarrier.length > 0) {
+			evicted += droppedBarrier.length;
+			incrementOpsCounters(this.host.paths, { notificationsSuppressed: droppedBarrier.length });
+		}
+		return evicted;
+	}
+
+	/**
 	 * Persist items the recipient can no longer take. When the caller already rendered a `[Capacity]` footer for one merged
 	 * block (`capacity`), the replay must keep it: a single item carries the decorated text verbatim, while a multi-item block
 	 * keeps its per-item text and appends the shared footer to the last entry, so the `[Tail-alert]` survives the handover without
@@ -1103,9 +1155,12 @@ export class DeliveryController {
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const { live } = this.filterLiveNotifications(owner, items);
 		if (live.length === 0) return;
-		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live), {
-			mergedCount: live.length,
-		});
+		const ownerRole = owner === "boss" ? "boss" : this.host.team.members[owner]?.role;
+		const attachCapacity = owner === "boss" || ownerRole === "manager";
+		const merged = this.mergeCleanFollowUpTexts(live);
+		const decorated = attachCapacity
+			? this.decorateOutboundPayload(owner, merged, { mergedCount: live.length })
+			: { text: merged, commit: () => {}, release: () => {}, footer: "" };
 		// From `take` to `insert` resolving the batch is invisible to the buffers: a same-version replay in this window would queue a second copy into the
 		// very same insert, so the pair stays registered as in flight until the sink settles.
 		const settleInFlight = this.trackInFlight(owner, live);
@@ -1120,7 +1175,12 @@ export class DeliveryController {
 				decorated.release();
 				settleInFlight();
 				if (error instanceof RackNotSentError) {
-					this.handoverFollowUps(owner, live, department, { text: decorated.text, footer: decorated.footer });
+					this.handoverFollowUps(
+						owner,
+						live,
+						department,
+						attachCapacity ? { text: decorated.text, footer: decorated.footer } : undefined,
+					);
 					return;
 				}
 				const ids = live.flatMap((entry) => (entry.taskId ? [entry.taskId] : []));
@@ -2189,19 +2249,23 @@ export class DeliveryController {
 				this.deliverSuperiorFollowUp(effectiveRoute, item);
 				return "delivered";
 			}
-			const settleInFlight = this.trackInFlight(effectiveRoute, [item]);
-			void this.host.pool
-				.insert(effectiveRoute, item.text, undefined, meta.urgent === true ? "steer" : "followUp")
-				.then(
-					() => {
-						settleInFlight();
-						this.markReceiptsDoneFor([item]);
-					},
-					() => {
-						settleInFlight();
-						this.noteUndelivered("receipt", effectiveRoute, meta.taskId);
-					},
-				);
+			// Leaf roles (worker / reviewer / explorer): buffer non-urgent notifications in the host `followUpBatcher`
+			// while a turn is running so (a) multiple `[BG TASK COMPLETE]` notices coalesce into one turn,
+			// (b) `evictBgCompleteNotifications` (on `bg_task status`) and post-`deliver` eviction can revoke stale
+			// notices before they enter the child rack's AgentSession queue, and (c) `insertFollowUps` consistently
+			// accounts for `notificationsDelivered` without attaching manager `[Capacity]` footers.
+			if (meta.urgent === true) {
+				const existing = this.host.followUpBatcher.flush(effectiveRoute);
+				this.insertFollowUps(effectiveRoute, [...(existing?.items ?? []), item], "steer", department ?? recipient.department);
+				return "delivered";
+			}
+			const isRunning = this.host.tracker.get(effectiveRoute)?.state === "running";
+			if (isRunning) {
+				this.host.followUpBatcher.enqueue(effectiveRoute, item, { allowSteer: false });
+				return "delivered";
+			}
+			const existing = this.host.followUpBatcher.flush(effectiveRoute);
+			this.insertFollowUps(effectiveRoute, [...(existing?.items ?? []), item], "followUp", department ?? recipient.department);
 			return "delivered";
 		}
 		// Only a handover item that is durably routed (landed in the book, or a boss fallback that really left this process) counts as routed; its
@@ -2237,6 +2301,23 @@ export class DeliveryController {
 		const outcome = deliverDeliverableForHost(this.host, this.submissionHooks(), sender, event);
 		if (outcome.ok) {
 			this.cancelMemberLongTaskNudge(sender.name);
+			if (sender.role !== "manager" && sender.role !== "boss") {
+				this.host.reloadAssignedTasks();
+				const hasRemainingActiveTask = [...this.host.assignedTasks.values()].some(
+					(rec) =>
+						rec.target === sender.name &&
+						(rec.state === "active" || rec.state === "queued") &&
+						!rec.reportedDone,
+				);
+				if (!hasRemainingActiveTask) {
+					this.evictOwnerBgCompleteNotifications(sender.name);
+					if (this.host.noteAcknowledgedBgTask) {
+						for (const bg of this.host.recentBgTasksOf(sender.name, 64)) {
+							this.host.noteAcknowledgedBgTask(bg.id);
+						}
+					}
+				}
+			}
 			this.armAllTailAlertWakes();
 		}
 		return outcome;

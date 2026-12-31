@@ -899,6 +899,7 @@ export class OrdonRuntime {
 			get acknowledgedBgTasks() {
 				return rt.acknowledgedBgTasks;
 			},
+			noteAcknowledgedBgTask: (id) => rt.noteAcknowledgedBgTask(id),
 			cancelBgTasksOf: (owner, reason) => rt.bgTasks.cancelOwner(owner, reason),
 			runBgTask: (owner, params, actorGeneration) => rt.runBgTask(owner, params, actorGeneration),
 			releaseTemporaryAfterTask: (target, options) => rt.roster.releaseTemporaryAfterTask(target, options),
@@ -2407,12 +2408,28 @@ export class OrdonRuntime {
 				incrementOpsCounters(this.paths, { verificationsExpired: 1 });
 			}
 		}
-		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) return;
+		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) {
+			// Even when the notification is suppressed (already inspected or acknowledged on deliver), a finished
+			// bg_task can unblock a deferred temporary-member release waiting on `hasRunningBgTasks(owner)`.
+			this.options.onChange?.();
+			void this.retryDeferredTemporaryReleases();
+			return;
+		}
 		if (this.completedBgReceiptIds.size >= 256) {
 			const oldest = this.completedBgReceiptIds.values().next();
 			if (!oldest.done) this.completedBgReceiptIds.delete(oldest.value);
 		}
 		this.completedBgReceiptIds.add(task.id);
+		if (task.owner !== "boss") {
+			const ownerMember = this.reload().members[task.owner];
+			// Never emit a stale `[BG TASK COMPLETE]` wakeup for a member that was already released/fired or is only
+			// waiting on this background task to exit before completing its deferred temporary auto-release.
+			if (!ownerMember || ownerMember.autoReleasePending === true) {
+				this.options.onChange?.();
+				void this.retryDeferredTemporaryReleases();
+				return;
+			}
+		}
 		const bgFailed = task.status !== "passed";
 		const eventType: WaitEventType = bgFailed ? "bg_failed" : "bg_complete";
 		const hadBarrier = this.waitBarriers.has(task.owner);

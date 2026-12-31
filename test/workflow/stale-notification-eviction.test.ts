@@ -23,6 +23,7 @@ import {
 	type QueuedFollowUp,
 } from "../../src/workflow/followup-batch.ts";
 import { push as pushHandover, readHandover } from "../../src/workflow/handover.ts";
+import { readOpsCounters } from "../../src/workflow/ops-counters.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 
@@ -856,4 +857,194 @@ it("capacity & tail-alert coalescing: merges multi-task awaiting_acceptance into
 	expect(alertLine).toContain("[Tail-alert] t-c awaits your acceptance");
 	expect(alertLine).not.toContain("t-a");
 	expect(alertLine).not.toContain("t-b");
+});
+
+it("leaf followUps: buffers [BG TASK COMPLETE] on host while running, evicts on bg_task status & deliver, and conserves ops counters without manager footers", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-leaf-bg-evict-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "exp1", codename: "Orion", role: "explorer", department: "" },
+		{ name: "w1", codename: "Vega", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-leaf-bg-evict",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	const inserted: Array<{ member: string; text: string; mode?: string }> = [];
+	rt.pool.insert = async (member, text, _images, mode) => {
+		inserted.push({ member, text, mode });
+		return "";
+	};
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+
+	try {
+		const internals = rt as unknown as {
+			tracker: { observe(member: string, event: RackEvent): void };
+			followUpBatcher: { has(owner: string): boolean; items(owner: string): QueuedFollowUp[] };
+			delivery: {
+				deliverReceipt(route: string, text: string, meta?: Record<string, unknown>): string;
+				deliverDeliverable(
+					sender: ReturnType<typeof loadTeam>["members"][string],
+					event: Record<string, unknown>,
+				): { ok: boolean; text: string };
+				flushFollowUps(owner: string): boolean;
+			};
+			noteAcknowledgedBgTask(id: string): void;
+		};
+
+		// 1) Explorer `exp1` is actively running a task turn when bg-24 and bg-25 complete.
+		// Both must buffer in host `followUpBatcher` (never pushed straight into child rack `pool.insert`).
+		const now = Date.now();
+		writeTaskLedger(
+			paths,
+			new Map([
+				[
+					"t-exp-1",
+					{
+						taskId: "t-exp-1",
+						target: "exp1",
+						assigner: "boss",
+						assignerLabel: "boss",
+						state: "active",
+						title: "Explore repo",
+						text: "Inspect modules",
+						reportPath: join(dir, "exp-report.md"),
+						createdAt: now - 10_000,
+						startedAt: now - 9_000,
+						reportedDone: false,
+						readOnly: true,
+					},
+				],
+			]),
+		);
+		internals.tracker.observe("exp1", { kind: "agent_start" });
+
+		internals.delivery.deliverReceipt("exp1", "[BG TASK COMPLETE] bg-24 · scan-a · 2s (exit 0)", {
+			taskId: "bg-24",
+			from: "ordon",
+			urgent: false,
+			guard: { category: "bg_complete", taskId: "bg-24", emittedAt: now },
+		});
+		internals.delivery.deliverReceipt("exp1", "[BG TASK COMPLETE] bg-25 · scan-b · 3s (exit 0)", {
+			taskId: "bg-25",
+			from: "ordon",
+			urgent: false,
+			guard: { category: "bg_complete", taskId: "bg-25", emittedAt: now },
+		});
+
+		expect(inserted, "running leaf member must buffer non-urgent bg completions on host").toHaveLength(0);
+		expect(internals.followUpBatcher.items("exp1")).toHaveLength(2);
+
+		// Calling `bg_task({ action: "status" })` on bg-24 evicts bg-24 from host followUpBatcher immediately.
+		internals.noteAcknowledgedBgTask("bg-24");
+		expect(internals.followUpBatcher.items("exp1")).toHaveLength(1);
+		expect(internals.followUpBatcher.items("exp1")[0]?.taskId).toBe("bg-25");
+
+		// Calling `deliver` evicts the remaining uninspected bg-25 notice so zero post-deliver zombie wakeups occur.
+		const expMember = loadTeam(paths).members.exp1!;
+		const delRes = internals.delivery.deliverDeliverable(expMember, {
+			kind: "deliver",
+			taskId: "t-exp-1",
+			fields: { summary: "Exploration complete" },
+			body: "All findings captured.",
+		});
+		expect(delRes.ok, delRes.text).toBe(true);
+		expect(internals.followUpBatcher.has("exp1"), "deliver must evict queued leaf bg_complete notices").toBe(false);
+		expect(inserted.filter((m) => m.member === "exp1"), "exp1 must receive zero post-deliver bg wakeups").toHaveLength(0);
+
+		const afterExp = readOpsCounters(paths);
+		expect(afterExp.notificationsSuppressed).toBeGreaterThanOrEqual(2);
+		expect(afterExp.notificationsDelivered + afterExp.notificationsSuppressed).toBeLessThanOrEqual(
+			afterExp.notificationsEmitted,
+		);
+
+		// 2) Persistent worker `w1` is idle when bg-30 completes: delivers immediately via `insertFollowUps`,
+		// attaches NO manager `[Capacity]` footer, and increments `notificationsDelivered` to conserve counters.
+		const beforeWorker = readOpsCounters(paths);
+		internals.delivery.deliverReceipt("w1", "[BG TASK COMPLETE] bg-30 · unit-check · 4s (exit 0)", {
+			taskId: "bg-30",
+			from: "ordon",
+			urgent: false,
+			guard: { category: "bg_complete", taskId: "bg-30", emittedAt: Date.now() },
+		});
+		// Wait a microtask for `pool.insert(...).then(...)` to settle and record `notificationsDelivered`.
+		await new Promise((r) => setTimeout(r, 20));
+		const w1Notices = inserted.filter((m) => m.member === "w1");
+		expect(w1Notices).toHaveLength(1);
+		expect(w1Notices[0]?.text).toContain("[BG TASK COMPLETE] bg-30");
+		expect(w1Notices[0]?.text, "leaf notifications must not carry manager [Capacity] footers").not.toContain("[Capacity]");
+
+		const afterWorker = readOpsCounters(paths);
+		expect(afterWorker.notificationsEmitted).toBe(beforeWorker.notificationsEmitted + 1);
+		expect(afterWorker.notificationsDelivered).toBe(beforeWorker.notificationsDelivered + 1);
+		expect(afterWorker.notificationsDelivered + afterWorker.notificationsSuppressed).toBeLessThanOrEqual(
+			afterWorker.notificationsEmitted,
+		);
+	} finally {
+		await rt.stop({ persist: false });
+	}
+});
+
+it("leaf post-deliver late bg_task completion suppresses zombie wakeup and unblocks deferred temporary auto-release", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "ordon-leaf-late-bg-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "temp-exp", codename: "Pebble", role: "explorer", department: "", temporary: true },
+	]);
+	team.members["temp-exp"]!.autoReleasePending = true;
+	saveTeam(paths, team);
+
+	const bossNotices: string[] = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-leaf-late-bg",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossNotices.push(text);
+			return true;
+		},
+	});
+	const inserted: Array<{ member: string; text: string }> = [];
+	rt.pool.insert = async (member, text) => {
+		inserted.push({ member, text });
+		return "";
+	};
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => ({ confirmed: true });
+
+	try {
+		const internals = rt as unknown as {
+			handleBgTaskComplete(event: {
+				task: { id: string; owner: string; status: string; ownerDepartment?: string; ownerGeneration?: number };
+				receiptText: string;
+			}): void;
+		};
+		internals.handleBgTaskComplete({
+			task: { id: "bg-99", owner: "temp-exp", status: "passed", ownerGeneration: 1 },
+			receiptText: "[BG TASK COMPLETE] bg-99 · late-scan · 5s (exit 0)",
+		});
+		await new Promise((r) => setTimeout(r, 80));
+
+		expect(inserted.filter((m) => m.member === "temp-exp"), "member pending auto-release must not be woken by late bg_task").toHaveLength(0);
+		expect(bossNotices.some((msg) => msg.includes("[BG TASK COMPLETE]"))).toBe(false);
+		expect(bossNotices.some((msg) => msg.includes("[temp released]")), "auto-release notice should reach boss").toBe(true);
+		const counters = readOpsCounters(paths);
+		expect(counters.notificationsDelivered + counters.notificationsSuppressed).toBe(counters.notificationsEmitted);
+		expect(loadTeam(paths).members["temp-exp"], "late bg_task completion must unblock deferred temporary auto-release").toBeUndefined();
+	} finally {
+		await rt.stop({ persist: false });
+	}
 });
