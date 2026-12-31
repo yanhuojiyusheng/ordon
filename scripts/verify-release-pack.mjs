@@ -35,12 +35,12 @@ export const REQUIRED_TARBALL_FILES = [
 	"README.md",
 	"README.zh-CN.md",
 	"CHANGELOG.md",
-	"src/index.ts",
+	"dist/index.js",
 	...RACK_ENTRIES,
 	...REQUIRED_PROMPTS,
 ];
 
-const FORBIDDEN_PREFIXES = [".pi/", ".env", "test/"];
+const FORBIDDEN_PREFIXES = [".pi/", ".env", "test/", "src/"];
 
 /** Child-process smoke budget: the rack exits immediately because stdin is closed, never waiting on a foreground. */
 const RACK_SMOKE_TIMEOUT_MS = 60_000;
@@ -91,9 +91,9 @@ export function discoverRackDependencyClosure(rootDir = root, entries = RACK_ENT
 
 export function verifyCompiledRack(rootDir = root) {
 	const entries = [...RACK_ENTRIES];
-	for (const entry of entries) {
+	for (const entry of ["dist/index.js", ...entries]) {
 		if (!existsSync(resolve(rootDir, entry))) {
-			throw new Error(`missing rack entry: ${entry}`);
+			throw new Error(`missing compiled entry: ${entry}`);
 		}
 		execFileSync(process.execPath, ["--no-experimental-strip-types", "--check", entry], {
 			cwd: rootDir,

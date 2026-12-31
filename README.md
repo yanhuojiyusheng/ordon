@@ -16,8 +16,8 @@ Status: **v0.9.1** — hierarchical teams (boss → manager → worker/reviewer/
 ## Install
 
 ```bash
-pi install npm:ordon-core # from npm
-pi install ./ordon        # or local checkout: pi -e ./ordon
+pi install npm:ordon-core # from npm (ships prebuilt dist/index.js)
+pi -e ./ordon/src/index.ts # or run directly from a local checkout (pnpm build for dist/)
 ```
 
 Node.js >= 22.19.0 is required. The rack sources inside the extension run through Node's built-in TypeScript erasure, so Node must be a build that enables it at compile time (official releases do). Distribution-packaged `node` binaries (Debian/Ubuntu and friends) often disable Amaro at compile time (`process.config.variables.node_use_amaro === false`); run `pnpm build` (compiling `tsconfig.build.json` and copying `src/prompts/*.md` into `dist/`) to run against `dist/rack/rack.js`, or switch to an official Node.js >= 22.19.0 / 24.x build. A parent process carrying `--no-experimental-strip-types` makes no difference (the child process enables it explicitly).
@@ -552,7 +552,7 @@ pnpm probe:generation  # spawn a real rack subprocess and verify a re-hired name
 pnpm probe:reply       # spawn a real rack subprocess and verify a receipt only appends a custom_message and triggers no extra model turn within 3s (needs model credentials)
 pnpm probe:terminal    # spawn a real rack subprocess and verify a member throwing this turn settles the report as failed with the error text (needs model credentials)
 pnpm e2e               # run the whole loop for real inside tmux (needs tmux and model credentials)
-pnpm dev               # pi -e .
+pnpm dev               # pi -e ./src/index.ts
 ```
 
 All unit tests live under [`test/`](test/) as `*.test.ts` grouped by functional domain (Vitest 4), and `pnpm unit` (alias `pnpm test`) runs `vitest run --configLoader native`: the whole suite by default, or specified files (`pnpm unit test/workflow/task-model-tree.isolated.test.ts`) or a `-t <keyword>` title filter (`pnpm test:watch` runs Vitest in watch mode). Vitest uses `pool: "forks"` fork isolation — SQLite file locks, `process.chdir`, spawn and signal races are steadiest in a dedicated process pool. Its fork count is adaptive: standalone runs scale with CPU/RAM, while checkouts under the project's isolated `.pi/ordon` worktrees take a quarter of that budget (at least 1 worker, never more than standalone), so parallel `pnpm check` runs do not oversubscribe a low-budget host; `PI_UNIT_WORKERS` overrides either path. Async failures are never swallowed: an un-awaited rejection reddens that file and the whole `pnpm unit` run, so there is no silent "it finished but asserted nothing". `pnpm unit` and `pnpm check:docs` are terse by default (summary only on success, skipped items still shown, full detail on failure); set `PI_UNIT_VERBOSE=1` for detail (cross-platform shortcut `pnpm check:verbose`, the same switch puts Vitest in verbose reporter mode and turns `silent` off). Tests that need model responses always use local fixtures (a temporary `PI_CODING_AGENT_DIR` plus a local openai-completions endpoint) and never rely on real credentials or any `*_API_KEY` in the environment.

@@ -24,8 +24,7 @@ function makeDistFixture(mutate?: (dir: string) => void): string {
 	writeFileSync(join(dir, "README.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "README.zh-CN.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "CHANGELOG.md"), "# fixture\n", "utf8");
-	mkdirSync(join(dir, "src"), { recursive: true });
-	writeFileSync(join(dir, "src", "index.ts"), "export {};\n", "utf8");
+	writeFileSync(join(dir, "dist", "index.js"), "export {};\n", "utf8");
 	for (const role of PROMPT_ROLES) {
 		writeFileSync(join(dir, "dist", "prompts", `${role}.md`), `# ${role}\n`, "utf8");
 	}
@@ -85,6 +84,8 @@ describe("verify-release-pack rack smoke", () => {
 		expect(omittedWorker.has("dist/rack/helper.js")).toBe(false);
 		// The closure is re-discovered: helper.js exists in the build but is absent from the packed manifest.
 		expect(() => validateTarballPaths(omittedWorker, dir)).toThrow(/missing rack dependency files: dist\/rack\/helper\.js/);
+		// Source files under `src/` must never leak into the dist-only release tarball.
+		expect(() => validateTarballPaths(new Set([...packed, "src/index.ts"]), dir)).toThrow(/unexpected tarball files: src\/index\.ts/);
 	});
 
 	it("checks prompts before importing a rack entry that exits on import", () => {

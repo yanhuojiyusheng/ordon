@@ -356,7 +356,10 @@ def await_direct_hire(cwd: str, screen: str) -> dict[str, str]:
 def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int) -> dict[str, str]:
     """Drive the real Pi through a dedicated tmux session, saving key screens and the direct-hire roster state."""
     snapshots: dict[str, str] = {}
-    command = shlex.join(["pi", "-ne", "-e", REPO, "--session-dir", session_dir])
+    ext_entry = os.path.join(REPO, "dist", "index.js")
+    if not os.path.exists(ext_entry):
+        ext_entry = os.path.join(REPO, "src", "index.ts")
+    command = shlex.join(["pi", "-ne", "-e", ext_entry, "--session-dir", session_dir])
     stderr = shlex.quote(os.path.join(cwd, "pi.stderr.log"))
     tm(
         "new-session",

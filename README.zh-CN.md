@@ -16,8 +16,8 @@ Status: **v0.9.1** — 层级化团队（boss → 部长 → worker/reviewer/exp
 ## Install
 
 ```bash
-pi install npm:ordon-core # 从 npm 安装
-pi install ./ordon        # 或本地源码：pi -e ./ordon
+pi install npm:ordon-core  # 从 npm 安装（内置已编译的 dist/index.js）
+pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行 pnpm build）
 ```
 
 需要 Node.js >= 22.19.0。扩展内的 rack 源码按 Node 自带的 TypeScript 擦除直接运行，所以 Node 必须是编译期启用该能力的构建（官方发行版均满足）。Debian/Ubuntu 等发行版仓库的 `node` 常在编译期关掉 Amaro（`process.config.variables.node_use_amaro === false`），此时可运行 `pnpm build`（按 `tsconfig.build.json` 编译并同步 `src/prompts/*.md` 到 `dist/`）基于 `dist/rack/rack.js` 运行，或换用官方 Node.js ≥ 22.19.0 / 24.x 构建。父进程带 `--no-experimental-strip-types` 不影响（子进程显式启用）。
@@ -552,7 +552,7 @@ pnpm probe:generation  # 真起 rack 子进程，验证解雇同名重招时旧�
 pnpm probe:reply       # 真起 rack 子进程，验证回执只追加 custom_message、3 秒内不额外触发一轮模型（需模型凭证）
 pnpm probe:terminal    # 真起 rack 子进程，验证成员这轮抛出时报告落 failed 并带错误文本（需模型凭证）
 pnpm e2e               # tmux 里真跑一遍闭环（需 tmux 与模型凭证）
-pnpm dev               # pi -e .
+pnpm dev               # pi -e ./src/index.ts
 ```
 
 单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit`（别名 `pnpm test`）运行 `vitest run --configLoader native`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.isolated.test.ts`）或用 `-t <关键字>` 按标题筛选（监听模式用 `pnpm test:watch`）。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。其 fork 数量自适应：独立运行时按 CPU/内存预算伸缩，位于项目隔离目录 `.pi/ordon` 下 worktree 中的检出只使用该预算的四分之一（至少 1 个 worker，且不超过独立运行上限），避免并行运行 `pnpm check` 压垮预算有限的主机；`PI_UNIT_WORKERS` 可覆盖两种路径的默认值。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（跨平台快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。

@@ -22,7 +22,6 @@
 	"author": "yanhuojiyusheng",
 	"license": "MIT",
 	"files": [
-		"src",
 		"dist",
 		"docs/images",
 		"LICENSE",
@@ -32,7 +31,7 @@
 	],
 	"pi": {
 		"extensions": [
-			"./src/index.ts"
+			"./dist/index.js"
 		],
 		"image": "./docs/images/ordon-view.svg"
 	},
@@ -46,7 +45,7 @@
 		"typecheck:fast": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/ordon.src.tsbuildinfo && tsc -p tsconfig.test.json --noEmit --incremental --tsBuildInfoFile node_modules/.cache/ordon.test.tsbuildinfo",
 		"lint": "biome lint src test scripts",
 		"e2e": "python3 scripts/e2e-tui.py",
-		"dev": "pi -e .",
+		"dev": "pi -e ./src/index.ts",
 		"unit": "vitest run --configLoader native",
 		"unit:changed": "vitest run --configLoader native --changed --passWithNoTests",
 		"analyze:tokens": "node scripts/analyze-tokens.mjs",

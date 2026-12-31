@@ -55,6 +55,7 @@ jobs:
           fi
           mkdir -p "$PI_CODING_AGENT_DIR"
           printf '%s\n' '{"defaultProvider":"openai","defaultModel":"gpt-5.4"}' > "$PI_CODING_AGENT_DIR/settings.json"
+          pnpm build
           pnpm e2e
       - name: Upload failure artifacts
         # Only upload when the E2E step itself fails; setup failures produce no evidence directory.

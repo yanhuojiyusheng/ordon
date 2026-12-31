@@ -4,6 +4,7 @@
 
 ### Changed
 
+- **Dist-only npm package slimming (`dist/index.js` entrypoint + `removeComments`)**: Pointed `pi.extensions` at `./dist/index.js`, removed duplicate `src/` sources from npm `files` (guarded by `verify:pack`), enabled `removeComments: true` in `tsconfig.build.json`, and updated `pnpm dev` to `pi -e ./src/index.ts` for zero-build local development, cutting unpacked package size by more than half.
 - **Role-layered slim `get_wf` schemas (`leaf` 4 params, `boss`/`manager` 5 params), `prepareGetWfArguments` shim, and reviewer archived-workflow visibility**:
   - `get_wf` now exposes a minimal 4-parameter schema (`wfId`, `detail`, `deliverables`, `format`) to leaf roles (`worker`, `reviewer`, `explorer`) and an isomorphic 5-parameter schema (`wfId`, `section: "decisions" | "profiles"`, `detail`, `deliverables`, `format`) to `boss` and `manager` — replacing array `include: ["deliverables"]` with boolean `deliverables`, expanding `section: "profiles"` via `detail: "full"`, and hiding unused `wfIds`, `member`/`module`, `maxChars`, `templates`, `capabilities`, and `format: "definition"` from model tool schemas while preserving internal runtime support.
   - Added `prepareGetWfArguments` to self-heal `detail: "json"` → `format: "json"` and `detail: "definition"` → `detail: "full"` and map legacy `include: ["deliverables"]`, `section: "assigned" | "all"`, and `section: "ready" | "changes"` seamlessly.
