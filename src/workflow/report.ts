@@ -106,7 +106,7 @@ const QUOTED_DOUBLE_VALUE = String.raw`"(?:\\.|[^"\\\n])*"`;
 const QUOTED_SINGLE_VALUE = String.raw`'(?:\\.|[^'\\\n])*'`;
 const QUOTED_VALUE_OR = `${QUOTED_DOUBLE_VALUE}|${QUOTED_SINGLE_VALUE}`;
 const SECRET_ASSIGN_RE = new RegExp(
-	String.raw`(\b(?:\\?["'])?([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|ACCOUNT[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*(?::[ \t]*=|=)(?!=|>)\s*)(${QUOTED_VALUE_OR}|[^\s;|&]+)`,
+	String.raw`(\b(?:\\?["'])?([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|ACCOUNT[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)(?:\\?["'])?\s*(?::[ \t]*=|=)(?!=|>)\s*)(${QUOTED_VALUE_OR}|[^\s;&|\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]+)`,
 	"gi",
 );
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
@@ -584,7 +584,16 @@ function redactSecretAssignment(
 ): string {
 	if (key.toLowerCase() === "secret" && source.slice(Math.max(0, offset - 2), offset) === "--" && isPulumiConfigSetSegment(source, offset)) return match;
 	if (!isCredentialKeyName(key)) return match;
-	if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) return match;
+	if (isStatisticalCredentialKey(key)) {
+		if (isNumericColonValue(value)) return match;
+		// Preserve numeric statistical counters followed by prose/code separators like `/` or `,` (`tokens=6000/raw=4`,
+		// `costTokens=6000,`) while still recursively redacting any real secret that might follow the separator.
+		const numWithRest = /^(\d[\d,]*(?:\.\d+)?[kKmMbB]?)([/,)\]}:]+)(.*)$/.exec(value);
+		if (numWithRest) {
+			const [, numPart, sep, rest] = numWithRest;
+			return `${prefix}${numPart}${sep}${rest ? redactCommandSecrets(rest) : ""}`;
+		}
+	}
 	if (isBareTokenShareKey(key) && !value.startsWith('"') && !value.startsWith("'") && isNumericColonValue(value)) return match;
 	if (key.toLowerCase() === "cookie") {
 		const inner = value.replace(/^["']|["']$/g, "");
@@ -734,6 +743,18 @@ function parseColonQuotedValue(text: string, start: number, quote: '"' | "'"): n
 	return undefined;
 }
 
+/** CJK/full-width punctuation (`、`, `，`, `；`, `（`, `）`, …) that terminates unquoted colon values even at line start. */
+function isCjkPunctChar(ch: string): boolean {
+	const code = ch.charCodeAt(0);
+	return (code >= 0x3000 && code <= 0x303f) || (code >= 0xff00 && code <= 0xffef);
+}
+
+/** CJK ideograph boundary that terminates unquoted inline colon values (`tokens: 6000后`). */
+function isCjkIdeographChar(ch: string): boolean {
+	const code = ch.charCodeAt(0);
+	return code >= 0x4e00 && code <= 0x9fff;
+}
+
 /** Parse one colon-form value forward without unbounded greedy/backtracking scans; returns its exclusive end offset. */
 function parseColonValueEnd(text: string, start: number, allowSpaces: boolean): number | undefined {
 	const first = text[start];
@@ -749,13 +770,15 @@ function parseColonValueEnd(text: string, start: number, allowSpaces: boolean): 
 		if (braceEnd === undefined) return undefined;
 		i = braceEnd;
 	} else {
-		if (/\s/.test(first) || "\"'[]{},;".includes(first)) return undefined;
+		if (/\s/.test(first) || "\"'[]{},;".includes(first) || isCjkPunctChar(first) || (!allowSpaces && isCjkIdeographChar(first))) {
+			return undefined;
+		}
 		i = start + 1;
 	}
 	while (i < text.length) {
 		const ch = text[i]!;
-		if (ch === "\r" || ch === "\n" || '"\'[],;'.includes(ch)) break;
-		if (!allowSpaces && (ch === " " || ch === "\t")) break;
+		if (ch === "\r" || ch === "\n" || '"\'[],;'.includes(ch) || isCjkPunctChar(ch)) break;
+		if (!allowSpaces && (ch === " " || ch === "\t" || isCjkIdeographChar(ch))) break;
 		if (ch === "{") {
 			const braceEnd = parseColonBraceValue(text, i);
 			if (braceEnd === undefined) break;

@@ -1605,5 +1605,25 @@ describe("report-redaction-json-yaml", () => {
 				'headers = ["Cookie: [REDACTED]"]',
 			);
 		});
+
+		it("preserves numeric *Tokens= assignments followed by CJK punctuation/text or slash separators while still redacting trailing secrets", () => {
+			const cjkCases = [
+				"costCount=4/tokens=6000后 raw=4/list=4",
+				"costCount=4/costTokens=6000，purge 后 raw=4/list=4",
+				"count=3、inputTokens=100、responseId=reply-1",
+				"totalTokens=500，amount>0",
+				"effectiveTokens=100的 reasoning 项",
+				"costCount=4/tokens=6000/raw=4",
+				"tokens: 6000，cost: 0.12",
+				"inputTokens: 100、outputTokens: 50",
+			];
+			for (const line of cjkCases) {
+				expect(redactCommandSecrets(line), line).toBe(line);
+			}
+			// A real secret placed after a `/` separator on a numeric token counter is still redacted.
+			expect(redactCommandSecrets("tokens=6000/api_key=super_secret_12345")).toBe("tokens=6000/api_key=[REDACTED]");
+			// Real unquoted secrets followed by CJK text still redact the secret without swallowing the CJK prose.
+			expect(redactCommandSecrets("API_KEY=my_real_secret，请勿泄露")).toBe("API_KEY=[REDACTED]，请勿泄露");
+		});
 	});
 });
