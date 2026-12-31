@@ -5,7 +5,9 @@ import { runOrdonCommand, type OrdonCommandDeps } from "../../src/extension/ordo
 import { BgOverlayComponent, BgOverlayController, bgOverlayHeight, renderBgOverlayLines, type BgOverlayHostBridge } from "../../src/tui/bg-overlay.js";
 import { OrdonPanel } from "../../src/tui/ui.js";
 import { createPalette } from "../../src/tui/view/palette.js";
+import { AcceptanceRunner, formatRunDisplayId } from "../../src/workflow/acceptance-runner.js";
 import { BgTaskManager, type BgTaskView } from "../../src/workflow/bg-tasks.js";
+import { GateQueue } from "../../src/workflow/gate-queue.js";
 import type { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 import { fakeTheme } from "./_view-helpers.js";
@@ -565,5 +567,96 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 		expect(plain).toContain("Q 2/4+2q · CPU 88% · Mem 4.0G");
 		expect(plain).toContain("queued #2");
 		expect(plain).toContain("queued in host execution queue");
+	});
+
+	it("surfaces queued, running, and recently finished workflow { run } gates in /ordon bg overlay and plain output", async () => {
+		const { dir, paths } = freshProject("ordon-bg-run-gates");
+		const gateQueue = new GateQueue({
+			config: { maxConcurrency: 1, warmupMs: 0, pollMs: 50 },
+		});
+		const runner = new AcceptanceRunner({ gateQueue });
+		expect(formatRunDisplayId("wf:wf-alpha:check")).toBe("wf-alpha/check");
+
+		// Launch gate #1 (holds the sole GateQueue slot briefly while printing live output) and gate #2 (queues at #1).
+		const run1Promise = runner.runChecks({
+			paths,
+			taskId: "wf:wf-alpha:check",
+			version: 1,
+			owner: "boss",
+			cwd: dir,
+			dirLabel: "wt/wf-alpha",
+			label: "alpha check",
+			checks: [`node -e 'console.log("alpha-live-line"); setTimeout(() => console.log("alpha-done"), 350)'`],
+		});
+		const run2Promise = runner.runChecks({
+			paths,
+			taskId: "wf:wf-beta:work_gate",
+			version: 1,
+			owner: "mgr",
+			cwd: dir,
+			dirLabel: "wt/wf-beta",
+			checks: [`node -e 'console.log("beta-gate-ok")'`],
+		});
+
+		// Poll briefly until gate #1 has started and emitted its first line while gate #2 is queued at #1.
+		const deadline = Date.now() + 5_000;
+		let midViews: BgTaskView[] = [];
+		let liveOut = { lines: [] as string[], totalLines: 0, truncated: false };
+		while (Date.now() < deadline) {
+			midViews = runner.listRunViews();
+			liveOut = runner.readOutputLines("wf-alpha/check");
+			const r1 = midViews.find((v) => v.id === "wf-alpha/check");
+			const r2 = midViews.find((v) => v.id === "wf-beta/work_gate");
+			if (r1?.status === "running" && r2?.status === "queued" && liveOut.lines.some((l) => l.includes("alpha-live-line"))) {
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 25));
+		}
+
+		const runningView = midViews.find((v) => v.id === "wf-alpha/check");
+		const queuedView = midViews.find((v) => v.id === "wf-beta/work_gate");
+		expect(runningView?.status).toBe("running");
+		expect(runningView?.dirLabel).toBe("wt/wf-alpha");
+		expect(queuedView?.status).toBe("queued");
+		expect(queuedView?.queuePosition).toBe(1);
+		expect(liveOut.lines.join("\n")).toContain("alpha-live-line");
+
+		// Rendering /ordon bg with these views displays both running and queued { run } gates.
+		const palette = createPalette(fakeTheme(), false, "en");
+		const rendered = renderBgOverlayLines(120, 14, palette, {
+			tasks: midViews,
+			queueSnapshot: gateQueue.snapshot(),
+			selectedId: "wf-beta/work_gate",
+			focus: "list",
+			listScroll: 0,
+			outputScroll: 0,
+			followBottom: true,
+			output: runner.readOutputLines("wf-beta/work_gate"),
+			ownerLabel: (o) => (o === "mgr" ? "Mira" : o),
+			now: Date.now(),
+			lang: "en",
+		})
+			.map((l) => stripTerminalSequences(l))
+			.join("\n");
+		expect(rendered).toContain("1 running");
+		expect(rendered).toContain("1 queued");
+		expect(rendered).toContain("wf-alpha/check");
+		expect(rendered).toContain("wf-beta/work_gate");
+		expect(rendered).toContain("queued #1");
+
+		const [res1, res2] = await Promise.all([run1Promise, run2Promise]);
+		expect(res1.ok).toBe(true);
+		expect(res2.ok).toBe(true);
+
+		// Completed { run } gates remain inspectable via listRunViews, readOutputLines, and statusPlain.
+		const doneViews = runner.listRunViews();
+		expect(doneViews.find((v) => v.id === "wf-alpha/check")?.status).toBe("passed");
+		expect(doneViews.find((v) => v.id === "wf-beta/work_gate")?.status).toBe("passed");
+		expect(runner.readOutputLines("wf-alpha/check").lines.join("\n")).toContain("alpha-done");
+		const plainStatus = runner.statusPlain("wf-beta/work_gate", 20, (o) => (o === "mgr" ? "Mira" : o));
+		expect(plainStatus.ok).toBe(true);
+		expect(plainStatus.text).toContain("[wf-beta/work_gate] passed");
+		expect(plainStatus.text).toContain("Owner: Mira");
+		expect(plainStatus.text).toContain("beta-gate-ok");
 	});
 });

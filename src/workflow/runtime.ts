@@ -116,7 +116,7 @@ import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type OrdonState } from "./inject.js";
-import type { CostReportRow, TaskMetricRecord } from "./metrics.js";
+import { formatDuration, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
 import type { TaskUsageTracker } from "./task-usage.js";
@@ -4989,6 +4989,84 @@ export class OrdonRuntime {
 	/** Return live host GateQueue running/queued state entries for `/ordon view`. */
 	gateStates(): Map<string, import("./gate-queue.js").GateQueueEntryInfo> {
 		return this.acceptanceRunner.gateStates();
+	}
+
+	/**
+	 * Combined read-only task list for `/ordon bg` (both `bg_task` commands and workflow `{ run }` gates
+	 * sharing the host `GateQueue`): running first, then queued in FIFO position order, then newest finished.
+	 */
+	listOverlayBgTasks(): import("./bg-tasks.js").BgTaskView[] {
+		const combined = [...this.bgTasks.allTasks(), ...this.acceptanceRunner.listRunViews()];
+		const rank = (s: import("./bg-tasks.js").BgTaskStatus): number => (s === "running" ? 0 : s === "queued" ? 1 : 2);
+		return combined.sort((a, b) => {
+			const dr = rank(a.status) - rank(b.status);
+			if (dr !== 0) return dr;
+			if (a.status === "queued" && b.status === "queued") {
+				const pa = a.queuePosition ?? Number.MAX_SAFE_INTEGER;
+				const pb = b.queuePosition ?? Number.MAX_SAFE_INTEGER;
+				if (pa !== pb) return pa - pb;
+				return (a.enqueuedAt ?? a.startedAt) - (b.enqueuedAt ?? b.startedAt);
+			}
+			if (a.status === "running" && b.status === "running") {
+				return b.startedAt - a.startedAt;
+			}
+			return (b.finishedAt ?? b.startedAt) - (a.finishedAt ?? a.startedAt);
+		});
+	}
+
+	/** Read redacted output lines for either a `bg_task` (`bg-N`) or a workflow `{ run }` gate (`wf-xxxx/nodeId`). */
+	readOverlayBgOutput(
+		id: string,
+		maxLines = 2_000,
+	): { lines: string[]; totalLines: number; truncated: boolean } {
+		if (this.acceptanceRunner.hasRun(id)) {
+			return this.acceptanceRunner.readOutputLines(id, maxLines);
+		}
+		return this.bgTasks.readOutputLines(id, maxLines);
+	}
+
+	/** Plain-text listing for `/ordon bg --plain`, including both `bg_task` and workflow `{ run }` gates. */
+	listAllBgTasksPlain(ownerLabel: (owner: string) => string = (o) => o): string {
+		const all = this.listOverlayBgTasks();
+		if (all.length === 0) {
+			return "[BG TASKS]\nNo running or recent background tasks.";
+		}
+		const runningOnly = all.filter((t) => t.status === "running").length;
+		const queuedOnly = all.filter((t) => t.status === "queued").length;
+		const activeSummary = queuedOnly > 0 ? `${runningOnly} running · ${queuedOnly} queued` : `${runningOnly} running`;
+		const now = Date.now();
+		const lines = [`[BG TASKS ${all.length} · ${activeSummary}]`];
+		for (const task of all) {
+			const elapsed = formatDuration(Math.max(0, (task.finishedAt ?? now) - (task.enqueuedAt ?? task.startedAt)));
+			const who = ownerLabel(task.owner);
+			const name = task.label ? `${task.label} (${clipText(task.command, 44, "…")})` : clipText(task.command, 56, "…");
+			const statusPart =
+				task.status === "queued"
+					? `queued${task.queuePosition !== undefined ? ` #${task.queuePosition}` : ""}`
+					: task.status;
+			const active = task.status === "running" || task.status === "queued";
+			const exitPart = active
+				? ""
+				: task.status === "cancelled" && task.cancelledReason
+					? ` · ${task.cancelledReason}`
+					: task.exitCode !== null && task.exitCode !== undefined
+						? ` exit=${task.exitCode}`
+						: "";
+			lines.push(`- ${task.id} [${statusPart}${exitPart} · ${elapsed}] ${who} · ${task.dirLabel} · ${name}`);
+		}
+		return lines.join("\n");
+	}
+
+	/** Plain-text single-task inspection for `/ordon bg <id> --plain` across both `bg_task` and `{ run }` gates. */
+	statusAnyBgTask(
+		idRaw: string,
+		tailLinesRaw?: number,
+		ownerLabel: (owner: string) => string = (o) => o,
+	): import("./bg-tasks.js").BgTaskActionResult {
+		if (this.acceptanceRunner.hasRun(idRaw)) {
+			return this.acceptanceRunner.statusPlain(idRaw, tailLinesRaw, ownerLabel);
+		}
+		return this.bgTasks.statusAny(idRaw, tailLinesRaw, ownerLabel);
 	}
 
 	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */

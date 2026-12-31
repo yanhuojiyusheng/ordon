@@ -25,7 +25,14 @@ import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { resolveWorktreeBinDirs, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
 import type { Member } from "../team/types.js";
 import type { AcceptanceCheckResult } from "./acceptance.js";
-import { extractBgCheckSummary } from "./bg-tasks.js";
+import {
+	extractBgCheckSummary,
+	isBgTaskActiveStatus,
+	type BgTaskActionResult,
+	type BgTaskStatus,
+	type BgTaskView,
+} from "./bg-tasks.js";
+import { formatDuration } from "./metrics.js";
 import { normalizeScopePath } from "./brief.js";
 import {
 	computeIntegrationDrift,
@@ -71,8 +78,53 @@ const GIT_EXEC_TIMEOUT_MS = 10_000;
 const MAX_CHECK_LOG_BYTES = 1024 * 1024;
 const MAX_SUMMARY_BUFFER_CHARS = 64 * 1024;
 const ERROR_SNIPPET_MAX_CHARS = 280;
+const MAX_TRACKED_OUTPUT_LINES = 2_000;
+const MAX_RECENT_RUNS = 32;
 
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+
+/** Format an internal `AcceptanceRunner` / `GateQueue` key (e.g. `wf:wf-1234abcd:check`) into a readable `/ordon bg` id (`wf-1234abcd/check`). */
+export function formatRunDisplayId(taskId: string): string {
+	const clean = taskId.trim();
+	const wfMatch = /^wf:([^:]+):(.+)$/.exec(clean);
+	if (wfMatch) return `${wfMatch[1]}/${wfMatch[2]}`;
+	return clean;
+}
+
+function stripRunAnsi(text: string): string {
+	return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+function appendTrackedRunChunk(tracked: TrackedAcceptanceRun, rawRedacted: string, isStderr: boolean): void {
+	const clean = stripRunAnsi(rawRedacted).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+	const combined = (isStderr ? tracked.partialStderr : tracked.partialStdout) + clean;
+	const parts = combined.split("\n");
+	const trailing = parts.pop() ?? "";
+	if (isStderr) tracked.partialStderr = trailing;
+	else tracked.partialStdout = trailing;
+	for (const line of parts) {
+		tracked.outputLines.push(line);
+	}
+	if (tracked.outputLines.length > MAX_TRACKED_OUTPUT_LINES) {
+		tracked.outputLines.splice(0, tracked.outputLines.length - MAX_TRACKED_OUTPUT_LINES);
+		tracked.outputTruncated = true;
+	}
+}
+
+function flushTrackedRunPartials(tracked: TrackedAcceptanceRun): void {
+	if (tracked.partialStdout) {
+		tracked.outputLines.push(tracked.partialStdout);
+		tracked.partialStdout = "";
+	}
+	if (tracked.partialStderr) {
+		tracked.outputLines.push(tracked.partialStderr);
+		tracked.partialStderr = "";
+	}
+	if (tracked.outputLines.length > MAX_TRACKED_OUTPUT_LINES) {
+		tracked.outputLines.splice(0, tracked.outputLines.length - MAX_TRACKED_OUTPUT_LINES);
+		tracked.outputTruncated = true;
+	}
+}
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
 	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return undefined;
@@ -474,6 +526,10 @@ export interface RunAcceptanceChecksOptions {
 	version: number;
 	owner: string;
 	cwd: string;
+	/** Short display label for the execution directory shown in `/ordon bg` (e.g. `wt/wf-xxxx` or `repo`). */
+	dirLabel?: string;
+	/** Optional display label (e.g. workflow node title) shown in `/ordon bg`. */
+	label?: string;
 	checks: readonly string[];
 	timeoutMs?: number;
 	/** Live SHA-256 worktree content fingerprint used to reuse already-verified passes without re-running identical checks. */
@@ -495,10 +551,36 @@ export interface RunAcceptanceChecksResult {
 	firstFailure?: AcceptanceCheckResult;
 }
 
+interface TrackedAcceptanceRun {
+	id: string;
+	taskId: string;
+	owner: string;
+	command: string;
+	label?: string;
+	dir: string;
+	dirLabel: string;
+	status: BgTaskStatus;
+	enqueuedAt: number;
+	startedAt: number;
+	lastOutputAt: number;
+	finishedAt?: number;
+	exitCode?: number | null;
+	cancelledReason?: string;
+	logFile: string;
+	logTruncated: boolean;
+	sandboxed: boolean;
+	outputLines: string[];
+	partialStdout: string;
+	partialStderr: string;
+	outputTruncated: boolean;
+	timedOut: boolean;
+}
+
 interface ActiveAcceptanceRun {
 	controller: AbortController;
 	owner: string;
 	activePid?: number;
+	tracked: TrackedAcceptanceRun;
 }
 
 export interface AcceptanceRunnerOptions extends GateQueueOptions {
@@ -508,10 +590,11 @@ export interface AcceptanceRunnerOptions extends GateQueueOptions {
 
 /**
  * Manages asynchronous acceptance check runs owned by `OrdonRuntime`.
- * Supports cancellation on rework / finish / pause / shutdown and exposes running state for `wait()`.
+ * Supports cancellation on rework / finish / pause / shutdown and exposes running/queued/recent state for `wait()` and `/ordon bg`.
  */
 export class AcceptanceRunner {
 	private readonly active = new Map<string, ActiveAcceptanceRun>();
+	private readonly recent = new Map<string, TrackedAcceptanceRun>();
 	private readonly gateQueue: GateQueue;
 
 	constructor(options?: AcceptanceRunnerOptions) {
@@ -536,6 +619,163 @@ export class AcceptanceRunner {
 
 	gateStates(): Map<string, GateQueueEntryInfo> {
 		return this.gateQueue.entries();
+	}
+
+	private toBgTaskView(tracked: TrackedAcceptanceRun): BgTaskView {
+		const queuePosition =
+			tracked.status === "queued" ? this.gateQueue.queuePosition(tracked.taskId) : undefined;
+		return {
+			id: tracked.id,
+			owner: tracked.owner,
+			command: tracked.command,
+			...(tracked.label ? { label: tracked.label } : {}),
+			dir: tracked.dir,
+			dirLabel: tracked.dirLabel,
+			taskId: tracked.taskId,
+			status: tracked.status,
+			enqueuedAt: tracked.enqueuedAt,
+			...(queuePosition !== undefined ? { queuePosition } : {}),
+			startedAt: tracked.startedAt,
+			lastOutputAt: tracked.lastOutputAt,
+			...(tracked.finishedAt !== undefined ? { finishedAt: tracked.finishedAt } : {}),
+			...(tracked.exitCode !== undefined ? { exitCode: tracked.exitCode } : {}),
+			...(tracked.cancelledReason ? { cancelledReason: tracked.cancelledReason } : {}),
+			taintedByMerge: false,
+			taintReasons: [],
+			logFile: tracked.logFile,
+			logTruncated: tracked.logTruncated,
+			...(tracked.sandboxed ? { sandboxed: true } : {}),
+		};
+	}
+
+	private findTracked(idRaw: string): TrackedAcceptanceRun | undefined {
+		const id = idRaw.trim();
+		if (!id) return undefined;
+		const byActiveKey = this.active.get(id);
+		if (byActiveKey) return byActiveKey.tracked;
+		for (const run of this.active.values()) {
+			if (run.tracked.id === id) return run.tracked;
+		}
+		const byRecent = this.recent.get(id);
+		if (byRecent) return byRecent;
+		for (const run of this.recent.values()) {
+			if (run.taskId === id) return run;
+		}
+		return undefined;
+	}
+
+	private recordRecent(tracked: TrackedAcceptanceRun): void {
+		// Never overwrite a newer active run for the same display id.
+		for (const activeRun of this.active.values()) {
+			if (activeRun.tracked.id === tracked.id) return;
+		}
+		this.recent.delete(tracked.id);
+		this.recent.set(tracked.id, tracked);
+		while (this.recent.size > MAX_RECENT_RUNS) {
+			const oldest = this.recent.keys().next();
+			if (oldest.done) break;
+			this.recent.delete(oldest.value);
+		}
+	}
+
+	/** Read-only `BgTaskView` entries for active (`queued`/`running`) and recent `{ run }` gate executions (for `/ordon bg`). */
+	listRunViews(): BgTaskView[] {
+		const out: BgTaskView[] = [];
+		const seenIds = new Set<string>();
+		for (const run of this.active.values()) {
+			seenIds.add(run.tracked.id);
+			out.push(this.toBgTaskView(run.tracked));
+		}
+		for (const tracked of this.recent.values()) {
+			if (seenIds.has(tracked.id)) continue;
+			out.push(this.toBgTaskView(tracked));
+		}
+		return out;
+	}
+
+	hasRun(idRaw: string): boolean {
+		return Boolean(this.findTracked(idRaw));
+	}
+
+	/** Read redacted, ANSI-stripped live or recent output lines for a `{ run }` gate (for `/ordon bg`). */
+	readOutputLines(
+		idRaw: string,
+		maxLines = MAX_TRACKED_OUTPUT_LINES,
+	): { lines: string[]; totalLines: number; truncated: boolean } {
+		const tracked = this.findTracked(idRaw);
+		if (!tracked) return { lines: [], totalLines: 0, truncated: false };
+		const limit = Math.max(1, Math.min(10_000, Math.floor(maxLines)));
+		let rawLines = tracked.outputLines;
+		let extraTruncated = false;
+		if (rawLines.length === 0 && !isBgTaskActiveStatus(tracked.status) && tracked.logFile && existsSync(tracked.logFile)) {
+			try {
+				const text = readFileSync(tracked.logFile, "utf8");
+				rawLines = stripRunAnsi(redactCommandSecrets(text)).replace(/\r\n/g, "\n").split("\n");
+			} catch {
+				rawLines = [];
+			}
+		}
+		const hasPartial = tracked.status === "running" && Boolean(tracked.partialStdout || tracked.partialStderr);
+		if (hasPartial) {
+			rawLines = [...rawLines];
+			if (tracked.partialStdout) rawLines.push(tracked.partialStdout);
+			if (tracked.partialStderr) rawLines.push(tracked.partialStderr);
+		}
+		const totalLines = rawLines.length;
+		if (totalLines > limit) extraTruncated = true;
+		const lines = totalLines > limit ? rawLines.slice(-limit) : [...rawLines];
+		return {
+			lines,
+			totalLines,
+			truncated: tracked.outputTruncated || tracked.logTruncated || extraTruncated,
+		};
+	}
+
+	/** Plain-text status + output tail for `/ordon bg <runId> --plain`. */
+	statusPlain(
+		idRaw: string,
+		tailLinesRaw?: number,
+		ownerLabel: (owner: string) => string = (o) => o,
+	): BgTaskActionResult {
+		const tracked = this.findTracked(idRaw);
+		if (!tracked) {
+			return {
+				ok: false,
+				text: `Background task not found: "${idRaw.trim()}" (run /ordon bg --plain to list tasks).`,
+			};
+		}
+		const view = this.toBgTaskView(tracked);
+		const now = Date.now();
+		const elapsed = formatDuration(Math.max(0, (view.finishedAt ?? now) - (view.enqueuedAt ?? view.startedAt)));
+		const statusLabel =
+			view.status === "queued" && view.queuePosition !== undefined
+				? `queued (#${view.queuePosition})`
+				: view.status;
+		const exitPart =
+			!isBgTaskActiveStatus(view.status) && view.exitCode !== undefined && view.exitCode !== null
+				? ` · exit=${view.exitCode}`
+				: "";
+		const tailLimit = Math.max(1, Math.min(200, Math.floor(tailLinesRaw ?? 50)));
+		const output = this.readOutputLines(view.id, tailLimit);
+		const lines = [
+			`[${view.id}] ${statusLabel}${exitPart} · ${elapsed}`,
+			`Owner: ${ownerLabel(view.owner)}`,
+			`Dir: ${view.dirLabel}`,
+			`Command: ${redactCommandSecrets(view.command)}`,
+		];
+		if (view.label) lines.push(`Label: ${view.label}`);
+		if (view.logFile) lines.push(`Log: ${view.logFile}`);
+		if (output.lines.length > 0) {
+			lines.push(
+				output.truncated ? `Output (last ${output.lines.length} lines, truncated):` : `Output (${output.lines.length} lines):`,
+				...output.lines,
+			);
+		} else if (view.status === "queued") {
+			lines.push("(queued in host execution queue — waiting for a slot)");
+		} else {
+			lines.push("(no output yet)");
+		}
+		return { ok: true, text: lines.join("\n"), task: view };
 	}
 
 	isRunning(taskId: string): boolean {
@@ -577,26 +817,58 @@ export class AcceptanceRunner {
 	async runChecks(options: RunAcceptanceChecksOptions): Promise<RunAcceptanceChecksResult> {
 		this.cancel(options.taskId);
 		const controller = new AbortController();
-		const entry: ActiveAcceptanceRun = { controller, owner: options.owner };
-		this.active.set(options.taskId, entry);
-
-		const results: AcceptanceCheckResult[] = [];
-		const timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
-		const logDir = join(options.paths.logs, "acceptance");
 		const steps = expandRunCheckSteps(options.checks);
 		const totalSteps = steps.length;
 		const needsExecution = steps.some(
 			(command) => !findReusableVerificationPass(options.reusableEntries, command, options.liveFingerprint, "."),
 		);
+		const now = Date.now();
+		const displayId = formatRunDisplayId(options.taskId);
+		const relDir = relative(options.paths.projectRoot, options.cwd).replace(/\\/g, "/");
+		const dirLabel = options.dirLabel?.trim() || (relDir && !relDir.startsWith("..") ? relDir : "repo");
+		const tracked: TrackedAcceptanceRun = {
+			id: displayId,
+			taskId: options.taskId,
+			owner: options.owner,
+			command: steps.join(" && ") || "(empty)",
+			...(options.label?.trim() ? { label: options.label.trim() } : {}),
+			dir: options.cwd,
+			dirLabel,
+			status: needsExecution ? "queued" : "running",
+			enqueuedAt: now,
+			startedAt: now,
+			lastOutputAt: now,
+			logFile: "",
+			logTruncated: false,
+			sandboxed: Boolean(options.sandboxWrap),
+			outputLines: [],
+			partialStdout: "",
+			partialStderr: "",
+			outputTruncated: false,
+			timedOut: false,
+		};
+		const entry: ActiveAcceptanceRun = { controller, owner: options.owner, tracked };
+		this.recent.delete(displayId);
+		this.active.set(options.taskId, entry);
+
+		const results: AcceptanceCheckResult[] = [];
+		const timeoutMs = Math.max(1_000, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
+		const logDir = join(options.paths.logs, "acceptance");
 		let permit: GatePermit | null = null;
+		let finalResult: RunAcceptanceChecksResult | undefined;
 
 		try {
 			if (needsExecution) {
 				permit = await this.gateQueue.acquire(options.taskId, controller.signal);
 				if (!permit || controller.signal.aborted) {
-					return { aborted: true, ok: false, results };
+					finalResult = { aborted: true, ok: false, results };
+					return finalResult;
 				}
 			}
+			const runStartedAt = Date.now();
+			tracked.status = "running";
+			tracked.startedAt = runStartedAt;
+			tracked.lastOutputAt = runStartedAt;
 			try {
 				mkdirSync(logDir, { recursive: true });
 			} catch {
@@ -605,10 +877,15 @@ export class AcceptanceRunner {
 			for (const [idx, command] of steps.entries()) {
 				const stepIndex = idx + 1;
 				if (controller.signal.aborted) {
-					return { aborted: true, ok: false, results };
+					finalResult = { aborted: true, ok: false, results };
+					return finalResult;
 				}
+				tracked.command = command;
 				const reusable = findReusableVerificationPass(options.reusableEntries, command, options.liveFingerprint, ".");
 				if (reusable) {
+					tracked.outputLines.push(
+						`[cached pass] ${redactCommandSecrets(command)} (reused from ${reusable.source})`,
+					);
 					results.push({
 						command: redactCommandSecrets(command),
 						ok: true,
@@ -623,11 +900,15 @@ export class AcceptanceRunner {
 					});
 					continue;
 				}
+				if (totalSteps > 1) {
+					tracked.outputLines.push(`--- [${stepIndex}/${totalSteps}] $ ${redactCommandSecrets(command)} ---`);
+				}
 				const tagPart = options.logTag ? `-${safeFileSegment(options.logTag)}` : "";
 				const logTaskId = options.taskId.replace(/^wf:(?=wf-)/, "");
 				const logFileName = `${safeFileSegment(logTaskId)}-v${options.version}${tagPart}-check${stepIndex}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
+				tracked.logFile = logAbsPath;
 				const result = await this.runSingleCheck(
 					entry,
 					command,
@@ -641,20 +922,39 @@ export class AcceptanceRunner {
 					totalSteps,
 				);
 				if (controller.signal.aborted) {
-					return { aborted: true, ok: false, results };
+					finalResult = { aborted: true, ok: false, results };
+					return finalResult;
 				}
 				results.push(result);
 				options.onCheckCompleted?.(result);
 				if (!result.ok) {
-					return { aborted: false, ok: false, results, firstFailure: result };
+					finalResult = { aborted: false, ok: false, results, firstFailure: result };
+					return finalResult;
 				}
 			}
-			return { aborted: false, ok: true, results };
+			finalResult = { aborted: false, ok: true, results };
+			return finalResult;
 		} finally {
 			permit?.release();
 			if (this.active.get(options.taskId) === entry) {
 				this.active.delete(options.taskId);
 			}
+			flushTrackedRunPartials(tracked);
+			tracked.finishedAt = Date.now();
+			if (controller.signal.aborted || finalResult?.aborted) {
+				tracked.status = "cancelled";
+				tracked.cancelledReason = "cancelled";
+			} else if (finalResult?.ok) {
+				tracked.status = "passed";
+				tracked.exitCode = 0;
+			} else if (tracked.timedOut) {
+				tracked.status = "timed_out";
+				tracked.exitCode = finalResult?.firstFailure?.exitCode ?? null;
+			} else {
+				tracked.status = "failed";
+				tracked.exitCode = finalResult?.firstFailure?.exitCode ?? null;
+			}
+			this.recordRecent(tracked);
 		}
 	}
 
@@ -741,6 +1041,8 @@ export class AcceptanceRunner {
 			const appendChunk = (chunk: Buffer | string, isStderr = false): void => {
 				const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
 				const redacted = redactCommandSecrets(text);
+				run.tracked.lastOutputAt = Date.now();
+				appendTrackedRunChunk(run.tracked, redacted, isStderr);
 				outputBuffer += redacted;
 				if (outputBuffer.length > MAX_SUMMARY_BUFFER_CHARS) {
 					outputBuffer = outputBuffer.slice(-MAX_SUMMARY_BUFFER_CHARS);
@@ -759,6 +1061,7 @@ export class AcceptanceRunner {
 							logBytes += buf.length;
 						} catch {
 							logTruncated = true;
+							run.tracked.logTruncated = true;
 						}
 					} else {
 						const remain = MAX_CHECK_LOG_BYTES - logBytes;
@@ -771,6 +1074,7 @@ export class AcceptanceRunner {
 							}
 						}
 						logTruncated = true;
+						run.tracked.logTruncated = true;
 					}
 				}
 			};
@@ -853,6 +1157,7 @@ export class AcceptanceRunner {
 			timer = setTimeout(() => {
 				if (settled) return;
 				timedOut = true;
+				run.tracked.timedOut = true;
 				killProcessGroup(child.pid);
 				scheduleCloseFallback(() => null);
 			}, timeoutMs);

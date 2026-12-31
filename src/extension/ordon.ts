@@ -512,6 +512,17 @@ export interface OrdonCommandDeps {
 			import("../workflow/bg-tasks.js").BgTaskManager,
 			"runningCountAll" | "allTasks" | "readOutputLines" | "listAllPlain" | "statusAny"
 		>;
+		listOverlayBgTasks?(): import("../workflow/bg-tasks.js").BgTaskView[];
+		readOverlayBgOutput?(
+			id: string,
+			maxLines?: number,
+		): { lines: string[]; totalLines: number; truncated: boolean };
+		listAllBgTasksPlain?(ownerLabel?: (owner: string) => string): string;
+		statusAnyBgTask?(
+			idRaw: string,
+			tailLinesRaw?: number,
+			ownerLabel?: (owner: string) => string,
+		): import("../workflow/bg-tasks.js").BgTaskActionResult;
 		stopAndWait(): Promise<void>;
 		// Isolated checkouts for parallel write tasks (list / show / merge / drop / prune).
 		inFlightTasks?(): import("../workflow/task-history.js").InFlightTaskRecord[];
@@ -1120,13 +1131,19 @@ export async function runOrdonCommand(args: string, deps: OrdonCommandDeps): Pro
 				if (deps.openBg?.(firstArg)) return;
 			}
 			if (!firstArg) {
-				notifyReport(ctx, bgTasks.listAllPlain(ownerLabel), "info");
+				notifyReport(
+					ctx,
+					runtime.listAllBgTasksPlain ? runtime.listAllBgTasksPlain(ownerLabel) : bgTasks.listAllPlain(ownerLabel),
+					"info",
+				);
 				return;
 			}
 			const parsedLines = secondArg ? Number.parseInt(secondArg, 10) : undefined;
 			const tailLines =
 				parsedLines !== undefined && Number.isFinite(parsedLines) && parsedLines > 0 ? parsedLines : undefined;
-			const res = bgTasks.statusAny(firstArg, tailLines, ownerLabel);
+			const res = runtime.statusAnyBgTask
+				? runtime.statusAnyBgTask(firstArg, tailLines, ownerLabel)
+				: bgTasks.statusAny(firstArg, tailLines, ownerLabel);
 			notifyReport(ctx, res.text, res.ok ? "info" : "warning");
 			return;
 		}
@@ -1624,9 +1641,10 @@ export default function (pi: ExtensionAPI) {
 		if (!bgController) {
 			const bridge: BgOverlayHostBridge = {
 				getCtx: () => lastCtx,
-				getTasks: () => runtime?.bgTasks.allTasks() ?? [],
+				getTasks: () => runtime?.listOverlayBgTasks?.() ?? runtime?.bgTasks.allTasks() ?? [],
 				getQueueSnapshot: () => runtime?.gateQueue.snapshot(),
 				readOutput: (id, maxLines) =>
+					runtime?.readOverlayBgOutput?.(id, maxLines) ??
 					runtime?.bgTasks.readOutputLines(id, maxLines) ?? { lines: [], totalLines: 0, truncated: false },
 				ownerLabel: (owner) => (owner === "boss" ? "boss" : runtime?.codenameOf(owner) ?? owner),
 				getViewConfig: () => runtime?.config.view,

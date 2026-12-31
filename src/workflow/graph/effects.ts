@@ -8,6 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { relative } from "node:path";
 import { appendCrashLog } from "../../project/crash-log.js";
 import { resolvePoolInScope } from "../../team/pool.js";
 import { findMember } from "../../team/team.js";
@@ -959,6 +960,11 @@ export function launchRun(
 					: undefined
 			: undefined;
 
+	const runDirLabel = explicitSnapRec
+		? explicitSnapRec.taskId
+		: target.isolated && wf.worktreeId
+			? `wt/${wf.worktreeId}`
+			: relative(host.cwd, target.cwd).replace(/\\/g, "/") || "repo";
 	void (async () => {
 		const run = await hooks.acceptanceRunner.runChecks({
 			paths: host.paths,
@@ -966,6 +972,8 @@ export function launchRun(
 			version: wf.round,
 			owner: wf.owner,
 			cwd: target.cwd,
+			dirLabel: runDirLabel,
+			...(node.title ? { label: node.title } : {}),
 			checks: commands,
 			logTag: "gate",
 			...(nonBossSandboxWrap ? { sandboxWrap: nonBossSandboxWrap } : {}),
