@@ -556,6 +556,93 @@ export class RackProcess {
 	private dropping = new Map<string, Promise<unknown>>();
 	/** Member → cross-role history distillation request to run on the next cold spawn. */
 	private pendingDistill = new Map<string, RoleDistillSpec>();
+	/** Members currently inside an active agent turn (`agent_start` / `member_rpc` .. `agent_end` / `settled` / `waiting`). */
+	private busyMembers = new Set<string>();
+	/** Waiters parked until a member's active turn finishes before issuing short-deadline lifecycle RPCs (`setDir`/`rebind`). */
+	private idleWaiters = new Map<string, Set<{ resolve: () => void; refresh: () => void }>>();
+
+	private markMemberIdle(member: string): void {
+		this.busyMembers.delete(member);
+		const waiters = this.idleWaiters.get(member);
+		if (!waiters) return;
+		this.idleWaiters.delete(member);
+		for (const waiter of waiters) waiter.resolve();
+	}
+
+	private clearAllBusyMembers(): void {
+		this.busyMembers.clear();
+		for (const waiters of this.idleWaiters.values()) {
+			for (const waiter of waiters) waiter.resolve();
+		}
+		this.idleWaiters.clear();
+	}
+
+	private refreshMemberIdleWaiters(member: string): void {
+		const waiters = this.idleWaiters.get(member);
+		if (!waiters) return;
+		for (const waiter of waiters) waiter.refresh();
+	}
+
+	private noteMemberEventForIdle(member: string, event: RackEvent): void {
+		if (!member) return;
+		if (event.kind === "agent_start" || event.kind === "tool_start" || event.kind === "request_start") {
+			this.busyMembers.add(member);
+		}
+		if (ACTIVITY_EVENTS.has(event.kind)) {
+			this.refreshMemberIdleWaiters(member);
+		}
+		if (event.kind === "agent_end" || event.kind === "settled" || event.kind === "waiting") {
+			this.markMemberIdle(member);
+		}
+	}
+
+	/**
+	 * Wait on the host side while `member` is actively executing an in-flight turn (e.g. a long `talk` bash loop or
+	 * the remainder of a manager's `worktree init` turn) before sending a short-deadline lifecycle RPC (`cwd`/`rebind`)
+	 * whose child handler blocks at `session.waitForIdle()`. Refreshes its inactivity timer on every activity event so
+	 * healthy multi-minute turns never trip the 30s `setDir(cwd)` timeout and trigger a cascading rack kill.
+	 */
+	private waitForMemberIdle(
+		member: string,
+		inactivityMs = SET_DIR_IDLE_WAIT_INACTIVITY_MS,
+		maxMs = PROMPT_RESULT_TIMEOUT_MS,
+	): Promise<void> {
+		if (!this.busyMembers.has(member) || !this.spawned.has(member) || !this.isUp) {
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve) => {
+			let settled = false;
+			let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
+			let maxTimer: ReturnType<typeof setTimeout> | undefined;
+			const finish = (): void => {
+				if (settled) return;
+				settled = true;
+				if (inactivityTimer) clearTimeout(inactivityTimer);
+				if (maxTimer) clearTimeout(maxTimer);
+				const set = this.idleWaiters.get(member);
+				if (set) {
+					set.delete(entry);
+					if (set.size === 0) this.idleWaiters.delete(member);
+				}
+				resolve();
+			};
+			const armInactivity = (): void => {
+				if (inactivityTimer) clearTimeout(inactivityTimer);
+				inactivityTimer = setTimeout(finish, inactivityMs);
+				inactivityTimer.unref?.();
+			};
+			const entry = { resolve: finish, refresh: armInactivity };
+			let set = this.idleWaiters.get(member);
+			if (!set) {
+				set = new Set();
+				this.idleWaiters.set(member, set);
+			}
+			set.add(entry);
+			armInactivity();
+			maxTimer = setTimeout(finish, maxMs);
+			maxTimer.unref?.();
+		});
+	}
 
 	setPendingRoleDistill(member: string, distill: RoleDistillSpec | undefined): void {
 		if (distill) this.pendingDistill.set(member, distill);
@@ -566,6 +653,9 @@ export class RackProcess {
 	async setDir(member: string, dir: string | undefined, worktreeLock?: string): Promise<void> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
+		if (this.spawned.has(member)) {
+			await this.waitForMemberIdle(member);
+		}
 		const want = { cwd: dir ?? this.cwd, worktreeLock };
 		// Register the wanted directory **before** sending the frame: a `setDir(cwd)` timeout leaves the child possibly already moved into (and
 		// holding the checkout lock of) the new directory, so the registration must survive the rejection to keep that ghost lock traceable and releasable.
@@ -584,12 +674,15 @@ export class RackProcess {
 			await this.send({ type: "release-dir", name: member }, timeoutMs);
 			this.spawned.delete(member);
 		}
+		this.markMemberIdle(member);
 		this.dirs.delete(member);
 	}
 
 	async updateBinding(member: string, roleDistill?: RoleDistillSpec): Promise<boolean> {
 		const spawning = this.spawning.get(member);
 		if (spawning) await spawning;
+		if (!this.spawned.has(member)) return false;
+		await this.waitForMemberIdle(member);
 		if (!this.spawned.has(member)) return false;
 		const timeoutMs = roleDistill ? Math.max(UPDATE_BINDING_TIMEOUT_MS, 105_000) : UPDATE_BINDING_TIMEOUT_MS;
 		await this.send(this.spawnFrame(member, "rebind", undefined, roleDistill), timeoutMs, "updateBinding(rebind)");
@@ -867,6 +960,7 @@ export class RackProcess {
 		this.assigned.delete(member);
 		this.sessions.delete(member);
 		this.spawned.delete(member);
+		this.markMemberIdle(member);
 		this.contexts.delete(member);
 		this.writeScopes.delete(member);
 		// The person is no longer in this rack; do not reconnect their session after a respawn.
@@ -1284,6 +1378,7 @@ export class RackProcess {
 			// ensure must refuse to bind it elsewhere until a retry actually lands.
 			if (disposed) {
 				this.spawned.delete(name);
+				this.markMemberIdle(name);
 				if (this.sessions.get(name) === dropped) this.sessions.delete(name);
 			}
 		}
@@ -1581,6 +1676,7 @@ export class RackProcess {
 		if (frame.type === "event") {
 			const session = String(frame.name ?? "");
 			if (!isRackEvent(frame.event)) return;
+			this.noteMemberEventForIdle(session, frame.event);
 			for (const listener of this.listeners) listener(session, frame.event);
 			return;
 		}
@@ -1588,6 +1684,10 @@ export class RackProcess {
 			const rpcId = typeof frame.rpcId === "string" ? frame.rpcId : "";
 			const session = String(frame.name ?? "");
 			if (!rpcId || !session || !isRackEvent(frame.request)) return;
+			// A member sending an RPC is executing a live tool call inside an active turn; mark busy and refresh
+			// idle waiters so deferred `setDir(cwd)` (e.g. from `worktree init`) waits for the turn to settle.
+			this.busyMembers.add(session);
+			this.refreshMemberIdleWaiters(session);
 			const request = frame.request as MemberRpcPayload;
 			const handler = this.rpcHandler;
 			const owner = this.child;
@@ -1622,6 +1722,7 @@ export class RackProcess {
 	}
 
 	private failAll(reason: string): void {
+		this.clearAllBusyMembers();
 		for (const [id, pending] of this.pending) {
 			clearTimeout(pending.timer);
 			pending.reject(new Error(reason));
@@ -1732,6 +1833,7 @@ export class RackProcess {
 	forgetAllSessions(): void {
 		this.sessions.clear();
 		this.spawned.clear();
+		this.clearAllBusyMembers();
 	}
 
 	/** Safely close a child's stdout/stderr pipes so late buffered bytes from an old generation cannot reach the host. */
@@ -1879,6 +1981,7 @@ const RELEASE_DIR_TIMEOUT_MS = 15_000;
  */
 const SPAWN_TIMEOUT_MS = 60_000;
 const SET_DIR_TIMEOUT_MS = 30_000;
+const SET_DIR_IDLE_WAIT_INACTIVITY_MS = 180_000;
 const UPDATE_BINDING_TIMEOUT_MS = 15_000;
 /**
  * `prompt()` waits for the whole turn (an ordinary prompt has no streaming/promptId, and the rack replies with the body only after submitPrompt finishes),

@@ -25,8 +25,96 @@ describe("host-setdir-registration", () => {
 	/** Private `send`/`dirs` handles of `RackProcess` this case drives (the receiver timeout cannot be produced without stubbing the writer). */
 	interface RackProbe {
 		send(frame: unknown, timeoutMs?: number, label?: string): Promise<unknown>;
+		handleLine(line: string): void;
+		failAll(reason: string): void;
 		dirs: Map<string, { cwd: string; worktreeLock?: string }>;
+		child: Partial<ChildProcess> | undefined;
 	}
+
+	it("setDir: waits on host while member is in an active turn, refreshes on activity, and issues cwd once idle", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-setdir-wait-idle-")));
+		const rack = new RackProcess("rack-1", dir);
+		const probe = rack as unknown as RackProbe;
+		const wanted = join(dir, "worktrees", "t-rework");
+		const lockFile = join(dir, "worktrees", "t-rework.json");
+		rackState(rack).spawned.add("w1");
+		probe.child = { exitCode: null, signalCode: null };
+		const sent: Array<{ frame: unknown; timeoutMs?: number; label?: string }> = [];
+		probe.send = async (frame, timeoutMs, label) => {
+			sent.push({ frame, timeoutMs, label });
+			return { ok: true };
+		};
+		try {
+			// Member starts an untracked talk turn (e.g. an 80s bash investigation loop).
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "agent_start" } }));
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "tool_start", tool: "bash" } }));
+
+			let resolved = false;
+			const setDirPromise = rack.setDir("w1", wanted, lockFile).then(() => {
+				resolved = true;
+			});
+
+			// Yield a few ticks: `cwd` must NOT be sent yet while w1 is actively running.
+			await new Promise((r) => setTimeout(r, 25));
+			expect(sent, "cwd frame must wait while the member turn is active").toHaveLength(0);
+			expect(resolved).toBe(false);
+
+			// Additional tool activity keeps w1 busy without dispatching cwd prematurely.
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "tool_end", tool: "bash" } }));
+			await new Promise((r) => setTimeout(r, 15));
+			expect(sent).toHaveLength(0);
+
+			// Once the turn settles, setDir immediately dispatches cwd with the intact 30s timeout budget.
+			probe.handleLine(JSON.stringify({ type: "event", name: "w1", event: { kind: "agent_end" } }));
+			await setDirPromise;
+			expect(resolved).toBe(true);
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.timeoutMs).toBe(30_000);
+			expect(sent[0]?.label).toBe("setDir(cwd)");
+			expect(probe.dirs.get("w1")).toEqual({ cwd: wanted, worktreeLock: lockFile });
+		} finally {
+			rack.shutdown();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("setDir: waits for member_rpc turn (e.g. deferred worktree init) and unblocks cleanly on rack failure", async () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-setdir-wait-rpc-")));
+		const rack = new RackProcess("rack-1", dir);
+		const probe = rack as unknown as RackProbe;
+		const wanted = join(dir, "worktrees", "dept-repair");
+		rackState(rack).spawned.add("mira");
+		probe.child = { exitCode: null, signalCode: null };
+		let sentFrames = 0;
+		probe.send = async () => {
+			sentFrames += 1;
+			return { ok: true };
+		};
+		try {
+			// Manager fires a member_rpc (e.g. worktree init) inside its own turn without a preceding agent_start in this test.
+			probe.handleLine(
+				JSON.stringify({
+					type: "member_rpc",
+					rpcId: "rpc-1",
+					name: "mira",
+					request: { kind: "worktree", action: "init" },
+				}),
+			);
+			const pending = rack.setDir("mira", wanted);
+			await new Promise((r) => setTimeout(r, 20));
+			expect(sentFrames, "deferred setDir must wait while manager is still inside its member_rpc turn").toBe(0);
+
+			// Rack failure while waiting must wake the waiter cleanly rather than leaving it hanging.
+			rackState(rack).spawned.clear();
+			probe.failAll("rack died");
+			await pending;
+			expect(sentFrames, "cwd must not be sent after the session was cleared by a crash").toBe(0);
+			expect(probe.dirs.get("mira")?.cwd).toBe(wanted);
+		} finally {
+			rack.shutdown();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 
 	it("setDir: registers the wanted directory before the cwd frame, so a timeout keeps the ghost traceable", async () => {
 		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-setdir-register-")));
