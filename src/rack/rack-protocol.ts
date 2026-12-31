@@ -1885,6 +1885,32 @@ export function normalizeMemberCompaction(raw: unknown): { bili: boolean; trigge
 }
 
 /**
+ * Default context ceiling and Pi native compaction trigger ratio for `explorer`.
+ *
+ * Explorer disables `bili` so long investigations keep verbatim line-level evidence and high prefix-cache hit rates,
+ * while capping runaway growth on huge-window models (e.g. 1M) at `300k × 90% = 270k` (and triggering at 90% on smaller
+ * windows such as `200k → 180k`). An explicit `memberCompaction.maxTokens` override still takes precedence.
+ */
+export const EXPLORER_COMPACTION_CONTEXT_CAP = 300_000;
+export const EXPLORER_COMPACTION_TRIGGER_RATIO = 0.9;
+export const EXPLORER_COMPACTION_MAX_TOKENS = Math.floor(
+	EXPLORER_COMPACTION_CONTEXT_CAP * EXPLORER_COMPACTION_TRIGGER_RATIO,
+);
+
+/** Derive the effective member compaction spec for a given role. */
+export function resolveRoleCompactionSpec(
+	role: string,
+	compaction: { bili: boolean; triggerRatio: number; maxTokens?: number },
+): { bili: boolean; triggerRatio: number; maxTokens?: number } {
+	if (role !== "explorer") return compaction;
+	return {
+		bili: false,
+		triggerRatio: compaction.triggerRatio === 0 ? 0 : EXPLORER_COMPACTION_TRIGGER_RATIO,
+		maxTokens: compaction.maxTokens ?? EXPLORER_COMPACTION_MAX_TOKENS,
+	};
+}
+
+/**
  * Compute the `reserveTokens` that Pi's native auto-compaction uses.
  *
  * Pi's native trigger is `contextTokens > contextWindow - reserveTokens`.

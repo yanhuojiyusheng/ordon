@@ -222,6 +222,7 @@ import {
 	normalizeMemberCompaction,
 	redactSessionMessageForPersistence,
 	resolveOrdonRoot,
+	resolveRoleCompactionSpec,
 	serializeBoundedProtocolFrame,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
@@ -1150,7 +1151,7 @@ async function spawnSession(cmd: Record<string, unknown>): Promise<void> {
 	const thinkingSpec = isThinkingLevel(cmd.thinkingLevel) ? cmd.thinkingLevel : undefined;
 	const codemode = cmd.codemode !== false;
 	const readonlySandbox = cmd.readonlySandbox !== false;
-	const compactionKey = JSON.stringify(normalizeMemberCompaction(cmd.memberCompaction));
+	const compactionKey = JSON.stringify(resolveRoleCompactionSpec(role, normalizeMemberCompaction(cmd.memberCompaction)));
 	const existing = sessions.get(name);
 	if (existing) {
 		if (
@@ -1811,7 +1812,7 @@ async function openMemberSession(
 	const memberCompaction = normalizeMemberCompaction(cmd.memberCompaction);
 	// Explorer explicitly disables bili (billion-context) and its compress tool so context stays pure per task and resets cleanly via in-cache distillation.
 	const allowBili = memberCompaction.bili && role !== "explorer";
-	const effectiveCompaction = allowBili === memberCompaction.bili ? memberCompaction : { ...memberCompaction, bili: false };
+	const effectiveCompaction = resolveRoleCompactionSpec(role, memberCompaction);
 	const agentDir = getAgentDir();
 	const settingsManager = createMemberSettingsManager(cwd, agentDir, effectiveCompaction, allowBili);
 	if ("initialContext" in cmd) {

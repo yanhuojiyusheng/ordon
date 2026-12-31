@@ -9,14 +9,19 @@ import { ROLE_PREAMBLES } from "../../src/rack/member-cwd.ts";
 import { summarizeSessionUsage } from "../../src/rack/model-cost.ts";
 import {
 	buildExplorerDistillPrompt,
+	computeCompactionReserveTokens,
 	computeExplorerDistillTimeoutMs,
 	computeExplorerSeedMaxChars,
+	EXPLORER_COMPACTION_CONTEXT_CAP,
+	EXPLORER_COMPACTION_MAX_TOKENS,
+	EXPLORER_COMPACTION_TRIGGER_RATIO,
 	EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS,
 	EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS,
 	EXPLORER_DISTILL_PROMPT,
 	EXPLORER_SEED_CEILING_CHARS,
 	EXPLORER_SEED_MAX_CHARS,
 	EXPLORER_SEED_TYPE,
+	resolveRoleCompactionSpec,
 	ROLE_TOOLS,
 	toolsForRole,
 } from "../../src/rack/rack-protocol.ts";
@@ -812,6 +817,40 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	const rackSrc = readFileSync(join(process.cwd(), "src/rack/rack.ts"), "utf8");
 	expect(rackSrc).toContain('memberCompaction.bili && role !== "explorer"');
 	expect(rackSrc).toContain('role === "explorer"');
+});
+
+it("explorer/compaction: caps runaway windows at 300k * 90% (270k) and uses 90% ratio on smaller windows while keeping bili off", () => {
+	expect(EXPLORER_COMPACTION_CONTEXT_CAP).toBe(300_000);
+	expect(EXPLORER_COMPACTION_TRIGGER_RATIO).toBe(0.9);
+	expect(EXPLORER_COMPACTION_MAX_TOKENS).toBe(270_000);
+
+	const defaultMc = { bili: true, triggerRatio: 0.7 };
+	const workerSpec = resolveRoleCompactionSpec("worker", defaultMc);
+	expect(workerSpec).toEqual(defaultMc);
+
+	const explorerSpec = resolveRoleCompactionSpec("explorer", defaultMc);
+	expect(explorerSpec).toEqual({ bili: false, triggerRatio: 0.9, maxTokens: 270_000 });
+
+	// 1M window -> compacts at 270k (300k * 90%)
+	const r1m = computeCompactionReserveTokens(1_000_000, 16_384, 20_000, explorerSpec);
+	expect(1_000_000 - r1m).toBe(270_000);
+
+	// 300k window -> compacts at 270k
+	const r300k = computeCompactionReserveTokens(300_000, 16_384, 20_000, explorerSpec);
+	expect(300_000 - r300k).toBe(270_000);
+
+	// 200k window -> compacts at 180k (90% of 200k)
+	const r200k = computeCompactionReserveTokens(200_000, 16_384, 20_000, explorerSpec);
+	expect(200_000 - r200k).toBe(180_000);
+
+	// 128k window -> honors Pi's baseReserveTokens (128k - 16,384 = 111,616 < 115,200)
+	const r128k = computeCompactionReserveTokens(128_000, 16_384, 20_000, explorerSpec);
+	expect(r128k).toBe(16_384);
+
+	// Explicit user maxTokens override is respected
+	const explicitSpec = resolveRoleCompactionSpec("explorer", { bili: true, triggerRatio: 0.7, maxTokens: 180_000 });
+	expect(explicitSpec).toEqual({ bili: false, triggerRatio: 0.9, maxTokens: 180_000 });
+	expect(1_000_000 - computeCompactionReserveTokens(1_000_000, 16_384, 20_000, explicitSpec)).toBe(180_000);
 });
 
 it("explorer/distill-budget: scales to 10% of contextWindow with floor/ceiling/maxTokens guards and line-clean clipping", () => {
