@@ -107,6 +107,12 @@ export interface CostSnapshotInput {
 	now?: number;
 }
 
+export interface CostDistillationSummary {
+	count: number;
+	usage: TraceUsageTotals;
+	cost: number;
+}
+
 export interface CostSnapshot {
 	generatedAt: number;
 	hasData: boolean;
@@ -115,6 +121,8 @@ export interface CostSnapshot {
 	totalCost: number;
 	totalUsage: TraceUsageTotals;
 	overallCacheHitRate: number | undefined;
+	/** Standalone context distillation spend (excluded from individual member/task bills, included in team totals). */
+	distillation: CostDistillationSummary;
 	agents: CostAgentRow[];
 	metricsSummary: MetricsSummary;
 	traceSummary: TokenTraceSummary;

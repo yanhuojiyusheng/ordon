@@ -372,10 +372,10 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const latestHistory = latestTaskHistoryByTaskId(input.taskHistory);
 	const traceSummary = summarizeTokenTrace(input.traces);
 
-	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics (talk-only rows excluded from task counts).
+	// Count each member's final success/failure per taskId, matching summarizeTaskMetrics' semantics (talk/distill rows excluded from task counts).
 	const dedupTasks = new Map<string, { member: string; status: string }>();
 	for (const m of input.metrics) {
-		if (m.kind === "talk") continue;
+		if (m.kind === "talk" || m.kind === "distill") continue;
 		dedupTasks.set(m.taskId, { member: m.member, status: m.status });
 	}
 	for (const h of latestHistory.values()) {
@@ -416,7 +416,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		});
 	};
 	for (const m of input.metrics) {
-		if (m.kind === "talk") continue;
+		if (m.kind === "talk" || m.kind === "distill") continue;
 		recordMemberTask(m.member, m.taskId, m.status, 0);
 	}
 	for (const h of latestHistory.values()) {
@@ -595,10 +595,24 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		{ usage: MemberUsage; cost: number; codename?: string; role?: Role; department?: string; latestAt: number }
 	>();
 	const seenMetricKeys = new Set<string>();
+	const distillationUsage = emptyTotals();
+	let distillationCost = 0;
+	let distillationCount = 0;
 	for (const m of input.metrics) {
 		const key = metricRecordKey(m);
 		if (seenMetricKeys.has(key)) continue;
 		seenMetricKeys.add(key);
+		if (m.kind === "distill") {
+			const usage = normalizeUsage(m.usage);
+			distillationCount += 1;
+			distillationUsage.input += usage.input;
+			distillationUsage.output += usage.output;
+			distillationUsage.cacheRead += usage.cacheRead;
+			distillationUsage.cacheWrite += usage.cacheWrite;
+			distillationUsage.total += usage.total;
+			distillationCost += m.cost;
+			continue;
+		}
 		const activeMember = activeHiredAt.has(m.member);
 		if (activeMember && metricBelongsToActiveGeneration(m, activeHiredAt.get(m.member))) continue;
 		// A metric reaching here for an active member is from a previous hire generation: dedup only by taskId.
@@ -695,6 +709,14 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		totalUsage.total += row.usage.total;
 		totalCost += row.cost;
 	}
+	if (distillationCount > 0) {
+		totalUsage.input += distillationUsage.input;
+		totalUsage.cacheRead += distillationUsage.cacheRead;
+		totalUsage.cacheWrite += distillationUsage.cacheWrite;
+		totalUsage.output += distillationUsage.output;
+		totalUsage.total += distillationUsage.total;
+		totalCost += distillationCost;
+	}
 
 	const recentTurns = [...input.traces].sort((a, b) => b.ts - a.ts).slice(0, 200);
 	const { rows: goalRows, rootCount: goalRootCount } = buildCostGoalRows(input);
@@ -724,6 +746,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		totalCost,
 		totalUsage,
 		overallCacheHitRate: cacheHitRate(totalUsage),
+		distillation: { count: distillationCount, usage: distillationUsage, cost: distillationCost },
 		agents,
 		metricsSummary,
 		traceSummary,

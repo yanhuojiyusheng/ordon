@@ -299,6 +299,11 @@ function createMemberSettingsManager(
 					return () => target.getExtensionPaths().filter((entry) => !isBiliPackageSource(entry));
 				}
 			}
+			if (!allowBili && (hasRatio || hasCap) && prop === "getCompactionEnabled") {
+				// Global `~/.pi/agent/settings.json` often sets `compaction.enabled: false` for `billion-context`.
+				// When bili is stripped (e.g. `explorer`), explicitly re-enable Pi native compaction so the safety cap fires.
+				return () => true;
+			}
 			if ((hasRatio || hasCap) && prop === "getCompactionReserveTokens") {
 				return (model?: CompactionModelArg) => {
 					const baseReserve = target.getCompactionReserveTokens(model);
@@ -311,6 +316,7 @@ function createMemberSettingsManager(
 					const current = target.getCompactionSettings(model);
 					return {
 						...current,
+						...(!allowBili ? { enabled: true } : {}),
 						reserveTokens: computeCompactionReserveTokens(
 							model?.contextWindow,
 							current.reserveTokens,
@@ -922,11 +928,12 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
 	const distillingEntry = sessions.get(name);
 	if (distillingEntry?.distilling) {
-		// During internal explorer context distillation, only keep cumulative billing usage in sync; do not emit task lifecycle/preview events.
+		// During internal explorer context distillation, emit usage tagged with `distill: true` so the host accounts it
+		// strictly as standalone distillation spend (never billed to any member or task), without task lifecycle events.
 		if (kind === "message_end" && (record.message as { role?: string } | undefined)?.role === "assistant") {
 			try {
 				const stats = reconciledUsageOf(distillingEntry);
-				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost }) });
+				send({ type: "event", name, event: stamp({ kind: "usage", usage: stats.tokens, cost: stats.cost, distill: true }) });
 			} catch {
 				// Best-effort usage sync.
 			}

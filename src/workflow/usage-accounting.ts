@@ -320,6 +320,7 @@ export class UsageAccountant {
 		const incoming = normalizeUsage(event.usage);
 		const incomingCost = typeof event.cost === "number" && Number.isFinite(event.cost) && event.cost >= 0 ? event.cost : 0;
 		if (incoming.total <= 0 && incomingCost <= 0) return;
+		const isDistill = event.distill === true;
 
 		let updated = false;
 		let prevSnapshot: { usage: MemberUsage; cost: number } | undefined;
@@ -338,8 +339,12 @@ export class UsageAccountant {
 
 			prevSnapshot = { usage: prevTotal, cost: prevCost };
 			absorbedDelta = { usage: delta, cost: costDelta };
-			entry.usage = sumUsage(prevTotal, delta);
-			entry.cost = prevCost + costDelta;
+			// Distillation turns advance the session watermark so the next normal turn starts cleanly,
+			// but are billed strictly to standalone `kind: "distill"` metrics — never to any member or task.
+			if (!isDistill) {
+				entry.usage = sumUsage(prevTotal, delta);
+				entry.cost = prevCost + costDelta;
+			}
 			entry.usageWatermark = {
 				usage: maxUsage(watermark.usage, incoming),
 				cost: Math.max(watermark.cost, incomingCost),
@@ -353,6 +358,40 @@ export class UsageAccountant {
 			Object.assign(this.host.team, next);
 			this.host.markRosterSaved();
 			const activeEntry = next.members[member];
+			if (activeEntry && isDistill) {
+				if (absorbedDelta && (absorbedDelta.usage.total > 0 || absorbedDelta.cost > 0)) {
+					const now = Date.now();
+					const actualModel = this.host.tracker.get(member)?.actualModel;
+					const resolvedModel =
+						actualModel ??
+						resolveMemberModelConfig(activeEntry, this.host.config, this.host.defaultModel, this.host.team).model;
+					try {
+						appendTaskMetric(this.host.paths, {
+							version: 1,
+							taskId: `distill-${now}-${member}`,
+							member,
+							codename: activeEntry.codename || member,
+							role: activeEntry.role,
+							department: activeEntry.department ?? "",
+							status: "done",
+							startedAt: now,
+							finishedAt: now,
+							durationMs: 0,
+							usage: absorbedDelta.usage,
+							cost: absorbedDelta.cost,
+							worktree: false,
+							retries: 0,
+							kind: "distill",
+							title: "Context distillation",
+							...(resolvedModel ? { model: resolvedModel } : {}),
+						});
+					} catch {
+						// Best-effort standalone distillation metric write.
+					}
+				}
+				this.host.onChange();
+				return;
+			}
 			if (activeEntry) {
 				const activeGen = activeEntry.generation ?? 1;
 				const currentSnapshot = {

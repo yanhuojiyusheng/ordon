@@ -908,7 +908,7 @@ export type RackEvent =
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
 	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled"; id?: string; text?: string; error?: string; delivered?: boolean; generation?: number }
-	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
+	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number; distill?: boolean }
 	| { kind: "turn_trace"; trace: TurnTracePayload; generation?: number }
 	/** Effective model and thinking level actually active in the member's session after opening and fallback resolution. */
 	| { kind: "model_info"; model?: string; thinkingLevel?: ThinkingLevel; fallback?: boolean; generation?: number }

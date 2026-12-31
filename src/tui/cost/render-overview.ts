@@ -515,7 +515,7 @@ export function renderOverviewTab(
 				});
 			}
 
-			// 6. Compaction overhead summary (only if non-zero!)
+			// 6. Compaction & standalone distillation overhead summary (only if non-zero!)
 			const { bili } = snapshot.traceSummary;
 			const foldCount = bili.toolOnlyTurns + bili.toolMixedTurns + bili.autoFoldTurns;
 			if (foldCount > 0) {
@@ -526,6 +526,19 @@ export function renderOverviewTab(
 				rows.push({
 					label: pickLang(lang, bi("Compaction", "上下文折叠")),
 					value: pickLang(lang, bi(`${foldCount} folds${dropStr}`, `${foldCount} 次${dropStr}`)),
+					style: palette.style("muted"),
+				});
+			}
+			if (snapshot.distillation.count > 0) {
+				rows.push({
+					label: pickLang(lang, bi("Distillation", "上下文蒸馏")),
+					value: pickLang(
+						lang,
+						bi(
+							`${snapshot.distillation.count}x · ${fmtTok(snapshot.distillation.usage.total)} · ${fmtUsd(snapshot.distillation.cost)}`,
+							`${snapshot.distillation.count} 次 · ${fmtTok(snapshot.distillation.usage.total)} · ${fmtUsd(snapshot.distillation.cost)}`,
+						),
+					),
 					style: palette.style("muted"),
 				});
 			}

@@ -27,8 +27,8 @@ export interface TaskMetricRecord {
 	cost: number;
 	worktree: boolean;
 	retries: number;
-	/** Optional record category: omitted/`"task"` for dispatched tasks, `"talk"` for idle non-task conversation turns. */
-	kind?: "task" | "talk";
+	/** Optional record category: omitted/`"task"` for dispatched tasks, `"talk"` for idle conversation turns, `"distill"` for standalone context distillation. */
+	kind?: "task" | "talk" | "distill";
 	/** Execution round number of this task (`1` for initial run, `2+` for rework rounds). */
 	round?: number;
 	/** `true` when this metric row comes from a `rework_task` round rather than the initial execution. */
@@ -188,8 +188,8 @@ interface RollupTask {
 	reworkRounds: number;
 	/** Exact merged active intervals of the folded rows, so parallelism never counts intra-task gaps as active time. */
 	intervals: Array<[number, number]>;
-	/** Optional record category preserved across rollup compaction (`"talk"` rows contribute cost/usage without counting as tasks). */
-	kind?: "task" | "talk";
+	/** Optional record category preserved across rollup compaction (`"talk"`/`"distill"` rows contribute cost/usage without counting as tasks). */
+	kind?: "task" | "talk" | "distill";
 	/** Latest non-empty row model seen for this task (optional: older rollup files predate attribution fields). */
 	model?: string;
 	/** Latest non-empty row title seen for this task (optional: older rollup files predate attribution fields). */
@@ -340,7 +340,7 @@ function parseMetricsRollupText(raw: string): MetricsRollup | undefined {
 				rows: num(row.rows),
 				reworkRounds: num(row.reworkRounds),
 				intervals: sanitizeIntervals(row.intervals),
-				...(row.kind === "talk" ? { kind: "talk" as const } : {}),
+				...(row.kind === "talk" || row.kind === "distill" ? { kind: row.kind } : {}),
 				...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
 				...(title ? { title } : {}),
 				...(typeof row.parentTaskId === "string" && row.parentTaskId.trim() ? { parentTaskId: row.parentTaskId.trim() } : {}),
@@ -405,7 +405,7 @@ export function rollupRows(paths: Pick<OrdonPaths, "logs">): TaskMetricRecord[] 
 			cost: task.cost,
 			worktree: false,
 			retries: task.retries,
-			...(task.kind === "talk" ? { kind: "talk" as const } : {}),
+			...(task.kind === "talk" || task.kind === "distill" ? { kind: task.kind } : {}),
 			...(task.model ? { model: task.model } : {}),
 			...(task.title ? { title: task.title } : {}),
 			...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
@@ -559,7 +559,7 @@ function compactTaskMetrics(paths: OrdonPaths): void {
 					rows: 1,
 					reworkRounds: rework ? 1 : 0,
 					intervals: [[start, end]],
-					...(r.kind === "talk" ? { kind: "talk" as const } : {}),
+					...(r.kind === "talk" || r.kind === "distill" ? { kind: r.kind } : {}),
 					...(r.model ? { model: r.model } : {}),
 					...(r.title ? { title: r.title } : {}),
 					...(r.parentTaskId ? { parentTaskId: r.parentTaskId } : {}),
@@ -709,7 +709,7 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 				cost: num(parsed.cost),
 				worktree: parsed.worktree === true,
 				retries: num(parsed.retries),
-				...(parsed.kind === "talk" ? { kind: "talk" as const } : {}),
+				...(parsed.kind === "talk" || parsed.kind === "distill" ? { kind: parsed.kind } : {}),
 				...(typeof parsed.round === "number" && Number.isFinite(parsed.round) && parsed.round >= 1
 					? { round: Math.floor(parsed.round) }
 					: {}),
@@ -888,7 +888,7 @@ export function summarizeTaskMetrics(
 ): MetricsSummary {
 	interface AggregatedTask {
 		taskId: string;
-		kind?: "task" | "talk";
+		kind?: "task" | "talk" | "distill";
 		role: Role;
 		status: "done" | "unknown" | "failed" | "cancelled";
 		durationMs: number;
@@ -905,6 +905,7 @@ export function summarizeTaskMetrics(
 		const key = metricRecordKey(r);
 		if (seen.has(key)) continue;
 		seen.add(key);
+		if (r.kind === "distill") continue;
 		const prev = aggregated.get(r.taskId);
 		const isTalkRow = r.kind === "talk";
 		const isReworkRow = !isTalkRow && (r.rework === true || (r.round !== undefined && r.round >= 2) || prev !== undefined);
@@ -1089,16 +1090,36 @@ export function renderCostReport(input: {
 	}
 	if (input.boss) activeMembers.set("boss", undefined);
 	let foldedDeparted = 0;
-	if (lines.length > 0) {
+	const distillUsage: MemberUsage = { ...ZERO_USAGE };
+	let distillCost = 0;
+	let distillCount = 0;
+	{
 		const seen = new Set<string>();
 		for (const record of input.metrics) {
 			const key = metricRecordKey(record);
 			if (seen.has(key)) continue;
 			seen.add(key);
+			if (record.kind === "distill") {
+				distillCount += 1;
+				distillUsage.input += record.usage.input;
+				distillUsage.output += record.usage.output;
+				distillUsage.cacheRead += record.usage.cacheRead;
+				distillUsage.cacheWrite += record.usage.cacheWrite;
+				distillUsage.total += record.usage.total;
+				distillCost += record.cost;
+				continue;
+			}
+			if (lines.length === 0) continue;
 			if (activeMembers.has(record.member) && metricBelongsToActiveGeneration(record, activeMembers.get(record.member))) continue;
 			foldedDeparted += 1;
 			addToTotal(record.usage, record.usage.total, record.cost);
 		}
+	}
+	if (distillCount > 0) {
+		addToTotal(distillUsage, distillUsage.total, distillCost);
+		lines.push(
+			`${padCols(t("distillation", "上下文蒸馏"), 18)} ${distillUsage.total} tok  $${distillCost.toFixed(4)}  ${formatCacheRate(distillUsage)}  (${distillCount}x)`,
+		);
 	}
 
 	// Even without boss/member lines, output the stats whenever historical task metrics are available instead of returning empty.
@@ -1108,7 +1129,7 @@ export function renderCostReport(input: {
 
 	// Print the Total row whenever it aggregates more than the single visible row: multiple rows, boss, or folded departed members
 	// (a lone member row with no boss and no departed usage stays as-is without a redundant total).
-	if (lines.length > 1 || input.boss || foldedDeparted > 0) {
+	if (lines.length > 1 || input.boss || foldedDeparted > 0 || distillCount > 0) {
 		lines.push(
 			`${padCols(t("Total", "合计"), 18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
 		);

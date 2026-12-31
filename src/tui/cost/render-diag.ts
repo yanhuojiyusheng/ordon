@@ -65,7 +65,7 @@ export function renderDiagTab(
 				hasAnyOpsCounters(orch.opsCounters)),
 	);
 
-	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0 && !hasOrch) {
+	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0 && !hasOrch && snapshot.distillation.count === 0) {
 		state.scrollLimit = 0;
 		const inner = drawBoxSection(
 			canvas,
@@ -339,6 +339,28 @@ export function renderDiagTab(
 				});
 			}
 		}
+		if (snapshot.hasTraces || snapshot.distillation.count > 0) {
+			lines.push({ text: "", style: palette.style("dim") });
+		}
+	}
+
+	if (snapshot.distillation.count > 0) {
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi("Context distillation (standalone)", "上下文蒸馏（独立计费）")),
+				palette,
+			),
+		);
+		lines.push({
+			text: pickLang(
+				lang,
+				bi(
+					`  Distillation (excluded from member/task bills): ${snapshot.distillation.count}x · ${fmtTok(snapshot.distillation.usage.total)} tok · ${fmtUsd(snapshot.distillation.cost)}`,
+					`  上下文蒸馏（不计入成员/任务账单）：${snapshot.distillation.count} 次 · ${fmtTok(snapshot.distillation.usage.total)} tok · ${fmtUsd(snapshot.distillation.cost)}`,
+				),
+			),
+			style: palette.style("text"),
+		});
 		if (snapshot.hasTraces) {
 			lines.push({ text: "", style: palette.style("dim") });
 		}
