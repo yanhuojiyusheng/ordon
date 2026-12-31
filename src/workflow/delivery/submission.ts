@@ -905,7 +905,6 @@ export function deliverReportForHost(
 						reviewRec: rec,
 						verdictSource: deliverable?.fields.summary ?? event.text,
 						...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
-					...(deliverable?.fields.data ? { outputData: deliverable.fields.data } : {}),
 						reviewerLabel: from,
 						reviewerGeneration: senderGen,
 						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),

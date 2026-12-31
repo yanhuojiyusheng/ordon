@@ -168,6 +168,8 @@ export interface GraphEdgeObjectInput {
 	drain?: boolean;
 	group?: string;
 	loopGroup?: string;
+	/** Internal provenance for edges synthesized by `expandAgentGates`; stripped from compiled workflow edges. */
+	gateShorthand?: true;
 }
 
 export type GraphEdgeInput = string | GraphEdgeObjectInput;

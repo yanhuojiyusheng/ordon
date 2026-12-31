@@ -49,6 +49,8 @@ export interface ParsedEdge {
 	loopGroup?: string;
 	/** Internal marker connecting multiple edges expanded from a single set-arrow `max=N` rule. */
 	autoLoopGroupKey?: string;
+	/** Internal provenance for edges synthesized by `expandAgentGates`. */
+	gateShorthand?: true;
 }
 
 /**
@@ -300,6 +302,7 @@ export function parseGraphEdge(input: GraphEdgeInput, autoLoopGroupKey?: string)
 					...(input.drain === true ? { drain: true } : {}),
 					...(loopGroup ? { loopGroup } : {}),
 					...(assignAuto ? { autoLoopGroupKey } : {}),
+					...(input.gateShorthand === true ? { gateShorthand: true as const } : {}),
 				});
 			}
 		}
@@ -994,7 +997,7 @@ function assertSerialWritesInComponent(
 	}
 }
 
-type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
+type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string; gateShorthand?: true };
 
 /**
  * Pick one entry node per uncovered source strongly connected component of the internal graph.
@@ -1008,14 +1011,16 @@ type InternalCompilingEdge = GraphEdge & { autoLoopGroupKey?: string };
  * SCC without marked loop edges, if the declared-order head is a 0-token `run` gate (e.g. because JSON key sorting
  * placed `check` ahead of `repair`) that is not the source of the first declared bounded-fail edge in the SCC, the
  * compiler picks the non-`run` target of its bounded failure edge so `repair -> check; check -> repair (fail, max=2)`
- * starts at `repair` instead of prematurely running the gate. Otherwise an SCC without marked loop edges keeps its
- * declared-order head. The rule is purely structural (independent of whether a default `when` was spelled out) so
- * definition serialization / recompilation never flips it.
+ * starts at `repair` instead of prematurely running the gate. Gate shorthand expansion carries `gateShorthand`
+ * provenance on its synthesized `<work>_gate` edges; when a generated gate forwards its non-fail path to the
+ * declared head agent (reviewer-first shorthand), the writer is chosen as the bounded-fail target. Otherwise an SCC
+ * without marked loop edges keeps its declared-order head (explicit nested loops are unaffected by provenance-free
+ * structural heuristics).
  */
 function sourceComponentEntryNodes(
 	compNodeOrder: readonly string[],
 	nodes: Readonly<Record<string, GraphNodeRecord>>,
-	internalEdges: readonly GraphEdge[],
+	internalEdges: readonly InternalCompilingEdge[],
 	fullAdj: ReadonlyMap<string, readonly string[]>,
 	externalRefs: readonly string[],
 	initialEntries: readonly string[],
@@ -1076,26 +1081,50 @@ function sourceComponentEntryNodes(
 		const marked = inScc.filter(isMarkedLoopEdge);
 		if (marked.length === 0) {
 			const head = members[0]!;
+			const isBoundedFail = (e: GraphEdge): boolean =>
+				isVerdictNode(nodes[e.from]) && e.when === "fail" && e.max !== undefined;
+			const failBounded = inScc.filter(isBoundedFail);
+			const pickBoundedFailTarget = (): string | undefined => {
+				if (failBounded.length === 0) return undefined;
+				const failQualifies = (root: string): boolean => {
+					const flags = classifyBackEdges(members, inScc, [root]);
+					return inScc.every((e, i) => !isBoundedFail(e) || flags[i] === true);
+				};
+				const targets = [...new Set(failBounded.map((e) => e.to))]
+					.filter((id) => nodes[id]?.kind !== "run")
+					.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
+				for (const target of targets) {
+					if (failQualifies(target)) return target;
+				}
+				return undefined;
+			};
 			if (nodes[head]?.kind === "run") {
 				const firstEdge = inScc[0];
 				const explicitRunFirst =
-					firstEdge !== undefined && firstEdge.from === head && firstEdge.when === "fail" && firstEdge.max !== undefined;
+					firstEdge !== undefined &&
+					firstEdge.from === head &&
+					firstEdge.when === "fail" &&
+					firstEdge.max !== undefined;
 				if (!explicitRunFirst) {
-					const isBoundedFail = (e: GraphEdge): boolean =>
-						isVerdictNode(nodes[e.from]) && e.when === "fail" && e.max !== undefined;
-					const failBounded = inScc.filter(isBoundedFail);
-					if (failBounded.length > 0) {
-						const failQualifies = (root: string): boolean => {
-							const flags = classifyBackEdges(members, inScc, [root]);
-							return inScc.every((e, i) => !isBoundedFail(e) || flags[i] === true);
-						};
-						const targets = [...new Set(failBounded.map((e) => e.to))]
-							.filter((id) => nodes[id]?.kind !== "run")
-							.sort((a, b) => orderIndex.get(a)! - orderIndex.get(b)!);
-						for (const target of targets) {
-							if (failQualifies(target)) return target;
-						}
-					}
+					const target = pickBoundedFailTarget();
+					if (target) return target;
+				}
+			} else if (nodes[head]?.kind === "agent") {
+				const generatedGateIds = new Set(
+					inScc
+						.filter((e) => e.gateShorthand === true && nodes[e.from]?.kind === "run")
+						.map((e) => e.from),
+				);
+				const gateForwardsToHead = inScc.some(
+					(e) => generatedGateIds.has(e.from) && e.to === head && e.when !== "fail",
+				);
+				const hasRunNode = members.some((id) => nodes[id]?.kind === "run");
+				const headReceivesPass = inScc.some((e) => e.to === head && e.when === "pass");
+				const headOwnsNestedFail =
+					failBounded.some((e) => e.from === head) && failBounded.length > 1 && headReceivesPass;
+				if (gateForwardsToHead || (hasRunNode && !headOwnsNestedFail)) {
+					const target = pickBoundedFailTarget();
+					if (target) return target;
 				}
 			}
 			return head;
@@ -1163,7 +1192,7 @@ function compileSingleComponent(
 		resolvedAutoGroups.set(autoKey, gid);
 		groupSeq += 1;
 	}
-	const compEdges: GraphEdge[] = rawCompEdges.map(({ autoLoopGroupKey, ...rest }) => {
+	const compEdges: InternalCompilingEdge[] = rawCompEdges.map(({ autoLoopGroupKey, ...rest }) => {
 		const autoGid = autoLoopGroupKey ? resolvedAutoGroups.get(autoLoopGroupKey) : undefined;
 		const loopGroup = rest.loopGroup ?? autoGid;
 		return {
@@ -1251,7 +1280,10 @@ function compileSingleComponent(
 
 	// 3) Back-edge classification (DFS from entryNodes + externalRefs) & join/quorum cardinality validation.
 	const backFlags = classifyBackEdges(compNodeOrder, compEdges, [...entryNodes, ...externalRefs]);
-	const edges = compEdges.map((e, i) => ({ ...e, back: backFlags[i] === true }));
+	const edges: GraphEdge[] = compEdges.map(({ gateShorthand: _gateShorthand, ...e }, i) => ({
+		...e,
+		back: backFlags[i] === true,
+	}));
 	for (const id of compNodeOrder) {
 		const n = nodes[id]!;
 		const fwdIn = edges.filter((e) => e.to === id && !e.back);
@@ -1442,6 +1474,7 @@ export function compileWorkflowComponents(
 			...(p.drain === true ? { drain: true } : {}),
 			...(p.loopGroup ? { loopGroup: p.loopGroup } : {}),
 			...(p.autoLoopGroupKey ? { autoLoopGroupKey: p.autoLoopGroupKey } : {}),
+			...(p.gateShorthand === true ? { gateShorthand: true as const } : {}),
 			back: false,
 		});
 	}

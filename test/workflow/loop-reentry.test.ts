@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { compileWorkflowGraph } from "../../src/workflow/graph-compiler.ts";
+import { normalizeCreateWfRequest } from "../../src/tools/wf-schema.ts";
+import { compileWorkflowComponents, compileWorkflowGraph } from "../../src/workflow/graph-compiler.ts";
 import type { GraphNodeInput, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
-import { flushPendingLoopReentries, newEffects, routeCompletion } from "../../src/workflow/graph/transitions.ts";
+import { flushPendingLoopReentries, newEffects, reenterLoop, routeCompletion } from "../../src/workflow/graph/transitions.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
@@ -1203,5 +1204,160 @@ describe("loop-budget-projection", () => {
 		expect(wf.nodes.s1!.blockReason).toContain("21/20");
 		expect(wf.edgeStates[e1.id]!.runs).toBe(1);
 		expect(wf.edgeStates[e2.id]!.runs).toBe(1);
+	});
+});
+
+describe("source-scc-unmarked-entry-order", () => {
+	const READ_ONLY_TARGETS = new Set(["r1", "r2"]);
+
+	function permutations(ids: readonly string[]): string[][] {
+		if (ids.length <= 1) return [[...ids]];
+		const out: string[][] = [];
+		ids.forEach((id, index) => {
+			for (const rest of permutations([...ids.slice(0, index), ...ids.slice(index + 1)])) {
+				out.push([id, ...rest]);
+			}
+		});
+		return out;
+	}
+
+	function compileEntry(raw: Parameters<typeof normalizeCreateWfRequest>[0]) {
+		const normalized = normalizeCreateWfRequest(raw, { allowBossRoot: true });
+		expect(normalized.mode).toBe("graph");
+		if (normalized.mode !== "graph") throw new Error("expected graph request");
+		const comps = compileWorkflowComponents(
+			{ nodes: normalized.nodes, edges: normalized.edges, output: normalized.output },
+			{ now: 1_700_000_000_000, isReadOnlyTarget: (t) => READ_ONLY_TARGETS.has(t) },
+		);
+		expect(comps).toHaveLength(1);
+		return comps[0]!;
+	}
+
+	function workflowFromComponent(comp: ReturnType<typeof compileEntry>): GraphWorkflowRecord {
+		const now = 1_700_000_000_000;
+		const edgeStates: GraphWorkflowRecord["edgeStates"] = {};
+		for (const e of comp.edges) edgeStates[e.id] = { token: "none", runs: 0 };
+		return {
+			version: 3,
+			id: "wf-source-scc",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: comp.entryNodes,
+			outputNodes: comp.outputNodes,
+			status: "running",
+			nodes: comp.nodes,
+			nodeOrder: comp.nodeOrder,
+			edges: comp.edges,
+			edgeStates,
+			edgeSeq: comp.edgeSeq,
+			activitySeq: 1,
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
+		};
+	}
+
+	it("gate shorthand keeps the writer entry and reviewer output even when the reviewer is declared first", () => {
+		const comp = compileEntry({
+			nodes: {
+				review: { target: "r1", goal: "Review the work" },
+				work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"], gate: "echo ok" },
+			},
+			edges: ["work -> review", "review -> work (fail, max=2)"],
+		});
+		expect(comp.entryNodes).toEqual(["work"]);
+		expect(comp.outputNodes).toEqual(["review"]);
+		expect(comp.nodes.work_gate?.kind).toBe("run");
+
+		// Edge order variant: the reviewer-first bounded-fail edge is declared before work -> review.
+		const failFirst = compileEntry({
+			nodes: {
+				review: { target: "r1", goal: "Review the work" },
+				work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"], gate: "echo ok" },
+			},
+			edges: ["review -> work (fail, max=2)", "work -> review"],
+		});
+		expect(failFirst.entryNodes).toEqual(["work"]);
+		expect(failFirst.outputNodes).toEqual(["review"]);
+	});
+
+	it("wf749 reviewer/run/work cycle keeps writer entry and reviewer output across all declaration orders", () => {
+		const edges = ["work -> check", "check -> review (pass)", "review -> work (fail, max=2)"];
+		const defs: Record<string, GraphNodeInput> = {
+			check: { run: ["echo ok"] },
+			review: { target: "r1", goal: "Review the work" },
+			work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"] },
+		};
+		for (const order of permutations(["check", "review", "work"])) {
+			const nodes: Record<string, GraphNodeInput> = {};
+			for (const id of order) nodes[id] = defs[id]!;
+			const comp = compileEntry({ nodes, edges });
+			expect(comp.entryNodes, `declaration order ${order.join(",")}`).toEqual(["work"]);
+			expect(comp.outputNodes, `declaration order ${order.join(",")}`).toEqual(["review"]);
+		}
+
+		// Edge-order variant: fail edge listed first, reviewer declared first, work/check after.
+		const reordered = compileEntry({
+			nodes: {
+				review: { target: "r1", goal: "Review the work" },
+				check: { run: ["echo ok"] },
+				work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"] },
+			},
+			edges: ["review -> work (fail, max=2)", "work -> check", "check -> review (pass)"],
+		});
+		expect(reordered.entryNodes).toEqual(["work"]);
+		expect(reordered.outputNodes).toEqual(["review"]);
+	});
+
+	it("keeps explicit gate-first run loops and plain agent gate-first loops unchanged", () => {
+		const runGateFirst = compileEntry({
+			nodes: {
+				check: { run: ["echo ok"] },
+				repair: { target: "w1", goal: "Repair a.ts", writeScope: ["a.ts"] },
+			},
+			edges: ["check -> repair (fail, max=2)", "repair -> check"],
+		});
+		expect(runGateFirst.entryNodes).toEqual(["check"]);
+
+		const agentGateFirst = compileEntry({
+			nodes: {
+				gate: { target: "r1", goal: "Review the work" },
+				work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"] },
+			},
+			edges: ["work -> gate", "gate -> work (fail, max=2)"],
+		});
+		expect(agentGateFirst.entryNodes).toEqual(["gate"]);
+	});
+
+	it("preserves two independent same-header max=2 back-edge counters across re-entry (gate shorthand and outer review loop)", () => {
+		const comp = compileEntry({
+			nodes: {
+				review: { target: "r1", goal: "Review the work" },
+				work: { target: "w1", goal: "Implement a.ts", writeScope: ["a.ts"], gate: "echo ok" },
+			},
+			edges: ["work -> review", "review -> work (fail, max=2)"],
+		});
+		const wf = workflowFromComponent(comp);
+		const outerBack = wf.edges.find((e) => e.from === "review" && e.to === "work" && e.when === "fail")!;
+		const gateBack = wf.edges.find((e) => e.from === "work_gate" && e.to === "work" && e.when === "fail")!;
+		expect(outerBack.max).toBe(2);
+		expect(gateBack.max).toBe(2);
+		wf.edgeStates[outerBack.id]!.runs = 1;
+		wf.edgeStates[gateBack.id]!.runs = 1;
+
+		const ctx = { now: 100, lookupExternal: () => ({}), codenameOf: (member: string) => member };
+		// Both same-header back-edges carry independent max=2 counters; re-entering the header via the outer review
+		// rejection must keep the gate shorthand counter (it is incident to the header, not a strictly nested inner
+		// cycle), and vice versa.
+		reenterLoop(ctx, wf, "work", [outerBack], newEffects(), "review failed");
+		expect(wf.edgeStates[outerBack.id]!.runs).toBe(1);
+		expect(wf.edgeStates[gateBack.id]!.runs).toBe(1);
+
+		reenterLoop(ctx, wf, "work", [gateBack], newEffects(), "gate failed");
+		expect(wf.edgeStates[outerBack.id]!.runs).toBe(1);
+		expect(wf.edgeStates[gateBack.id]!.runs).toBe(1);
 	});
 });

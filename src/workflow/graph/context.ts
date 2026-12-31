@@ -201,6 +201,7 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 				? { pipe: origNode.pipe }
 				: {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
+			...(defNode.outputSchema !== undefined ? { outputSchema: structuredClone(defNode.outputSchema) } : {}),
 		};
 	}
 	const output = Array.isArray(definition.output)
@@ -214,6 +215,33 @@ export function cloneLiveWorkflowDefinitionNodes(existing: GraphWorkflowRecord):
 		...(output?.length ? { output } : {}),
 		...(definition.name ? { name: definition.name } : {}),
 	};
+}
+
+/**
+ * True when `candidateId` matches an id that gate expansion could allocate for `baseId`'s companion run node.
+ * Mirrors allocateGateNodeId: `<base>_gate`, `<prefix>_gate2..999`, or `<prefix>_gate_<n>`.
+ */
+function isExpandedGateNodeId(baseId: string, candidateId: string): boolean {
+	const match = /^(.*)_gate(?:\d+|_\d+)?$/.exec(candidateId);
+	if (!match) return false;
+	const prefix = match[1]!;
+	if (baseId.length <= 42) return prefix === baseId;
+	return prefix.length >= 38 && prefix.length <= 42 && baseId.startsWith(prefix);
+}
+
+function assertNoExpandedGateReplacement(
+	baseNodes: Record<string, GraphNodeInput>,
+	nid: string,
+	patch: GraphNodeInput,
+): void {
+	if (patch.gate === undefined) return;
+	for (const [candidateId, def] of Object.entries(baseNodes)) {
+		if (candidateId !== nid && def.run !== undefined && isExpandedGateNodeId(nid, candidateId)) {
+			throw new Error(
+				`Node "${nid}": gate shorthand cannot replace already-expanded gate node "${candidateId}"; update the existing { run } node directly (e.g. nodes: { "${candidateId}": { run: [...] } }) instead of setting gate again.`,
+			);
+		}
+	}
 }
 
 /**
@@ -234,6 +262,8 @@ export function mergePartialWorkflowNodes(
 			...(base.refs ? { refs: [...base.refs] } : {}),
 			...(base.writeScope ? { writeScope: [...base.writeScope] } : {}),
 			...(Array.isArray(base.run) ? { run: [...base.run] } : {}),
+			...(base.gate !== undefined ? { gate: Array.isArray(base.gate) ? [...base.gate] : base.gate } : {}),
+			...(base.outputSchema !== undefined ? { outputSchema: structuredClone(base.outputSchema) } : {}),
 		};
 	}
 	for (const [nid, patch] of Object.entries(patchNodes)) {
@@ -242,11 +272,16 @@ export function mergePartialWorkflowNodes(
 		if (useName) {
 			const preset = presets && Object.hasOwn(presets, useName) ? presets[useName] : undefined;
 			if (!preset) throw new Error(`Node "${nid}": unknown preset "${useName}".`);
+			assertNoExpandedGateReplacement(baseNodes, nid, patch);
 			merged[nid] = applyPresetToNode(nid, patch, useName, preset, base);
 			continue;
 		}
 		if (!base) {
-			merged[nid] = { ...patch };
+			merged[nid] = {
+				...patch,
+				...(patch.gate !== undefined ? { gate: Array.isArray(patch.gate) ? [...patch.gate] : patch.gate } : {}),
+				...(patch.outputSchema !== undefined ? { outputSchema: structuredClone(patch.outputSchema) } : {}),
+			};
 			continue;
 		}
 		if (patch.run !== undefined) {
@@ -263,11 +298,18 @@ export function mergePartialWorkflowNodes(
 				...(nextJoin !== undefined ? { join: nextJoin } : {}),
 				...(nextCancelRest !== undefined ? { cancelRest: nextCancelRest } : {}),
 				...(nextOnFail !== undefined ? { onFail: nextOnFail } : {}),
+				...(patch.gate !== undefined ? { gate: Array.isArray(patch.gate) ? [...patch.gate] : patch.gate } : {}),
+				...(patch.outputSchema !== undefined ? { outputSchema: structuredClone(patch.outputSchema) } : {}),
 			};
 			continue;
 		}
 		if ((base.run !== undefined || (base.target === undefined && base.join !== undefined)) && patch.target !== undefined) {
-			merged[nid] = { ...patch };
+			assertNoExpandedGateReplacement(baseNodes, nid, patch);
+			merged[nid] = {
+				...patch,
+				...(patch.gate !== undefined ? { gate: Array.isArray(patch.gate) ? [...patch.gate] : patch.gate } : {}),
+				...(patch.outputSchema !== undefined ? { outputSchema: structuredClone(patch.outputSchema) } : {}),
+			};
 			continue;
 		}
 		const next: GraphNodeInput = { ...base };
@@ -304,6 +346,11 @@ export function mergePartialWorkflowNodes(
 		if (patch.join !== undefined) next.join = patch.join;
 		if (patch.cancelRest !== undefined) next.cancelRest = patch.cancelRest;
 		if (patch.onFail !== undefined) next.onFail = patch.onFail;
+		if (patch.gate !== undefined) {
+			assertNoExpandedGateReplacement(baseNodes, nid, patch);
+			next.gate = Array.isArray(patch.gate) ? [...patch.gate] : patch.gate;
+		}
+		if (patch.outputSchema !== undefined) next.outputSchema = structuredClone(patch.outputSchema);
 		merged[nid] = next;
 	}
 	return merged;
@@ -351,6 +398,7 @@ export function cloneArchivedWorkflowDefinitionNodes(hist: GraphWorkflowHistoryR
 				? { pipe: origNode.pipe }
 				: {}),
 			...(defNode.refs !== undefined ? { refs: [...defNode.refs] } : {}),
+			...(defNode.outputSchema !== undefined ? { outputSchema: structuredClone(defNode.outputSchema) } : {}),
 		};
 	}
 	const output = Array.isArray(snap.definition.output)

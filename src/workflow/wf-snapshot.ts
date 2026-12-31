@@ -1851,6 +1851,7 @@ export interface GetWfDefinitionNode {
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
 	onFail?: GraphJoinOnFailMode;
+	outputSchema?: Record<string, unknown>;
 }
 
 export interface GetWfDefinitionPayload {
@@ -1967,6 +1968,7 @@ export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfD
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest === true ? { cancelRest: true } : {}),
 			...(n.onFail ? { onFail: n.onFail } : {}),
+			...(n.outputSchema !== undefined ? { outputSchema: structuredClone(n.outputSchema) } : {}),
 		};
 	}
 
@@ -2052,6 +2054,7 @@ export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRe
 				...(n.join !== undefined ? { join: n.join } : {}),
 				...(n.cancelRest === true ? { cancelRest: true } : {}),
 			...(n.onFail ? { onFail: n.onFail } : {}),
+			...(n.outputSchema !== undefined ? { outputSchema: structuredClone(n.outputSchema) } : {}),
 			};
 		}
 	}

@@ -899,6 +899,14 @@ export async function applyInFlightGraphPatchForHost(
 				typeof rawCleanPatch.run === "string"
 					? { ...rawCleanPatch, run: [rawCleanPatch.run] }
 					: rawCleanPatch;
+			if (cleanPatch.gate !== undefined) {
+				return {
+					ok: false,
+					status: "error",
+					wfId: cleanId,
+					message: `Refused: node "${id}": update_wf graph edits do not accept gate shorthand; add an explicit { run } gate node with edges, or use create_wf({ wfId, nodes }) for a partial rework with gate.`,
+				};
+			}
 			if (existing) {
 				const canRepairRunNode =
 					isEditableRunNodeState(existing) &&

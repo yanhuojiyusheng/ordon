@@ -190,6 +190,22 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 		expect(legacyNamedGraph.mode).toBe("graph");
 		if (legacyNamedGraph.mode === "graph") expect(legacyNamedGraph.name).toBe("Legacy workflow name");
 
+		// Single-node shortcut: top-level `title` wins over legacy `name`, matching graph mode.
+		const titleBeatsLegacyName = normalizeCreateWfRequest(
+			{ target: "w1", goal: "g", name: "Legacy name", title: "New title" },
+			{ allowBossRoot: true },
+		);
+		expect(titleBeatsLegacyName.mode).toBe("graph");
+		if (titleBeatsLegacyName.mode === "graph") {
+			expect(titleBeatsLegacyName.name).toBe("New title");
+			const legacyNameOnly = normalizeCreateWfRequest(
+				{ target: "w1", goal: "g", name: "Legacy name" },
+				{ allowBossRoot: true },
+			);
+			expect(legacyNameOnly.mode).toBe("graph");
+			if (legacyNameOnly.mode === "graph") expect(legacyNameOnly.name).toBe("Legacy name");
+		}
+
 		// Mutual exclusion: nodes + single-only top-level fields must fail closed (never silently dropped).
 		expect(() =>
 			normalizeCreateWfRequest(
@@ -756,6 +772,34 @@ describe("v3 edge parser & connected component compiler", () => {
 				expect(compiled.outputNodes, label).toEqual(["review"]);
 				expect(compiled.edges.find((e) => e.from === "work" && e.to === "check")?.back, label).toBe(false);
 				expect(compiled.edges.find((e) => e.from === "review" && e.to === "work")?.back, label).toBe(true);
+			}
+		}
+	});
+
+	it("matches baseline explicit nested-loop entry selection across every edge declaration order", () => {
+		const defs: Record<string, GraphNodeInput> = {
+			audit: { target: "r1", goal: "Audit codebase" },
+			fix: { target: "w1", goal: "Fix issues", writeScope: ["a.ts"] },
+			check: { run: ["echo test"] },
+		};
+		const edges = [
+			"audit -> fix (fail, max=2)",
+			"fix -> check",
+			"check -> fix (fail, max=2)",
+			"check -> audit (pass)",
+		];
+		for (const nodeOrder of permutations(["audit", "fix", "check"])) {
+			const nodes = Object.fromEntries(nodeOrder.map((id) => [id, defs[id]!]));
+			for (const edgeOrder of permutations(edges)) {
+				const head = nodeOrder[0]!;
+				const expected =
+					head === "audit" || head === "fix"
+						? head
+						: edgeOrder[0] === "check -> fix (fail, max=2)"
+							? "check"
+							: "fix";
+				const compiled = compileWorkflowComponents({ nodes, edges: edgeOrder }, compileOpts())[0]!;
+				expect(compiled.entryNodes, `${nodeOrder.join(",")}|${edgeOrder.join(";")}`).toEqual([expected]);
 			}
 		}
 	});
@@ -1818,7 +1862,10 @@ describe("v3 edge parser & connected component compiler", () => {
 			writeScope: ["src/parser.ts"],
 		});
 		expect(singleNorm.nodes.step_gate).toEqual({ run: ["pnpm test"] });
-		expect(singleNorm.edges).toEqual(["step -> step_gate", "step_gate -> step (fail, max=2)"]);
+		expect(singleNorm.edges).toEqual([
+			{ from: "step", to: "step_gate", gateShorthand: true },
+			{ from: "step_gate", to: "step", when: "fail", max: 2, gateShorthand: true },
+		]);
 
 		// 2) Multi-node graph with gate rewires downstream non-fail edges from work -> review to work_gate -> review
 		const multiNorm = normalizeCreateWfRequest(
@@ -1838,8 +1885,8 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(multiNorm.edges).toEqual([
 			"work_gate -> review",
 			"review -> work (fail, max=2)",
-			"work -> work_gate",
-			"work_gate -> work (fail, max=2)",
+			{ from: "work", to: "work_gate", gateShorthand: true },
+			{ from: "work_gate", to: "work", when: "fail", max: 2, gateShorthand: true },
 		]);
 		const compiled = compileWorkflowComponents(
 			{ nodes: multiNorm.nodes, edges: multiNorm.edges ?? [] },
@@ -1848,6 +1895,12 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(compiled).toHaveLength(1);
 		expect(compiled[0]!.entryNodes).toEqual(["work"]);
 		expect(compiled[0]!.outputNodes).toEqual(["review"]);
+		// An unconditional ordinary writer must not gain a verdict requirement from gate expansion.
+		expect(nodeRequiresExplicitVerdict(compiled[0]!, compiled[0]!.nodes.work)).toBe(false);
+		const workToGate = compiled[0]!.edges.find((e) => e.from === "work" && e.to === "work_gate");
+		expect(workToGate?.when).toBe("always");
+		expect(workToGate?.whenInferred).toBe(true);
+		expect("gateShorthand" in workToGate!).toBe(false);
 
 		// 3) Rejects gate on target: "boss", { run }, and { join }
 		expect(() =>
@@ -1859,5 +1912,214 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(() =>
 			normalizeCreateWfRequest({ nodes: { j: { join: "all", gate: ["echo 2"] } } }, { allowBossRoot: true }),
 		).toThrow(/cannot set gate on a \{ join \} node/);
+	});
+
+	it("preserves explicit pass/fail routing when expanding gate shorthand on a writer", () => {
+		const norm = normalizeCreateWfRequest(
+			{
+				nodes: {
+					build: { target: "w1", goal: "Build", gate: ["echo ok"] },
+					success: { target: "r1", goal: "Success" },
+					failure: { target: "r2", goal: "Failure" },
+				},
+				edges: ["build -> success (pass)", "build -> failure (fail)"],
+			},
+			{ allowBossRoot: true },
+		);
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+		expect(norm.edges).toEqual([
+			"build_gate -> success (pass)",
+			"build -> failure (fail)",
+			{ from: "build", to: "build_gate", when: "pass", gateShorthand: true },
+			{ from: "build_gate", to: "build", when: "fail", max: 2, gateShorthand: true },
+		]);
+
+		const [compiled] = compileWorkflowComponents(
+			{ nodes: norm.nodes, edges: norm.edges ?? [] },
+			compileOpts(),
+		);
+		expect(compiled).toBeDefined();
+		const buildToGate = compiled!.edges.find((e) => e.from === "build" && e.to === "build_gate");
+		expect(buildToGate?.when).toBe("pass");
+		expect(buildToGate?.whenInferred).toBeUndefined();
+		const buildToFailure = compiled!.edges.find((e) => e.from === "build" && e.to === "failure");
+		expect(buildToFailure?.when).toBe("fail");
+		expect(nodeRequiresExplicitVerdict(compiled!, compiled!.nodes.build)).toBe(true);
+	});
+
+	it("keeps writer verdict semantics when only an explicit pass edge exists", () => {
+		const norm = normalizeCreateWfRequest(
+			{
+				nodes: {
+					build: { target: "w1", goal: "Build", gate: ["echo ok"] },
+					success: { target: "r1", goal: "Success" },
+				},
+				edges: ["build -> success (pass)"],
+			},
+			{ allowBossRoot: true },
+		);
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+		const [compiled] = compileWorkflowComponents(
+			{ nodes: norm.nodes, edges: norm.edges ?? [] },
+			compileOpts(),
+		);
+		expect(compiled).toBeDefined();
+		const buildToGate = compiled!.edges.find((e) => e.from === "build" && e.to === "build_gate");
+		expect(buildToGate?.when).toBe("pass");
+		expect(nodeRequiresExplicitVerdict(compiled!, compiled!.nodes.build)).toBe(true);
+	});
+
+	it("rejects gated source-slice #ref edges that gate shorthand would retarget", () => {
+		for (const edge of ["audit#F1 -> fix", { from: "audit", to: "fix", ref: "F1" }] as const) {
+			expect(() =>
+				normalizeCreateWfRequest(
+					{
+						nodes: {
+							audit: { target: "r1", goal: "Audit", gate: ["echo ok"] },
+							fix: { target: "w1", goal: "Fix" },
+						},
+						edges: [edge],
+					},
+					{ allowBossRoot: true },
+				),
+			).toThrow(/would invalidate source reference "#F1"/);
+		}
+	});
+
+	it("preserves implicit shared max loop-group budget when rewriting grouped set-arrow edges", () => {
+		const norm = normalizeCreateWfRequest(
+			{
+				nodes: {
+					build: { target: "w1", goal: "Build", gate: ["echo ok"] },
+					r1: { target: "r1", goal: "Review 1" },
+					r2: { target: "r2", goal: "Review 2" },
+				},
+				edges: ["build -> {r1, r2} (max=2)", "{r1, r2} -> build (fail, max=2)"],
+			},
+			{ allowBossRoot: true },
+		);
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+		const [compiled] = compileWorkflowComponents(
+			{ nodes: norm.nodes, edges: norm.edges ?? [] },
+			compileOpts(),
+		);
+		expect(compiled).toBeDefined();
+		const gateEdges = compiled!.edges.filter(
+			(e) => e.from === "build_gate" && (e.to === "r1" || e.to === "r2"),
+		);
+		expect(gateEdges).toHaveLength(2);
+		expect(gateEdges[0]!.loopGroup).toBeDefined();
+		expect(gateEdges[1]!.loopGroup).toBe(gateEdges[0]!.loopGroup);
+		expect(gateEdges.every((e) => e.max === 2 && e.when === "pass")).toBe(true);
+		const backEdges = compiled!.edges.filter((e) => e.to === "build" && (e.from === "r1" || e.from === "r2"));
+		expect(backEdges).toHaveLength(2);
+		expect(backEdges[0]!.loopGroup).toBeDefined();
+		expect(backEdges[1]!.loopGroup).toBe(backEdges[0]!.loopGroup);
+		expect(backEdges.every((e) => e.max === 2 && e.when === "fail")).toBe(true);
+		expect(gateEdges[0]!.loopGroup).not.toBe(backEdges[0]!.loopGroup);
+	});
+
+	it("keeps duplicate and overlapping grouped max rules idempotent after gate expansion", () => {
+		const compile = (edges: string[]) => {
+			const norm = normalizeCreateWfRequest(
+				{
+					nodes: {
+						build: { target: "w1", goal: "Build", gate: ["echo ok"] },
+						r1: { target: "r1", goal: "Review 1" },
+						r2: { target: "r2", goal: "Review 2" },
+						r3: { target: "e1", goal: "Review 3" },
+					},
+					edges,
+				},
+				{ allowBossRoot: true },
+			);
+			expect(norm.mode).toBe("graph");
+			if (norm.mode !== "graph") throw new Error("expected graph mode");
+			const [compiled] = compileWorkflowComponents(
+				{ nodes: norm.nodes, edges: norm.edges ?? [] },
+				compileOpts(),
+			);
+			expect(compiled).toBeDefined();
+			return compiled!;
+		};
+
+		// Duplicate grouped rule: the duplicate is dropped and the surviving gate hops still share one budget.
+		const duplicated = compile([
+			"build -> {r1, r2} (max=2)",
+			"build -> {r1, r2} (max=2)",
+			"{r1, r2} -> build (fail, max=2)",
+		]);
+		const dupGateEdges = duplicated.edges.filter(
+			(e) => e.from === "build_gate" && (e.to === "r1" || e.to === "r2"),
+		);
+		expect(dupGateEdges).toHaveLength(2);
+		expect(dupGateEdges[0]!.loopGroup).toBeDefined();
+		expect(dupGateEdges[1]!.loopGroup).toBe(dupGateEdges[0]!.loopGroup);
+		expect(dupGateEdges.every((e) => e.max === 2 && e.when === "pass")).toBe(true);
+		const dupBackEdges = duplicated.edges.filter(
+			(e) => e.to === "build" && (e.from === "r1" || e.from === "r2"),
+		);
+		expect(dupBackEdges).toHaveLength(2);
+		expect(dupBackEdges[0]!.loopGroup).toBe(dupBackEdges[1]!.loopGroup);
+		expect(dupGateEdges[0]!.loopGroup).not.toBe(dupBackEdges[0]!.loopGroup);
+
+		// Overlapping grouped rules: shared hop r2 is deduped, r1/r2 keep one shared group, lone r3 gets none.
+		const overlapped = compile([
+			"build -> {r1, r2} (max=2)",
+			"build -> {r2, r3} (max=2)",
+			"{r1, r2, r3} -> build (fail, max=2)",
+		]);
+		const overlapGateEdges = overlapped.edges.filter((e) => e.from === "build_gate" && e.to !== "build");
+		expect(overlapGateEdges.map((e) => e.to).sort()).toEqual(["r1", "r2", "r3"]);
+		const overlapR1 = overlapGateEdges.find((e) => e.to === "r1")!;
+		const overlapR2 = overlapGateEdges.find((e) => e.to === "r2")!;
+		const overlapR3 = overlapGateEdges.find((e) => e.to === "r3")!;
+		expect(overlapR1.loopGroup).toBeDefined();
+		expect(overlapR2.loopGroup).toBe(overlapR1.loopGroup);
+		expect(overlapR3.loopGroup).toBeUndefined();
+		expect(overlapR3.max).toBe(2);
+		const overlapBackEdges = overlapped.edges.filter(
+			(e) => e.to === "build" && (e.from === "r1" || e.from === "r2" || e.from === "r3"),
+		);
+		expect(overlapBackEdges).toHaveLength(3);
+		expect(new Set(overlapBackEdges.map((e) => e.loopGroup)).size).toBe(1);
+		expect(overlapBackEdges[0]!.loopGroup).not.toBe(overlapR1.loopGroup);
+	});
+
+	it("keeps explicit always cleanup edges on the agent when gate expansion is conditional", () => {
+		const norm = normalizeCreateWfRequest(
+			{
+				nodes: {
+					build: { target: "w1", goal: "Build", gate: ["echo ok"] },
+					audit: { target: "r1", goal: "Audit" },
+					s: { target: "r2", goal: "Success" },
+					f: { target: "r2", goal: "Failure" },
+				},
+				edges: ["build -> audit (always)", "build -> s (pass)", "build -> f (fail)"],
+			},
+			{ allowBossRoot: true },
+		);
+		expect(norm.mode).toBe("graph");
+		if (norm.mode !== "graph") return;
+		expect(norm.edges).toContain("build -> audit (always)");
+		expect(norm.edges).not.toContain("build_gate -> audit (always)");
+
+		const [compiled] = compileWorkflowComponents(
+			{ nodes: norm.nodes, edges: norm.edges ?? [] },
+			compileOpts(),
+		);
+		expect(compiled).toBeDefined();
+		const buildToAudit = compiled!.edges.find((e) => e.from === "build" && e.to === "audit");
+		expect(buildToAudit?.when).toBe("always");
+		expect(buildToAudit?.whenInferred).toBeUndefined();
+		expect(compiled!.edges.some((e) => e.from === "build_gate" && e.to === "audit")).toBe(false);
+		const buildToGate = compiled!.edges.find((e) => e.from === "build" && e.to === "build_gate");
+		expect(buildToGate?.when).toBe("pass");
+		const gateToSuccess = compiled!.edges.find((e) => e.from === "build_gate" && e.to === "s");
+		expect(gateToSuccess?.when).toBe("pass");
+		expect(compiled!.edges.find((e) => e.from === "build" && e.to === "f")?.when).toBe("fail");
 	});
 });

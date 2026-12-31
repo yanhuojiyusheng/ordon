@@ -188,6 +188,45 @@ describe("outputSchema validator", () => {
 			expect(String(redacted.data?.note)).toContain("[REDACTED]");
 		}
 	});
+
+	it("preserves prototype-named own keys in normalized structured data and validates with own-key semantics", () => {
+		const raw = JSON.parse(
+			'{"__proto__":{"token":"[REDACTED]","nested":{"__proto__":"v"}},"constructor":"c","ok":"v"}',
+		) as Record<string, unknown>;
+		// A real Bearer token built at runtime: redaction must still apply inside a preserved own-key value.
+		(raw["__proto__"] as Record<string, unknown>).token = ["Bear", "er ", "runtimevalue123"].join("");
+		const normalized = normalizeStructuredDeliverableData(raw);
+		expect(normalized.ok).toBe(true);
+		if (!normalized.ok) return;
+		const data = normalized.data!;
+		expect(Object.hasOwn(data, "__proto__")).toBe(true);
+		expect(Object.hasOwn(data, "constructor")).toBe(true);
+		expect(Object.getPrototypeOf(data)).toBe(Object.prototype);
+		const preserved = data["__proto__"] as Record<string, unknown>;
+		expect(String(preserved.token)).not.toContain("runtimevalue123");
+		expect(String(preserved.token)).toContain("[REDACTED]");
+		expect(Object.hasOwn(preserved.nested as Record<string, unknown>, "__proto__")).toBe(true);
+		expect(JSON.stringify(data)).toContain('"__proto__"');
+
+		const schemaRes = validateOutputSchemaDefinition(
+			JSON.parse(
+				'{"type":"object","additionalProperties":false,"required":["__proto__","constructor"],"properties":{"__proto__":{"type":"string"},"constructor":{"type":"string"}}}',
+			),
+		);
+		expect(schemaRes.ok).toBe(true);
+		if (!schemaRes.ok) return;
+		expect(validateOutputData(schemaRes.schema, JSON.parse('{"__proto__":"v","constructor":"c"}')).ok).toBe(true);
+		const wrongType = validateOutputData(schemaRes.schema, JSON.parse('{"__proto__":1,"constructor":"c"}'));
+		expect(wrongType.ok).toBe(false);
+		if (!wrongType.ok) expect(wrongType.errors.some((e) => e.includes("data.__proto__"))).toBe(true);
+		const missing = validateOutputData(schemaRes.schema, JSON.parse('{"__proto__":"v"}'));
+		expect(missing.ok).toBe(false);
+		if (!missing.ok) expect(missing.errors.some((e) => e.includes("data.constructor: missing required property"))).toBe(true);
+
+		// Inherited prototype keywords are not schema declarations.
+		const inheritedSchema = Object.assign(Object.create({ const: { a: 1 } }), { type: "object" });
+		expect(validateOutputData(inheritedSchema, { a: 2 }).ok).toBe(true);
+	});
 });
 
 describe("structured delivery (outputSchema + deliver.data) and join: 'settle'", () => {

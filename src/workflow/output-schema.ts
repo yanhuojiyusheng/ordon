@@ -177,7 +177,7 @@ function validateValueAgainstSchema(
 		errors.push(`${path}: value nesting too deep`);
 		return;
 	}
-	if ("const" in schema && schema.const !== undefined) {
+	if (Object.hasOwn(schema, "const") && schema.const !== undefined) {
 		if (!deepEqualJson(value, schema.const)) {
 			errors.push(`${path}: expected ${JSON.stringify(schema.const)}`);
 		}
@@ -253,7 +253,9 @@ function sanitizeAndRedactJson(value: unknown, depth: number): unknown {
 		return value.map((item) => sanitizeAndRedactJson(item, depth + 1));
 	}
 	if (isPlainObject(value)) {
-		const out: Record<string, unknown> = {};
+		// Null prototype keeps every own key intact: `JSON.parse` produces keys like `__proto__` as own properties, but
+		// storing them into a plain `{}` (`out[k] = v`) would hit the prototype setter and silently drop the key.
+		const out = Object.create(null) as Record<string, unknown>;
 		for (const [k, v] of Object.entries(value)) {
 			if (v === undefined) continue;
 			out[k] = sanitizeAndRedactJson(v, depth + 1);

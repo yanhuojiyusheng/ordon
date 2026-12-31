@@ -691,6 +691,7 @@ export async function createWfForHost(
 		}
 		const cloned = cloneLiveWorkflowDefinitionNodes(existing);
 		const clonedNodes = cloned.nodes;
+		const topOutputSchema = (req as { outputSchema?: unknown }).outputSchema;
 		const overrideKeys: string[] = [];
 		if (req.title !== undefined) overrideKeys.push("title");
 		if (req.goal !== undefined) overrideKeys.push("goal");
@@ -699,6 +700,7 @@ export async function createWfForHost(
 		if (req.context !== undefined) overrideKeys.push("context");
 		if (req.refs !== undefined) overrideKeys.push("refs");
 		if (req.snapshotId !== undefined) overrideKeys.push("snapshotId");
+		if (topOutputSchema !== undefined) overrideKeys.push("outputSchema");
 		if (overrideKeys.length > 0) {
 			const entryAgents = existing.entryNodes.filter((id) => ownNode(existing, id)?.kind === "agent");
 			if (entryAgents.length !== 1) {
@@ -730,6 +732,9 @@ export async function createWfForHost(
 				const cleanSnap = req.snapshotId.trim();
 				if (cleanSnap) entryNode.snapshotId = cleanSnap;
 				else delete entryNode.snapshotId;
+			}
+			if (topOutputSchema !== undefined) {
+				entryNode.outputSchema = topOutputSchema as Record<string, unknown>;
 			}
 		}
 		const clonedName = req.name ?? cloned.name;
@@ -809,6 +814,7 @@ export async function createWfForHost(
 			}
 		} else {
 			finalNodes = baseNodes;
+			const topOutputSchema = (req as { outputSchema?: unknown }).outputSchema;
 			const overrideKeys: string[] = [];
 			if (req.title !== undefined) overrideKeys.push("title");
 			if (req.goal !== undefined) overrideKeys.push("goal");
@@ -817,6 +823,7 @@ export async function createWfForHost(
 			if (req.context !== undefined) overrideKeys.push("context");
 			if (req.refs !== undefined) overrideKeys.push("refs");
 			if (req.snapshotId !== undefined) overrideKeys.push("snapshotId");
+			if (topOutputSchema !== undefined) overrideKeys.push("outputSchema");
 			if (overrideKeys.length > 0) {
 				const entryAgents = baseEntryNodes.filter((id) => {
 					const n = Object.hasOwn(finalNodes, id) ? finalNodes[id] : undefined;
@@ -851,6 +858,9 @@ export async function createWfForHost(
 					const cleanSnap = req.snapshotId.trim();
 					if (cleanSnap) entryNode.snapshotId = cleanSnap;
 					else delete entryNode.snapshotId;
+				}
+				if (topOutputSchema !== undefined) {
+					entryNode.outputSchema = topOutputSchema as Record<string, unknown>;
 				}
 			}
 		}

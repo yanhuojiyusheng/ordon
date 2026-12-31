@@ -21,6 +21,7 @@ import {
 	type GraphJoinPolicy,
 	type GraphNodeInput,
 	type GraphPipeMode,
+	type ParsedEdge,
 } from "../workflow/graph-model.ts";
 
 export { parseWriteScopeShorthand };
@@ -1239,9 +1240,12 @@ function allocateGateNodeId(baseId: string, taken: ReadonlySet<string>): string 
 /**
  * Expand `gate: string | string[]` shorthand on Agent nodes into companion 0-token `{ run }` gate nodes:
  * - creates `<nodeId>_gate: { run: commands }`;
- * - adds `<nodeId> -> <nodeId>_gate` and `<nodeId>_gate -> <nodeId> (fail, max=2)`;
+ * - adds `<nodeId> -> <nodeId>_gate` (guarded by `pass` when `<nodeId>` already routes explicitly on `pass`/`fail`,
+ *   otherwise unconditional so plain writers do not gain a verdict requirement) and
+ *   `<nodeId>_gate -> <nodeId> (fail, max=2)`;
  * - rewires any existing non-`fail` outgoing edges from `<nodeId>` to depart from `<nodeId>_gate` instead
- *   (and updates explicit `output` references from `<nodeId>` to `<nodeId>_gate`).
+ *   (preserving implicit shared `max` loop-group budgets and updating explicit `output` references from
+ *   `<nodeId>` to `<nodeId>_gate`).
  */
 export function expandAgentGates(
 	nodes: Record<string, GraphNodeInput>,
@@ -1286,41 +1290,139 @@ export function expandAgentGates(
 		nextNodes[gateId] = { run: commands };
 	}
 
-	const nextEdges: GraphEdgeInput[] = [];
-	for (const rawEdge of edges) {
-		let parsed: ReturnType<typeof parseGraphEdge>;
+	// Parse once so conditional routing and existing loop-group names are visible before rewriting.
+	const parsedEdges: Array<{ raw: GraphEdgeInput; parsed: ReturnType<typeof parseGraphEdge> | null }> = [];
+	const usedGroups = new Set<string>();
+	const conditionalGated = new Set<string>();
+	edges.forEach((rawEdge, idx) => {
+		let parsed: ReturnType<typeof parseGraphEdge> | null = null;
 		try {
-			parsed = parseGraphEdge(rawEdge);
+			parsed = parseGraphEdge(rawEdge, `gate_auto_${idx}`);
 		} catch {
-			nextEdges.push(rawEdge);
+			parsed = null;
+		}
+		if (parsed) {
+			for (const p of parsed) {
+				if (p.loopGroup) usedGroups.add(p.loopGroup);
+				if (gatedNodes.has(p.from) && (p.when === "pass" || p.when === "fail")) {
+					conditionalGated.add(p.from);
+				}
+			}
+		}
+		parsedEdges.push({ raw: rawEdge, parsed });
+	});
+
+	let groupSeq = 1;
+	const allocateGroupId = (): string => {
+		while (usedGroups.has(`g${groupSeq}`)) groupSeq += 1;
+		const gid = `g${groupSeq}`;
+		usedGroups.add(gid);
+		groupSeq += 1;
+		return gid;
+	};
+
+	// Conditional gates only run on the agent's pass path; an explicit `always` edge must stay on the agent
+	// so failure cleanup routing still fires when the agent returns fail.
+	const shouldRewire = (p: ParsedEdge): boolean => {
+		if (!gatedNodes.has(p.from) || p.when === "fail") return false;
+		if (conditionalGated.has(p.from) && (p.when === "always" || p.when === undefined)) return false;
+		return true;
+	};
+	const defaultEdgeWhen = (fromId: string, when: string | undefined): string => {
+		if (when !== undefined) return when;
+		const def = nextNodes[fromId];
+		if (!def) return "always";
+		const verdict = def.run !== undefined || def.join !== undefined || def.readOnly === true;
+		return verdict ? "pass" : "always";
+	};
+	const annotationSig = (p: ParsedEdge): string => {
+		const tokens: string[] = [];
+		if (p.max !== undefined) tokens.push(`max=${p.max}`);
+		if (p.pipe && p.pipe !== "summary") tokens.push(`pipe=${p.pipe}`);
+		if (p.failFast === true) tokens.push("failFast");
+		if (p.drain === true) tokens.push("drain");
+		if (p.loopGroup) tokens.push(`group=${p.loopGroup}`);
+		return tokens.join(", ");
+	};
+
+	type EdgeSlot =
+		| { kind: "raw"; raw: GraphEdgeInput }
+		| { kind: "rewritten"; parsed: ParsedEdge; from: string; autoKey?: string };
+	const slots: EdgeSlot[] = [];
+	const seenRewritten = new Map<string, string>();
+	const autoKeyOrder: string[] = [];
+	const autoCounts = new Map<string, number>();
+
+	for (const { raw, parsed } of parsedEdges) {
+		if (!parsed) {
+			slots.push({ kind: "raw", raw });
 			continue;
 		}
-		const needsRewrite = parsed.some((p) => gatedNodes.has(p.from) && p.when !== "fail");
-		if (!needsRewrite) {
-			nextEdges.push(rawEdge);
+		if (!parsed.some((p) => shouldRewire(p))) {
+			slots.push({ kind: "raw", raw });
 			continue;
 		}
+		// Splitting one grouped set-arrow rule into individual hops would drop its implicit shared max budget.
+		// Dedupe rewritten hops against the compiler's duplicate rule first, then materialize explicit group ids
+		// only for auto groups that still have >= 2 surviving hops (matching ungated compile semantics).
 		for (const p of parsed) {
-			const rewiredFrom = gatedNodes.has(p.from) && p.when !== "fail" ? gatedNodes.get(p.from)! : p.from;
-			const obj: Record<string, unknown> = {
-				from: rewiredFrom,
-				to: p.to,
-				...(p.when !== undefined ? { when: p.when } : {}),
-				...(p.max !== undefined ? { max: p.max } : {}),
-				...(p.pipe !== undefined ? { pipe: p.pipe } : {}),
-				...(p.ref !== undefined ? { ref: p.ref } : {}),
-				...(p.failFast !== undefined ? { failFast: p.failFast } : {}),
-				...(p.drain !== undefined ? { drain: p.drain } : {}),
-				...(p.loopGroup !== undefined ? { group: p.loopGroup } : {}),
-			};
-			const dsl = edgeObjectToArrowDsl(obj);
-			nextEdges.push(dsl ?? (obj as unknown as GraphEdgeInput));
+			const rewiring = shouldRewire(p);
+			if (rewiring && p.ref !== undefined) {
+				throw new Error(
+					`Edge "${p.from}#${p.ref} -> ${p.to}": gate shorthand rewires gated node "${p.from}" to "${gatedNodes.get(p.from)!}", which would invalidate source reference "#${p.ref}"; remove #ref or use an explicit run node for the gate.`,
+				);
+			}
+			const from = rewiring ? gatedNodes.get(p.from)! : p.from;
+			const key = `${from}\0${p.to}\0${defaultEdgeWhen(from, p.when)}\0${p.ref ?? ""}`;
+			const sig = annotationSig(p);
+			const prevSig = seenRewritten.get(key);
+			if (prevSig !== undefined && prevSig === sig) continue;
+			if (prevSig === undefined) seenRewritten.set(key, sig);
+			const autoKey = p.autoLoopGroupKey;
+			if (autoKey) {
+				autoCounts.set(autoKey, (autoCounts.get(autoKey) ?? 0) + 1);
+				if (!autoKeyOrder.includes(autoKey)) autoKeyOrder.push(autoKey);
+			}
+			slots.push({ kind: "rewritten", parsed: p, from, ...(autoKey ? { autoKey } : {}) });
 		}
 	}
 
+	const autoGroups = new Map<string, string>();
+	for (const autoKey of autoKeyOrder) {
+		if ((autoCounts.get(autoKey) ?? 0) >= 2) autoGroups.set(autoKey, allocateGroupId());
+	}
+
+	const nextEdges: GraphEdgeInput[] = [];
+	for (const slot of slots) {
+		if (slot.kind === "raw") {
+			nextEdges.push(slot.raw);
+			continue;
+		}
+		const { parsed: p, from, autoKey } = slot;
+		const group = p.loopGroup ?? (autoKey ? autoGroups.get(autoKey) : undefined);
+		const obj: Record<string, unknown> = {
+			from,
+			to: p.to,
+			...(p.when !== undefined ? { when: p.when } : {}),
+			...(p.max !== undefined ? { max: p.max } : {}),
+			...(p.pipe !== undefined ? { pipe: p.pipe } : {}),
+			...(p.ref !== undefined ? { ref: p.ref } : {}),
+			...(p.failFast !== undefined ? { failFast: p.failFast } : {}),
+			...(p.drain !== undefined ? { drain: p.drain } : {}),
+			...(group !== undefined ? { group } : {}),
+		};
+		const dsl = edgeObjectToArrowDsl(obj);
+		nextEdges.push(dsl ?? (obj as unknown as GraphEdgeInput));
+	}
+
 	for (const [agentId, gateId] of gatedNodes) {
-		nextEdges.push(`${agentId} -> ${gateId}`);
-		nextEdges.push(`${gateId} -> ${agentId} (fail, max=2)`);
+		nextEdges.push({
+			from: agentId,
+			to: gateId,
+			...(conditionalGated.has(agentId) ? { when: "pass" } : {}),
+			gateShorthand: true,
+		});
+		nextEdges.push({ from: gateId, to: agentId, when: "fail", max: 2, gateShorthand: true });
 	}
 
 	const nextOutput = output?.map((id) => gatedNodes.get(id) ?? id);
@@ -2310,7 +2412,7 @@ export function normalizeCreateWfRequest(
 		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode as ContextMode } : {}),
 		...(independent ? { independent: true } : {}),
 	};
-	const singleWfName = legacyName || title;
+	const singleWfName = title || legacyName;
 	const singleGateExpanded = expandAgentGates({ step: stepNode }, []);
 	return {
 		mode: "graph",
