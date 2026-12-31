@@ -24,7 +24,8 @@ function makeDistFixture(mutate?: (dir: string) => void): string {
 	writeFileSync(join(dir, "README.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "README.zh-CN.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "CHANGELOG.md"), "# fixture\n", "utf8");
-	writeFileSync(join(dir, "dist", "index.js"), "export {};\n", "utf8");
+	writeFileSync(join(dir, "index.js"), 'export { default } from "./dist/index.js";\n', "utf8");
+	writeFileSync(join(dir, "dist", "index.js"), "export default function () {}\n", "utf8");
 	for (const role of PROMPT_ROLES) {
 		writeFileSync(join(dir, "dist", "prompts", `${role}.md`), `# ${role}\n`, "utf8");
 	}

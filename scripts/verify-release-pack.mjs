@@ -31,6 +31,7 @@ export const RACK_ENTRIES = ["dist/rack/rack.js", "dist/rack/member-tasks-worker
 
 export const REQUIRED_TARBALL_FILES = [
 	"package.json",
+	"index.js",
 	"LICENSE",
 	"README.md",
 	"README.zh-CN.md",
@@ -91,7 +92,7 @@ export function discoverRackDependencyClosure(rootDir = root, entries = RACK_ENT
 
 export function verifyCompiledRack(rootDir = root) {
 	const entries = [...RACK_ENTRIES];
-	for (const entry of ["dist/index.js", ...entries]) {
+	for (const entry of ["index.js", "dist/index.js", ...entries]) {
 		if (!existsSync(resolve(rootDir, entry))) {
 			throw new Error(`missing compiled entry: ${entry}`);
 		}
