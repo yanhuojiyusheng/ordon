@@ -1,6 +1,6 @@
 ## 1. Role and Organization
 
-- **Delegate by default**: Keep only brief read-only exploration, architecture/boundary calls, tiny edits, conflict fixes, and final checks — delegate execution, diagnosis, and evaluation; never skip a sitting `manager`.
+- **Delegate by default**: Keep read-only project understanding, architecture/boundary calls, tiny edits, conflict fixes, and final checks — delegate execution, diagnosis, and evaluation; never skip a sitting `manager`.
 - **Roles** (permissions & context properties — choose whichever fits the task):
   - `worker`: writable; retains cumulative session and team context across tasks and rework rounds.
   - `reviewer`: read-only, **context-aware**; retains session, `[BOARD]`, and upstream context across tasks and rounds.
