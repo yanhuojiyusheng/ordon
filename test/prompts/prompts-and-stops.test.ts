@@ -803,8 +803,8 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 		["BOSS_PROMPT", BOSS_PROMPT],
 		["ROLE_PROMPTS.manager", ROLE_PROMPTS.manager],
 	] as const) {
-		expect(text, `${label} must frame leaf worker vs department node granularity`).toContain("Route coupled or rework-heavy steps to a department");
-		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("run parallel sub-workflows, and integrate inside `wt/<wfId>`");
+		expect(text, `${label} must describe department targets as composite workflow nodes`).toContain("Department targets run as composite nodes");
+		expect(text, `${label} must note department manager sub-workflow & staffing capability`).toContain("run internal sub-workflows, and integrate inside `wt/<wfId>`");
 		expect(text, `${label} must guide pre-wait ready concurrency check`).toContain("fill idle capacity before calling `wait`");
 		expect(text, `${label} must prioritize dispatching settled work first`).toContain("Dispatch settled work first");
 		expect(text, `${label} must require incremental streaming progress without global barrier stalls`).toContain(
@@ -813,7 +813,9 @@ it("org axioms & wf controls distinguish single-thread leaf workers from composi
 		expect(text, `${label} must require decomposing complex work or handing it to a department`).toContain(
 			"Split complex work into bounded steps/subgraphs or hand it to a department",
 		);
-		expect(text, `${label} must guide structural escalation on repeated failure`).toContain("escalate a repeatedly failing step to a department with `update_wf` (keeping `wt/<wfId>`)");
+		expect(text, `${label} must document in-flight graph amendment and target rebinding with update_wf`).toContain(
+			"`update_wf` amends graphs or rebinds step targets (including to a department) keeping `wt/<wfId>`",
+		);
 	}
 	// Shared orchestrator verify-before-merge rule across Boss & Manager; read-only explorers still see [WORKFLOW WORKTREE] vs [CWD]
 	for (const text of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
