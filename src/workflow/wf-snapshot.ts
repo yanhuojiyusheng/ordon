@@ -165,6 +165,8 @@ export interface GetWfJsonNode {
 	failedCheck?: GetWfJsonGateFailure;
 	outputSummary?: string;
 	outputPath?: string;
+	/** Structured JSON object submitted via `deliver({ data })` (validated against `outputSchema` when declared). */
+	outputData?: Record<string, unknown>;
 	risksCount?: number;
 	/** Bounded structured deliverable brief (populated in ready/decisions/single JSON views or when include=["deliverables"]). */
 	deliverable?: DeliverableDecisionBrief;
@@ -1674,6 +1676,7 @@ export function serializeLiveWorkflowForJson(
 			...(failedCheck ? { failedCheck } : {}),
 			...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
 			...(outPath ? { outputPath: outPath } : {}),
+			...(n.outputData ? { outputData: n.outputData } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
 			...(deliverable ? { deliverable } : {}),
 			...(deliverableBody ? { deliverableBody } : {}),
@@ -2238,6 +2241,7 @@ export function serializeArchivedWorkflowForJson(
 				...(n.taskId ? { taskId: n.taskId } : {}),
 				...(effectiveOutSummary ? { outputSummary: effectiveOutSummary } : {}),
 				...(outPath ? { outputPath: outPath } : {}),
+				...(n.outputData ? { outputData: n.outputData } : {}),
 				...(risksCount ? { risksCount } : {}),
 				...(deliverable ? { deliverable } : {}),
 				...(deliverableBody ? { deliverableBody } : {}),

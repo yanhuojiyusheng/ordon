@@ -359,7 +359,7 @@ export interface ViewWfNode {
 	/** Short middle-row label: executor codename (agent), `$ first command` (run), `join ...` (join), or upstream wf id (external). */
 	label: string;
 	target?: string;
-	join?: "all" | "any" | number;
+	join?: "all" | "any" | "settle" | number;
 	cancelRest?: boolean;
 	onFail?: "collect" | "cancel" | "drain";
 	/** Monotonic execution-binding version (`>= 2` once rebound via `update_wf({ target })`). */

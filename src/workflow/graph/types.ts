@@ -191,6 +191,7 @@ export interface WorkflowDeliveryInput {
 	selfVerifySummary?: string;
 	risksCount?: number;
 	deliverableBrief?: DeliverableDecisionBrief;
+	outputData?: Record<string, unknown>;
 }
 
 export interface WorkflowDeliveryOutcome {

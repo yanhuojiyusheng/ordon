@@ -87,6 +87,11 @@ const parameters = Type.Object({
 				"Optional addressable fragments (findings, chapters, components, conclusions) referenceable individually via create_wf refs (wf-xxx#id)",
 		}),
 	),
+	data: Type.Optional(
+		Type.Record(Type.String(), Type.Unknown(), {
+			description: "Structured JSON object (required when the task specifies [OUTPUT SCHEMA])",
+		}),
+	),
 });
 
 const DELIVER_DESCRIPTION =
@@ -210,6 +215,7 @@ export function createDeliverTool(
 				risks: rawRisks,
 				...(legacyRemaining !== undefined ? { remainingIssues: legacyRemaining } : {}),
 				...(rawRecord.items !== undefined ? { items: rawRecord.items as DeliverableInput["items"] } : {}),
+				...(rawRecord.data !== undefined ? { data: rawRecord.data as Record<string, unknown> } : {}),
 			};
 			const checked = validateDeliverable(rawFields, {
 				version: expectedVersion,

@@ -36,7 +36,8 @@ import {
 	type ReviewVerdictStatus,
 } from "../deliverable.js";
 import { nodeRequiresExplicitVerdict } from "../graph-model.js";
-import { ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
+import { ownNode, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
+import { validateOutputData } from "../output-schema.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import type { TaskDependency } from "../task-deps.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
@@ -321,6 +322,26 @@ export function deliverDeliverableForHost(
 		};
 	}
 	const safeFields = normalizeDeliverableFields(event.fields);
+	// Enforce node-level `outputSchema` contract before persisting the deliverable so schema mismatches
+	// are rejected immediately in the member's own turn (zero wasted superior round-trips).
+	if (event.taskId) {
+		host.reloadAssignedTasks();
+		const targetTask = host.assignedTasks.get(event.taskId);
+		if (targetTask?.workflowId && targetTask.workflowNodeId) {
+			const wfRead = readWorkflowLedgerDegraded(host.paths);
+			const wf = wfRead.ok ? ownWorkflow(wfRead.ledger, targetTask.workflowId) : undefined;
+			const nodeSchema = wf ? ownNode(wf, targetTask.workflowNodeId)?.outputSchema : undefined;
+			if (nodeSchema) {
+				const checked = validateOutputData(nodeSchema, safeFields.data);
+				if (!checked.ok) {
+					return {
+						ok: false,
+						text: `Deliverable refused: \`data\` failed [OUTPUT SCHEMA] validation for ${targetTask.workflowId}/${targetTask.workflowNodeId}:\n- ${checked.errors.join("\n- ")}\nFix \`data\` and call deliver again.`,
+					};
+				}
+			}
+		}
+	}
 	const safeBody = renderDeliverableBody(safeFields);
 	const sink: { value?: DeliverOutcome } = {};
 	deliverReportForHost(
@@ -884,6 +905,7 @@ export function deliverReportForHost(
 						reviewRec: rec,
 						verdictSource: deliverable?.fields.summary ?? event.text,
 						...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+					...(deliverable?.fields.data ? { outputData: deliverable.fields.data } : {}),
 						reviewerLabel: from,
 						reviewerGeneration: senderGen,
 						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
@@ -1267,6 +1289,7 @@ export function deliverReportForHost(
 					body: deliverable?.body ?? event.text,
 					...(replayedDeliverablePath ? { deliverablePath: replayedDeliverablePath } : {}),
 					...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+					...(deliverable?.fields.data ? { outputData: deliverable.fields.data } : {}),
 					...replayedSelfReport,
 				});
 				// A workflow step task id can also be an external upstream edge of another running workflow: wake those
@@ -1681,6 +1704,7 @@ export function deliverReportForHost(
 			body: deliverable?.body ?? event.text,
 			...(deliverablePath ? { deliverablePath } : {}),
 			...(deliverable?.fields?.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+			...(deliverable?.fields?.data ? { outputData: deliverable.fields.data } : {}),
 			...selfReport,
 		});
 		// A workflow step task id can also be an external upstream edge of another running workflow (e.g. a

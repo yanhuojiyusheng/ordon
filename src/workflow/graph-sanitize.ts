@@ -88,6 +88,7 @@ export function isValidHistoryNodeSummary(raw: unknown): boolean {
 	if (raw.verdict !== undefined && raw.verdict !== "pass" && raw.verdict !== "fail") return false;
 	if (raw.outputSummary !== undefined && typeof raw.outputSummary !== "string") return false;
 	if (raw.outputPath !== undefined && typeof raw.outputPath !== "string") return false;
+	if (raw.outputData !== undefined && !storedIsPlainObject(raw.outputData)) return false;
 	if (raw.risksCount !== undefined && (typeof raw.risksCount !== "number" || !Number.isFinite(raw.risksCount))) {
 		return false;
 	}
@@ -264,6 +265,7 @@ function sanitizeStoredNode(
 	if (
 		n.join === "all" ||
 		n.join === "any" ||
+		n.join === "settle" ||
 		(typeof n.join === "number" && Number.isInteger(n.join) && n.join >= 1 && n.join <= MAX_GRAPH_NODES)
 	) {
 		node.join = n.join;
@@ -300,6 +302,8 @@ function sanitizeStoredNode(
 	}
 	const deliverableBrief = sanitizeDeliverableDecisionBrief(n.deliverableBrief);
 	if (deliverableBrief) node.deliverableBrief = deliverableBrief;
+	if (storedIsPlainObject(n.outputSchema)) node.outputSchema = n.outputSchema;
+	if (storedIsPlainObject(n.outputData)) node.outputData = n.outputData;
 	const nodeWorkspace = sanitizeStoredWorkspaceRef(n.workspace);
 	if (nodeWorkspace) node.workspace = nodeWorkspace;
 	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;

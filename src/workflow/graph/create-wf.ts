@@ -420,7 +420,14 @@ function formatWorkflowPreview(
 			const node = comp.nodes[id]!;
 			const padId = id.padEnd(idWidth);
 			if (node.kind === "join") {
-				const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum=${node.join}` : "all";
+				const policy =
+					node.join === "any"
+						? "any"
+						: node.join === "settle"
+							? "settle"
+							: typeof node.join === "number"
+								? `quorum=${node.join}`
+								: "all";
 				const fast = node.cancelRest ? ", cancelRest" : "";
 				const failMode = node.onFail ? `, onFail=${node.onFail}` : "";
 				lines.push(`    ${padId}  -> join (${policy}${fast}${failMode}, 0-token barrier)`);

@@ -727,6 +727,7 @@ function isValidArchivedTopology(raw: unknown): boolean {
 			node.join !== undefined &&
 			node.join !== "all" &&
 			node.join !== "any" &&
+			node.join !== "settle" &&
 			!(isFiniteNumber(node.join) && Number.isInteger(node.join) && node.join >= 1)
 		) {
 			return false;

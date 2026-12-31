@@ -151,6 +151,10 @@ function evaluateWaitingNodeReadiness(
 		else if (tok === "skipped") skipped += 1;
 		else pending += 1;
 	}
+	if (node.join === "settle") {
+		if (pending > 0) return "pending";
+		return fired >= 1 ? "ready" : "dead";
+	}
 	if (node.join === "any") {
 		if (fired >= 1) return "ready";
 		return pending > 0 ? "pending" : "dead";

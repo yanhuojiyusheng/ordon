@@ -84,7 +84,14 @@ export function drawWorkflowNodeOutputContent(input: {
 		if (curY <= maxY) {
 			canvas.drawText(innerX, curY++, headLine, palette.style(vis.color, { bold: true }), innerW, true, ascii);
 		}
-		const policy = node.join === "any" ? "any" : typeof node.join === "number" ? `quorum ${node.join}` : "all";
+		const policy =
+			node.join === "any"
+				? "any"
+				: node.join === "settle"
+					? "settle"
+					: typeof node.join === "number"
+						? `quorum ${node.join}`
+						: "all";
 		const policyLine = `join: ${policy}${node.cancelRest ? " · cancelRest: true" : ""}${node.onFail ? ` · onFail: ${node.onFail}` : ""}${node.title ? ` · ${node.title}` : ""}`;
 		if (curY <= maxY) {
 			canvas.drawText(innerX, curY++, policyLine, palette.style("muted"), innerW, true, ascii);

@@ -40,6 +40,7 @@ import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
 import type { RuntimeHost } from "../runtime-types.js";
 import { clearPendingWorktreeMergeMarker, lookupTaskHistoryById } from "../task-history.js";
 import { recordWorkflowPoolRoute } from "../tasks/pool-scheduler.js";
+import { formatOutputSchemaPromptBlock } from "../output-schema.js";
 import { clearTaskVerification, recordTaskVerification } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import { resolveWorkflowRefsBlock } from "../wf-refs.js";
@@ -579,6 +580,7 @@ async function dispatchAgent(
 			);
 		}
 		if (node.context) parts.push(node.context);
+		if (node.outputSchema) parts.push(formatOutputSchemaPromptBlock(node.outputSchema));
 		const downstreamGate = buildDownstreamGateBlock(refreshedWf, node);
 		if (downstreamGate) parts.push(downstreamGate);
 		const requireVerdict = nodeRequiresExplicitVerdict(refreshedWf, node);
@@ -1691,6 +1693,7 @@ export function onWorkflowTaskDeliveredForHost(
 				body: input.body,
 				...(input.deliverablePath ? { deliverablePath: input.deliverablePath } : {}),
 				...(input.explicitVerdict ? { explicitVerdict: input.explicitVerdict } : {}),
+				...(input.outputData ? { outputData: input.outputData } : {}),
 				...(input.selfVerifySummary ? { selfVerifySummary: input.selfVerifySummary } : {}),
 				...(input.risksCount !== undefined ? { risksCount: input.risksCount } : {}),
 				...(safeBrief ? { safeBrief } : {}),
@@ -1857,11 +1860,14 @@ export function onWorkflowTaskFailedForHost(
 			preEndDigest = sampleWorkflowLiveDigest(host, wf);
 		}
 	}
+	const wfHistoryMap = buildWfHistoryMap(host);
+	const taskHistoryMap = buildTaskHistoryMap(host);
 	const fx = newEffects();
 	const failedOut = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const liveWf = ownWorkflow(ledger, input.workflowId);
 		if (!liveWf) return undefined;
 		const sender = input.senderName ?? ownNode(liveWf, input.workflowNodeId)?.assignedMember;
+		const now = Date.now();
 		const res = applyTaskFailedInLock(
 			liveWf,
 			{
@@ -1870,7 +1876,8 @@ export function onWorkflowTaskFailedForHost(
 				...(preEndDigest ? { preEndDigest } : {}),
 			},
 			fx,
-			Date.now(),
+			now,
+			createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now),
 		);
 		if (!res) return undefined;
 		markDirty();

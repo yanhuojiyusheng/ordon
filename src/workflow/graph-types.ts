@@ -22,8 +22,8 @@ export const RESERVED_NODE_IDS = new Set(["__proto__", "constructor", "prototype
 export const GRAPH_NODE_KINDS = ["agent", "run", "join"] as const;
 export type GraphNodeKind = (typeof GRAPH_NODE_KINDS)[number];
 
-/** Multi-input synchronization policy: `"all"` (every incoming branch must fire), `"any"` (1-of-N), or integer `K` (`1..MAX_GRAPH_NODES` quorum). */
-export type GraphJoinPolicy = "all" | "any" | number;
+/** Multi-input synchronization policy: `"all"` (every incoming branch must fire), `"any"` (1-of-N), `"settle"` (wait for every branch to terminate, pass if >=1 fired), or integer `K` (`1..MAX_GRAPH_NODES` quorum). */
+export type GraphJoinPolicy = "all" | "any" | "settle" | number;
 
 /** Failure-handling policy on a `join` gate when its required threshold becomes unreachable while siblings are still running. */
 export const GRAPH_JOIN_ON_FAIL_MODES = ["collect", "cancel", "drain"] as const;
@@ -32,6 +32,7 @@ export type GraphJoinOnFailMode = (typeof GRAPH_JOIN_ON_FAIL_MODES)[number];
 export function formatJoinPolicyLabel(join: GraphJoinPolicy, totalInputs?: number): string {
 	if (join === "all") return totalInputs !== undefined ? `all (${totalInputs})` : "all";
 	if (join === "any") return "any";
+	if (join === "settle") return totalInputs !== undefined ? `settle (${totalInputs})` : "settle";
 	return totalInputs !== undefined ? `quorum ${join}/${totalInputs}` : `quorum ${join}`;
 }
 
@@ -149,6 +150,7 @@ export interface GraphNodeInput {
 	independent?: boolean;
 	pipe?: GraphPipeMode;
 	refs?: string[];
+	outputSchema?: Record<string, unknown>;
 	join?: GraphJoinPolicy;
 	cancelRest?: boolean;
 	onFail?: GraphJoinOnFailMode;
@@ -273,6 +275,8 @@ export interface GraphNodeRecord {
 	contextMode?: ContextMode;
 	independent?: boolean;
 	refs?: string[];
+	/** Optional JSON Schema (`type: "object"` root) validated against `deliver({ data })`. */
+	outputSchema?: Record<string, unknown>;
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
 	/** Optional multi-input synchronization/quorum policy (required on `kind === "join"`, optional on `agent`/`run`). */
@@ -309,6 +313,8 @@ export interface GraphNodeRecord {
 	gateResults?: AcceptanceCheckResult[];
 	outputSummary?: string;
 	outputPath?: string;
+	/** M13-redacted structured JSON payload submitted via `deliver({ data })` (validated against `outputSchema` when declared). */
+	outputData?: Record<string, unknown>;
 	/** Compact M13-redacted summary of the member's self-reported `deliver({ verification })` (unverified by host). */
 	selfVerifySummary?: string;
 	/** Count of non-empty risks / remainingIssues reported by the member in `deliver`. */
@@ -479,6 +485,7 @@ export interface GraphRoundNodeSummary {
 	activations: number;
 	outputSummary?: string;
 	outputPath?: string;
+	outputData?: Record<string, unknown>;
 	risksCount?: number;
 	deliverableBrief?: DeliverableDecisionBrief;
 	workspace?: GraphWorkspaceRef;
@@ -818,6 +825,7 @@ export interface GraphArchivedNode {
 	independent?: boolean;
 	pipe?: GraphPipeMode;
 	refs?: string[];
+	outputSchema?: Record<string, unknown>;
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
 	join?: GraphJoinPolicy;
@@ -915,6 +923,7 @@ export function archivedTopologyOf(
 			...(n.independent ? { independent: true } : {}),
 			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
 			...(n.refs?.length ? { refs: [...n.refs] } : {}),
+			...(n.outputSchema ? { outputSchema: structuredClone(n.outputSchema) } : {}),
 			...(n.join !== undefined ? { join: n.join } : {}),
 			...(n.cancelRest ? { cancelRest: true } : {}),
 			...(n.onFail ? { onFail: n.onFail } : {}),

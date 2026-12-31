@@ -5,6 +5,7 @@
  * Strictly strip-types safe (relative value imports keep the `.ts` suffix; zero heavy dependencies).
  */
 
+import { validateOutputSchemaDefinition } from "./output-schema.ts";
 import { parseWriteScopeShorthand } from "./brief.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import {
@@ -454,12 +455,12 @@ function validateRunCommands(nodeId: string, commands: readonly string[]): strin
 }
 
 function validateJoinPolicy(nodeId: string, raw: unknown): GraphJoinPolicy {
-	if (raw === "all" || raw === "any") return raw;
+	if (raw === "all" || raw === "any" || raw === "settle") return raw;
 	if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_GRAPH_NODES) {
 		return raw;
 	}
 	throw new Error(
-		`Node "${nodeId}": join must be "all", "any", or an integer quorum 1..${MAX_GRAPH_NODES} (got ${JSON.stringify(raw)}).`,
+		`Node "${nodeId}": join must be "all", "any", "settle", or an integer quorum 1..${MAX_GRAPH_NODES} (got ${JSON.stringify(raw)}).`,
 	);
 }
 
@@ -480,6 +481,11 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	if (input.cancelRest === true && input.join === undefined) {
 		throw new Error(
 			`Node "${id}": cancelRest requires an explicit join policy ("all", "any", or quorum integer K).`,
+		);
+	}
+	if (input.cancelRest === true && input.join === "settle") {
+		throw new Error(
+			`Node "${id}": cancelRest cannot be combined with join: "settle" (settle waits for every upstream branch to finish).`,
 		);
 	}
 	let onFailMode: GraphJoinOnFailMode | undefined;
@@ -561,6 +567,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 			"pipe",
 			"refs",
 			"goal",
+			"outputSchema",
 		] as const).filter((k) => input[k] !== undefined);
 		const strayWithReadOnly = input.readOnly === false ? [...stray, "readOnly"] : stray;
 		if (strayWithReadOnly.length) {
@@ -629,6 +636,14 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	if (independent && refs?.length) {
 		throw new Error(`Agent node "${id}": independent: true clean-room nodes cannot declare refs.`);
 	}
+	let outputSchema: Record<string, unknown> | undefined;
+	if (input.outputSchema !== undefined) {
+		const checked = validateOutputSchemaDefinition(input.outputSchema);
+		if (!checked.ok) {
+			throw new Error(`Agent node "${id}": invalid outputSchema: ${checked.error}`);
+		}
+		outputSchema = checked.schema;
+	}
 	return {
 		...base,
 		kind: "agent",
@@ -639,6 +654,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		...(context ? { context } : {}),
 		...(files?.length ? { files } : {}),
 		...(refs?.length ? { refs } : {}),
+		...(outputSchema ? { outputSchema } : {}),
 		...(writeScope?.length ? { writeScope } : {}),
 		...(readOnly ? { readOnly: true } : {}),
 		...(input.isolate !== undefined ? { isolate: input.isolate } : {}),

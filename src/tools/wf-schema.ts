@@ -103,6 +103,13 @@ function makeAgentStepBaseProps(describe: boolean, targetDescription?: string) {
 		independent: Type.Optional(
 			Type.Boolean(d('Clean-room read-only run: strips [BOARD]/refs, forces pipe="none" & fresh context')),
 		),
+		outputSchema: Type.Optional(
+			Type.Record(
+				Type.String(),
+				Type.Unknown(),
+				d('Optional JSON Schema (type:"object" root) validated on deliver({ data })'),
+			),
+		),
 	};
 }
 
@@ -131,11 +138,12 @@ const runCommandsSchema = Type.Unsafe<string | string[]>(
 
 const joinPolicySchema = Type.Union(
 	[
-		stringEnum(["all", "any"]),
+		stringEnum(["all", "any", "settle"]),
 		Type.Integer({ minimum: 1, maximum: MAX_GRAPH_NODES }),
 	],
 	{
-		description: 'Join barrier policy: "all", "any", or integer K (K-of-N quorum); omit target & run for 0-token join',
+		description:
+			'Join barrier policy: "all", "any", "settle" (wait all, pass if >=1 succeeded), or integer K (K-of-N quorum); omit target & run for 0-token join',
 	},
 );
 
@@ -187,10 +195,11 @@ export const wfPresetSchema = Type.Object(
 		pipe: Type.Optional(barePipeSchema),
 		isolate: Type.Optional(Type.Boolean()),
 		snapshotId: Type.Optional(Type.String({ minLength: 1 })),
+		outputSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
 	},
 	{
 		description:
-			"Reusable Agent preset for nodes[id].use (defaults for target/context/files/refs/readOnly/independent/contextMode/pipe/isolate/snapshotId; no writeScope/run)",
+			"Reusable Agent preset for nodes[id].use (defaults for target/context/files/refs/readOnly/independent/contextMode/pipe/isolate/snapshotId/outputSchema; no writeScope/run)",
 	},
 );
 
@@ -403,6 +412,7 @@ export interface NormalizedWfPreset {
 	pipe?: GraphPipeMode;
 	isolate?: boolean;
 	snapshotId?: string;
+	outputSchema?: Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1108,7 @@ const ALLOWED_PRESET_KEYS = new Set([
 	"pipe",
 	"isolate",
 	"snapshotId",
+	"outputSchema",
 ]);
 const VALID_CONTEXT_MODES = new Set<string>(["continue", "fresh", "distilled"]);
 const VALID_PIPE_MODES = new Set<string>(["summary", "full", "none"]);
@@ -1260,6 +1271,12 @@ function validateAndNormalizePresets(rawPresets: unknown): Record<string, Normal
 			}
 			preset.snapshotId = def.snapshotId.trim();
 		}
+		if (def.outputSchema !== undefined) {
+			if (!def.outputSchema || typeof def.outputSchema !== "object" || Array.isArray(def.outputSchema)) {
+				throw new Error(`Preset "${name}": outputSchema must be a JSON object.`);
+			}
+			preset.outputSchema = def.outputSchema as Record<string, unknown>;
+		}
 		if (def.contextMode !== undefined) {
 			if (typeof def.contextMode !== "string" || !VALID_CONTEXT_MODES.has(def.contextMode)) {
 				throw new Error(`Preset "${name}": contextMode must be "continue", "fresh", or "distilled".`);
@@ -1365,6 +1382,12 @@ export function applyPresetToNode(
 			: preset.snapshotId !== undefined
 				? preset.snapshotId
 				: effectiveBase?.snapshotId;
+	const outputSchema =
+		patch.outputSchema !== undefined
+			? patch.outputSchema
+			: preset.outputSchema !== undefined
+				? preset.outputSchema
+				: effectiveBase?.outputSchema;
 	let contextMode =
 		patch.contextMode !== undefined
 			? patch.contextMode
@@ -1474,6 +1497,7 @@ export function applyPresetToNode(
 		...(readOnly !== undefined ? { readOnly } : {}),
 		...(isolate !== undefined ? { isolate } : {}),
 		...(snapshotId !== undefined ? { snapshotId } : {}),
+		...(outputSchema !== undefined ? { outputSchema } : {}),
 		...(contextMode !== undefined ? { contextMode } : {}),
 		...(independent !== undefined ? { independent } : {}),
 		...(pipe !== undefined ? { pipe } : {}),
@@ -1551,6 +1575,7 @@ function parseCreateNodesWithPresets(
 			...(def.readOnly !== undefined ? { readOnly: def.readOnly } : {}),
 			...(def.isolate !== undefined ? { isolate: def.isolate } : {}),
 			...(def.snapshotId !== undefined ? { snapshotId: def.snapshotId } : {}),
+			...(def.outputSchema !== undefined ? { outputSchema: def.outputSchema } : {}),
 			...(def.contextMode !== undefined ? { contextMode: def.contextMode } : {}),
 			...(def.independent !== undefined ? { independent: def.independent } : {}),
 			...(def.pipe !== undefined ? { pipe: def.pipe as GraphPipeMode } : {}),
@@ -1844,6 +1869,7 @@ export function normalizeCreateWfRequest(
 			...(raw.context !== undefined ? { context: raw.context } : {}),
 			...(raw.refs !== undefined ? { refs: raw.refs } : {}),
 			...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
+		...(raw.outputSchema !== undefined ? { outputSchema: raw.outputSchema } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
 			...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 			...(raw.preview === true ? { preview: true } : {}),
@@ -1943,6 +1969,7 @@ export function normalizeCreateWfRequest(
 				...(raw.context !== undefined ? { context: raw.context } : {}),
 				...(raw.refs !== undefined ? { refs: raw.refs } : {}),
 				...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
+		...(raw.outputSchema !== undefined ? { outputSchema: raw.outputSchema } : {}),
 				...(topOverride ? { overrideManager: true } : {}),
 				...(raw.includeDeptChanges !== undefined ? { includeDeptChanges: raw.includeDeptChanges } : {}),
 				...(raw.preview === true ? { preview: true } : {}),
@@ -2026,6 +2053,7 @@ export function normalizeCreateWfRequest(
 		...(raw.readOnly !== undefined ? { readOnly: raw.readOnly } : {}),
 		...(raw.isolate !== undefined ? { isolate: raw.isolate } : {}),
 		...(raw.snapshotId !== undefined ? { snapshotId: raw.snapshotId } : {}),
+		...(raw.outputSchema !== undefined ? { outputSchema: raw.outputSchema } : {}),
 		...(raw.contextMode !== undefined ? { contextMode: raw.contextMode as ContextMode } : {}),
 		...(independent ? { independent: true } : {}),
 	};

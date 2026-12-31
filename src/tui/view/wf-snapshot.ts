@@ -52,11 +52,18 @@ function runLabel(run: readonly string[] | undefined): string {
 }
 
 function joinLabel(
-	join: "all" | "any" | number | undefined,
+	join: "all" | "any" | "settle" | number | undefined,
 	cancelRest: boolean | undefined,
 	onFail: "collect" | "cancel" | "drain" | undefined,
 ): string {
-	const policy = join === "any" ? "any" : typeof join === "number" ? `quorum ${join}` : "all";
+	const policy =
+		join === "any"
+			? "any"
+			: join === "settle"
+				? "settle"
+				: typeof join === "number"
+					? `quorum ${join}`
+					: "all";
 	const suffix = onFail === "drain" ? " · drain" : cancelRest || onFail === "cancel" ? " · fast" : "";
 	return `⋈ ${policy}${suffix}`;
 }

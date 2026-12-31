@@ -338,6 +338,7 @@ export function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSumm
 			activations: n.activations,
 			...(n.outputSummary ? { outputSummary: n.outputSummary } : {}),
 			...(n.outputPath ? { outputPath: n.outputPath } : {}),
+			...(n.outputData ? { outputData: n.outputData } : {}),
 			...(typeof n.risksCount === "number" && n.risksCount > 0 ? { risksCount: n.risksCount } : {}),
 			...(n.deliverableBrief ? { deliverableBrief: n.deliverableBrief } : {}),
 			...(n.workspace ? { workspace: { ...n.workspace } } : {}),
@@ -472,6 +473,7 @@ export function hasPendingExternalPure(wf: GraphWorkflowRecord, ctx: PendingExte
 
 export function clearRoundOutcome(node: GraphNodeRecord): void {
 	delete node.verdict;
+	delete node.outputData;
 	delete node.blockReason;
 	delete node.blockedLoopEdges;
 	delete node.selfVerifySummary;
@@ -1545,21 +1547,22 @@ function evaluateExplicitJoinNode(
 	}
 
 	const policy = node.join ?? "all";
+	const isSettle = policy === "settle";
 	const required =
 		policy === "all"
 			? total
-			: policy === "any"
+			: policy === "any" || isSettle
 				? 1
 				: Math.min(total, Math.max(1, Math.floor(policy)));
 	const thresholdMet = firedEdges.length >= required;
 	const thresholdImpossible = firedEdges.length + pendingEdges.length < required;
-	const effectiveOnFail = node.onFail ?? (node.cancelRest === true ? "cancel" : "collect");
-	const winImmediate = node.cancelRest === true && thresholdMet;
-	const failImmediate = effectiveOnFail !== "collect" && thresholdImpossible;
+	const effectiveOnFail = isSettle ? "collect" : (node.onFail ?? (node.cancelRest === true ? "cancel" : "collect"));
+	const winImmediate = !isSettle && node.cancelRest === true && thresholdMet;
+	const failImmediate = !isSettle && effectiveOnFail !== "collect" && thresholdImpossible;
 	const canResolve = winImmediate || failImmediate || pendingEdges.length === 0;
 	if (!canResolve) return false;
 
-	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : `quorum ${required}`;
+	const policyLabel = policy === "all" ? "all" : policy === "any" ? "any" : isSettle ? "settle" : `quorum ${required}`;
 
 	if (!thresholdMet && pendingEdges.length > 0 && effectiveOnFail === "drain") {
 		// Match `routeCompletion`: a matching back-edge takes priority over forward `fail`/`always` edges,
@@ -1638,7 +1641,20 @@ function evaluateExplicitJoinNode(
 					}
 				}
 			}
-			const summaryBody = passParts.length > 0 ? passParts.join(" | ") : `${policyLabel}: ${firedEdges.length}/${total} passed`;
+			const failedNoteParts: string[] = [];
+			if (isSettle && skippedEdges.length > 0) {
+				for (const se of skippedEdges) {
+					const src = ownNodeEntry(wf, se.from);
+					if (!src || src.state === "skipped") continue;
+					const reason = (src.blockReason ?? src.outputSummary ?? "failed").trim();
+					if (failedNoteParts.length < 3) {
+						failedNoteParts.push(`[${src.id} FAILED] ${clipText(redactCommandSecrets(reason), 100, "…")}`);
+					}
+				}
+			}
+			const combinedParts = [...passParts, ...failedNoteParts];
+			const summaryBody =
+				combinedParts.length > 0 ? combinedParts.join(" | ") : `${policyLabel}: ${firedEdges.length}/${total} passed`;
 			node.outputSummary = clipText(summaryBody, MAX_UPSTREAM_SUMMARY_CHARS, "…");
 			if (sharedWs) node.workspace = { ...sharedWs };
 			else if (wf.workspace) node.workspace = { ...wf.workspace };
@@ -1898,6 +1914,7 @@ export interface TaskDeliveredTransitionInput {
 	deliverablePath?: string;
 	explicitVerdict?: DeliverableVerdict;
 	selfVerifySummary?: string;
+	outputData?: Record<string, unknown>;
 	risksCount?: number;
 	safeBrief?: DeliverableDecisionBrief;
 	preEndDigest?: string;
@@ -2073,6 +2090,8 @@ export function applyTaskDeliveredInLock(
 	}
 	input.recordPoolRoute?.(wf, node, input.senderName);
 	node.outputSummary = input.summaryLine;
+	if (input.outputData) node.outputData = input.outputData;
+	else delete node.outputData;
 	if (input.deliverablePath) node.outputPath = input.deliverablePath;
 	const cleanSelfVerify = input.selfVerifySummary?.trim()
 		? clipText(redactCommandSecrets(input.selfVerifySummary.trim()), 160, "…")
@@ -2216,7 +2235,8 @@ export function applyTaskFailedInLock(
 	},
 	fx: Effects,
 	now: number,
-): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string; handoffTo?: string } | undefined {
+	ctx?: TransitionCtx,
+): { wf: { id: string; owner: string; ownerDepartment: string }; senderName?: string; handoffTo?: string; absorbedBySettle?: boolean } | undefined {
 	if (wf.status === "running" && wf.drainingTasks?.length) {
 		const drainIdx = wf.drainingTasks.findIndex((d) => d.taskId === input.taskId);
 		if (drainIdx >= 0) {
@@ -2303,6 +2323,35 @@ export function applyTaskFailedInLock(
 	}
 	if (input.fallbackText) cur.outputSummary = clipText(redactCommandSecrets(input.fallbackText), MAX_UPSTREAM_SUMMARY_CHARS, "…");
 	if (input.reportPath) cur.outputPath = input.reportPath;
+	const forwardOuts = wf.edges.filter((e) => e.from === cur.id && !e.back);
+	const absorbedBySettleJoin =
+		cur.readOnly === true &&
+		forwardOuts.length > 0 &&
+		forwardOuts.every((e) => {
+			const dest = ownNodeEntry(wf, e.to);
+			return Boolean(dest && dest.join === "settle");
+		});
+	if (absorbedBySettleJoin) {
+		// Read-only branch feeding exclusively into a `join: "settle"` node: mark this branch terminal `"failed"`
+		// instead of blocking the entire workflow, skip outgoing edges, and let the settle join converge once all siblings finish.
+		cur.state = "failed";
+		cur.verdict = "fail";
+		cur.blockReason = input.reason;
+		cur.updatedAt = now;
+		finalizeNodeAttempt(cur, input.taskId, {
+			status: "failed",
+			finishedAt: now,
+			executor,
+			deliverablePath: cur.outputPath,
+		});
+		skipOutgoing(wf, cur.id);
+		if (ctx) advanceInLock(ctx, wf, fx);
+		return {
+			wf: { id: wf.id, owner: wf.owner, ownerDepartment: wf.ownerDepartment },
+			senderName: executor,
+			absorbedBySettle: true,
+		};
+	}
 	cur.state = "blocked";
 	cur.blockReason = input.reason;
 	cur.updatedAt = now;

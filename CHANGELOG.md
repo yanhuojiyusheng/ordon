@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Structured workflow delivery (`outputSchema` + `deliver.data`) and best-effort fan-in (`join: "settle"`)**:
+  - `create_wf` Agent nodes (and reusable `presets`) now accept an optional `outputSchema` (object-rooted JSON Schema subset: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `oneOf`, `description`, validated at compile time), inject `[OUTPUT SCHEMA]` into the dispatched task prompt, validate M13-redacted `deliver({ data })` in-turn before persistence, pipe compact JSON downstream, and expose `node.outputData` directly in `get_wf({ format: "json" })` for live and archived workflows.
+  - `{ join: "settle" }` adds best-effort fan-in convergence: waits for every incoming branch to finish, absorbs read-only branch failures without blocking the workflow, passes as long as at least 1 incoming branch succeeded (annotating failed siblings), and fails cleanly only when all incoming branches fail.
+
 ### Changed
 
 - **First-class Windows CI lane, docs-only PR fast lane, and clean-worktree CI guard**: Added a sharded `windows-latest` job (`pnpm test:windows-os` + Windows `build` / `check:strip-types` / `verify:pack` / `role-probe`) to `.github/workflows/ci.yml` (bumping the aggregate gate to `All required checks pass (v2)` via `scripts/ci/required-results.mjs`), added a fail-open PR path classifier (`scripts/ci/classify-changes.mjs`) so docs-only PRs skip heavy test shards while keeping zero-dep hygiene/docs/version checks active, added `.github/actions/check-clean-worktree` across Linux/Windows/macOS jobs, and hardened `scripts/build.mjs`, `scripts/verify-release-pack.mjs`, and OS test runners for native Windows Node 22/24 spawning.

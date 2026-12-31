@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
+import { normalizeStructuredDeliverableData } from "./output-schema.ts";
 import { clipText, readRegularFileDetailedSync, readRegularFileSync, redactCommandSecrets } from "./report.ts";
 
 /** Hard character cap on the rendered Markdown body of a deliverable (excluding framework metadata header). */
@@ -249,6 +250,8 @@ export interface DeliverableFields {
 	remainingIssues?: string;
 	/** Optional addressable named fragments referenceable individually via `refs` (`wf-xxx#<id>`). */
 	items?: DeliverableItem[];
+	/** Optional structured JSON object (validated against node `outputSchema` when declared). */
+	data?: Record<string, unknown>;
 }
 
 /** Raw input accepted by `validateDeliverable` / `normalizeDeliverableFields` (supports both concise strings and structured arrays). */
@@ -266,6 +269,7 @@ export interface DeliverableInput {
 	noKnownRisks?: boolean;
 	remainingIssues?: string | readonly string[];
 	items?: readonly DeliverableItemInput[];
+	data?: Record<string, unknown>;
 }
 
 /** Compact, conclusion-first decision snapshot persisted on `AssignedTaskRecord` for zero-IO `[ACCEPT]` cards. */
@@ -475,6 +479,8 @@ export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFi
 	const noKnownRisks = !risks && (risksNorm.explicitEmptyArray || raw.noKnownRisks === true) ? true : undefined;
 	const remainingIssues = cleanStringOrBulletList(raw.remainingIssues).text;
 	const items = cleanDeliverableItemsLenient(raw.items);
+	const dataRes = normalizeStructuredDeliverableData(raw.data);
+	const data = dataRes.ok ? dataRes.data : undefined;
 	return {
 		summary,
 		...(verdict !== undefined ? { verdict } : {}),
@@ -489,6 +495,7 @@ export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFi
 		...(noKnownRisks ? { noKnownRisks: true } : {}),
 		...(remainingIssues !== undefined ? { remainingIssues } : {}),
 		...(items !== undefined ? { items } : {}),
+		...(data !== undefined ? { data } : {}),
 	};
 }
 
@@ -509,6 +516,7 @@ export function renderDeliverableBody(rawFields: DeliverableInput): string {
 		["Risks", fields.risks],
 		["Remaining Issues", fields.remainingIssues],
 		["Items", renderDeliverableItemsSection(fields.items)],
+		["Data", fields.data ? `\`\`\`json\n${JSON.stringify(fields.data, null, 2)}\n\`\`\`` : undefined],
 	];
 	const parts: string[] = [];
 	for (const [heading, content] of sections) {
@@ -626,6 +634,10 @@ export function validateDeliverable(
 	const itemsCheck = cleanDeliverableItemsStrict(raw.items);
 	if (!itemsCheck.ok) {
 		return itemsCheck;
+	}
+	const dataCheck = normalizeStructuredDeliverableData(raw.data);
+	if (!dataCheck.ok) {
+		return { ok: false, error: dataCheck.error };
 	}
 	const fields = normalizeDeliverableFields(raw);
 

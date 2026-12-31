@@ -974,6 +974,7 @@ export function buildUpstreamPipeBlock(
 		let summaryText = "";
 		let absPath: string | undefined;
 		let upstreamWs: GraphWorkspaceRef | undefined;
+		let upstreamData: Record<string, unknown> | undefined;
 		if (up) {
 			const who = up.assignedMember ? host.codenameOf(up.assignedMember) : up.target;
 			label = `${up.id} (${up.kind}${who ? ` · ${who}` : ""}${up.taskId ? ` · ${up.taskId}` : ""})`;
@@ -981,6 +982,7 @@ export function buildUpstreamPipeBlock(
 			summaryText = up.outputSummary?.trim() ?? "";
 			absPath = resolveAbsPath(host, up.outputPath);
 			upstreamWs = up.workspace;
+			upstreamData = up.outputData;
 		} else {
 			const ext = lookupExternalSource(host, edge.from, wfHistoryMap, taskHistoryMap);
 			if (ext.liveWf) {
@@ -992,14 +994,16 @@ export function buildUpstreamPipeBlock(
 					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
 					absPath = resolveAbsPath(host, refNode.outputPath);
 					upstreamWs = refNode.workspace ?? ext.liveWf.workspace;
+					upstreamData = refNode.outputData;
 				} else {
 					label = `${ext.liveWf.id}${ext.liveWf.name ? ` (${ext.liveWf.name})` : ""}`;
 					const lastOut = ext.liveWf.outputNodes
 						.map((nid) => ownNode(ext.liveWf!, nid))
-						.find((n) => n?.outputSummary || n?.outputPath);
+						.find((n) => n?.outputSummary || n?.outputPath || n?.outputData);
 					summaryText = lastOut?.outputSummary ?? "";
 					absPath = resolveAbsPath(host, lastOut?.outputPath);
 					upstreamWs = ext.liveWf.workspace ?? lastOut?.workspace;
+					upstreamData = lastOut?.outputData;
 				}
 			} else if (ext.histWf) {
 				const refNode = edge.ref ? ext.histWf.nodeSummary.find((n) => n.id === edge.ref) : undefined;
@@ -1010,12 +1014,17 @@ export function buildUpstreamPipeBlock(
 					summaryText = refNode.deliverableBrief?.summary ?? refNode.outputSummary ?? "";
 					absPath = resolveAbsPath(host, refNode.outputPath);
 					upstreamWs = refNode.workspace ?? ext.histWf.workspace;
+					upstreamData = refNode.outputData;
 				} else {
 					label = `${ext.histWf.id}${ext.histWf.name ? ` (${ext.histWf.name})` : ""}`;
-					const lastOut = ext.histWf.nodeSummary.slice().reverse().find((n) => n.outputSummary || n.outputPath);
+					const lastOut = ext.histWf.nodeSummary
+						.slice()
+						.reverse()
+						.find((n) => n.outputSummary || n.outputPath || n.outputData);
 					summaryText = lastOut?.outputSummary ?? "";
 					absPath = resolveAbsPath(host, lastOut?.outputPath);
 					upstreamWs = ext.histWf.workspace ?? lastOut?.workspace;
+					upstreamData = lastOut?.outputData;
 				}
 			} else if (ext.liveTask) {
 				label = `${ext.liveTask.taskId} (${host.codenameOf(ext.liveTask.target)})`;
@@ -1042,6 +1051,9 @@ export function buildUpstreamPipeBlock(
 			else if (summaryText) lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
 		} else if (summaryText) {
 			lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
+		}
+		if (upstreamData) {
+			lines.push(`  data: ${clipText(JSON.stringify(upstreamData), 1_500, "…")}`);
 		}
 		if (absPath) lines.push(`  deliverable: ${absPath}`);
 		entries.push(lines.join("\n"));
@@ -2316,7 +2328,7 @@ export function computeConcurrentPreviewGroups(
 					? 1
 					: node?.join === undefined || node.join === "all"
 						? totalInputs
-						: node.join === "any"
+						: node.join === "any" || node.join === "settle"
 							? 1
 							: Math.min(totalInputs, Math.max(1, Math.floor(node.join)));
 				const threshold = totalInputs - requiredCount + 1;
