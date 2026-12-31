@@ -48,3 +48,6 @@ jobs:
 
       - name: Run targeted macOS/POSIX portability suite
         run: pnpm test:macos-os
+
+      - name: Check clean worktree
+        uses: ./.github/actions/check-clean-worktree

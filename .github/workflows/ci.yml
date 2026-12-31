@@ -1,11 +1,18 @@
 name: CI
 
-# Fast/slow split with a single versioned aggregate gate (`All required checks pass (v1)`):
-# - `static-and-build`: bare-checkout hygiene + typecheck + lint + docs + strip-types + build + pack + offline probes
-#   in ONE job (`!cancelled()` per step so one failure never masks another).
+# Fast/slow split with docs-only PR fast lane, first-class Windows lane, clean-worktree guard,
+# and a single versioned aggregate gate (`All required checks pass (v2)`):
+# - `detect`: fail-open PR path classifier (`scripts/ci/classify-changes.mjs`) so docs-only PRs skip
+#   heavy test shards while still enforcing bare-checkout hygiene, docs contracts, and version sync.
+# - `static-and-build`: zero-dep repo guards (hygiene, docs, version) run first even on docs-only PRs,
+#   then install + typecheck + lint + strip-types + build + pack + offline probes on code changes
+#   (`!cancelled()` per step so one failure never masks another).
 # - `unit`: Linux full Vitest suite across Node 22 & 24, sharded 2 ways with `fail-fast: false`.
-# - `all-checks-pass`: single required check for branch protection; bump the `(vN)` suffix whenever a new
-#   required job is added so stale greens on open PRs cannot bypass it.
+# - `windows-os`: first-class Windows (`windows-latest`, Node 24) build + strip-types + release pack +
+#   role probe + curated Windows portability suite (`pnpm test:windows-os`, sliced 2 ways with
+#   `PI_UNIT_WORKERS=2` to avoid NTFS/Defender contention).
+# - `all-checks-pass`: single required check for branch protection (`scripts/ci/required-results.mjs`);
+#   bump the `(vN)` suffix whenever a new required job is added so stale greens on open PRs cannot bypass it.
 # (macOS/POSIX portability tests run independently in `.github/workflows/macos.yml` so hosted macOS runner
 #  provisioning delays never block the primary CI gate.)
 #
@@ -25,18 +32,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  detect:
+    name: Detect affected areas
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
+      - name: Classify changed paths
+        id: classify
+        run: node scripts/ci/classify-changes.mjs
+
   static-and-build:
     name: Static, build & release pack
+    needs: detect
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-
-      - name: Bare-checkout repository hygiene
-        if: ${{ !cancelled() }}
-        run: node scripts/check-repo-hygiene.mjs
 
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
@@ -47,12 +71,27 @@ jobs:
           node-version: '24'
           cache: pnpm
 
+      # Zero-dependency repo guards run first, even on docs-only PRs, and never mask each other.
+      - name: Bare-checkout repository hygiene
+        if: ${{ !cancelled() }}
+        run: node scripts/check-repo-hygiene.mjs
+
+      - name: Docs & prompt contracts
+        if: ${{ !cancelled() }}
+        run: node scripts/check-docs.mjs
+
+      - name: Verify version metadata
+        if: ${{ !cancelled() }}
+        run: node scripts/sync-version.mjs --check
+
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' }}
         with:
           python-version: '3.12'
 
       - name: Install dependencies
         id: install
+        if: ${{ !cancelled() && needs.detect.outputs.code == 'true' }}
         uses: ./.github/actions/retry
         with:
           command: pnpm install --frozen-lockfile
@@ -65,18 +104,14 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm lint
 
-      - name: Docs & prompt contracts
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pnpm check:docs
-
       - name: Strip-types direct-run gate
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm check:strip-types
 
-      - name: Build dist & verify version metadata
+      - name: Build dist
         id: build
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: pnpm build && pnpm version:check
+        run: pnpm build
 
       - name: Smoke-test dist/rack & verify npm pack tarball
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -94,8 +129,14 @@ jobs:
           python3 scripts/e2e-tui.py --selfcheck
           python3 scripts/e2e-tui.py --preflight
 
+      - name: Check clean worktree
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/check-clean-worktree
+
   unit:
     name: Unit tests (ubuntu, node ${{ matrix.node }}, shard ${{ matrix.shard }}/2)
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -128,34 +169,77 @@ jobs:
       - name: Run Vitest shard ${{ matrix.shard }}/2
         run: pnpm exec vitest run --configLoader native --shard=${{ matrix.shard }}/2
 
+      - name: Check clean worktree
+        uses: ./.github/actions/check-clean-worktree
+
+  windows-os:
+    name: Windows portability (windows-latest, node 24, shard ${{ matrix.shard }}/2)
+    needs: detect
+    if: needs.detect.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 10.34.9
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: pnpm install --frozen-lockfile
+
+      - name: Build, strip-types, release pack & role probe on Windows
+        if: matrix.shard == 1
+        shell: bash
+        run: |
+          pnpm build
+          pnpm check:strip-types
+          pnpm verify:pack
+          node scripts/role-probe.mjs --selfcheck
+
+      - name: Run Windows portability suite (shard ${{ matrix.shard }}/2)
+        shell: bash
+        env:
+          # Windows runner concurrency above 2 triggers NTFS/Defender contention under parallel SQLite/git tests.
+          PI_UNIT_WORKERS: '2'
+        run: pnpm test:windows-os -- --shard=${{ matrix.shard }}/2
+
+      - name: Check clean worktree
+        uses: ./.github/actions/check-clean-worktree
+
   all-checks-pass:
-    name: All required checks pass (v1)
-    needs: [static-and-build, unit]
+    name: All required checks pass (v2)
+    needs: [detect, static-and-build, unit, windows-os]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/ci/required-results.mjs
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+
       - name: Evaluate required CI jobs
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          node --input-type=module -e '
-            import { appendFileSync } from "node:fs";
-            const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
-            const entries = Object.entries(needs);
-            const lines = ["### CI Gate Summary", "", "| Job | Result |", "| --- | --- |"];
-            const bad = [];
-            for (const [name, info] of entries) {
-              const result = info?.result ?? "unknown";
-              lines.push(`| ${name} | ${result} |`);
-              if (result !== "success") bad.push(`${name}=${result}`);
-            }
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n", "utf8");
-            }
-            console.log(lines.join("\n"));
-            if (entries.length === 0 || bad.length > 0) {
-              console.error(`Required CI gate failed: ${bad.join(", ") || "no jobs evaluated"}`);
-              process.exit(1);
-            }
-          '
+          CODE_LANE: ${{ needs.detect.outputs.code }}
+        run: node scripts/ci/required-results.mjs

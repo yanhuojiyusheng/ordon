@@ -12,7 +12,10 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { checkRepoHygiene, MAX_TRACKED_BLOB_BYTES } from "../../scripts/check-repo-hygiene.mjs";
+import { classifyChanges, isDocsOnlyPath } from "../../scripts/ci/classify-changes.mjs";
+import { evaluateRequiredResults } from "../../scripts/ci/required-results.mjs";
 import { MACOS_OS_TEST_FILES } from "../../scripts/test-macos-os.mjs";
+import { WINDOWS_OS_TEST_FILES } from "../../scripts/test-windows-os.mjs";
 import { trackTempDir } from "../helpers/fixture.ts";
 
 const repoRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -127,18 +130,24 @@ describe("GitHub Actions workflow contracts", () => {
 		const jobIds = parseTopLevelJobIds(ci);
 		expect(jobIds).toContain("all-checks-pass");
 		const requiredSiblings = jobIds.filter((id) => id !== "all-checks-pass");
-		expect(requiredSiblings).toEqual(["static-and-build", "unit"]);
+		expect(requiredSiblings).toEqual(["detect", "static-and-build", "unit", "windows-os"]);
 		const gateBlock = ci.slice(ci.indexOf("  all-checks-pass:"));
 		expect(gateBlock).toContain("if: always()");
+		expect(gateBlock).toContain("scripts/ci/required-results.mjs");
 		for (const sibling of requiredSiblings) {
 			expect(gateBlock, `all-checks-pass must depend on ${sibling}`).toContain(sibling);
 		}
+		expect(ci).toContain("scripts/ci/classify-changes.mjs");
+		expect(ci).toContain("runs-on: windows-latest");
+		expect(ci).toContain("pnpm test:windows-os");
+		expect(ci).toContain("./.github/actions/check-clean-worktree");
 
-		// Dedicated macOS portability workflow runs pnpm test:macos-os with retry on install.
+		// Dedicated macOS portability workflow runs pnpm test:macos-os with retry on install and clean-worktree guard.
 		expect(parseTopLevelJobIds(macos)).toEqual(["macos-os"]);
 		expect(macos).toContain("runs-on: macos-latest");
 		expect(macos).toContain("pnpm test:macos-os");
 		expect(macos).toContain("./.github/actions/retry");
+		expect(macos).toContain("./.github/actions/check-clean-worktree");
 
 		// Both ci.yml and publish.yml delegate dist/rack + tarball verification to the single shared script.
 		for (const [label, body] of [
@@ -168,12 +177,80 @@ describe("GitHub Actions workflow contracts", () => {
 		}
 	});
 
-	it("keeps the macOS OS portability suite list non-empty, unique, and pointing to real test files", () => {
+	it("keeps the macOS and Windows OS portability suite lists non-empty, unique, and pointing to real test files", () => {
 		expect(MACOS_OS_TEST_FILES.length).toBeGreaterThanOrEqual(20);
 		expect(new Set(MACOS_OS_TEST_FILES).size).toBe(MACOS_OS_TEST_FILES.length);
 		for (const rel of MACOS_OS_TEST_FILES) {
 			expect(existsSync(resolve(repoRoot, rel)), `missing macOS OS test file: ${rel}`).toBe(true);
 		}
+
+		expect(WINDOWS_OS_TEST_FILES.length).toBeGreaterThanOrEqual(20);
+		expect(new Set(WINDOWS_OS_TEST_FILES).size).toBe(WINDOWS_OS_TEST_FILES.length);
+		for (const rel of WINDOWS_OS_TEST_FILES) {
+			expect(existsSync(resolve(repoRoot, rel)), `missing Windows OS test file: ${rel}`).toBe(true);
+		}
+	});
+
+	it("classifies docs-only PRs vs code/CI changes fail-open and evaluates aggregate gate results strictly", () => {
+		expect(isDocsOnlyPath("README.md")).toBe(true);
+		expect(isDocsOnlyPath("docs/guide.md")).toBe(true);
+		expect(isDocsOnlyPath("CHANGELOG.md")).toBe(true);
+		expect(isDocsOnlyPath("src/index.ts")).toBe(false);
+		expect(isDocsOnlyPath(".github/workflows/ci.yml")).toBe(false);
+
+		expect(classifyChanges({ eventName: "push", changedFiles: ["README.md"] }).code).toBe(true);
+		expect(classifyChanges({ eventName: "pull_request", changedFiles: null }).code).toBe(true);
+		expect(classifyChanges({ eventName: "pull_request", changedFiles: [] }).code).toBe(true);
+		expect(classifyChanges({ eventName: "pull_request", changedFiles: ["README.md", "docs/arch.md"] }).code).toBe(false);
+		expect(classifyChanges({ eventName: "pull_request", changedFiles: ["README.md", "scripts/build.mjs"] }).code).toBe(true);
+
+		// Code lane requires every job to succeed (even skipped code jobs fail closed).
+		expect(
+			evaluateRequiredResults(
+				{
+					detect: { result: "success" },
+					"static-and-build": { result: "success" },
+					unit: { result: "success" },
+					"windows-os": { result: "success" },
+				},
+				true,
+			).ok,
+		).toBe(true);
+		expect(
+			evaluateRequiredResults(
+				{
+					detect: { result: "success" },
+					"static-and-build": { result: "success" },
+					unit: { result: "success" },
+					"windows-os": { result: "skipped" },
+				},
+				true,
+			).ok,
+		).toBe(false);
+
+		// Docs-only lane allows skipped code jobs while still requiring detect + static-and-build and failing on any failure.
+		expect(
+			evaluateRequiredResults(
+				{
+					detect: { result: "success" },
+					"static-and-build": { result: "success" },
+					unit: { result: "skipped" },
+					"windows-os": { result: "skipped" },
+				},
+				false,
+			).ok,
+		).toBe(true);
+		expect(
+			evaluateRequiredResults(
+				{
+					detect: { result: "success" },
+					"static-and-build": { result: "failure" },
+					unit: { result: "skipped" },
+					"windows-os": { result: "skipped" },
+				},
+				false,
+			).ok,
+		).toBe(false);
 	});
 });
 

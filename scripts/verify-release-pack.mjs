@@ -161,10 +161,12 @@ export function validateTarballPaths(paths, rootDir = root) {
 }
 
 export function verifyTarball(rootDir = root) {
-	const raw = execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], {
+	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+	const raw = execFileSync(npmCmd, ["pack", "--dry-run", "--ignore-scripts", "--json"], {
 		cwd: rootDir,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "inherit"],
+		...(process.platform === "win32" ? { shell: true } : {}),
 		env: {
 			...process.env,
 			npm_config_cache: process.env.npm_config_cache || join(tmpdir(), "ordon-npm-pack-cache"),

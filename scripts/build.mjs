@@ -14,10 +14,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = join(root, "dist");
 const srcPrompts = join(root, "src", "prompts");
 const distPrompts = join(distDir, "prompts");
-const tscBin = join(root, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
+const tscEntry = join(root, "node_modules", "typescript", "bin", "tsc");
 
 rmSync(distDir, { recursive: true, force: true });
-execFileSync(tscBin, ["-p", join(root, "tsconfig.build.json")], {
+execFileSync(process.execPath, [tscEntry, "-p", join(root, "tsconfig.build.json")], {
 	cwd: root,
 	stdio: "inherit",
 });

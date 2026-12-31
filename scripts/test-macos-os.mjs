@@ -65,8 +65,8 @@ if (isMain) {
 		console.error(`test-macos-os: FAIL: missing listed OS test file(s): ${missing.join(", ")}`);
 		process.exit(1);
 	}
-	const vitestBin = resolve(rootDir, "node_modules", ".bin", process.platform === "win32" ? "vitest.cmd" : "vitest");
-	const res = spawnSync(vitestBin, ["run", "--configLoader", "native", ...MACOS_OS_TEST_FILES], {
+	const vitestEntry = resolve(rootDir, "node_modules", "vitest", "vitest.mjs");
+	const res = spawnSync(process.execPath, [vitestEntry, "run", "--configLoader", "native", ...MACOS_OS_TEST_FILES], {
 		cwd: rootDir,
 		stdio: "inherit",
 		env: process.env,
