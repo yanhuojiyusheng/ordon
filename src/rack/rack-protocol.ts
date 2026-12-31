@@ -1513,6 +1513,10 @@ export function checkPostDoneToolCall(
 ): { block: true; reason: string; terminate: true } | undefined {
 	if (!sealedTaskId) return undefined;
 	const toolName = record.toolName?.trim() || "more tools";
+	// Pure read-only `get_wf` batched alongside `deliver` in the same assistant turn has zero side effects and does
+	// not keep the turn open (`shouldFinishTurnEarly` still ends the turn right after the batch), so let it run
+	// cleanly instead of surfacing a spurious `isError`.
+	if (toolName === "get_wf") return undefined;
 	return {
 		block: true,
 		reason: `Task ${sealedTaskId} was already submitted via deliver; do not call ${toolName} — this turn is terminating now so your superior can review and merge.`,

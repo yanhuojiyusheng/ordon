@@ -11,6 +11,7 @@ import { createGetWfTool } from "../../src/tools/boss/get-wf.js";
 import { createMemberGetWfTool } from "../../src/tools/member/get-wf.js";
 import { appendWorkflowHistory, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
+import { appendTaskHistory } from "../../src/workflow/task-history.js";
 import { writeTaskLedger } from "../../src/workflow/task-store.js";
 import { recordTaskVerification } from "../../src/workflow/verification-store.js";
 import { formatPoolHeldBySummary, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.js";
@@ -1557,7 +1558,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 		expect(held).not.toContain("running bg_task");
 	});
 
-	it("allows reviewers and non-independent explorers to read same-tier archived workflows while isolating active independent explorers and cross-dept scopes", async () => {
+	it("allows reviewers and explorers to read archived workflows across their superior subtree, allows independent explorers to read referenced archived wfIds, and resolves closed t-* step tasks", async () => {
 		const dir = initRepo();
 		const paths = ordonPaths(dir);
 		ensureDirs(paths);
@@ -1568,6 +1569,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			{ name: "w_root", codename: "Ada", role: "worker", department: "" },
 			{ name: "mgr_eng", codename: "Lead", role: "manager", department: "eng" },
 			{ name: "rev_eng", codename: "Kai", role: "reviewer", department: "eng" },
+			{ name: "mgr_qa", codename: "QALead", role: "manager", department: "qa" },
 		]);
 		saveTeam(paths, team);
 
@@ -1604,20 +1606,59 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			finishedAt: now - 1_000,
 			nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1, outputSummary: "Fixed eng bug" }],
 		});
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-arch-qa",
+			name: "QA archived fix",
+			owner: "mgr_qa",
+			ownerDepartment: "qa",
+			status: "completed",
+			round: 1,
+			reworkCount: 0,
+			nodeCount: 1,
+			edgeCount: 0,
+			contributors: [],
+			createdAt: now - 5_000,
+			finishedAt: now - 1_000,
+			nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1, outputSummary: "Fixed qa bug" }],
+		});
+		appendTaskHistory(paths, {
+			version: 1,
+			taskId: "t-closed-eng-1",
+			target: "w_root",
+			targetLabel: "Ada",
+			department: "eng",
+			assigner: "mgr_eng",
+			assignerLabel: "Lead",
+			assignerDepartment: "eng",
+			parentTaskId: "wf-arch-eng",
+			title: "Closed eng step",
+			text: "Fix eng issue",
+			outcome: "done",
+			summary: "Merged eng step cleanly",
+			createdAt: now - 4_000,
+			finishedAt: now - 1_000,
+			durationMs: 3_000,
+			closedBy: "mgr_eng",
+			closedByLabel: "Lead",
+		});
 
-		// 1) Boss-direct reviewer reads Boss archived wf, but is blocked from eng archived wf with an explicit scope error.
+		// 1) Boss-direct reviewer & explorer read both Boss root and child-department archived workflows (Boss's subtree).
 		expect(readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "wf-arch-root")).toContain("Root archived fix");
-		expect(readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "wf-arch-eng")).toContain("outside your visibility scope");
+		expect(readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "wf-arch-eng")).toContain("Eng archived fix");
+		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-root")).toContain("Root archived fix");
+		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-eng")).toContain("Eng archived fix");
 
-		// 2) Eng reviewer reads eng archived wf, but is blocked from Boss archived wf.
+		// 2) Eng reviewer reads eng archived wf, but is still blocked from Boss root & sibling qa archived wfs.
 		expect(readMemberTasksFromDisk(paths.root, "rev_eng", "reviewer", "wf-arch-eng")).toContain("Eng archived fix");
 		expect(readMemberTasksFromDisk(paths.root, "rev_eng", "reviewer", "wf-arch-root")).toContain("outside your visibility scope");
+		expect(readMemberTasksFromDisk(paths.root, "rev_eng", "reviewer", "wf-arch-qa")).toContain("outside your visibility scope");
 
 		// 3) Ordinary worker stays blocked from archived workflows it does not own.
 		expect(readMemberTasksFromDisk(paths.root, "w_root", "worker", "wf-arch-root")).toContain("outside your visibility scope");
 
-		// 4) Non-independent explorer reads same-tier archived wf; once holding an active `independent: true` task it is strictly isolated.
-		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-root")).toContain("Root archived fix");
+		// 4) Active `independent: true` explorer stays isolated from unmentioned archived workflows,
+		//    while archived workflow ids explicitly referenced in its task contract are readable.
 		writeTaskLedger(
 			paths,
 			new Map([
@@ -1628,7 +1669,7 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 						target: "exp_root",
 						assigner: "boss",
 						assignerLabel: "boss",
-						text: "Clean-room acceptance",
+						text: "Clean-room audit of merged changes in worktrees/wf-arch-eng",
 						reportPath: "",
 						state: "active",
 						readOnly: true,
@@ -1639,10 +1680,20 @@ describe("get_wf codemode read-only data plane (wfIds + include: deliverables, d
 			]),
 		);
 		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-root")).toContain("outside your visibility scope");
+		expect(readMemberTasksFromDisk(paths.root, "exp_root", "explorer", "wf-arch-eng")).toContain("Eng archived fix");
+
+		// 5) Closed `t-*` step task lookup returns a clean closed summary instead of "No unclosed tasks you can view".
+		const closedForRev = readMemberTasksFromDisk(paths.root, "rev_root", "reviewer", "t-closed-eng-1");
+		expect(closedForRev).toContain("[TASK t-closed-eng-1] (closed · done)");
+		expect(closedForRev).toContain("Merged eng step cleanly");
+		const closedForSelf = readMemberTasksFromDisk(paths.root, "w_root", "worker", "t-closed-eng-1");
+		expect(closedForSelf).toContain("[TASK t-closed-eng-1] (closed · done)");
 
 		const rt = new OrdonRuntime({ cwd: dir, deliverToBoss: () => true, idleCoalesceMs: 0 });
 		runtimes.push(rt);
 		expect(rt.getWfText("rev_root", { wfId: "wf-arch-root", deliverables: true })).toContain("Root archived fix");
+		expect(rt.getWfText("exp_root", { wfId: "wf-arch-eng" })).toContain("Eng archived fix");
+		expect(rt.getWfText("exp_root", { wfId: "wf-arch-root" })).toContain("outside your visibility scope");
 		expect(rt.getWfText("exp_root", { wfId: "wf-arch-root" })).toContain("outside your visibility scope");
 	});
 });

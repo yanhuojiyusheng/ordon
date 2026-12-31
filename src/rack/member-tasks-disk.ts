@@ -105,6 +105,9 @@ interface DiskHistoryParent {
 	target?: string;
 	assigner?: string;
 	assignerLabel?: string;
+	assignerDepartment?: string;
+	workflowId?: string;
+	parentTaskId?: string;
 	title?: string;
 	text?: string;
 	outcome?: string;
@@ -533,6 +536,9 @@ function parseDiskTaskHistoryLinesInto(
 			target: typeof parsed.target === "string" ? parsed.target : undefined,
 			assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
 			assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
+			assignerDepartment: typeof parsed.assignerDepartment === "string" ? parsed.assignerDepartment : undefined,
+			workflowId: typeof parsed.workflowId === "string" ? parsed.workflowId : undefined,
+			parentTaskId: typeof parsed.parentTaskId === "string" ? parsed.parentTaskId : undefined,
 			title: typeof parsed.title === "string" ? parsed.title : undefined,
 			text: typeof parsed.text === "string" ? parsed.text : undefined,
 			outcome: typeof parsed.outcome === "string" ? parsed.outcome : undefined,

@@ -34,9 +34,48 @@ export interface WorkflowVisibilityLike extends WorkflowOwnerLike {
 }
 
 export interface ArchivedWorkflowVisibilityLike extends WorkflowOwnerLike {
+	id?: string;
 	contributors?: readonly string[];
 	nodeSummary?: ReadonlyArray<{ assignedMember?: string }>;
 	topology?: { nodes?: Record<string, { target?: string }> };
+}
+
+const REFERENCED_WF_ID_RE = /\bwf-[a-z0-9][a-z0-9-]{2,}\b/gi;
+
+/** Extract lowercased `wf-*` identifiers referenced in task prompts/titles/links for clean-room audit scoping. */
+export function extractReferencedWfIds(texts: Iterable<string | undefined | null>): Set<string> {
+	const ids = new Set<string>();
+	for (const text of texts) {
+		if (typeof text !== "string" || !text) continue;
+		REFERENCED_WF_ID_RE.lastIndex = 0;
+		for (const match of text.matchAll(REFERENCED_WF_ID_RE)) {
+			ids.add(match[0].toLowerCase());
+		}
+	}
+	return ids;
+}
+
+/**
+ * Whether `dept` belongs to `ancestorDept`'s subtree:
+ * - `ancestorDept === ""` (Boss root) covers root and every department;
+ * - otherwise `dept === ancestorDept` or walking `parentDepartment` from `dept` reaches `ancestorDept`.
+ */
+export function isDeptInSubtree(team: TeamLike, dept: string, ancestorDept: string): boolean {
+	const target = dept.trim();
+	const ancestor = ancestorDept.trim();
+	if (!ancestor) return true;
+	if (!target) return false;
+	if (target === ancestor) return true;
+	const byName = new Map(normalizeDepts(team).map((d) => [d.name, d.parent]));
+	const seen = new Set<string>([target]);
+	let cur = byName.get(target) ?? "";
+	while (cur) {
+		if (cur === ancestor) return true;
+		if (seen.has(cur)) break;
+		seen.add(cur);
+		cur = byName.get(cur) ?? "";
+	}
+	return false;
 }
 
 export interface ActorReadScope {
@@ -153,7 +192,7 @@ export function computeActorReadScope(
 	team: TeamLike,
 	actor: string,
 	explicitRole?: string,
-	options?: { hasActiveIndependentTask?: boolean },
+	options?: { hasActiveIndependentTask?: boolean; referencedWfIds?: ReadonlySet<string> },
 ): ActorReadScope {
 	const isBoss = actor === "boss";
 	const selfMeta = isBoss ? undefined : team.members?.[actor];
@@ -198,11 +237,17 @@ export function computeActorReadScope(
 
 	const canViewArchivedWorkflow = (wf: ArchivedWorkflowVisibilityLike): boolean => {
 		if (canOwnWorkflow(wf)) return true;
-		// Allow reviewers (and non-independent explorers) to inspect archived workflows in their direct superior's tier
-		// so post-merge follow-up audits stay on `get_wf`; active clean-room `independent: true` explorers remain isolated.
-		if (role === "reviewer" || (role === "explorer" && options?.hasActiveIndependentTask !== true)) {
+		// Reviewers and explorers can read archived workflows within their direct superior's subtree
+		// (Boss-direct covers root + child departments; department staff cover their own department + sub-departments,
+		// never upward or across sibling departments). Active clean-room `independent: true` explorers remain isolated
+		// except for archived workflow ids explicitly referenced in their task contract.
+		if (role === "reviewer" || role === "explorer") {
+			if (role === "explorer" && options?.hasActiveIndependentTask === true) {
+				const wfId = typeof wf.id === "string" ? wf.id.trim().toLowerCase() : "";
+				if (!wfId || !options.referencedWfIds?.has(wfId)) return false;
+			}
 			const dept = (wf.ownerDepartment ?? "").trim();
-			return dept === ownerDept;
+			return isDeptInSubtree(team, dept, ownerDept);
 		}
 		return false;
 	};

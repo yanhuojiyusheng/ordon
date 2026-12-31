@@ -318,7 +318,10 @@ it("rack post-done seal: non-escalated sole-task report(done) defers emission an
 	expect(blocked?.reason).toContain("t-1");
 	expect(blocked?.reason).toContain("bash");
 
-	// Every follow-up tool call after a sole-task deliver (including compress and duplicate deliver) is hard-blocked with terminate: true.
+	// Pure read-only `get_wf` batched alongside `deliver` in the same assistant turn is allowed without a spurious isError.
+	expect(checkPostDoneToolCall("t-1", { toolName: "get_wf" })).toBeUndefined();
+
+	// Every follow-up mutating/side-effecting tool call after a sole-task deliver (including compress and duplicate deliver) is hard-blocked with terminate: true.
 	for (const forbidden of ["bash", "edit", "write", "read", "plan", "deliver", "report", "talk", "wait", "compress", "decompress", "search_context"]) {
 		const verdict = checkPostDoneToolCall("t-1", { toolName: forbidden });
 		expect(verdict?.block, `${forbidden} must stay hard-blocked after deliver`).toBe(true);

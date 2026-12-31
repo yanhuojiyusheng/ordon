@@ -64,6 +64,7 @@ import { formatVerificationBlock } from "./verification.js";
 import {
 	classifyWorkflowStepRow,
 	computeActorReadScope,
+	extractReferencedWfIds,
 	resolveVisibleWorkflow,
 	synthesizeMemberExecution,
 } from "./wf-read-model.js";
@@ -1019,13 +1020,18 @@ function getWfJsonForHost(
 	const now = Date.now();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const isBoss = actor === "boss";
-	const hasActiveIndependentTask =
-		!isBoss &&
-		[...host.assignedTasks.values()].some(
-			(r) => r.target === actor && r.independent === true && (r.state === "active" || r.state === "queued"),
-		);
+	const actorOpenTasks = isBoss
+		? []
+		: [...host.assignedTasks.values()].filter(
+				(r) => r.target === actor && (r.state === "active" || r.state === "queued"),
+			);
+	const hasActiveIndependentTask = actorOpenTasks.some((r) => r.independent === true);
+	const referencedWfIds = hasActiveIndependentTask
+		? extractReferencedWfIds(actorOpenTasks.flatMap((r) => [r.text, r.title, r.followUpOf, r.reviewOf]))
+		: undefined;
 	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role, {
 		hasActiveIndependentTask,
+		...(referencedWfIds ? { referencedWfIds } : {}),
 	});
 	const ownerDept = actorScope.ownerDept;
 	const scope = {
@@ -1342,13 +1348,19 @@ export function getWfTextForHost(
 	}
 	const team = host.reload();
 	host.reloadAssignedTasks();
-	const hasActiveIndependentTask =
-		actor !== "boss" &&
-		[...host.assignedTasks.values()].some(
-			(r) => r.target === actor && r.independent === true && (r.state === "active" || r.state === "queued"),
-		);
+	const actorOpenTasks =
+		actor === "boss"
+			? []
+			: [...host.assignedTasks.values()].filter(
+					(r) => r.target === actor && (r.state === "active" || r.state === "queued"),
+				);
+	const hasActiveIndependentTask = actorOpenTasks.some((r) => r.independent === true);
+	const referencedWfIds = hasActiveIndependentTask
+		? extractReferencedWfIds(actorOpenTasks.flatMap((r) => [r.text, r.title, r.followUpOf, r.reviewOf]))
+		: undefined;
 	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role, {
 		hasActiveIndependentTask,
+		...(referencedWfIds ? { referencedWfIds } : {}),
 	});
 	const detail = normalizeGetWfDetail(params.detail);
 	const maxChars = normalizeGetWfMaxChars(params.maxChars);

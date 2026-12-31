@@ -87,6 +87,8 @@ import {
 	computeActorReadScope,
 	isMemberPausedFromDisk,
 	parsePauseStateJson,
+	extractReferencedWfIds,
+	isDeptInSubtree,
 	resolveVisibleWorkflow,
 	synthesizeMemberExecution,
 	type ActorReadScope,
@@ -1142,10 +1144,22 @@ export function readMemberTasksFromDisk(
 			r.waitingDependency !== true &&
 			(generation === undefined || r.generation === undefined || r.generation === generation),
 	);
-	const hasActiveIndependentTask = own.some(
-		(r) => r.independent === true && (r.state === "active" || r.state === "queued"),
-	);
-	const actorScope = computeActorReadScope(diskTeam, memberName, role, { hasActiveIndependentTask });
+	const ownActive = own.filter((r) => r.state === "active" || r.state === "queued");
+	const hasActiveIndependentTask = ownActive.some((r) => r.independent === true);
+	const referencedWfIds = hasActiveIndependentTask
+		? extractReferencedWfIds(
+				ownActive.flatMap((r) => [
+					typeof r.text === "string" ? r.text : undefined,
+					typeof r.title === "string" ? r.title : undefined,
+					typeof r.followUpOf === "string" ? r.followUpOf : undefined,
+					typeof r.reviewOf === "string" ? r.reviewOf : undefined,
+				]),
+			)
+		: undefined;
+	const actorScope = computeActorReadScope(diskTeam, memberName, role, {
+		hasActiveIndependentTask,
+		...(referencedWfIds ? { referencedWfIds } : {}),
+	});
 	const actingVacantDepts = actorScope.actingVacantDepts;
 	const delegated =
 		role === "manager" ? all.filter((r) => isDelegatedDiskTask(r, memberName, actingVacantDepts)) : [];
@@ -1432,6 +1446,44 @@ export function readMemberTasksFromDisk(
 				return withDiagnostics(
 					`[PARENT TASK ${pHist.taskId}] (direct parent task · finished ${pHist.outcome ?? "done"})\nTitle: ${pTitle}\nOwner: ${pHist.target ?? "boss"}\nAssigner: ${pHist.assignerLabel ?? pHist.assigner ?? "boss"}\n\n${pHist.text ?? ""}${summaryPart}`,
 				);
+			}
+		}
+
+		// Closed `t-*` step task lookup: render a concise read-only summary when the caller participated or holds
+		// manager/reviewer/explorer audit visibility in its subtree (instead of a misleading "No unclosed tasks" miss).
+		if (taskId.startsWith("t-")) {
+			const closed = findParentInHistory(ordonRoot, taskId);
+			if (closed) {
+				const closedOwner = typeof closed.target === "string" ? closed.target.trim() : "";
+				const closedAssigner = typeof closed.assigner === "string" ? closed.assigner.trim() : "";
+				const closedDept =
+					typeof closed.assignerDepartment === "string" ? closed.assignerDepartment.trim() : "";
+				const closedWf =
+					typeof closed.workflowId === "string" && closed.workflowId.trim()
+						? closed.workflowId.trim()
+						: typeof closed.parentTaskId === "string" && closed.parentTaskId.trim().startsWith("wf-")
+							? closed.parentTaskId.trim()
+							: "";
+				const canViewClosed =
+					closedOwner === memberName ||
+					closedAssigner === memberName ||
+					actorScope.isBoss ||
+					(actorScope.isManager && isDeptInSubtree(diskTeam, closedDept, actorScope.ownerDept)) ||
+					((role === "reviewer" || role === "explorer") &&
+						!(
+							role === "explorer" &&
+							hasActiveIndependentTask &&
+							(!closedWf || !referencedWfIds?.has(closedWf.toLowerCase()))
+						) &&
+						isDeptInSubtree(diskTeam, closedDept, actorScope.ownerDept));
+				if (canViewClosed) {
+					const cTitle = deriveTaskTitle(closed.title, String(closed.text ?? ""));
+					const wfLine = closedWf ? `\nWorkflow: ${closedWf}` : "";
+					const summaryPart = closed.summary ? `\n\n[Finish summary]\n${closed.summary}` : "";
+					return withDiagnostics(
+						`[TASK ${closed.taskId}] (closed · ${closed.outcome ?? "done"})\nTitle: ${cTitle}\nOwner: ${closedOwner || "?"}\nAssigner: ${closed.assignerLabel ?? closedAssigner ?? "boss"}${wfLine}${summaryPart}`,
+					);
+				}
 			}
 		}
 
