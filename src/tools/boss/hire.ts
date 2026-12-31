@@ -1,7 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
-import { DEFAULT_CONFIG } from "../../team/types.js";
 import { appendCompactCapacityLine } from "../../workflow/capacity.js";
 import type { OrdonRuntime } from "../../workflow/runtime.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
@@ -60,52 +59,6 @@ export function createHireTool(
 					: await runtime.hire(flattened.inputs);
 
 			let text = result.message;
-			const canCreateDept = (runtime.config?.maxDepartmentDepth ?? 1) >= 1;
-			const remindThreshold =
-				runtime.config?.directSpanRemindThreshold ?? DEFAULT_CONFIG.directSpanRemindThreshold;
-			const pooledNames = new Set(flattened.poolAttachments.flatMap((p) => p.hiredMembers));
-			const hiredPermanentDirect = flattened.inputs.some(
-				(m) => !m.department?.trim() && m.temporary !== true && !pooledNames.has(m.name.trim()),
-			);
-			const spanSummary =
-				result.ok && result.status === "admitted" && canCreateDept && remindThreshold > 0
-					? runtime.permanentDirectSpanSummary?.()
-					: undefined;
-			const standingPoolNames = new Set((spanSummary?.standingPools ?? []).map((p) => p.name));
-			const hiredIntoStandingDirectPool = flattened.poolAttachments.some(
-				(p) => p.hiredMembers.length > 0 && (spanSummary ? standingPoolNames.has(p.name.trim()) : p.temporary !== true),
-			);
-			if (
-				result.ok &&
-				result.status === "admitted" &&
-				canCreateDept &&
-				(hiredPermanentDirect || hiredIntoStandingDirectPool) &&
-				remindThreshold > 0
-			) {
-				const directMembers = spanSummary
-					? spanSummary.ungrouped.map((m) => m.name)
-					: (runtime.permanentDirectMembers?.() ?? runtime.directMembers?.() ?? []);
-				const directSpan = spanSummary?.spanCount ?? runtime.permanentDirectSpanCount?.() ?? directMembers.length;
-				const oversizedDirectPools = spanSummary?.oversizedDirectPools ?? [];
-				if (directSpan >= remindThreshold && (directMembers.length > 0 || oversizedDirectPools.length > 0)) {
-					const poolSpanUnits = spanSummary?.poolSpanUnits ?? 0;
-					const standingPoolsCount = spanSummary?.standingPoolsCount ?? 0;
-					const poolMemberCount = spanSummary?.poolMemberCount ?? 0;
-					const poolNote =
-						poolSpanUnits > 0
-							? `; includes ${poolSpanUnits} from ${standingPoolsCount} direct pool(s) [${poolMemberCount} members at 80%]`
-							: "";
-					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of
-					// appending a second reminder: the model must see exactly one span reminder (same prefix on both sides).
-					const reminder =
-						directMembers.length > 0
-							? `[org span warning] You now have ${directSpan} direct members (${directMembers.length} ungrouped: ${directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ")}${poolNote}). Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (for coordinated streams; never name a department after a code module) or pool({ action: "create", ... }) (for homogeneous queues), and route new work through managers or pools.`
-							: `[org span warning] You now have ${directSpan} direct span units (standing direct pools count at 80%: ${oversizedDirectPools.map((p) => `${p.name}(${p.role}×${p.memberCount}→${p.spanUnits})`).join(", ")}). Direct pools still leave coordination with you; before dispatch, consider organizing coupled streams into departments with a manager via dept({ action: "create", ... }) or hire({ departments }) (never name a department after a code module).`;
-					text = text.includes("\n[org suggestion] ")
-						? text.replace(/\n\[org suggestion\] [^\n]*/, () => `\n${reminder}`)
-						: `${text}\n${reminder}`;
-				}
-			}
 
 			if (result.ok && result.status === "admitted") {
 				text = appendCompactCapacityLine(text, runtime.formatCapacityLine?.("boss") ?? "");

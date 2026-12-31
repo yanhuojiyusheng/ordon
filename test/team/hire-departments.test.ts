@@ -256,9 +256,9 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			expect(countOf(textOf(res7), "[org span warning]"), `7 direct reports must not raise a span warning: ${textOf(res7)}`).toBe(0);
 			expect(countOf(textOf(res7), "[org suggestion]"), `7 direct reports must not raise a roster-level org suggestion: ${textOf(res7)}`).toBe(0);
 
-			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
+			expect(rt.ordonState()?.state).not.toContain("[org span warning]");
 
-			// 8th direct member: still enrolled normally (soft reminder), carrying the org span warning
+			// 8th direct member: still enrolled normally (soft reminder), carrying the unified [org span warning]
 			const res8 = await bossHire.execute(
 				"c-8",
 				{ members: [{ name: "w8", codename: "Fay", role: "worker" }] },
@@ -268,11 +268,9 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			);
 			expect(res8.isError).toBeFalsy();
 			expect(res8.details?.status).toBe("admitted");
-			expect(textOf(res8)).toContain("org span warning");
-			expect(textOf(res8)).toContain("have 8 direct members");
-			expect(textOf(res8)).toContain("Before dispatch");
-			expect(rt.ordonState()?.state).toContain("8 direct reports");
-			expect(rt.ordonState()?.state).toContain("Before dispatch");
+			expect(textOf(res8)).toContain("[org span warning]");
+			expect(textOf(res8)).toContain("You are managing too many direct reports (8, limit 8).");
+			expect(rt.ordonState()?.state).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
 
 			// Hiring by departments: no department-less direct member was hired, so no tool-side direct-span reminder is appended
 			const deptRes = await bossHire.execute(
@@ -298,7 +296,7 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		}
 	});
 
-	it("boss hire dedup: a roster-level [org suggestion] is rewritten in place by the tool layer into an [org span warning], so the same reminder is not stacked twice", async () => {
+	it("boss hire emits a single unified [org span warning] from the roster layer with no duplicate tool-layer copy", async () => {
 		const dir = makeTempDir("ordon-hire-span-dedupe-");
 		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
@@ -316,8 +314,6 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 		try {
 			const bossHire = createBossHireTool(() => rt);
 			rt.updateConfig({ directSpanRemindThreshold: 7 });
-			// Capture the runtime-level message: the roster layer really appends `[org suggestion] …` before the tool sees it,
-			// so the dedupe branch (not the append branch) is the one under test.
 			let rosterMessage = "";
 			const originalHire = rt.hire.bind(rt) as (...args: unknown[]) => ReturnType<typeof rt.hire>;
 			(rt as unknown as { hire: unknown }).hire = async (...args: unknown[]) => {
@@ -335,12 +331,11 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			);
 			expect(res7.isError).toBeFalsy();
 			expect(res7.details?.status).toBe("admitted");
-			expect(countOf(rosterMessage, "\n[org suggestion] "), `the roster layer must first produce an org suggestion (otherwise this is not testing the dedup branch): ${rosterMessage}`).toBe(1);
+			expect(countOf(rosterMessage, "\n[org span warning] "), `the roster layer emits one unified [org span warning]: ${rosterMessage}`).toBe(1);
 			const toolText = textOf(res7);
-			expect(countOf(rosterMessage, "[org span warning]"), `the roster layer must not keep its own span warning: ${rosterMessage}`).toBe(0);
-			expect(countOf(toolText, "[org span warning]"), `the tool layer must emit exactly one span warning: ${toolText}`).toBe(1);
-			expect(countOf(toolText, "[org suggestion]"), `the rewritten roster line must not linger, otherwise the model sees two reminders: ${toolText}`).toBe(0);
-			expect(toolText.includes("have 7 direct members"), `the retained reminder must still use the 7th-member threshold wording: ${toolText}`).toBe(true);
+			expect(countOf(toolText, "[org span warning]"), `the tool layer must pass through exactly one span warning: ${toolText}`).toBe(1);
+			expect(countOf(toolText, "[org suggestion]"), `retired [org suggestion] must never appear: ${toolText}`).toBe(0);
+			expect(toolText).toContain("You are managing too many direct reports (7, limit 7).");
 		} finally {
 			rt.stop();
 		}
@@ -513,16 +508,15 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 				dummyCtx,
 			);
 			expect(res4.isError).toBeFalsy();
-			expect(textOf(res4)).toContain("org span warning");
-			expect(textOf(res4)).toContain("have 4 direct members");
+			expect(textOf(res4)).toContain("[org span warning]");
+			expect(textOf(res4)).toContain("You are managing too many direct reports (4, limit 4).");
 
-			expect(rt.ordonState()?.state).toContain("4 direct reports");
-			expect(rt.ordonState()?.state).toContain("Before dispatch");
+			expect(rt.ordonState()?.state).toContain("[org span warning] You are managing too many direct reports (4, limit 4).");
 			// 2) Hot-swapped threshold 0 (reminders off): static prompt stays identical; hiring on up to the 5th person raises no org reminder at all
 			rt.updateConfig({ directSpanRemindThreshold: 0 });
 			expect(rt.config.directSpanRemindThreshold).toBe(0);
 			expect(buildBossPrompt(paths, { directSpanRemindThreshold: 0 })).toBe(basePrompt);
-			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
+			expect(rt.ordonState()?.state).not.toContain("[org span warning]");
 
 			const res5 = await bossHire.execute(
 				"cfg-5",

@@ -444,7 +444,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(stateBefore?.state).toContain("TempRev1(reviewer,temp)");
 		expect(stateBefore?.state).toContain("TempLead(manager,temp)/temp-qa[temp]");
 
-		// Hiring a 4th permanent direct member crosses permanent span threshold 4 -> triggers reminder naming ONLY permanent direct staff.
+		// Hiring a 4th permanent direct member crosses permanent span threshold 4 -> triggers unified [org span warning] (without duplicate [span reminder]).
 		const fourthPerm = await bossHire.execute(
 			"call-perm-4",
 			{ members: [{ name: "p4", codename: "PermFour", role: "worker" }] },
@@ -453,12 +453,20 @@ describe("Temporary members and temporary task-force departments", () => {
 			dummyToolCtx,
 		);
 		expect(fourthPerm.isError).toBe(false);
-		expect(textOf(fourthPerm)).toContain("[org span warning]");
-		expect(textOf(fourthPerm)).toContain("PermFour(p4)");
+		expect(textOf(fourthPerm)).toContain("[org span warning] You are managing too many direct reports (4, limit 4).");
 		expect(textOf(fourthPerm)).not.toContain("TempRev1");
-		const spanMsg = bossMessages.find((m) => m.includes("[span reminder]")) ?? "";
-		expect(spanMsg).toContain("PermFour(p4, worker)");
-		expect(spanMsg).not.toContain("TempRev1");
+		expect(bossMessages.some((m) => m.includes("[span reminder]"))).toBe(false);
+
+		// Continuing to hire temporary direct staff while already over limit 4 ALSO triggers the unified [org span warning].
+		const tempWhileOver = await bossHire.execute(
+			"call-temp-over",
+			{ members: [{ name: "t_over", codename: "TempOver", role: "explorer", temporary: true }] },
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(tempWhileOver.isError).toBe(false);
+		expect(textOf(tempWhileOver)).toContain("[org span warning] You are managing too many direct reports (4, limit 4).");
 	});
 
 	it("surfaces active pools in [TEAM] / rosterSig / rosterSummary and exempts standing pool members from ungrouped direct-span warnings", async () => {
@@ -560,7 +568,7 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(stateWithTempPool?.scope).not.toContain("span:high");
 
 		// 4) Adding 2 more unpooled permanent workers crosses threshold 6 (4 from fix-pool + 3 ungrouped = 7 >= 6):
-		// warning names ONLY the 3 ungrouped direct members (never pooled workers), discloses the 80% pool contribution, and mentions both dept and pool.
+		// emits the unified [org span warning] with count 7 and limit 6.
 		const crossThreshold = await bossHire.execute(
 			"call-ungrouped-2",
 			{
@@ -574,20 +582,9 @@ describe("Temporary members and temporary task-force departments", () => {
 			dummyToolCtx,
 		);
 		expect(crossThreshold.isError).toBe(false);
-		expect(textOf(crossThreshold)).toContain("[org span warning]");
+		expect(textOf(crossThreshold)).toContain("[org span warning] You are managing too many direct reports (7, limit 6).");
 		expect(textOf(crossThreshold)).not.toContain("[org suggestion]");
-		expect(textOf(crossThreshold)).toContain("have 7 direct members");
-		expect(textOf(crossThreshold)).toContain("includes 4 from 1 direct pool(s) [5 members at 80%]");
-		expect(textOf(crossThreshold)).toContain("Echo(e1)");
-		expect(textOf(crossThreshold)).toContain("Hana(u1)");
-		expect(textOf(crossThreshold)).toContain("Ian(u2)");
-		expect(textOf(crossThreshold)).not.toContain("Ada(pw1)");
-		expect(textOf(crossThreshold)).toContain("pool(");
-		const spanMsg = bossMessages.find((m) => m.includes("[span reminder]")) ?? "";
-		expect(spanMsg).toContain("3 ungrouped:");
-		expect(spanMsg).toContain("4 from direct pool(s) at 80%: fix-pool(worker×5→4)");
-		expect(spanMsg).not.toContain("Ada(pw1");
-		expect(spanMsg).toContain("pool(");
+		expect(bossMessages.some((m) => m.includes("[span reminder]"))).toBe(false);
 
 		// 5) Department pool visibility in Manager [TEAM] and Boss rosterSummary.
 		const deptHire = await bossHire.execute(
@@ -1407,14 +1404,32 @@ describe("Temporary members and temporary task-force departments", () => {
 			dummyToolCtx,
 		);
 		expect(ungrouped4Res.isError).toBe(false);
-		expect(textOf(ungrouped4Res)).toContain("[org span warning]");
+		expect(textOf(ungrouped4Res)).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
 		expect(textOf(ungrouped4Res)).not.toContain("[org suggestion]");
-		expect(textOf(ungrouped4Res)).toContain("have 8 direct members");
-		expect(textOf(ungrouped4Res)).toContain("includes 4 from 1 direct pool(s) [5 members at 80%]");
-		expect(mixedBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("dev-pool(worker×5→4)"))).toBe(true);
+		expect(mixedBossMsgs.some((m) => m.includes("[span reminder]"))).toBe(false);
 		const mixedState = buildOrdonState({ team: loadTeam(rtMixed.paths), statuses: [] });
 		expect(mixedState?.scope).toContain("span:high");
-		expect(mixedState?.state).toContain("8 direct reports (includes 4 from 1 direct pool(s) at 80%)");
+		expect(mixedState?.state).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
+
+		// Hiring a temporary direct pool while already over limit 8 ALSO triggers the unified [org span warning].
+		const tempPoolWhileOver = await bossHireMixed.execute(
+			"mix-temp-pool-over",
+			{
+				pools: [
+					{
+						name: "batch-over",
+						role: "worker",
+						temporary: true,
+						members: [{ name: "tb1", codename: "TB1" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyToolCtx,
+		);
+		expect(tempPoolWhileOver.isError).toBe(false);
+		expect(textOf(tempPoolWhileOver)).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
 
 		// B) 0 ungrouped + 1 standing 10-member pool = 8 -> closes the ungrouped === 0 blind spot
 		const dirPoolOnly = freshGitRepo("span-pool-only-10");
@@ -1437,16 +1452,12 @@ describe("Temporary members and temporary task-force departments", () => {
 			dummyToolCtx,
 		);
 		expect(bigPoolRes.isError).toBe(false);
-		expect(textOf(bigPoolRes)).toContain("[org span warning]");
+		expect(textOf(bigPoolRes)).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
 		expect(textOf(bigPoolRes)).not.toContain("[org suggestion]");
-		expect(textOf(bigPoolRes)).toContain("have 8 direct span units");
-		expect(textOf(bigPoolRes)).toContain("mega-pool(worker×10→8)");
-		expect(textOf(bigPoolRes)).toContain("dept({ action:");
-		expect(textOf(bigPoolRes)).not.toContain("pool({ action:");
-		expect(poolOnlyBossMsgs.some((m) => m.includes("[span reminder]") && m.includes("mega-pool(worker×10→8)"))).toBe(true);
+		expect(poolOnlyBossMsgs.some((m) => m.includes("[span reminder]"))).toBe(false);
 		const poolOnlyState = buildOrdonState({ team: loadTeam(rtPoolOnly.paths), statuses: [] });
 		expect(poolOnlyState?.scope).toContain("span:high");
-		expect(poolOnlyState?.state).toContain("8 direct span units (direct pools at 80%: mega-pool(10→8))");
+		expect(poolOnlyState?.state).toContain("[org span warning] You are managing too many direct reports (8, limit 8).");
 
 		// Topping up an existing temporary pool without repeating `temporary: true` must NOT trigger a span warning
 		const dirTempTopup = freshGitRepo("span-temp-pool-topup");
@@ -1517,9 +1528,7 @@ describe("Temporary members and temporary task-force departments", () => {
 			[{ name: "eng-workers", role: "worker", hiredMembers: Array.from({ length: 4 }, (_, i) => `dw${i + 1}`) }],
 		);
 		expect(mgrHireRes.ok, mgrHireRes.message).toBe(true);
-		expect(mgrHireRes.message).toContain("[org suggestion]");
-		expect(mgrHireRes.message).toContain("have 4 direct span units in \"eng\"");
-		expect(mgrHireRes.message).toContain("eng-workers(worker×4→4)");
+		expect(mgrHireRes.message).toContain('[org span warning] You are managing too many direct reports in "eng" (4, limit 3).');
 		const mgrTeam = loadTeam(rtMgrPool.paths);
 		const mgrState = buildMemberState({
 			member: mgrTeam.members["m1"]!,
@@ -1528,7 +1537,7 @@ describe("Temporary members and temporary task-force departments", () => {
 			tasks: [],
 			spanConfig: { directSpanRemindThreshold: 3, maxDepartmentDepth: 2 },
 		});
-		expect(mgrState.state).toContain("4 direct span units (direct pools at 80%: eng-workers(4→4))");
+		expect(mgrState.state).toContain('[org span warning] You are managing too many direct reports in "eng" (4, limit 3).');
 
 		// D) No false alarm when span >= 8 comes solely from child managers + tiny (1-member, spanUnits === 1) pools
 		const dirNoFalse = freshGitRepo("span-no-false-alarm");

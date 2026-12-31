@@ -993,17 +993,30 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 // 6th person: below the 7-person threshold, no reminder is triggered
 			const h6 = await rt.hire([{ name: "d6", codename: "Fi", role: "worker", department: "" }]);
 			expect(h6.ok && countOf(msgOf(h6), "[org suggestion]") === 0 && countOf(msgOf(h6), "[org span warning]") === 0, `6 direct reports must not trigger the span reminder: ${msgOf(h6)}`).toBeTruthy();
-// 7th person: the 7-person threshold is reached, triggering boss's department-building suggestion
+// 7th person: the 7-person threshold is reached, triggering boss's unified [org span warning]
 			const h7 = await rt.hire([{ name: "d7", codename: "Gi", role: "worker", department: "" }]);
-			expect(h7.ok && countOf(msgOf(h7), "[org suggestion]") === 1 && countOf(msgOf(h7), "[org span warning]") === 0 && msgOf(h7).includes("dept"), `7 direct reports should produce exactly one suggestion to build departments via dept: ${msgOf(h7)}`).toBeTruthy();
+			expect(
+				h7.ok &&
+					countOf(msgOf(h7), "[org span warning]") === 1 &&
+					countOf(msgOf(h7), "[org suggestion]") === 0 &&
+					msgOf(h7).includes("too many direct reports (7, limit 7)") &&
+					msgOf(h7).includes("departments"),
+				`7 direct reports should produce exactly one unified span warning: ${msgOf(h7)}`,
+			).toBeTruthy();
 
-// Create level-1 dept eng; the L1 manager grows to 7 direct members -> the sub-department suggestion fires
+// Create level-1 dept eng; the L1 manager grows to 7 direct members -> the unified sub-department warning fires
 			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
 			const l1Hire = await rt.hire(
 				[{ name: "e1", codename: "Hi", role: "worker", department: "eng" }],
 				{ name: "d1", generation: 1, department: "eng" },
 			);
-			expect(l1Hire.ok && msgOf(l1Hire).includes("[org suggestion]") && msgOf(l1Hire).includes("sub-department"), `a level-1 manager reaching 7 direct reports should be advised to split sub-departments: ${msgOf(l1Hire)}`).toBeTruthy();
+			expect(
+				l1Hire.ok &&
+					countOf(msgOf(l1Hire), "[org span warning]") === 1 &&
+					msgOf(l1Hire).includes('in "eng" (7, limit 7)') &&
+					msgOf(l1Hire).includes("sub-departments"),
+				`a level-1 manager reaching 7 direct reports should receive the unified sub-department span warning: ${msgOf(l1Hire)}`,
+			).toBeTruthy();
 
 // Create level-2 dept cache; the L2 manager reaches 7 (already at maxDepartmentDepth=2) and no sub-department split is wrongly suggested
 			await rt.createDepartment("cache", "d2", { parent: "eng" });
@@ -1019,7 +1032,7 @@ it("hire span reminder: at 7 direct reports it suggests building a department/su
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);
-			expect(rt.memberContextOf("d2")?.state).not.toContain("Before dispatch");
+			expect(rt.memberContextOf("d2")?.state).not.toContain("[org span warning]");
 			expect(l2Hire.ok && countOf(msgOf(l2Hire), "[org suggestion]") === 0 && countOf(msgOf(l2Hire), "[org span warning]") === 0, `a level-2 manager already at the maximum department depth must not be advised to build sub-departments: ${msgOf(l2Hire)}`).toBeTruthy();
 		} finally {
 			rt.stop();
@@ -1068,29 +1081,18 @@ it("hire beyond 6 direct reports: as [from ordon] the system delivers split-depa
 			const h6 = await rt.hire([{ name: "d6", codename: "Fi", role: "worker", department: "" }]);
 			expect(h6.ok && bossDeliveries.length === 0 && inner(rt).steerBatcher.count("boss") === 0, `6 direct reports do not exceed 6, so no system split reminder should be injected: ${JSON.stringify(bossDeliveries)}`).toBeTruthy();
 
-// 2) 7th direct report (>6): while boss is running it enters steerBatcher, and turn_end flushes it as a [from ordon] steer prompt.
+// 2) 7th direct report (>6): emits unified [org span warning] on the hire receipt and [ORDON ACTIVE], with NO redundant standalone [span reminder] steer message.
 			const h7 = await rt.hire([{ name: "d7", codename: "Gi", role: "worker", department: "" }]);
-			expect(h7.ok && inner(rt).steerBatcher.count("boss") === 1, `7 direct reports should enter boss's steerBatcher for injection at turn_end: count=${inner(rt).steerBatcher.count("boss")}`).toBeTruthy();
-			expect(rt.flushSteers("boss"), "turn_end should flush the over-6-direct-reports system reminder").toBe(true);
-			expect(bossDeliveries.length === 1 &&
-				bossDeliveries[0]?.delivery === "steer" &&
-				bossDeliveries[0]?.text.startsWith("[from ordon]\n") &&
-				bossDeliveries[0]?.text.includes("more than 6 member(s)") &&
-				bossDeliveries[0]?.text.includes("Before dispatch") &&
-				bossDeliveries[0]?.text.includes("by function") &&
-				bossDeliveries[0]?.text.includes("Gi(d7, worker)"), `the boss system reminder content or delivery mode does not match: ${JSON.stringify(bossDeliveries[0])}`).toBeTruthy();
+			expect(h7.ok && countOf(msgOf(h7), "[org span warning]") === 1, `7 direct reports should emit one unified [org span warning] on hire: ${msgOf(h7)}`).toBeTruthy();
+			expect(inner(rt).steerBatcher.count("boss"), "must not stack a redundant standalone [span reminder] message").toBe(0);
+			expect(bossDeliveries.length, "must not push a duplicate standalone [span reminder] message").toBe(0);
+			expect(rt.ordonState()?.state).toContain("[org span warning] You are managing too many direct reports (7, limit 7).");
 
-// 3) Explicit notifyDirectSpan: false (simulating a manual /ordon hire CLI) triggers no automatic system wake.
-			bossDeliveries.length = 0;
-			rt.setBossState("idle");
-			const h8Silent = await rt.hire(
-				[{ name: "d8", codename: "Hu", role: "worker", department: "" }],
-				undefined,
-				{ notifyDirectSpan: false },
-			);
-			expect(h8Silent.ok && bossDeliveries.length === 0 && !inner(rt).steerBatcher.has("boss"), `notifyDirectSpan=false should not proactively deliver a system reminder: ${JSON.stringify(bossDeliveries)}`).toBeTruthy();
+// 3) Continuing to hire temporary direct staff while already over the limit ALSO emits the unified [org span warning].
+			const hTempOver = await rt.hire([{ name: "t_over", codename: "TempOver", role: "explorer", department: "", temporary: true }]);
+			expect(hTempOver.ok && countOf(msgOf(hTempOver), "[org span warning]") === 1, `hiring temporary direct staff while already over limit must still emit [org span warning]: ${msgOf(hTempOver)}`).toBeTruthy();
 
-// 4) Level-1 manager eng has more than 6 direct reports (7) -> a [from ordon] steer is delivered to the manager itself to suggest splitting sub-departments.
+// 4) Level-1 manager eng has more than 6 direct reports (7) -> receives unified [org span warning] on hire receipt & [ORDON ACTIVE] without duplicate steer.
 			await rt.createDepartment("eng", "d1", { members: ["d2", "d3", "d4", "d5", "d6", "d7"] });
 			memberInserts.length = 0;
 			const l1Hire = await rt.hire(
@@ -1098,15 +1100,10 @@ it("hire beyond 6 direct reports: as [from ordon] the system delivers split-depa
 				{ name: "d1", generation: 1, department: "eng" },
 			);
 			expect(l1Hire.ok, `a level-1 manager expanding should succeed: ${msgOf(l1Hire)}`).toBeTruthy();
-			const l1Prompt = memberInserts.find((m) => m.target === "d1" && m.text.startsWith("[from ordon]\n"));
-			expect(rt.memberContextOf("d1")?.state).toContain("Before dispatch");
-			expect(rt.ordonState()?.state).not.toContain("Before dispatch");
-			expect(l1Prompt &&
-				l1Prompt.streaming === "steer" &&
-				l1Prompt.text.includes("more than 6 member(s)") &&
-				l1Prompt.text.includes("sub-department") &&
-				l1Prompt.text.includes("Before dispatch") &&
-				l1Prompt.text.includes("by function"), `a level-1 manager beyond 6 direct reports should receive the [from ordon] sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
+			expect(msgOf(l1Hire)).toContain('[org span warning] You are managing too many direct reports in "eng" (7, limit 7).');
+			expect(rt.memberContextOf("d1")?.state).toContain('[org span warning] You are managing too many direct reports in "eng" (7, limit 7).');
+			expect(rt.ordonState()?.state).not.toContain("[org span warning]");
+			expect(memberInserts.some((m) => m.target === "d1" && m.text.includes("[span reminder]"))).toBe(false);
 
 // 5) Level-2 manager cache (already at maxDepartmentDepth=2) with 7 direct reports triggers no sub-department reminder.
 			await rt.createDepartment("cache", "d2", { parent: "eng" });
@@ -1123,11 +1120,10 @@ it("hire beyond 6 direct reports: as [from ordon] the system delivers split-depa
 				],
 				{ name: "d2", generation: 1, department: "cache" },
 			);
-			expect(l2Hire.ok && !memberInserts.some((m) => m.target === "d2" && m.text.includes("org span warning")), `a level-2 manager at the maximum depth must not receive the split sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
+			expect(l2Hire.ok && !msgOf(l2Hire).includes("[org span warning]") && !memberInserts.some((m) => m.target === "d2" && m.text.includes("org span warning")), `a level-2 manager at the maximum depth must not receive the split sub-department reminder: ${JSON.stringify(memberInserts)}`).toBeTruthy();
 
 // 6) If boss has moved all members into departments (no unassigned direct members), no reminder is sent even when level-1 managers > 6.
 			bossDeliveries.length = 0;
-			await rt.moveMembers("eng", ["d8"]);
 			for (let i = 1; i <= 6; i += 1) {
 				await rt.hire([{ name: `m${i}`, codename: `Lead${i}`, role: "manager", department: `dept${i}` }]);
 			}

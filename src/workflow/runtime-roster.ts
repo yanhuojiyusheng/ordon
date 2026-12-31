@@ -1117,11 +1117,8 @@ export class RosterController {
 		const extra = extraMessages.join("\n");
 		let finalMessage = extra ? `${hireRes.message}\n${extra}` : hireRes.message;
 		if (deferDirectSpan) {
-			const hiredUnpooledPermanent = effectiveInputs.some(
-				(i) => i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
-			);
-			const hiredStandingDirectPool = plannedPools.some((p) => !p.temporary && p.hiredMembers.length > 0);
-			if (hiredUnpooledPermanent || hiredStandingDirectPool) {
+			const hiredIntoOwnTier = hireRes.members.some((m) => departmentOf(m) === scopeDept);
+			if (hiredIntoOwnTier) {
 				finalMessage = applyDirectSpanCheck(this.host, actor, finalMessage, options);
 			}
 		}

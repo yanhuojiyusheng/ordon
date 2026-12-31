@@ -426,6 +426,18 @@ export function permanentDirectSpan(
 	};
 }
 
+/**
+ * Single-source direct-span overflow warning shared by `hire` receipts and `[ORDON ACTIVE]`.
+ * Cause-agnostic: emits one unified `[org span warning]` line without branching on ungrouped vs pool-only composition.
+ */
+export function formatDirectSpanWarning(spanCount: number, threshold: number, scopeDept = ""): string {
+	const scope = scopeDept.trim();
+	if (scope) {
+		return `[org span warning] You are managing too many direct reports in "${scope}" (${spanCount}, limit ${threshold}). Please consider using your current project knowledge to build sub-departments via dept or hire({ departments }) to help you.`;
+	}
+	return `[org span warning] You are managing too many direct reports (${spanCount}, limit ${threshold}). Please consider using your current project knowledge to build departments via dept or hire({ departments }) to help you.`;
+}
+
 /** Strip optional `"dept:"` or `"department:"` prefix from a target string and trim whitespace. */
 export function stripDepartmentPrefix(raw: string): { name: string; explicitPrefix: boolean } {
 	const trimmed = raw.trim();

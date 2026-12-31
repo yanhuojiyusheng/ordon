@@ -24,6 +24,7 @@ import {
 	departmentDepth,
 	departmentOf,
 	directReportsOf,
+	formatDirectSpanWarning,
 	membersOf,
 	parentOf,
 	permanentDirectSpan,
@@ -391,15 +392,7 @@ function directSpanHint(
 	if (span.spanCount < threshold || (span.ungrouped.length === 0 && span.oversizedDirectPools.length === 0)) {
 		return "";
 	}
-	if (span.ungrouped.length > 0) {
-		const poolNote =
-			span.poolSpanUnits > 0
-				? ` (includes ${span.poolSpanUnits} from ${span.standingPoolsCount} direct pool(s) at 80%)`
-				: "";
-		return `${span.spanCount} direct reports${poolNote}. Before dispatch, use dept (for coordinated streams) or pool (for homogeneous queues) to group idle staff by function into ${dept ? "sub-departments" : "departments"} or pools.`;
-	}
-	const poolList = span.oversizedDirectPools.map((p) => `${p.name}(${p.memberCount}→${p.spanUnits})`).join(", ");
-	return `${span.spanCount} direct span units (direct pools at 80%: ${poolList}). Before dispatch, consider grouping coordinated streams under ${dept ? "sub-department" : "department"} managers via dept.`;
+	return formatDirectSpanWarning(span.spanCount, threshold, dept);
 }
 
 /**
