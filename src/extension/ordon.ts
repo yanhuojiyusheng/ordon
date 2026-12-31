@@ -1610,7 +1610,7 @@ export default function (pi: ExtensionAPI) {
 						...(synced ? { boss: synced } : {}),
 						members: runtime?.costReport() ?? [],
 						metrics: runtime?.taskMetrics() ?? [],
-						traces: runtime?.tokenTraces() ?? [],
+						traces: runtime?.tokenTracesReadonly?.() ?? runtime?.tokenTraces() ?? [],
 						tasks: runtime?.inFlightTasks() ?? [],
 						taskHistory: runtime?.taskHistory() ?? [],
 						workflows: runtime?.liveWorkflows?.() ?? [],
@@ -1684,9 +1684,15 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const createOrdonUi = (active: OrdonRuntime): OrdonUI =>
-		new OrdonUI(pi, active, () => lastCtx, (inMode) => {
-			syncBossCodemode(inMode && active.config.codemode !== false);
-		});
+		new OrdonUI(
+			pi,
+			active,
+			() => lastCtx,
+			(inMode) => {
+				syncBossCodemode(inMode && active.config.codemode !== false);
+			},
+			() => Boolean(viewController?.isOpen || costController?.isOpen || bgController?.isOpen),
+		);
 
 	/** Release the old instance's references and restore the UI. Stopping the old instance is wrapped up by the caller after detach returns (including its failure diagnostics). */
 	const detachRuntime = (options?: { quiet?: boolean }): OrdonRuntime | undefined => {
@@ -1874,6 +1880,10 @@ export default function (pi: ExtensionAPI) {
 				onChange: () => {
 					ui?.refresh();
 					viewFeed.poke();
+				},
+				onStreamChange: (member) => {
+					ui?.refresh();
+					viewFeed.pokeStream(member);
 				},
 				onViz: (event) => {
 					viewFeed.ingestVizEvent(event, (id) => runtime?.codenameOf(id) ?? id);

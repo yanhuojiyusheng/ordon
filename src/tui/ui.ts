@@ -56,10 +56,10 @@ const TEXT = {
 /**
  * Minimum interval between two manual redraws (milliseconds).
  *
- * Streaming member output repaints the panel continuously (ghosting), yet one redraw re-lays out the whole chat area;
- * 16ms ≈ 60fps — faster is pointless, slower starts to stutter.
+ * One redraw re-lays out the whole terminal (chat area + widgets); 100ms (~10fps) keeps streaming smooth
+ * without starving the Node.js event loop or keyboard input when 10+ members stream concurrently.
  */
-const RENDER_MIN_GAP_MS = 16;
+const RENDER_MIN_GAP_MS = 100;
 
 /** The optional probes on the host context that relate to "busy or not" (different pi versions expose different fields). */
 export interface BossProbe {
@@ -157,17 +157,20 @@ export class OrdonUI {
 	private readonly runtime: OrdonRuntime;
 	private readonly getCtx: () => ExtensionContext | undefined;
 	private readonly onModeChange?: (inMode: boolean) => void;
+	private readonly isOverlayOpen?: () => boolean;
 
 	constructor(
 		pi: ExtensionAPI,
 		runtime: OrdonRuntime,
 		getCtx: () => ExtensionContext | undefined,
 		onModeChange?: (inMode: boolean) => void,
+		isOverlayOpen?: () => boolean,
 	) {
 		this.pi = pi;
 		this.runtime = runtime;
 		this.getCtx = getCtx;
 		this.onModeChange = onModeChange;
+		this.isOverlayOpen = isOverlayOpen;
 	}
 
 	get inMode(): boolean {
@@ -288,6 +291,9 @@ export class OrdonUI {
 	refresh(): void {
 		if (!this.active) return;
 		this.editor?.setFocusTint(this.runtime.focus ? "success" : "accent");
+		// While a full/half-screen overlay (`/ordon view`, `/ordon cost`, `/ordon bg`) is open, that overlay owns
+		// its own throttled render loop; firing extra background panel redraws from here steals main-thread cycles.
+		if (this.isOverlayOpen?.()) return;
 		this.renderPanel();
 	}
 

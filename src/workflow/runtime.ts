@@ -507,6 +507,7 @@ export class OrdonRuntime {
 			},
 			// Roster notices from the status hydrate reach the same user-visible channel as every other runtime warning (once, not per poll).
 			(message) => this.notifyWarning(message),
+			(member) => this.options.onStreamChange?.(member),
 		);
 
 		this.usage = this.createUsageAccountant();
@@ -4962,6 +4963,11 @@ export class OrdonRuntime {
 	/** Return the turn-level Token trace records persisted locally (rotation backups merged by default, oldest → newest). */
 	tokenTraces(limit?: number): TokenTraceRecord[] {
 		return this.usage.tokenTraces(limit);
+	}
+
+	/** Read-only cached view of turn-level Token traces (zero deep-clone overhead for read-only `/ordon cost` rendering). */
+	tokenTracesReadonly(limit?: number): readonly TokenTraceRecord[] {
+		return this.usage.tokenTracesReadonly(limit);
 	}
 
 	/** Return all persisted per-task worktree verification ledgers (read-only, used for duplicate verification stats). */

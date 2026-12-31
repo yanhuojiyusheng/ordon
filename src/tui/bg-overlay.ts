@@ -546,6 +546,7 @@ export class BgOverlayComponent implements Component {
 	private readonly unsub: (() => void) | undefined;
 
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	private lastRenderAt = 0;
 	private disposed = false;
 	private focus: BgOverlayFocus = "list";
 	private selectedId: string | undefined;
@@ -584,8 +585,18 @@ export class BgOverlayComponent implements Component {
 			this.focus = "output";
 		}
 		this.unsub = bridge.subscribe?.(() => {
-			if (!this.disposed) this.tui.requestRender();
+			if (!this.disposed) this.scheduleRender();
 		});
+	}
+
+	private scheduleRender(): void {
+		if (this.disposed || this.timer) return;
+		const wait = Math.max(0, LIVE_POLL_MS - (Date.now() - this.lastRenderAt));
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			if (!this.disposed) this.tui.requestRender();
+		}, wait);
+		this.timer.unref?.();
 	}
 
 	selectTask(taskId: string, focusOutput = true): void {
@@ -616,6 +627,7 @@ export class BgOverlayComponent implements Component {
 
 	render(width: number): string[] {
 		const now = Date.now();
+		this.lastRenderAt = now;
 		const height = bgOverlayHeight(this.tui.terminal?.rows || 24);
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);

@@ -787,10 +787,10 @@ function readFreshSnapshot(filePath: string, rotatedPath: string, includeRotated
  * External semantics are unchanged: return value, order, `limit` cutting, and the lock/degraded paths keep their old
  * semantics; a fully fingerprint-fresh pair is served straight from the cache without taking the trace lock.
  */
-export function readTokenTrace(
+function readTokenTraceInternal(
 	paths: Pick<OrdonPaths, "tokenTrace">,
 	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
-): TokenTraceRecord[] {
+): readonly TokenTraceRecord[] {
 	const file = readableTokenTraceFile(paths, opts.env);
 	const includeRotated = opts.includeRotated !== false;
 	const rotated = `${file}.1`;
@@ -823,11 +823,28 @@ export function readTokenTrace(
 		}
 		out ??= readTraceGeneration(file, rotated, includeRotated);
 	}
+	return opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit ? out.slice(-opts.limit) : out;
+}
+
+/**
+ * Read-only cached view of turn-level traces for internal read-only consumers (`/ordon cost`).
+ * Avoids cloning thousands of cached records on every refresh; callers must never mutate returned records.
+ */
+export function readTokenTraceReadonly(
+	paths: Pick<OrdonPaths, "tokenTrace">,
+	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
+): readonly TokenTraceRecord[] {
+	return readTokenTraceInternal(paths, opts);
+}
+
+export function readTokenTrace(
+	paths: Pick<OrdonPaths, "tokenTrace">,
+	opts: { env?: NodeJS.ProcessEnv; includeRotated?: boolean; limit?: number } & TraceLockOptions = {},
+): TokenTraceRecord[] {
+	const selected = readTokenTraceInternal(paths, opts);
 	// The only isolation exit: fix the selected generation and `limit` first, then deep-copy every delivered record (loop one
 	// by one, never spread). Objects inside cache entries never reach the caller, and any rewrite (including repeat reads
 	// across generations with a limit) never writes back into the cache.
-	const selected =
-		opts.limit !== undefined && opts.limit > 0 && out.length > opts.limit ? out.slice(-opts.limit) : out;
 	const delivered: TokenTraceRecord[] = [];
 	for (const r of selected) delivered.push(cloneTraceRecord(r));
 	return delivered;

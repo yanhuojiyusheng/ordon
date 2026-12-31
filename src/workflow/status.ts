@@ -831,6 +831,8 @@ export class StatusTracker {
 	private readonly onActiveMs?: (name: string, totalActiveMs: number) => void;
 	/** Roster load-time notices (e.g. a member marked unavailable): forwarded to the host's notification channel instead of a console-only warning. */
 	private readonly onWarning?: (message: string) => void;
+	/** Lightweight streaming hook for `text_delta` / `tool_update` events that do not change member state. */
+	private readonly onStreamChange?: (name: string) => void;
 	/** Warnings already shown once; a failing sessions root is re-checked on every hydrate, and the user needs the notice once, not on every poll. */
 	private readonly warned = new Set<string>();
 
@@ -841,6 +843,7 @@ export class StatusTracker {
 		onStuck: (status: MemberStatus) => void,
 		onActiveMs?: (name: string, totalActiveMs: number) => void,
 		onWarning?: (message: string) => void,
+		onStreamChange?: (name: string) => void,
 	) {
 		this.paths = paths;
 		this.config = config;
@@ -848,6 +851,7 @@ export class StatusTracker {
 		this.onStuck = onStuck;
 		this.onActiveMs = onActiveMs;
 		this.onWarning = onWarning;
+		this.onStreamChange = onStreamChange;
 		liveStatusOwners.add(this.ownerInstanceId);
 	}
 
@@ -1539,6 +1543,7 @@ export class StatusTracker {
 		if (event.kind === "settled" && typeof event.id === "string") return;
 		const now = Date.now();
 		const status = this.states.get(name) ?? { name, state: "idle" as MemberState, lastEventAt: now };
+		const prevState = status.state;
 
 		switch (event.kind) {
 			case "agent_start":
@@ -1721,21 +1726,41 @@ export class StatusTracker {
   // `tool_update` liveness heartbeats are written on a throttle (TOOL_UPDATE_PERSIST_INTERVAL_MS): the in-memory timestamp
   // always moves, while a remote reader still gets a reasonably fresh one without one atomic rewrite per heartbeat.
   // Persisting goes through redactStatus: tool name only, raw model text dropped (report M13).
-		if (event.kind !== "text_delta" && this.shouldPersist(name, event.kind, now)) this.persist(redactStatus(status));
-		this.onChange();
+		const stateChanged = status.state !== prevState;
+		if (event.kind !== "text_delta" && this.shouldPersist(name, event.kind, now, stateChanged)) {
+			this.persist(redactStatus(status));
+		}
+		if (!stateChanged && (event.kind === "text_delta" || event.kind === "tool_update") && this.onStreamChange) {
+			this.onStreamChange(name);
+		} else {
+			this.onChange();
+		}
 	}
 
 	/**
-  * Write gate for the event tail of `observe`.
-  *
-  * Every non-token event refreshes the per-member write stamp; `tool_update` heartbeats additionally need the throttle
-  * window to have elapsed, because otherwise a long tool would rewrite the same status file ~12 times a minute.
-  * A suppressed heartbeat changes nothing on disk, yet `lastEventAt` in memory keeps moving (that is what `tick()`
-  * and the local panel use), and the next real state event writes the fresh timestamp anyway.
-  */
-	private shouldPersist(name: string, kind: RackEvent["kind"], now: number): boolean {
+	 * Write gate for the event tail of `observe`.
+	 *
+	 * State transitions and terminal/boundary events always persist immediately. High-frequency mid-run events
+	 * (`tool_start`, `tool_end`, `request_start`, `agent_start`, `agent_end`, `tool_update`) while the member stays
+	 * `running` are throttled so 10+ concurrent tool loops do not stall the foreground with dozens of sync renames/sec.
+	 */
+	private shouldPersist(name: string, kind: RackEvent["kind"], now: number, stateChanged = false): boolean {
+		if (stateChanged) {
+			this.lastPersistAt.set(name, now);
+			return true;
+		}
 		const last = this.lastPersistAt.get(name) ?? 0;
 		if (kind === "tool_update" && now - last < TOOL_UPDATE_PERSIST_INTERVAL_MS) return false;
+		if (
+			(kind === "tool_start" ||
+				kind === "tool_end" ||
+				kind === "request_start" ||
+				kind === "agent_start" ||
+				kind === "agent_end") &&
+			now - last < 500
+		) {
+			return false;
+		}
 		this.lastPersistAt.set(name, now);
 		return true;
 	}

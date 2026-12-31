@@ -50,6 +50,19 @@ interface CachedTranscriptRows {
 	rows: DetailVisualRow[];
 }
 
+interface CachedEntryRows {
+	styleKey: string;
+	palette: ViewPalette;
+	rows: DetailVisualRow[];
+}
+
+/**
+ * Per-entry wrap cache: when a running member appends 1 new entry to `session.jsonl`, `DetailTranscriptCache` reuses
+ * the earlier `TranscriptEntry` object references verbatim; caching wrapped rows per entry avoids re-wrapping all 240
+ * entries (~35ms) on every append.
+ */
+const entryWrapCache = new WeakMap<TranscriptEntry, CachedEntryRows>();
+
 let cachedTranscriptRows: CachedTranscriptRows | undefined;
 
 export function buildDetailVisualRows(input: {
@@ -251,8 +264,19 @@ export function buildDetailVisualRows(input: {
 				});
 				baseRows.push({ text: "", style: palette.style("dim") });
 			}
+			const styleKey = `${innerW}|${expanded ? 1 : 0}|${lang}|${ascii ? 1 : 0}`;
 			for (let idx = 0; idx < transcript.length; idx++) {
-				appendEntryRows(baseRows, transcript[idx]!, idx > 0);
+				const entry = transcript[idx]!;
+				if (idx > 0) baseRows.push({ text: "", style: palette.style("dim") });
+				const hit = entryWrapCache.get(entry);
+				if (hit && hit.styleKey === styleKey && hit.palette === palette) {
+					for (const r of hit.rows) baseRows.push(r);
+				} else {
+					const entryRows: DetailVisualRow[] = [];
+					appendEntryRows(entryRows, entry, false);
+					entryWrapCache.set(entry, { styleKey, palette, rows: entryRows });
+					for (const r of entryRows) baseRows.push(r);
+				}
 			}
 			cachedTranscriptRows = {
 				transcript,

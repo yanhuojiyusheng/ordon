@@ -919,6 +919,70 @@ function armWait(entry: SessionEntry): void {
 /** Minimum interval between `tool_update` heartbeats forwarded to the foreground while a long-running tool streams output. */
 const TOOL_UPDATE_HEARTBEAT_MS = 5_000;
 const lastToolUpdateHeartbeat = new Map<string, number>();
+const TEXT_DELTA_COALESCE_MS = 100;
+const TEXT_DELTA_COALESCE_MAX_CHARS = 4_096;
+
+interface PendingTextDelta {
+	generation: number;
+	thinking: boolean;
+	text: string;
+	timer?: ReturnType<typeof setTimeout>;
+}
+const pendingTextDeltas = new Map<string, PendingTextDelta>();
+
+/** Flush any buffered `text_delta` chunk for `name` before emitting a subsequent event or closing the session. */
+function flushPendingTextDelta(name: string): void {
+	const buf = pendingTextDeltas.get(name);
+	if (!buf) return;
+	pendingTextDeltas.delete(name);
+	if (buf.timer) clearTimeout(buf.timer);
+	if (!buf.text) return;
+	send({
+		type: "event",
+		name,
+		event: {
+			kind: "text_delta",
+			text: buf.text,
+			generation: buf.generation,
+			...(buf.thinking ? { thinking: true } : {}),
+		},
+	});
+}
+
+function enqueueTextDelta(name: string, generation: number, text: string, thinking: boolean): void {
+	if (!text) return;
+	const existing = pendingTextDeltas.get(name);
+	if (existing && (existing.thinking !== thinking || existing.generation !== generation)) {
+		flushPendingTextDelta(name);
+	}
+	const cur = pendingTextDeltas.get(name);
+	if (cur) {
+		cur.text += text;
+		if (cur.text.length >= TEXT_DELTA_COALESCE_MAX_CHARS) {
+			flushPendingTextDelta(name);
+		}
+		return;
+	}
+	if (text.length >= TEXT_DELTA_COALESCE_MAX_CHARS) {
+		send({
+			type: "event",
+			name,
+			event: {
+				kind: "text_delta",
+				text,
+				generation,
+				...(thinking ? { thinking: true } : {}),
+			},
+		});
+		return;
+	}
+	const next: PendingTextDelta = { generation, thinking, text };
+	next.timer = setTimeout(() => {
+		flushPendingTextDelta(name);
+	}, TEXT_DELTA_COALESCE_MS);
+	next.timer.unref?.();
+	pendingTextDeltas.set(name, next);
+}
 
 /** Trim pi session events down to the minimal set the foreground needs, avoiding event floods. */
 function forwardEvent(name: string, event: unknown, generation = 1): void {
@@ -926,6 +990,9 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	const kind = record.type;
 	// Every event carries a generation so the foreground can tell "the current name" from a previous generation (H3).
 	const stamp = (payload: Record<string, unknown>) => ({ ...payload, generation });
+	if (kind !== "message_update") {
+		flushPendingTextDelta(name);
+	}
 	const distillingEntry = sessions.get(name);
 	if (distillingEntry?.distilling) {
 		// During internal explorer context distillation, emit usage tagged with `distill: true` so the host accounts it
@@ -1052,15 +1119,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		// while members emit thinking first). Thinking travels with the body as a ghost, so the user at least sees activity.
 		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
 		sessions.get(name)?.trace.onDelta();
-		send({
-			type: "event",
-			name,
-			event: stamp({
-				kind: "text_delta",
-				text: String(delta.delta ?? ""),
-				...(delta.type === "thinking_delta" ? { thinking: true } : {}),
-			}),
-		});
+		enqueueTextDelta(name, generation, String(delta.delta ?? ""), delta.type === "thinking_delta");
 		return;
 	}
 	if (kind === "tool_execution_start") {
@@ -2792,6 +2851,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						busyReason = `member ${name} still has in-flight tasks or a pending wait; refusing to release the directory`;
 						return;
 					}
+					flushPendingTextDelta(name);
 					cancelWait(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();
@@ -3022,6 +3082,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				await changeSession(name, async () => {
 					const entry = sessions.get(name);
 					if (!entry) return;
+					flushPendingTextDelta(name);
 					await abortMember(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();

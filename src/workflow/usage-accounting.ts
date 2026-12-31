@@ -27,7 +27,7 @@ import { appendTaskMetric, normalizeUsage, readTaskMetrics, usageDelta, type Cos
 import type { AssignedTaskRecord, UsageEvent } from "./runtime-types.js";
 import type { StatusTracker } from "./status.js";
 import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
-import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
+import { appendTokenTrace, readTokenTrace, readTokenTraceReadonly, type TokenTraceRecord } from "./token-trace.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 type TurnTracePayload = Extract<RackEvent, { kind: "turn_trace" }>["trace"];
@@ -738,6 +738,10 @@ export class UsageAccountant {
 
 	tokenTraces(limit?: number): TokenTraceRecord[] {
 		return readTokenTrace(this.host.paths, limit !== undefined ? { limit } : {});
+	}
+
+	tokenTracesReadonly(limit?: number): readonly TokenTraceRecord[] {
+		return readTokenTraceReadonly(this.host.paths, limit !== undefined ? { limit } : {});
 	}
 
 	usageOf(member: string): { usage: MemberUsage; cost: MemberCost } {

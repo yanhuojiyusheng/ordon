@@ -53,8 +53,8 @@ import type {
 	WfDetailMode,
 } from "./types.js";
 
-const ANIM_FRAME_MS = 50; // const ANIM_FRAME_MS = 50; // ~20fps (while animating or streaming)
-const IDLE_THROTTLE_MS = 100; // const IDLE_THROTTLE_MS = 100; // ~10fps (refresh cap for event-driven redraws while idle)
+const ANIM_FRAME_MS = 66; // ~15fps (only while message arrows visibly animate on main canvas)
+const IDLE_THROTTLE_MS = 150; // ~6.6fps (coalesced refresh cap for streaming/state redraws)
 const ERROR_RETRY_INITIAL_MS = 500; // const ERROR_RETRY_INITIAL_MS = 500; // first automatic retry interval after a failed disk read
 const ERROR_RETRY_MAX_MS = 2000; // const ERROR_RETRY_MAX_MS = 2000; // retry interval cap under persistent failure (rate limited to avoid spinning on disk reads)
 /** Progressive transcript load tiers: fast 512 KB initial open, auto-expanding upward on scroll up to 64 MB. */
@@ -216,6 +216,7 @@ export class OrdonViewComponent implements Component {
 	capturesViewportInput = true;
 	private readonly animator: MessageAnimator;
 	private readonly unsubUpdate: () => void;
+	private readonly unsubStream: () => void;
 	private readonly unsubMsg: () => void;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private disposed = false;
@@ -305,6 +306,26 @@ export class OrdonViewComponent implements Component {
 			this.scheduleRender(false);
 		});
 
+		this.unsubStream = feed.onStream((member) => {
+			if (this.disposed) return;
+			// Only repaint on live text_delta/tool_update when the streaming member is actually visible in the current pane.
+			const mainCanvasVisible = !this.detailId && !this.tasksOpen && !this.showHelp;
+			if (mainCanvasVisible) {
+				this.scheduleRender(false);
+				return;
+			}
+			if (this.detailId && this.detailMode === "log" && this.detailId === member) {
+				this.scheduleRender(false);
+				return;
+			}
+			if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab === "workflows" && this.wfDetailMode === "output") {
+				const sel = workflowSelectedNode(this.lastSnapshot?.workflows ?? [], this.wfState);
+				if (sel?.node.kind === "agent" && sel.node.executor === member) {
+					this.scheduleRender(false);
+				}
+			}
+		});
+
 		if (replayMessages.length > 0) this.scheduleRender(true);
 	}
 
@@ -315,6 +336,7 @@ export class OrdonViewComponent implements Component {
 		this.timer = undefined;
 		this.unsubMsg();
 		this.unsubUpdate();
+		this.unsubStream();
 		this.transcriptCache.clear();
 		this.deliverableCache.clear();
 		this.gateLogCache.clear();

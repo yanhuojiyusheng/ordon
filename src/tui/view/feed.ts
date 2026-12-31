@@ -260,6 +260,7 @@ export class ViewFeed {
 	private activities = new Map<string, ActivitySeries>();
 	private transitions = new Map<string, CardTransition>();
 	private listeners = new Set<() => void>();
+	private streamListeners = new Set<(member: string) => void>();
 	private messageListeners = new Set<(msg: ViewMessage) => void>();
 
 	private bossState: BossView["state"] = "idle";
@@ -310,6 +311,12 @@ export class ViewFeed {
 		return () => this.listeners.delete(listener);
 	}
 
+	/** Subscribe only to lightweight live-streaming updates (`text_delta` / `tool_update`) without dirtying heavy panels like `/ordon cost`. */
+	onStream(listener: (member: string) => void): () => void {
+		this.streamListeners.add(listener);
+		return () => this.streamListeners.delete(listener);
+	}
+
 	/** UI language injected by the view layer from `ViewConfig.language` (only affects this instance's announcement fallback text; never persisted, no global mutable state). */
 	setLanguage(lang: OrdonLanguage): void {
 		this.lang = lang;
@@ -333,6 +340,17 @@ export class ViewFeed {
 	/** Notify the view to refresh when runtime state changes. */
 	poke(): void {
 		this.notify();
+	}
+
+	/** Notify stream-aware views (`OrdonViewComponent`) that one member emitted live text/heartbeat output. */
+	pokeStream(member: string): void {
+		for (const listener of this.streamListeners) {
+			try {
+				listener(member);
+			} catch {
+				// A view callback throwing must not take the main flow down.
+			}
+		}
 	}
 
 	markOpened(): ViewMessage[] {

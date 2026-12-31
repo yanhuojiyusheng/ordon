@@ -1119,15 +1119,15 @@ it("view/controller: avoids 50ms 20fps spin when boss is running without visible
 		comp.render(100);
 		expect(last(clock.scheduled)?.ms).toBe(250);
 
-		// 2. When a visible message arrow starts flying on the main canvas, cadence switches to 50ms.
+		// 2. When a visible message arrow starts flying on the main canvas, cadence switches to 66ms (~15fps).
 		clock.tick(250);
 		feed.pushMessage({ from: "boss", to: "m1", kind: "assign", summary: "ship it" });
-		clock.tick(50);
+		clock.tick(66);
 		comp.render(100);
-		expect(last(clock.scheduled)?.ms).toBe(50);
+		expect(last(clock.scheduled)?.ms).toBe(66);
 
 		// 3. Opening the tasks overlay covers the main canvas, so even with active arrows it drops back to 250ms.
-		clock.tick(50);
+		clock.tick(66);
 		comp.handleInput("k");
 		comp.render(100);
 		expect(last(clock.scheduled)?.ms).toBe(250);

@@ -289,6 +289,8 @@ export interface OrdonRuntimeOptions {
 	useConfigNotifyCoalesce?: boolean;
 	/** /** Hook fired when state or team changes, used to refresh the panel. */
 	onChange?: () => void;
+	/** Optional lightweight hook fired for high-frequency streaming events (`text_delta` / `tool_update` without state transition) so heavy overlays like `/ordon cost` are not dirtied on every token. */
+	onStreamChange?: (member: string) => void;
 	/** /** Optional visualization event callback (message routing, member activity, join/leave animations); the runtime never touches the UI. */
 	onViz?: (event: VizEvent) => void;
 	/** /** Non-blocking runtime warnings (e.g. a member's model config falling back to the default model). */
