@@ -75,12 +75,45 @@ export function extractUnitTrailers(text: string): string[] {
 	return ids;
 }
 
-function computePatchId(cwd: string, diffText: string): string | undefined {
-	if (!diffText.trim()) return undefined;
-	const res = runGit(cwd, ["patch-id", "--stable"], diffText);
+/** Canonical NUL-separated `--raw -z` output (`raw-line\0path\0...`); every mode/OID/path byte matters. */
+function canonicalRawDiffZ(stdout: string): string | undefined {
+	const tokens = stdout.split("\0").filter(Boolean);
+	if (tokens.length === 0 || tokens.length % 2 !== 0) return undefined;
+	const entries: string[] = [];
+	for (let i = 0; i < tokens.length; i += 2) {
+		const rawLine = (tokens[i] ?? "").replace(/^\n/, "");
+		const path = tokens[i + 1] ?? "";
+		if (!rawLine.startsWith(":") || !path) return undefined;
+		entries.push(rawLine, path);
+	}
+	return entries.join("\0");
+}
+
+/** Exact raw diff of one unit commit against its first parent, plus the touched paths for path-scoped fallback. */
+interface UnitRawDiffInfo {
+	key: string;
+	paths: string[];
+}
+
+function unitRawDiffInfo(cwd: string, parent1: string, sha: string): UnitRawDiffInfo | undefined {
+	const res = runGit(cwd, [
+		"diff-tree",
+		"-r",
+		"--raw",
+		"--no-renames",
+		"--no-abbrev",
+		"--no-commit-id",
+		"-z",
+		parent1,
+		sha,
+		"--",
+		...PROJECT_PATHS,
+	]);
 	if (res.status !== 0) return undefined;
-	const firstToken = res.stdout.trim().split(/\s+/)[0]?.trim();
-	return firstToken || undefined;
+	const key = canonicalRawDiffZ(res.stdout);
+	const entries = parseRawDiffZ(res.stdout);
+	if (!key || !entries) return undefined;
+	return { key, paths: [...new Set(entries.map((entry) => entry.path))] };
 }
 
 type Multiset = Map<string, number>;
@@ -89,18 +122,29 @@ function addToMultiset(map: Multiset, key: string): void {
 	map.set(key, (map.get(key) ?? 0) + 1);
 }
 
+interface BaseLandedScan {
+	diffRecency: Map<string, string>;
+	pathRecency: Map<string, { sha: string; order: number }>;
+}
+
 /**
- * Patch-id -> newest forward landing commit SHA on base within the bounded `scanFrom..baseHead` first-parent scan.
- * `git log --patch` emits newest first and `git patch-id --stable` preserves that order (`<patch-id> <commit-sha>`).
+ * Exact raw-diff key -> newest forward landing commit SHA on base within the bounded `scanFrom..baseHead`
+ * first-parent scan, plus the newest commit per touched path. `git patch-id` is intentionally avoided because it
+ * ignores whitespace-only differences; the canonical raw diff compares modes, blob OIDs and NUL-separated paths
+ * exactly. The path map lets a unit whose exact commit diff does not match (because the landing commit also changed
+ * unrelated lines in the same file) still be replayed and adjudicated against `baseHead`.
  */
-function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: string): Map<string, string> {
-	const out = new Map<string, string>();
+function collectBaseLandedScan(cwd: string, scanFrom: string, baseHead: string): BaseLandedScan {
+	const out: BaseLandedScan = { diffRecency: new Map(), pathRecency: new Map() };
 	if (scanFrom === baseHead) return out;
 	const logRes = runGit(cwd, [
 		"log",
-		"--patch",
+		"--raw",
+		"--no-renames",
+		"--no-abbrev",
+		"-z",
 		"--first-parent",
-		"--format=commit %H",
+		"--format=COMMIT:%H",
 		"-n",
 		String(BASE_LANDED_SCAN_LIMIT),
 		`${scanFrom}..${baseHead}`,
@@ -108,13 +152,51 @@ function collectBaseLandedPatchRecency(cwd: string, scanFrom: string, baseHead: 
 		...PROJECT_PATHS,
 	]);
 	if (logRes.status !== 0 || !logRes.stdout.trim()) return out;
-	const pidRes = runGit(cwd, ["patch-id", "--stable"], logRes.stdout);
-	if (pidRes.status !== 0) return out;
-	for (const line of pidRes.stdout.split(/\r?\n/)) {
-		const [pid = "", sha = ""] = line.trim().split(/\s+/);
-		if (pid && sha && !out.has(pid)) out.set(pid, sha);
+	let pending: string[] | undefined;
+	let pendingSha: string | undefined;
+	let commitOrder = -1;
+	let expectPath = false;
+	let malformed = false;
+	const flush = (): void => {
+		if (pending && pendingSha && pending.length > 0) {
+			const key = pending.join("\0");
+			if (!out.diffRecency.has(key)) out.diffRecency.set(key, pendingSha);
+		}
+	};
+	for (const token of logRes.stdout.split("\0").filter(Boolean)) {
+		if (expectPath) {
+			if (!pending || !pendingSha || !token) {
+				malformed = true;
+				break;
+			}
+			pending.push(token);
+			if (!out.pathRecency.has(token)) out.pathRecency.set(token, { sha: pendingSha, order: commitOrder });
+			expectPath = false;
+			continue;
+		}
+		if (token.startsWith("COMMIT:")) {
+			const sha = token.slice("COMMIT:".length).trim();
+			if (!sha) {
+				malformed = true;
+				break;
+			}
+			flush();
+			pending = [];
+			pendingSha = sha;
+			commitOrder += 1;
+			continue;
+		}
+		const rawLine = token.startsWith("\n") ? token.slice(1) : token;
+		if (!rawLine.startsWith(":") || !pending) {
+			malformed = true;
+			break;
+		}
+		pending.push(rawLine);
+		expectPath = true;
 	}
-	return out;
+	flush();
+	// A malformed scan is discarded entirely rather than risking a false whitespace-insensitive match.
+	return malformed || expectPath ? { diffRecency: new Map(), pathRecency: new Map() } : out;
 }
 
 interface RawDiffEntry {
@@ -685,7 +767,9 @@ export function inspectDepartmentDeliveryUnits(options: {
 			}
 		}
 	}
-	const landedPatchIds = baseScanFrom ? collectBaseLandedPatchRecency(targetDir, baseScanFrom, baseHead) : new Map<string, string>();
+	const baseLandedScan = baseScanFrom
+		? collectBaseLandedScan(targetDir, baseScanFrom, baseHead)
+		: { diffRecency: new Map<string, string>(), pathRecency: new Map<string, { sha: string; order: number }>() };
 	const baseHeadTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseHead}^{tree}`]);
 
 	const logRes = runGit(targetDir, [
@@ -793,37 +877,63 @@ export function inspectDepartmentDeliveryUnits(options: {
 				}
 			}
 		}
-		if (!landed && landedPatchIds.size > 0 && stat.files > 0) {
-			const diffRes = runGit(targetDir, ["diff", parent1, sha, "--", ...PROJECT_PATHS]);
-			if (diffRes.status === 0) {
-				const pid = computePatchId(targetDir, diffRes.stdout);
-				const forwardSha = pid ? landedPatchIds.get(pid) : undefined;
-				if (forwardSha) {
-					// Patch-ID is content evidence only (no trailer/landing identity): the identical patch may have landed on base and
-					// later been reverted or moved. Replay the unit with its parent1 three-way base:
-					// - clean replay identical to baseHead, or conflict/unknown -> conservative landed (inferred);
-					// - clean replay that would change baseHead -> assess missing vs moved: all moved keeps landed (inferred);
-					//   all missing stays a normal ready unit; a mixed or failed assessment keeps it ready as unknown.
-					const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
-					if (replay.verdict === "clean" && Boolean(baseHeadTree) && replay.treeSha !== baseHeadTree) {
-						const assessment = assessReplayMoves(targetDir, forwardSha, baseHead, replay.treeSha);
-						if (assessment.status === "moved") {
-							landed = true;
-							evidence = {
-								confidence: "inferred",
-								source: "git-patch-id-moved",
-								commit: forwardSha,
-								verified: true,
-							};
-						} else if (assessment.status === "mixed" || assessment.status === "unknown") {
-							moveUnknownReason = assessment.error ?? "move assessment blocks automatic replay";
-							evidence = {
-								confidence: "unknown",
-								source: "git-patch-id-replay",
-								commit: forwardSha,
-								verified: false,
-								reason: moveUnknownReason,
-							};
+		if (!landed && (baseLandedScan.diffRecency.size > 0 || baseLandedScan.pathRecency.size > 0) && stat.files > 0) {
+			const unitDiff = unitRawDiffInfo(targetDir, parent1, sha);
+			const exactSha = unitDiff ? baseLandedScan.diffRecency.get(unitDiff.key) : undefined;
+			let pathMatch: { sha: string; order: number } | undefined;
+			if (unitDiff && !exactSha) {
+				for (const path of unitDiff.paths) {
+					const hit = baseLandedScan.pathRecency.get(path);
+					if (hit && (!pathMatch || hit.order < pathMatch.order)) pathMatch = hit;
+				}
+			}
+			const forwardSha = exactSha ?? pathMatch?.sha;
+			if (unitDiff && forwardSha) {
+				// Exact raw-diff or path-scoped evidence only (no trailer/landing identity): the same patch bytes may have
+				// landed on base and later been reverted, moved, or committed together with unrelated same-file lines. Replay
+				// the unit with its parent1 three-way base (one replay per unit, never a git call per historical path change):
+				// - clean replay identical to baseHead -> landed (inferred);
+				// - clean replay that would change baseHead -> assess missing vs moved: all moved keeps landed (inferred),
+				//   all reverted/missing stays ready (normal auto-merge), uncertainty blocks auto-replay as unknown;
+				// - conflict/unknown replay -> NOT landed: the landing copy was later modified (or cannot be verified), so the
+				//   unit stays ready/unknown and automatic replay is blocked instead of silently dropping its content.
+				const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
+				if (replay.verdict === "clean") {
+					if (!baseHeadTree) {
+						moveUnknownReason = "cannot resolve base tree for replay comparison";
+						evidence = {
+							confidence: "unknown",
+							source: "git-patch-id-replay",
+							commit: forwardSha,
+							verified: false,
+							reason: moveUnknownReason,
+						};
+					} else if (replay.treeSha !== baseHeadTree) {
+						if (exactSha) {
+							const assessment = assessReplayMoves(targetDir, exactSha, baseHead, replay.treeSha);
+							if (assessment.status === "moved") {
+								landed = true;
+								evidence = {
+									confidence: "inferred",
+									source: "git-patch-id-moved",
+									commit: exactSha,
+									verified: true,
+								};
+							} else if (assessment.status === "mixed" || assessment.status === "unknown") {
+								moveUnknownReason = assessment.error ?? "move assessment blocks automatic replay";
+								evidence = {
+									confidence: "unknown",
+									source: "git-patch-id-replay",
+									commit: exactSha,
+									verified: false,
+									reason: moveUnknownReason,
+								};
+							}
+							// All replay changes were confidently reverted on base: the unit is genuinely missing (ready).
+						} else {
+							// Path-scoped fallback (no exact raw-diff match): a clean replay that still changes baseHead means the
+							// unit's content is not fully present yet. Keep it a normal ready unit so unrelated same-file base
+							// changes never turn it into unknown/blocked; only a replay conflict below is treated as unsafe.
 						}
 					} else {
 						landed = true;
@@ -834,6 +944,18 @@ export function inspectDepartmentDeliveryUnits(options: {
 							verified: true,
 						};
 					}
+				} else {
+					moveUnknownReason =
+						replay.verdict === "conflict"
+							? "the landed patch was modified on base; replay conflicts and must not be treated as landed"
+							: replay.error ?? "replay could not be verified on base";
+					evidence = {
+						confidence: "unknown",
+						source: "git-patch-id-replay",
+						commit: forwardSha,
+						verified: false,
+						reason: moveUnknownReason,
+					};
 				}
 			}
 		}

@@ -577,6 +577,7 @@ export function linearMergeDepartmentUnits(options: {
 	const landingRecords: WorktreeLandingRecord[] = [];
 	const landedAt = Date.now();
 	let squashCommitShort = "";
+	let squashCommitCreated = false;
 
 	if (mergeMode === "squash") {
 		// Replay every selected unit sequentially onto `headBefore` (so stacked edits across multiple units touch
@@ -635,27 +636,41 @@ export function linearMergeDepartmentUnits(options: {
 						`选择性 squash 合并在提交到 ${report.baseBranch} 时失败，已干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
 					);
 				}
+				squashCommitCreated = true;
 				squashCommitShort = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
 			}
 		}
 
+		// Two intentional zero-commit paths must be distinguished:
+		// (a) `anyChange === false`: every selected unit's staged delta was already empty on base, so the content
+		//     is genuinely present on base. Writing landing receipts here is deliberate and mirrors the linear
+		//     empty-delta receipt below.
+		// (b) `anyChange === true` but the net delta cancelled out (`netDiff.status === 0`): the units replayed
+		//     against each other and no squash commit was created (`squashCommitCreated === false`). Writing
+		//     confirmed landing receipts here would falsely point `targetCommit` at `headBefore` and make
+		//     `inspectDepartmentDeliveryUnits` report landed/confirmed for commits that never landed, contradicting
+		//     the empty `landedUnits` returned below. Record landings only when an actual squash commit landed or
+		//     for branch (a).
+		const recordSquashLandings = squashCommitCreated || !anyChange;
 		const currentTargetHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
 		const targetTree = headTreeOf(targetDir);
-		for (const unit of selected) {
-			if (currentTargetHead) {
-				landingRecords.push({
-					unitId: unit.unitId,
-					sourceCommit: unit.sha,
-					targetBranch: report.baseBranch,
-					targetCommit: currentTargetHead,
-					...(targetTree ? { targetTree } : {}),
-					strategy: "squash",
-					scope: "unit",
-					at: landedAt,
-				});
-			}
-			if (squashCommitShort) {
-				landed.push({ unitId: unit.unitId, title: unit.title, commit: squashCommitShort });
+		if (recordSquashLandings) {
+			for (const unit of selected) {
+				if (currentTargetHead) {
+					landingRecords.push({
+						unitId: unit.unitId,
+						sourceCommit: unit.sha,
+						targetBranch: report.baseBranch,
+						targetCommit: currentTargetHead,
+						...(targetTree ? { targetTree } : {}),
+						strategy: "squash",
+						scope: "unit",
+						at: landedAt,
+					});
+				}
+				if (squashCommitShort) {
+					landed.push({ unitId: unit.unitId, title: unit.title, commit: squashCommitShort });
+				}
 			}
 		}
 	} else {

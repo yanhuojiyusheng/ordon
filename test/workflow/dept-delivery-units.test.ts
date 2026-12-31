@@ -71,6 +71,12 @@ function gitDated(cwd: string, date: string, args: string[]): string {
 	}).trim();
 }
 
+/** Whitespace-insensitive `git patch-id` of one commit's diff (used to prove regression setups share a patch-id). */
+function patchId(cwd: string, from: string, to: string): string {
+	const diff = execFileSync("git", ["diff", from, to], { cwd, encoding: "utf8" });
+	return execFileSync("git", ["patch-id", "--stable"], { cwd, encoding: "utf8", input: diff }).trim().split(/\s+/)[0]!;
+}
+
 function initRepo(): string {
 	return freshTemplateRepo("dept-units", {
 		branch: "master",
@@ -2971,9 +2977,100 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(merge.isError).toBe(true);
 		expect(git(dir, ["rev-parse", "HEAD"])).toBe(baseHeadBefore);
 	});
-});
 
-describe("five-state delivery unit evidence provenance (confirmed / inferred / pending / stale / unknown)", () => {
+		it("keeps equivalent-patch evidence when the base landing commit also changed unrelated lines in the same file", () => {
+			const { dir, deptWt } = setupRuntimeDepartment((repo) => {
+				writeFileSync(
+					join(repo, "params.ts"),
+					"export const head = 1;\nexport const params = 1;\nexport const middle = 0;\nexport const tail = 0;\n",
+				);
+				git(repo, ["add", "params.ts"]);
+				git(repo, ["commit", "-m", "Add multi-line params fixture"]);
+			});
+			writeFileSync(
+				join(deptWt.path, "params.ts"),
+				"export const head = 1;\nexport const params = 'dept';\nexport const middle = 0;\nexport const tail = 0;\n",
+			);
+			git(deptWt.path, ["add", "params.ts"]);
+			git(deptWt.path, ["commit", "-m", "Dept param choice"]);
+			const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+			// Base applies the identical change plus a far-apart unrelated line in the same commit/file: the whole-commit raw diff differs.
+			writeFileSync(
+				join(dir, "params.ts"),
+				"export const head = 1;\nexport const params = 'dept';\nexport const middle = 0;\nexport const tail = 2;\n",
+			);
+			git(dir, ["add", "params.ts"]);
+			git(dir, ["commit", "-m", "Base param landing with unrelated same-file line"]);
+			const baseLandingSha = git(dir, ["rev-parse", "HEAD"]);
+
+			const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+			expect(report.ok, report.error).toBe(true);
+			const unitId = unitSha.slice(0, 7);
+			expect(report.readyUnits).toEqual([]);
+			const unit = report.landedUnits.find((u) => u.unitId === unitId)!;
+			expect(unit.evidence).toEqual({
+				confidence: "inferred",
+				source: "git-patch-id",
+				commit: baseLandingSha,
+				verified: true,
+			});
+		});
+
+		it("does not treat a whitespace-only patch-id variant as landed when the content differs", () => {
+			const { dir, deptWt } = setupRuntimeDepartment();
+			// Git patch-id ignores whitespace, so these two commits share a patch-id while holding different bytes.
+			writeFileSync(join(deptWt.path, "params.ts"), "export const params =   'dept';\n");
+			git(deptWt.path, ["add", "params.ts"]);
+			git(deptWt.path, ["commit", "-m", "Dept whitespace choice"]);
+			const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+			writeFileSync(join(dir, "params.ts"), "export const params =\t'dept';\n");
+			git(dir, ["add", "params.ts"]);
+			git(dir, ["commit", "-m", "Base whitespace landing"]);
+			const baseLandingSha = git(dir, ["rev-parse", "HEAD"]);
+
+			expect(patchId(deptWt.path, `${unitSha}^`, unitSha)).toBe(patchId(dir, `${baseLandingSha}^`, baseLandingSha));
+
+			const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+			expect(report.ok, report.error).toBe(true);
+			const unitId = unitSha.slice(0, 7);
+			expect(report.readyUnits.map((u) => u.unitId)).toEqual([unitId]);
+			expect(report.landedUnits).toEqual([]);
+		});
+
+		it("keeps a landed-then-modified patch-id unit ready and unknown instead of claiming landed on a conflicting replay", () => {
+			const { dir, deptWt } = setupRuntimeDepartment();
+			writeFileSync(join(deptWt.path, "params.ts"), "export const params = 'dept';\n");
+			git(deptWt.path, ["add", "params.ts"]);
+			git(deptWt.path, ["commit", "-m", "Dept param choice"]);
+			const unitSha = git(deptWt.path, ["rev-parse", "HEAD"]);
+
+			// Base lands the identical patch, then edits the landed line again (the landing copy no longer matches).
+			writeFileSync(join(dir, "params.ts"), "export const params = 'dept';\n");
+			git(dir, ["add", "params.ts"]);
+			git(dir, ["commit", "-m", "Base param landing"]);
+			const baseLandingSha = git(dir, ["rev-parse", "HEAD"]);
+			writeFileSync(join(dir, "params.ts"), "export const params = 'dept v2';\n");
+			git(dir, ["add", "params.ts"]);
+			git(dir, ["commit", "-m", "Base param revision"]);
+
+			const report = inspectDepartmentDeliveryUnits({ targetDir: dir, deptRecord: deptWt, departmentName: "runtime" });
+			expect(report.ok, report.error).toBe(true);
+			const unitId = unitSha.slice(0, 7);
+			expect(report.landedUnits).toEqual([]);
+			const unit = report.readyUnits.find((u) => u.unitId === unitId)!;
+			expect(unit.baseCheckStatus).toBe("unknown");
+			expect(unit.evidence).toEqual({
+				confidence: "unknown",
+				source: "git-patch-id-replay",
+				commit: baseLandingSha,
+				verified: false,
+				reason: "the landed patch was modified on base; replay conflicts and must not be treated as landed",
+			});
+			expect(report.unknownUnits).toEqual([unitId]);
+		});
+});describe("five-state delivery unit evidence provenance (confirmed / inferred / pending / stale / unknown)", () => {
 	it("distinguishes confirmed (landing-receipt & trailer), inferred (git-patch-id), pending, and stale receipts in both report text and Host get_wf JSON", async () => {
 		const dir = freshTemplateRepo("dept-evidence", {
 			branch: "master",
