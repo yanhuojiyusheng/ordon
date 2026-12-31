@@ -241,3 +241,38 @@ it("repo map: a write/edit hint refreshes only on structural or symbol changes, 
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("repo map: prioritizes primary source roots (src/, web/) ahead of bin/extensions/scripts and lists all top-level dirs when truncated", () => {
+	const { buildRepoSkeleton } = __load0;
+	const dir = mkdtempSync(join(tmpdir(), "ordon-repomap-priority-"));
+	try {
+		for (const aux of ["bin", "docs", "extensions", "scripts"]) {
+			mkdirSync(join(dir, aux), { recursive: true });
+			for (let i = 0; i < 8; i++) {
+				writeFileSync(
+					join(dir, aux, `helper-${aux}-${i}.ts`),
+					`export function helper${aux}${i}Alpha() {}\nexport function helper${aux}${i}Beta() {}\n`,
+					"utf8",
+				);
+			}
+		}
+		mkdirSync(join(dir, "src"), { recursive: true });
+		writeFileSync(join(dir, "src", "engine.ts"), "export function runEngine() {}\n", "utf8");
+		mkdirSync(join(dir, "web"), { recursive: true });
+		writeFileSync(join(dir, "web", "app.ts"), "export function mountApp() {}\n", "utf8");
+		mkdirSync(join(dir, "tests"), { recursive: true });
+		writeFileSync(join(dir, "tests", "engine.test.ts"), "export function testEngine() {}\n", "utf8");
+
+		const skeleton = buildRepoSkeleton(dir, { maxChars: 350 });
+		expect(skeleton.length).toBeLessThanOrEqual(350);
+		const firstLine = skeleton.split("\n")[0] ?? "";
+		expect(firstLine).toContain("[dirs]");
+		for (const top of ["src/", "web/", "tests/", "bin/", "docs/", "extensions/", "scripts/"]) {
+			expect(firstLine, `top-level summary must expose ${top}`).toContain(top);
+		}
+		expect(skeleton).toContain("src/: engine.ts (runEngine)");
+		expect(skeleton).toContain("web/: app.ts (mountApp)");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

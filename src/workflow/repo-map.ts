@@ -196,9 +196,71 @@ function isIgnoredRelPath(rel: string, maxDepth: number): boolean {
 	return !SOURCE_EXTS.has(extname(file).toLowerCase());
 }
 
-/** Breadth-first ordering: shallower first, source before docs, same depth sorted lexicographically by path. */
+const PRIMARY_SOURCE_TOP_DIRS = new Set([
+	"src",
+	"app",
+	"lib",
+	"core",
+	"server",
+	"client",
+	"web",
+	"ui",
+	"api",
+	"cmd",
+	"internal",
+	"pkg",
+	"packages",
+	"crates",
+	"modules",
+]);
+
+const TEST_TOP_DIRS = new Set(["test", "tests", "__tests__", "spec", "specs", "e2e"]);
+
+const SECONDARY_TOP_DIRS = new Set([
+	"bin",
+	"scripts",
+	"extensions",
+	"docs",
+	"doc",
+	"examples",
+	"example",
+	"samples",
+	"fixtures",
+	"benchmarks",
+]);
+
+function topDirOf(relOrDir: string): string {
+	if (!relOrDir || relOrDir === ".") return ".";
+	const slash = relOrDir.indexOf("/");
+	return slash >= 0 ? relOrDir.slice(0, slash) : relOrDir;
+}
+
+function dirPriorityTier(dir: string): number {
+	const top = topDirOf(dir).toLowerCase();
+	if (PRIMARY_SOURCE_TOP_DIRS.has(top)) return 0;
+	if (TEST_TOP_DIRS.has(top)) return 1;
+	if (SECONDARY_TOP_DIRS.has(top)) return 3;
+	return 2;
+}
+
+function compareDirOrder(dirA: string, dirB: string): number {
+	const tierA = dirPriorityTier(dirA);
+	const tierB = dirPriorityTier(dirB);
+	if (tierA !== tierB) return tierA - tierB;
+	const depthA = dirA === "." ? 0 : dirA.split("/").length;
+	const depthB = dirB === "." ? 0 : dirB.split("/").length;
+	if (depthA !== depthB) return depthA - depthB;
+	return dirA.localeCompare(dirB);
+}
+
+/** Priority-aware breadth-first ordering: primary source roots (`src/`, `web/`, `lib/`, …) first, then tests, then root/other, then auxiliary dirs; within a tier, shallower and code before docs. */
 function sortFilesBreadthFirst(files: string[]): string[] {
 	return [...files].sort((a, b) => {
+		const dirA = a.includes("/") ? a.slice(0, a.lastIndexOf("/")) : ".";
+		const dirB = b.includes("/") ? b.slice(0, b.lastIndexOf("/")) : ".";
+		const tierA = dirPriorityTier(dirA);
+		const tierB = dirPriorityTier(dirB);
+		if (tierA !== tierB) return tierA - tierB;
 		const depthA = a.split("/").length;
 		const depthB = b.split("/").length;
 		if (depthA !== depthB) return depthA - depthB;
@@ -303,16 +365,32 @@ function collectSkeletonFiles(root: string, maxDepth: number, maxFiles?: number)
 	const gitFiles = collectGitFiles(root, maxDepth, maxFiles);
 	if (gitFiles) return gitFiles;
 	const collected: string[] = [];
-	collectFiles(root, root, maxDepth, maxFiles, collected);
-	return collected;
+	collectFiles(root, root, maxDepth, undefined, collected);
+	const sorted = sortFilesBreadthFirst(collected);
+	return maxFiles === undefined ? sorted : sorted.slice(0, maxFiles);
 }
 
 function skeletonSymbols(rel: string, content: string): string[] {
 	return extractSymbols(rel, content, SKELETON_SYMBOL_LIMIT).map((s) => s.label.split(/\s+/).at(-1) ?? s.label);
 }
 
+function formatTopLevelDirSummary(allFiles: readonly string[]): string {
+	const counts = new Map<string, number>();
+	for (const rel of allFiles) {
+		const top = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : ".";
+		counts.set(top, (counts.get(top) ?? 0) + 1);
+	}
+	const ordered = [...counts.entries()].sort((a, b) => compareDirOrder(a[0], b[0]));
+	return `[dirs] ${ordered.map(([d, n]) => `${d}/ (${n})`).join(", ")}`;
+}
+
 /** Render the skeleton text and remember each file's symbol labels, so a later hint can detect a symbol-skeleton change without re-listing the repo. */
-function compileSkeleton(root: string, files: string[], maxChars: number): RepoSkeletonSnapshot {
+function compileSkeleton(
+	root: string,
+	files: string[],
+	maxChars: number,
+	allFilesForSummary: readonly string[] = files,
+): RepoSkeletonSnapshot {
 	const byDir = new Map<string, string[]>();
 	const symbolsByFile = new Map<string, string[]>();
 	for (const rel of files) {
@@ -328,12 +406,51 @@ function compileSkeleton(root: string, files: string[], maxChars: number): RepoS
 		else byDir.set(dir, [item]);
 	}
 
+	const orderedDirs = [...byDir.entries()].sort((a, b) => compareDirOrder(a[0], b[0]));
+	const dirLines = orderedDirs.map(([dir, items]) => `${dir}/: ${items.join(" | ")}`);
+	const fullLength = dirLines.reduce((acc, line, idx) => acc + line.length + (idx > 0 ? 1 : 0), 0);
+
 	const lines: string[] = [];
 	let total = 0;
-	for (const [dir, items] of byDir) {
+	// When the skeleton will truncate across multiple top-level directories, lead with a compact 1-line top-level
+	// directory inventory so every top-level directory (`src/`, `web/`, `tests/`, `scripts/`, …) is always visible.
+	if (fullLength > maxChars && maxChars > 0) {
+		const topDirs = new Set(allFilesForSummary.map((rel) => (rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : ".")));
+		if (topDirs.size > 1) {
+			const summaryLine = formatTopLevelDirSummary(allFilesForSummary);
+			if (summaryLine.length + 2 < maxChars) {
+				lines.push(summaryLine);
+				total += summaryLine.length + 1;
+			}
+		}
+	}
+
+	for (const [dir, items] of orderedDirs) {
 		const line = `${dir}/: ${items.join(" | ")}`;
 		const remaining = maxChars - total;
 		if (line.length > remaining) {
+			const prefix = `${dir}/: `;
+			const ellipsis = " | …";
+			// If a single large directory (e.g. a flat `src/` with dozens of files) exceeds the remaining budget,
+			// include as many leading file entries as fit instead of dropping the whole directory silently.
+			if (remaining > prefix.length + ellipsis.length) {
+				let partial = prefix;
+				let included = 0;
+				for (const item of items) {
+					const piece = included === 0 ? item : ` | ${item}`;
+					if (partial.length + piece.length + ellipsis.length > remaining) break;
+					partial += piece;
+					included += 1;
+				}
+				if (included > 0) {
+					lines.push(`${partial}${ellipsis}`);
+					total += partial.length + ellipsis.length + 1;
+					const afterRemaining = maxChars - total;
+					const notice = "… (repo skeleton truncated at size limit; use rg/ls for the remaining directories)";
+					if (afterRemaining >= notice.length) lines.push(notice);
+					break;
+				}
+			}
 			const notice = "… (repo skeleton truncated at size limit; use rg/ls for the remaining directories)";
 			if (remaining >= 1) lines.push(remaining >= notice.length ? notice : "…");
 			break;
@@ -351,9 +468,10 @@ export function buildRepoSkeleton(
 	root: string,
 	options: { maxFiles?: number; maxDepth?: number; maxChars?: number } = {},
 ): string {
-	const files = collectSkeletonFiles(root, options.maxDepth ?? DEFAULT_MAX_DEPTH, options.maxFiles ?? DEFAULT_MAX_FILES);
-	if (files.length === 0) return "";
-	return compileSkeleton(root, files, options.maxChars ?? DEFAULT_MAX_CHARS).text;
+	const allFiles = collectSkeletonFiles(root, options.maxDepth ?? DEFAULT_MAX_DEPTH);
+	if (allFiles.length === 0) return "";
+	const files = allFiles.slice(0, options.maxFiles ?? DEFAULT_MAX_FILES);
+	return compileSkeleton(root, files, options.maxChars ?? DEFAULT_MAX_CHARS, allFiles).text;
 }
 
 /** Write the global repository skeleton to the state root `map.md` (default team `.pi/ordon/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
@@ -365,7 +483,7 @@ export function writeRepoSkeleton(paths: OrdonPaths, root = paths.projectRoot): 
 			return undefined;
 		}
 		const files = allFiles.slice(0, DEFAULT_MAX_FILES);
-		const snapshot = compileSkeleton(root, files, DEFAULT_MAX_CHARS);
+		const snapshot = compileSkeleton(root, files, DEFAULT_MAX_CHARS, allFiles);
 		const skeleton = snapshot.text;
 		mkdirSync(paths.root, { recursive: true });
 		const body = [
