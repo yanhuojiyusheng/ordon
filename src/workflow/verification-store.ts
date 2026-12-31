@@ -233,14 +233,18 @@ export function rebindVerificationEntriesAfterCheckpoint(
 export function clearTaskVerification(
 	paths: Pick<OrdonPaths, "root"> & Partial<Pick<OrdonPaths, "locks">>,
 	taskId: string,
+	options?: { reason?: "expired" | "settled" },
 ): void {
 	const file = verificationFileOf(paths.root, taskId);
 	let expiredEntries = 0;
+	const countAsExpired = options?.reason !== "settled";
 	try {
 		withFileLock(verificationLockPath(paths), () => {
 			if (existsSync(file)) {
-				const existing = readTaskVerification(paths, taskId);
-				if (existing.entries.length > 0) expiredEntries = 1;
+				if (countAsExpired) {
+					const existing = readTaskVerification(paths, taskId);
+					if (existing.entries.length > 0) expiredEntries = 1;
+				}
 				rmSync(file, { force: true });
 			}
 		});

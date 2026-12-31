@@ -1765,7 +1765,7 @@ async function finishTaskLocked(
 	}
 
 	host.worktrees.cleanupScratchWorktrees((entry) => entry.ownerTaskId === cleanId);
-	clearTaskVerification(host.paths, cleanId);
+	clearTaskVerification(host.paths, cleanId, { reason: "settled" });
 
 	const remainingForTarget = hooks.assignedTasksOf(target);
 	if (!isPoolTarget(target)) host.refreshMemberPlanStatus(target);

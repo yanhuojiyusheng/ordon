@@ -3008,7 +3008,8 @@ it("ops-counters: persists durably and increments from live runtime notification
 		"delivered + suppressed must never exceed emitted",
 	).toBeLessThanOrEqual(afterBossReceipt.notificationsEmitted);
 
-	// Clearing a non-empty verification ledger increments verificationsExpired.
+	// Clearing a non-empty verification ledger on invalidation increments verificationsExpired,
+	// whereas normal settled cleanup (`reason: "settled"`) removes the file without inflating verificationsExpired.
 	recordTaskVerification(rt.paths, "wf-exp-1", {
 		command: "pnpm test",
 		relCwd: ".",
@@ -3020,6 +3021,19 @@ it("ops-counters: persists durably and increments from live runtime notification
 		at: Date.now(),
 	});
 	clearTaskVerification(rt.paths, "wf-exp-1");
+	expect(rt.opsCounters().verificationsExpired).toBe(1);
+
+	recordTaskVerification(rt.paths, "wf-settled-1", {
+		command: "pnpm test",
+		relCwd: ".",
+		fingerprint: "fp-2",
+		ok: true,
+		exitCode: 0,
+		durationMs: 100,
+		source: "bg",
+		at: Date.now(),
+	});
+	clearTaskVerification(rt.paths, "wf-settled-1", { reason: "settled" });
 	expect(rt.opsCounters().verificationsExpired).toBe(1);
 });
 

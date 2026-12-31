@@ -179,7 +179,7 @@ export function archiveWorkflow(
 		}
 	}
 	for (const vid of verIdsToClear) {
-		clearTaskVerification(host.paths, vid);
+		clearTaskVerification(host.paths, vid, { reason: "settled" });
 	}
 	// Idempotent terminal propagation: once a workflow is durably archived in `workflow-history.jsonl`,
 	// close any non-pending lingering step tasks in `tasks.json` belonging to it so archived workflows
