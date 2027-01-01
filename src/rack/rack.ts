@@ -884,6 +884,7 @@ function createWorktreeGuardExtension(
 						? bashLeaseScopeKey(name, generation, record.toolCallId!)
 						: `${name}#${generation}:untracked:${leaseId}`;
 					activeBashLeases.set(leaseKey, { name, generation, leaseId, ...(!hasToolCallId ? { untracked: true } : {}) });
+					const redactedSummary = redactCommandSecrets(rawCommand).replace(/\s+/g, " ").trim().slice(0, 240);
 					const admitReply = await callHostRpc(
 						name,
 						generation,
@@ -893,6 +894,8 @@ function createWorktreeGuardExtension(
 							generation,
 							action: "acquire",
 							leaseId,
+							...(redactedSummary ? { command: redactedSummary } : {}),
+							cwd,
 						},
 						{ timeoutMs: BASH_ADMIT_RPC_TIMEOUT_MS },
 					);

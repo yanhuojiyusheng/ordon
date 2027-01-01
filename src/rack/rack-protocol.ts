@@ -1076,6 +1076,10 @@ export type RackEvent =
 			generation: number;
 			action: "acquire" | "release";
 			leaseId: string;
+			/** M13-redacted compact command summary for `/ordon bg` visibility (sent on `acquire`). */
+			command?: string;
+			/** Working directory where the member invoked `bash` (sent on `acquire`). */
+			cwd?: string;
 	  };
 
 const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {

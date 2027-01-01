@@ -46,6 +46,8 @@ export interface GateQueueSnapshot {
 	queuedCount: number;
 	maxConcurrency: number;
 	throttled: boolean;
+	pressureRunningCount?: number;
+	pressureQueuedCount?: number;
 	lastSample?: SystemLoadSnapshot;
 }
 
@@ -242,9 +244,15 @@ export class GateQueue {
 		return this.queued.some((item) => item.key === key);
 	}
 
-	/** 1-based FIFO position of a queued gate, or `undefined` when not waiting in the queue. */
+	/** 1-based FIFO position of a queued fixed-slot gate, or `undefined` when not waiting in the queue. */
 	queuePosition(key: string): number | undefined {
 		const idx = this.queued.findIndex((item) => item.key === key);
+		return idx >= 0 ? idx + 1 : undefined;
+	}
+
+	/** 1-based FIFO position of a queued non-slot pressure waiter, or `undefined` when not waiting. */
+	pressureQueuePosition(key: string): number | undefined {
+		const idx = this.pressureQueued.findIndex((item) => item.key === key);
 		return idx >= 0 ? idx + 1 : undefined;
 	}
 
@@ -254,6 +262,8 @@ export class GateQueue {
 			queuedCount: this.queued.length,
 			maxConcurrency: this.config.maxConcurrency,
 			throttled: this.throttled,
+			pressureRunningCount: this.pressureRunning.size,
+			pressureQueuedCount: this.pressureQueued.length,
 			...(this.lastSample ? { lastSample: this.lastSample } : {}),
 		};
 	}

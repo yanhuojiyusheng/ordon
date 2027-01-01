@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { RackProcess } from "../../src/rack/host.js";
 import type { MemberRpcReply } from "../../src/rack/rack-protocol.js";
+import { renderBgOverlayLines } from "../../src/tui/bg-overlay.js";
+import { createPalette } from "../../src/tui/view/palette.js";
 import { isLightweightBashCommand, wrapLowPriorityBashCommand } from "../../src/workflow/bash-admission.ts";
 import { GateQueue, type SystemLoadSnapshot } from "../../src/workflow/gate-queue.js";
 
@@ -280,6 +282,59 @@ describe("GateQueue.acquirePressureGate", () => {
 		await new Promise((r) => setTimeout(r, 40));
 		expect(p2Resolved).toBe(false);
 		expect(queue.pressureQueuedCount).toBe(1);
+		expect(queue.pressureQueuePosition("bash:w2:bl-2")).toBe(1);
+		expect(queue.snapshot().pressureRunningCount).toBe(1);
+		expect(queue.snapshot().pressureQueuedCount).toBe(1);
+
+		const overlayLines = renderBgOverlayLines(110, 12, createPalette(undefined, true, "en"), {
+			tasks: [
+				{
+					id: "bash-1",
+					owner: "w1",
+					command: "pnpm test",
+					label: "bash",
+					dir: "/repo",
+					dirLabel: "root",
+					status: "running",
+					startedAt: 10_000,
+					lastOutputAt: 10_000,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile: "",
+					logTruncated: false,
+				},
+				{
+					id: "bash-2",
+					owner: "w2",
+					command: "vitest run",
+					label: "bash",
+					dir: "/repo",
+					dirLabel: "root",
+					status: "queued",
+					queuePosition: 1,
+					enqueuedAt: 10_000,
+					startedAt: 10_000,
+					lastOutputAt: 10_000,
+					taintedByMerge: false,
+					taintReasons: [],
+					logFile: "",
+					logTruncated: false,
+				},
+			],
+			queueSnapshot: queue.snapshot(),
+			selectedId: "bash-1",
+			focus: "list",
+			listScroll: 0,
+			outputScroll: 0,
+			followBottom: true,
+			output: { lines: ["# member bash admission bash-1"], totalLines: 1, truncated: false },
+			ownerLabel: (o) => o,
+			now: 12_000,
+			lang: "en",
+		});
+		expect(overlayLines[0]).toContain("Bash 1+1q");
+		expect(overlayLines.join("\n")).toContain("bash-1");
+		expect(overlayLines.join("\n")).toContain("bash-2");
 
 		// Advance clock past warmupMs, still under memory pressure -> stays held.
 		nowMs += 500;

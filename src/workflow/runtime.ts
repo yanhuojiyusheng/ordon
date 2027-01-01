@@ -404,8 +404,25 @@ export class OrdonRuntime {
 	/** Active and waiting non-slot OS-pressure leases for member non-lightweight `bash` commands (`member#gen:leaseId`). */
 	private readonly bashLeases = new Map<
 		string,
-		{ member: string; generation: number; abort: AbortController; permit?: GatePermit }
+		{
+			id: string;
+			leaseId: string;
+			gateKey: string;
+			member: string;
+			generation: number;
+			department?: string;
+			command: string;
+			dir: string;
+			dirLabel: string;
+			enqueuedAt: number;
+			startedAt?: number;
+			abort: AbortController;
+			permit?: GatePermit;
+		}
 	>();
+	/** Recently finished/cancelled non-lightweight member `bash` leases (≥1s or cancelled, capped to 20) surfaced in `/ordon bg`. */
+	private readonly recentBashLeases: import("./bg-tasks.js").BgTaskView[] = [];
+	private bashLeaseViewSeq = 0;
 	/** Adaptive streaming state: switches to on-demand `focused` mode when many members run concurrently. */
 	private watchedStreamMembers: string[] = [];
 	private adaptiveStreamMode: "all" | "focused" = "all";
@@ -1537,6 +1554,7 @@ export class OrdonRuntime {
 		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("runtime stopped", { persist });
 		this.releaseMemberBashLeases();
+		this.recentBashLeases.length = 0;
 		this.watchedStreamMembers = [];
 		this.adaptiveStreamMode = "all";
 		this.gateQueue.clear();
@@ -2705,42 +2723,134 @@ export class OrdonRuntime {
 		);
 	}
 
+	private formatBashLeaseDirLabel(dir: string | undefined): string {
+		if (!dir) return "root";
+		const rel = relative(this.cwd, dir).replace(/\\/g, "/");
+		if (!rel || rel === ".") return "root";
+		const wfMatch = /(?:^|\/)worktrees\/(wf-[^/]+|t-[^/]+|[^/]+)$/.exec(rel);
+		if (wfMatch) return `wt:${wfMatch[1]}`;
+		const deptMatch = /(?:^|\/)departments\/([^/]+)\/worktree$/.exec(rel);
+		if (deptMatch) return `dept:${deptMatch[1]}`;
+		return basename(dir) || rel;
+	}
+
+	private recordCompletedBashLease(
+		entry: {
+			id: string;
+			member: string;
+			generation: number;
+			department?: string;
+			command: string;
+			dir: string;
+			dirLabel: string;
+			enqueuedAt: number;
+			startedAt?: number;
+		},
+		outcome: "passed" | "cancelled",
+		cancelledReason?: string,
+	): void {
+		const finishedAt = Date.now();
+		const elapsedMs = finishedAt - entry.enqueuedAt;
+		// Skip sub-second completed bash commands from the history list so fast invocations do not crowd out bg_task / { run } gates.
+		if (outcome === "passed" && elapsedMs < 1_000) return;
+		const view: import("./bg-tasks.js").BgTaskView = {
+			id: entry.id,
+			owner: entry.member,
+			...(entry.department ? { ownerDepartment: entry.department } : {}),
+			ownerGeneration: entry.generation,
+			command: entry.command,
+			label: "bash",
+			dir: entry.dir,
+			dirLabel: entry.dirLabel,
+			status: outcome,
+			enqueuedAt: entry.enqueuedAt,
+			startedAt: entry.startedAt ?? entry.enqueuedAt,
+			lastOutputAt: finishedAt,
+			finishedAt,
+			exitCode: outcome === "passed" ? 0 : null,
+			taintedByMerge: false,
+			taintReasons: [],
+			logFile: "",
+			logTruncated: false,
+			...(cancelledReason ? { cancelledReason } : {}),
+		};
+		this.recentBashLeases.unshift(view);
+		if (this.recentBashLeases.length > 20) this.recentBashLeases.length = 20;
+	}
+
 	/** Abort waiting and release held member `bash` pressure-gate leases (all members if `member` is omitted). */
-	releaseMemberBashLeases(member?: string): void {
+	releaseMemberBashLeases(member?: string, reason = "cancelled"): void {
+		let changed = false;
 		for (const [key, entry] of [...this.bashLeases.entries()]) {
 			if (member !== undefined && entry.member !== member) continue;
 			this.bashLeases.delete(key);
 			entry.abort.abort();
 			entry.permit?.release();
+			this.recordCompletedBashLease(entry, "cancelled", reason);
+			changed = true;
 		}
+		if (changed) this.options.onChange?.();
 	}
 
-	private releaseBashLeaseByKey(leaseKey: string): void {
+	private releaseBashLeaseByKey(leaseKey: string, outcome: "passed" | "cancelled" = "passed", reason?: string): void {
 		const entry = this.bashLeases.get(leaseKey);
 		if (!entry) return;
 		this.bashLeases.delete(leaseKey);
 		entry.abort.abort();
 		entry.permit?.release();
+		this.recordCompletedBashLease(entry, outcome, reason);
+		this.options.onChange?.();
 	}
 
 	private async handleMemberBashAdmit(actor: MemberIdentity, request: BashAdmitEvent): Promise<MemberRpcReply> {
 		const leaseKey = `${actor.name}#${actor.generation}:${request.leaseId}`;
 		if (request.action === "release") {
-			this.releaseBashLeaseByKey(leaseKey);
+			this.releaseBashLeaseByKey(leaseKey, "passed");
 			return { ok: true, text: "released" };
 		}
 		if (this.stopped || this.closing || this.stoppingMembers.has(actor.name) || this.pausedTarget(actor.name)) {
 			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
 		}
-		this.releaseBashLeaseByKey(leaseKey);
+		this.releaseBashLeaseByKey(leaseKey, "cancelled", "superseded");
 		const abort = new AbortController();
-		const entry: { member: string; generation: number; abort: AbortController; permit?: GatePermit } = {
+		const memberRec = this.team.members[actor.name];
+		const dir = typeof request.cwd === "string" && request.cwd.trim() ? request.cwd.trim() : this.cwd;
+		const cmdText =
+			typeof request.command === "string" && request.command.trim()
+				? redactCommandSecrets(request.command).replace(/\s+/g, " ").trim().slice(0, 240)
+				: "bash";
+		const enqueuedAt = Date.now();
+		const gateKey = `bash:${leaseKey}`;
+		const entry: {
+			id: string;
+			leaseId: string;
+			gateKey: string;
+			member: string;
+			generation: number;
+			department?: string;
+			command: string;
+			dir: string;
+			dirLabel: string;
+			enqueuedAt: number;
+			startedAt?: number;
+			abort: AbortController;
+			permit?: GatePermit;
+		} = {
+			id: `bash-${++this.bashLeaseViewSeq}`,
+			leaseId: request.leaseId,
+			gateKey,
 			member: actor.name,
 			generation: actor.generation,
+			...(memberRec?.department ? { department: memberRec.department } : {}),
+			command: cmdText,
+			dir,
+			dirLabel: this.formatBashLeaseDirLabel(dir),
+			enqueuedAt,
 			abort,
 		};
 		this.bashLeases.set(leaseKey, entry);
-		const permit = await this.gateQueue.acquirePressureGate(`bash:${leaseKey}`, abort.signal);
+		this.options.onChange?.();
+		const permit = await this.gateQueue.acquirePressureGate(gateKey, abort.signal);
 		const liveMember = this.reload().members[actor.name];
 		const stillValid =
 			this.bashLeases.get(leaseKey) === entry &&
@@ -2753,15 +2863,52 @@ export class OrdonRuntime {
 			(liveMember!.generation ?? 1) === actor.generation;
 		if (!stillValid) {
 			permit?.release();
-			if (this.bashLeases.get(leaseKey) === entry) this.bashLeases.delete(leaseKey);
+			if (this.bashLeases.get(leaseKey) === entry) {
+				this.bashLeases.delete(leaseKey);
+				this.recordCompletedBashLease(entry, "cancelled", "cancelled before execution");
+				this.options.onChange?.();
+			}
 			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
 		}
 		if (!permit) {
 			this.bashLeases.delete(leaseKey);
+			this.recordCompletedBashLease(entry, "cancelled", "cancelled before execution");
+			this.options.onChange?.();
 			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
 		}
 		entry.permit = permit;
+		entry.startedAt = Date.now();
+		this.options.onChange?.();
 		return { ok: true, text: "admitted" };
+	}
+
+	/** Live and recent non-lightweight member `bash` admissions formatted for `/ordon bg`. */
+	listBashLeaseViews(): import("./bg-tasks.js").BgTaskView[] {
+		const active: import("./bg-tasks.js").BgTaskView[] = [];
+		for (const entry of this.bashLeases.values()) {
+			const isRunning = entry.permit !== undefined;
+			const queuePosition = isRunning ? undefined : this.gateQueue.pressureQueuePosition(entry.gateKey);
+			active.push({
+				id: entry.id,
+				owner: entry.member,
+				...(entry.department ? { ownerDepartment: entry.department } : {}),
+				ownerGeneration: entry.generation,
+				command: entry.command,
+				label: "bash",
+				dir: entry.dir,
+				dirLabel: entry.dirLabel,
+				status: isRunning ? "running" : "queued",
+				enqueuedAt: entry.enqueuedAt,
+				...(queuePosition !== undefined ? { queuePosition } : {}),
+				startedAt: entry.startedAt ?? entry.enqueuedAt,
+				lastOutputAt: entry.startedAt ?? entry.enqueuedAt,
+				taintedByMerge: false,
+				taintReasons: [],
+				logFile: "",
+				logTruncated: false,
+			});
+		}
+		return [...active, ...this.recentBashLeases];
 	}
 
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
@@ -5232,7 +5379,11 @@ export class OrdonRuntime {
 	 * sharing the host `GateQueue`): running first, then queued in FIFO position order, then newest finished.
 	 */
 	listOverlayBgTasks(): import("./bg-tasks.js").BgTaskView[] {
-		const combined = [...this.bgTasks.allTasks(), ...this.acceptanceRunner.listRunViews()];
+		const combined = [
+			...this.bgTasks.allTasks(),
+			...this.acceptanceRunner.listRunViews(),
+			...this.listBashLeaseViews(),
+		];
 		const rank = (s: import("./bg-tasks.js").BgTaskStatus): number => (s === "running" ? 0 : s === "queued" ? 1 : 2);
 		return combined.sort((a, b) => {
 			const dr = rank(a.status) - rank(b.status);
@@ -5255,6 +5406,21 @@ export class OrdonRuntime {
 		id: string,
 		maxLines = 2_000,
 	): { lines: string[]; totalLines: number; truncated: boolean } {
+		if (id.startsWith("bash-")) {
+			const item = this.listBashLeaseViews().find((t) => t.id === id);
+			if (!item) return { lines: [], totalLines: 0, truncated: false };
+			const lines = [
+				`# member bash admission ${item.id}`,
+				`# owner: ${this.codenameOf(item.owner)} (${item.owner})`,
+				`# dir: ${item.dirLabel} (${item.dir})`,
+				`# status: ${item.status}${item.queuePosition !== undefined ? ` (#${item.queuePosition} in pressure queue)` : ""}`,
+				`# command: ${item.command}`,
+				"",
+				"Direct member bash tool call admitted via GateQueue pressure channel.",
+				"Live stdout/stderr streams inside the member's own session (/ordon view -> select member).",
+			];
+			return { lines, totalLines: lines.length, truncated: false };
+		}
 		if (this.acceptanceRunner.hasRun(id)) {
 			return this.acceptanceRunner.readOutputLines(id, maxLines);
 		}
@@ -5299,6 +5465,16 @@ export class OrdonRuntime {
 		tailLinesRaw?: number,
 		ownerLabel: (owner: string) => string = (o) => o,
 	): import("./bg-tasks.js").BgTaskActionResult {
+		if (idRaw.startsWith("bash-")) {
+			const item = this.listBashLeaseViews().find((t) => t.id === idRaw);
+			if (!item) return { ok: false, text: `Background bash admission not found: ${idRaw}` };
+			const elapsed = formatDuration(Math.max(0, (item.finishedAt ?? Date.now()) - (item.enqueuedAt ?? item.startedAt)));
+			return {
+				ok: true,
+				task: item,
+				text: `[BASH ${item.id}] ${item.status}${item.queuePosition !== undefined ? ` #${item.queuePosition}` : ""} · ${elapsed} · ${ownerLabel(item.owner)} · ${item.dirLabel}\ncommand: ${item.command}`,
+			};
+		}
 		if (this.acceptanceRunner.hasRun(idRaw)) {
 			return this.acceptanceRunner.statusPlain(idRaw, tailLinesRaw, ownerLabel);
 		}

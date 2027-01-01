@@ -315,12 +315,21 @@ export function renderBgOverlayLines(
 	if (queuedCount > 0) titleBits.push(fillCopy(lang, COPY.queued, { n: queuedCount }));
 	titleBits.push(fillCopy(lang, COPY.total, { n: tasks.length }));
 	const qSnap = state.queueSnapshot;
-	if (qSnap && (qSnap.runningCount > 0 || qSnap.queuedCount > 0)) {
+	const pRunning = qSnap?.pressureRunningCount ?? 0;
+	const pQueued = qSnap?.pressureQueuedCount ?? 0;
+	if (qSnap && (qSnap.runningCount > 0 || qSnap.queuedCount > 0 || pRunning > 0 || pQueued > 0)) {
 		const cpuStr = qSnap.lastSample ? ` · CPU ${Math.round(qSnap.lastSample.cpuRatio * 100)}%` : "";
 		const memStr = qSnap.lastSample
 			? ` · Mem ${(qSnap.lastSample.availableMemBytes / (1024 * 1024 * 1024)).toFixed(1)}G`
 			: "";
-		titleBits.push(`Q ${qSnap.runningCount}/${qSnap.maxConcurrency}${qSnap.queuedCount > 0 ? `+${qSnap.queuedCount}q` : ""}${cpuStr}${memStr}`);
+		const qParts: string[] = [];
+		if (qSnap.runningCount > 0 || qSnap.queuedCount > 0) {
+			qParts.push(`Q ${qSnap.runningCount}/${qSnap.maxConcurrency}${qSnap.queuedCount > 0 ? `+${qSnap.queuedCount}q` : ""}`);
+		}
+		if (pRunning > 0 || pQueued > 0) {
+			qParts.push(`Bash ${pRunning}${pQueued > 0 ? `+${pQueued}q` : ""}`);
+		}
+		titleBits.push(`${qParts.join(" · ")}${cpuStr}${memStr}`);
 	}
 	const titleText = ` ${titleBits.join(" · ")} `;
 	const rightTag = " /ordon bg ";
