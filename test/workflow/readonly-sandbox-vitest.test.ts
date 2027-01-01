@@ -35,6 +35,10 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 		const wt = join(root, ".pi", "ordon", "teams", "default", "worktrees", "t-demo");
 		const wtNm = join(wt, "node_modules");
 		mkdirSync(wtNm, { recursive: true });
+		// ephemeralNodeModulesMounts always canonicalizes mount paths (e.g. /var -> /private/var on macOS).
+		const realNm = realpathSync(nm);
+		const realWtNm = realpathSync(wtNm);
+		const realViteTemp = realpathSync(viteTemp);
 
 		// 1) --tmp-overlay mode: covers both cwd and the node_modules referenced by `cd <worktree>`
 		const overlayArgs = ephemeralNodeModulesMounts(root, `cd ${wt} && pnpm unit`, {
@@ -42,8 +46,8 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 			useTmpOverlay: true,
 		});
 		expect(overlayArgs).toEqual([
-			"--overlay-src", nm, "--tmp-overlay", nm,
-			"--overlay-src", wtNm, "--tmp-overlay", wtNm,
+			"--overlay-src", realNm, "--tmp-overlay", realNm,
+			"--overlay-src", realWtNm, "--tmp-overlay", realWtNm,
 		]);
 
 		// 2) Degraded --tmpfs mode: mount tmpfs only onto the existing real directory `.vite-temp`, skipping the `.cache` symlink and the absent `.vite`/worktree `.vite-temp`
@@ -51,7 +55,7 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 			tmpfsCoversTmp: false,
 			useTmpOverlay: false,
 		});
-		expect(tmpfsArgs).toEqual(["--tmpfs", viteTemp]);
+		expect(tmpfsArgs).toEqual(["--tmpfs", realViteTemp]);
 
 		// 3) When `--tmpfs /tmp` is active, skip node_modules living under `/tmp` so the mount target is not shadowed
 		const skippedInTmp = ephemeralNodeModulesMounts(root, "pnpm unit", {
@@ -66,6 +70,7 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 		const scratchReal = join(ordonTmp, "probe-real");
 		const scratchRealNm = join(scratchReal, "node_modules");
 		mkdirSync(scratchRealNm, { recursive: true });
+		const realScratchRealNm = realpathSync(scratchRealNm);
 		const scratchLink = join(ordonTmp, "probe-link");
 		mkdirSync(scratchLink, { recursive: true });
 		symlinkSync(nm, join(scratchLink, "node_modules"));
@@ -79,8 +84,8 @@ it("ephemeralNodeModulesMounts: the overlay covers the cwd and the worktree node
 				writableRoots: [ordonTmp],
 			},
 		);
-		expect(withWritableTmp).toEqual(["--overlay-src", nm, "--tmp-overlay", nm]);
-		expect(withWritableTmp).not.toContain(scratchRealNm);
+		expect(withWritableTmp).toEqual(["--overlay-src", realNm, "--tmp-overlay", realNm]);
+		expect(withWritableTmp).not.toContain(realScratchRealNm);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
