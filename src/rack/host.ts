@@ -805,6 +805,29 @@ export class RackProcess {
 	private memberCompaction: MemberCompactionSpec | undefined;
 	/** User-configured rack environment overrides (takes effect on the next spawn/respawn). */
 	private rackEnv: Record<string, string | null> | undefined;
+	/** Adaptive stream mode (`"all"` for small teams, `"focused"` when many members run concurrently). */
+	private streamMode: "all" | "focused" = "all";
+	private streamWatched = new Set<string>();
+
+	/** Update this rack's streaming mode; no-op when unchanged, and replayed automatically on child respawn. */
+	setStreamMode(mode: "all" | "focused", watched: readonly string[]): void {
+		const nextWatched = mode === "focused" ? [...new Set(watched)].sort() : [];
+		const prevWatched = [...this.streamWatched].sort();
+		const unchanged =
+			this.streamMode === mode &&
+			prevWatched.length === nextWatched.length &&
+			prevWatched.every((name, idx) => name === nextWatched[idx]);
+		if (unchanged) return;
+		this.streamMode = mode;
+		this.streamWatched = new Set(nextWatched);
+		if (this.isUp) {
+			void this.dispatch(
+				{ type: "set-stream-mode", mode: this.streamMode, watched: nextWatched },
+				10_000,
+				"set-stream-mode",
+			).catch(() => {});
+		}
+	}
 
 	/** Hot-update runtime session-level config (delivered to the rack child process on the next spawn/rebind frame). */
 	updateRuntimeSettings(next: {
@@ -1036,6 +1059,13 @@ export class RackProcess {
 		// A new generation brings a new stdin pipe: the previous one's gate and the frames waiting on it belong to a dead process.
 		this.resetStdinBacklog();
 		this.resetRpcOwners();
+		if (this.streamMode === "focused") {
+			void this.dispatch(
+				{ type: "set-stream-mode", mode: this.streamMode, watched: [...this.streamWatched] },
+				10_000,
+				"set-stream-mode",
+			).catch(() => {});
+		}
 		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => {
@@ -2030,6 +2060,7 @@ const ACTIVITY_EVENTS = new Set([
 	"request_start",
 	"request_end",
 	"text_delta",
+	"stream_heartbeat",
 	"tool_start",
 	"tool_update",
 	"tool_end",
@@ -2322,6 +2353,20 @@ export class RackPool implements Host {
 
 	private crashHandlers: Array<(members: string[], reason: string) => void> = [];
 	private recoverHandlers: Array<(member: string) => void> = [];
+	private streamMode: "all" | "focused" = "all";
+	private watchedStreamMembers: string[] = [];
+
+	/** Broadcast adaptive streaming mode (`"all"` vs `"focused"`) to all live racks, filtering watched members per rack. */
+	setStreamMode(mode: "all" | "focused", watched: readonly string[]): void {
+		const nextWatched = mode === "focused" ? [...new Set(watched)].sort() : [];
+		this.streamMode = mode;
+		this.watchedStreamMembers = nextWatched;
+		for (const rack of this.racks.values()) {
+			const rackWatched =
+				mode === "focused" ? nextWatched.filter((m) => this.memberRack.get(m) === rack.name) : [];
+			rack.setStreamMode(mode, rackWatched);
+		}
+	}
 
 	/** Whether this member is allowed to run in a bili-enabled rack process (`explorer` and `memberCompaction.bili === false` always isolate into clean non-bili processes). */
 	private memberAllowsBili(member: string): boolean {
@@ -2355,6 +2400,12 @@ export class RackPool implements Host {
 				this.cancelEmptyRackReap(rack.name);
 				rack.assign(member);
 				this.memberRack.set(member, rack.name);
+				if (this.streamMode === "focused" && this.watchedStreamMembers.includes(member)) {
+					rack.setStreamMode(
+						this.streamMode,
+						this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === rack.name),
+					);
+				}
 				return rack;
 			}
 		}
@@ -2382,7 +2433,11 @@ export class RackPool implements Host {
 			}
 			return this.memberRpcHandler
 				? this.memberRpcHandler(session, request)
-				: Promise.resolve({ ok: false, text: "the foreground has not registered a member RPC handler" });
+				: Promise.resolve({
+						ok: false,
+						text: "the foreground has not registered a member RPC handler",
+						details: { noHandler: true },
+					});
 		});
 		rack.onEvent((session, event) => {
 			if (event.kind === "agent_start") {
@@ -2431,6 +2486,12 @@ export class RackPool implements Host {
 		rack.assign(member);
 		this.racks.set(name, rack);
 		this.memberRack.set(member, name);
+		if (this.streamMode === "focused") {
+			rack.setStreamMode(
+				this.streamMode,
+				this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === name),
+			);
+		}
 		return rack;
 	}
 

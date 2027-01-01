@@ -73,6 +73,7 @@ export interface ViewHostBridge {
 	isInMode(): boolean;
 	getBossUsage(): { cost: number; tokens: number; usage?: import("../../team/types.js").MemberUsage };
 	getViewConfig(): ViewConfig | undefined;
+	setWatchedStreamMembers?(members: readonly string[]): void;
 }
 
 /**
@@ -257,6 +258,7 @@ export class OrdonViewComponent implements Component {
 	private lastScrollAnchor: { key: string; tier: number; maxOffset: number } | undefined;
 	private lastLayout: ViewLayout | undefined;
 	private lastSnapshot: ViewSnapshot | undefined;
+	private lastWatchedStreamKey = "";
 	private cachedPalette: { theme: ViewThemeLike; ascii: boolean; lang: OrdonLanguage; palette: ViewPalette } | undefined;
 
 	private readonly tui: TUI;
@@ -329,9 +331,28 @@ export class OrdonViewComponent implements Component {
 		if (replayMessages.length > 0) this.scheduleRender(true);
 	}
 
+	private syncWatchedStreamMembers(snapshot?: ViewSnapshot): void {
+		let watched: string[] = [];
+		if (!this.disposed && !this.showHelp) {
+			if (this.detailId && this.detailMode === "log" && this.detailId !== "boss") {
+				watched = [this.detailId];
+			} else if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab === "workflows" && this.wfDetailMode === "output") {
+				const sel = workflowSelectedNode((snapshot ?? this.lastSnapshot)?.workflows ?? [], this.wfState);
+				if (sel?.node.kind === "agent" && sel.node.executor && sel.node.executor !== "boss") {
+					watched = [sel.node.executor];
+				}
+			}
+		}
+		const key = watched.join("\u0000");
+		if (key === this.lastWatchedStreamKey) return;
+		this.lastWatchedStreamKey = key;
+		this.bridge.setWatchedStreamMembers?.(watched);
+	}
+
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
+		this.syncWatchedStreamMembers();
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = undefined;
 		this.unsubMsg();
@@ -492,6 +513,7 @@ export class OrdonViewComponent implements Component {
 		this.feed.prefs.scrollY = layout.scrollY;
 		this.lastLayout = layout;
 		this.lastSnapshot = snapshot;
+		this.syncWatchedStreamMembers(snapshot);
 		// When the help overlay cannot be drawn at the current size (w < 28 or too short h), collapse its state outright:
 		// otherwise "pressing h and then shrinking the window" would leave an invisible overlay that swallows the next key press.
 		const helpVisible = helpOverlayGeometry(layout, ascii, lang) !== undefined;

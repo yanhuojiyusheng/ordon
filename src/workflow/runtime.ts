@@ -349,6 +349,11 @@ export function memberRpcShapeKey(member: string, generation: number, request: M
  *  * - `waitInspector` ([wait-stall-inspector.ts](wait-stall-inspector.ts)): wait-graph stall/deadlock detection and reload wait-state handoff
  *  * - `boards` ([workflow-board.ts](workflow-board.ts)): root/department/workflow boards and handover notes
  */
+/** Concurrent running-member threshold to enter adaptive on-demand `focused` streaming (hysteresis upper bound). */
+export const ADAPTIVE_STREAM_FOCUSED_ENTER = 6;
+/** Concurrent running-member threshold to return to full `"all"` streaming (hysteresis lower bound). */
+export const ADAPTIVE_STREAM_FOCUSED_EXIT = 4;
+
 /** Empty roster placeholder for recovery mode: no members, no departments, nothing the recovery commands could accidentally write back. */
 function recoveryRoster(paths: OrdonPaths): Team {
 	return { version: 1, createdAt: new Date().toISOString(), root: paths.projectRoot, departments: [], members: {} };
@@ -401,6 +406,9 @@ export class OrdonRuntime {
 		string,
 		{ member: string; generation: number; abort: AbortController; permit?: GatePermit }
 	>();
+	/** Adaptive streaming state: switches to on-demand `focused` mode when many members run concurrently. */
+	private watchedStreamMembers: string[] = [];
+	private adaptiveStreamMode: "all" | "focused" = "all";
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly followUpBatcher = new FollowUpBatcher();
@@ -1247,10 +1255,23 @@ export class OrdonRuntime {
 				}
 				return;
 			}
-			if (event.kind === "text_delta" || event.kind === "tool_start" || event.kind === "tool_end") {
+			if (
+				event.kind === "text_delta" ||
+				event.kind === "stream_heartbeat" ||
+				event.kind === "tool_start" ||
+				event.kind === "tool_end"
+			) {
 				this.emitViz({ kind: "member_activity", name: member });
 			}
 			this.tracker.observe(member, event);
+			if (
+				event.kind === "agent_start" ||
+				event.kind === "settled" ||
+				event.kind === "waiting" ||
+				event.kind === "agent_end"
+			) {
+				this.syncRackStreamMode();
+			}
 			if (event.kind === "settled" && typeof event.id !== "string") {
 				this.usage.flushUnboundTalkMetric(member, active);
 				this.waitInspector.clearAwaitingReply(member);
@@ -1515,6 +1536,8 @@ export class OrdonRuntime {
 		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("runtime stopped", { persist });
 		this.releaseMemberBashLeases();
+		this.watchedStreamMembers = [];
+		this.adaptiveStreamMode = "all";
 		this.gateQueue.clear();
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -1589,6 +1612,7 @@ export class OrdonRuntime {
 		const res = await this.pause.pauseWork(reason, options);
 		if (this.pause.isPaused) {
 			this.releaseMemberBashLeases();
+			this.syncRackStreamMode();
 			this.delivery.cancelTailAlertWake();
 			this.delivery.cancelMemberLongTaskNudge();
 			this.delivery.cancelIdleCoalesce();
@@ -2641,6 +2665,40 @@ export class OrdonRuntime {
 		return this.boards.executeMemberNote(actor, event);
 	}
 
+	/** Current adaptive streaming mode (`"all"` for small active counts, `"focused"` when busy). */
+	get currentStreamMode(): "all" | "focused" {
+		return this.adaptiveStreamMode;
+	}
+
+	/** Update the set of members currently focused in `/ordon view` so adaptive `focused` mode streams them live. */
+	setWatchedStreamMembers(members: readonly string[]): void {
+		const next = [...new Set(members.filter((m) => m && m !== "boss"))].sort();
+		const unchanged =
+			next.length === this.watchedStreamMembers.length &&
+			next.every((name, idx) => name === this.watchedStreamMembers[idx]);
+		if (unchanged) return;
+		this.watchedStreamMembers = next;
+		this.syncRackStreamMode();
+	}
+
+	/** Recompute adaptive streaming mode with hysteresis (`>= 6` enter focused, `<= 4` return to all) and sync racks. */
+	syncRackStreamMode(): void {
+		if (this.stopped || this.closing) return;
+		let runningCount = 0;
+		for (const st of this.tracker.all()) {
+			if (st.name !== "boss" && st.state === "running") runningCount += 1;
+		}
+		if (this.adaptiveStreamMode === "all" && runningCount >= ADAPTIVE_STREAM_FOCUSED_ENTER) {
+			this.adaptiveStreamMode = "focused";
+		} else if (this.adaptiveStreamMode === "focused" && runningCount <= ADAPTIVE_STREAM_FOCUSED_EXIT) {
+			this.adaptiveStreamMode = "all";
+		}
+		this.pool.setStreamMode(
+			this.adaptiveStreamMode,
+			this.adaptiveStreamMode === "focused" ? this.watchedStreamMembers : [],
+		);
+	}
+
 	/** Abort waiting and release held member `bash` pressure-gate leases (all members if `member` is omitted). */
 	releaseMemberBashLeases(member?: string): void {
 		for (const [key, entry] of [...this.bashLeases.entries()]) {
@@ -3560,6 +3618,7 @@ export class OrdonRuntime {
 			this.tracker.markDead(member);
 			affected.push(this.codenameOf(member));
 		}
+		this.syncRackStreamMode();
 		for (const bw of bareWaitsToRestore) {
 			void this.pool.restoreBareWait?.(bw.member, bw.seconds, bw.notifyHost).catch((error) => {
 				if (this.stopped || this.closing || this.paused) return;

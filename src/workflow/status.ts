@@ -1571,6 +1571,15 @@ export class StatusTracker {
 				}
 				break;
 			}
+			case "stream_heartbeat": {
+				delete status.retry;
+				if ((this.activeTools.get(name) ?? 0) === 0 && !status.compactingSince) {
+					status.activityPhase = event.phase;
+					status.lastOperation = event.phase === "reasoning" ? "reasoning" : "streaming response";
+				}
+				this.recordActivity(status, now);
+				break;
+			}
 			case "request_start":
 				this.streaming.add(name);
 				clearLiveStream(status);
@@ -1723,10 +1732,18 @@ export class StatusTracker {
   // always moves, while a remote reader still gets a reasonably fresh one without one atomic rewrite per heartbeat.
   // Persisting goes through redactStatus: tool name only, raw model text dropped (report M13).
 		const stateChanged = status.state !== prevState;
-		if (event.kind !== "text_delta" && this.shouldPersist(name, event.kind, now, stateChanged)) {
+		if (
+			event.kind !== "text_delta" &&
+			event.kind !== "stream_heartbeat" &&
+			this.shouldPersist(name, event.kind, now, stateChanged)
+		) {
 			this.persist(redactStatus(status));
 		}
-		if (!stateChanged && (event.kind === "text_delta" || event.kind === "tool_update") && this.onStreamChange) {
+		if (
+			!stateChanged &&
+			(event.kind === "text_delta" || event.kind === "stream_heartbeat" || event.kind === "tool_update") &&
+			this.onStreamChange
+		) {
 			this.onStreamChange(name);
 		} else {
 			this.onChange();

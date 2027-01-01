@@ -1052,6 +1052,48 @@ const TOOL_UPDATE_HEARTBEAT_MS = 5_000;
 const lastToolUpdateHeartbeat = new Map<string, number>();
 const TEXT_DELTA_COALESCE_MS = 100;
 const TEXT_DELTA_COALESCE_MAX_CHARS = 4_096;
+/** Heartbeat interval for unwatched members while adaptive `focused` stream mode is active (keeps taskTimeoutMs & phase alive without text floods). */
+const STREAM_HEARTBEAT_MS = 5_000;
+/** Bounded per-member turn tail kept in rack memory while unwatched so switching `/ordon view` onto that member replays live context immediately. */
+const STREAM_TAIL_MAX_CHARS = 8_192;
+
+let streamMode: "all" | "focused" = "all";
+const watchedStreamMembers = new Set<string>();
+
+interface StreamTailBuffer {
+	generation: number;
+	thinking: string;
+	reply: string;
+	lastPhase?: "reasoning" | "working";
+	lastHeartbeatAt: number;
+}
+const streamTailBuffers = new Map<string, StreamTailBuffer>();
+
+function appendBoundedTail(existing: string, chunk: string): string {
+	const combined = existing + chunk;
+	if (combined.length <= STREAM_TAIL_MAX_CHARS) return combined;
+	return combined.slice(combined.length - STREAM_TAIL_MAX_CHARS);
+}
+
+function replayStreamTail(name: string): void {
+	const buf = streamTailBuffers.get(name);
+	if (!buf) return;
+	streamTailBuffers.delete(name);
+	if (buf.thinking) {
+		send({
+			type: "event",
+			name,
+			event: { kind: "text_delta", text: buf.thinking, thinking: true, generation: buf.generation },
+		});
+	}
+	if (buf.reply) {
+		send({
+			type: "event",
+			name,
+			event: { kind: "text_delta", text: buf.reply, generation: buf.generation },
+		});
+	}
+}
 
 interface PendingTextDelta {
 	generation: number;
@@ -1082,6 +1124,23 @@ function flushPendingTextDelta(name: string): void {
 
 function enqueueTextDelta(name: string, generation: number, text: string, thinking: boolean): void {
 	if (!text) return;
+	if (streamMode === "focused" && !watchedStreamMembers.has(name)) {
+		let tail = streamTailBuffers.get(name);
+		if (!tail || tail.generation !== generation) {
+			tail = { generation, thinking: "", reply: "", lastHeartbeatAt: 0 };
+			streamTailBuffers.set(name, tail);
+		}
+		if (thinking) tail.thinking = appendBoundedTail(tail.thinking, text);
+		else tail.reply = appendBoundedTail(tail.reply, text);
+		const phase: "reasoning" | "working" = thinking ? "reasoning" : "working";
+		const now = Date.now();
+		if (tail.lastPhase !== phase || now - tail.lastHeartbeatAt >= STREAM_HEARTBEAT_MS) {
+			tail.lastPhase = phase;
+			tail.lastHeartbeatAt = now;
+			send({ type: "event", name, event: { kind: "stream_heartbeat", phase, generation } });
+		}
+		return;
+	}
 	const existing = pendingTextDeltas.get(name);
 	if (existing && (existing.thinking !== thinking || existing.generation !== generation)) {
 		flushPendingTextDelta(name);
@@ -1139,6 +1198,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "agent_start") {
+		streamTailBuffers.delete(name);
 		const entry = sessions.get(name);
 		if (entry) {
 			entry.busy = true;
@@ -1148,6 +1208,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "turn_start" || kind === "auto_retry_start") {
+		streamTailBuffers.delete(name);
 		// The next turn starting means a real message already woke the session, or the model called wait together with other tools.
 		const entry = sessions.get(name);
 		if (entry) {
@@ -1210,6 +1271,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "message_end" && (record.message as { role?: string } | undefined)?.role === "assistant") {
+		streamTailBuffers.delete(name);
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
 		if (entry) {
@@ -1254,6 +1316,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		return;
 	}
 	if (kind === "tool_execution_start") {
+		streamTailBuffers.delete(name);
 		lastToolUpdateHeartbeat.set(name, Date.now());
 		send({
 			type: "event",
@@ -1295,6 +1358,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
 		lastToolUpdateHeartbeat.delete(name);
+		streamTailBuffers.delete(name);
 		if (kind === "agent_settled") releaseMemberBashLeasesInRack(name);
 		// An exceptional/interrupted ending may come without turn_end, so a member must never be stuck as "online" forever.
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
@@ -2994,6 +3058,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						return;
 					}
 					flushPendingTextDelta(name);
+					streamTailBuffers.delete(name);
+					watchedStreamMembers.delete(name);
 					cancelWait(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();
@@ -3220,12 +3286,37 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				reply(id, true, result);
 				return;
 			}
+			case "set-stream-mode": {
+				const nextMode: "all" | "focused" = cmd.mode === "focused" ? "focused" : "all";
+				const nextWatched = new Set<string>(
+					Array.isArray(cmd.watched) ? cmd.watched.filter((m): m is string => typeof m === "string" && m.length > 0) : [],
+				);
+				streamMode = nextMode;
+				watchedStreamMembers.clear();
+				for (const m of nextWatched) watchedStreamMembers.add(m);
+				if (nextMode === "all") {
+					for (const memberName of [...streamTailBuffers.keys()]) {
+						replayStreamTail(memberName);
+					}
+				} else {
+					for (const memberName of nextWatched) {
+						replayStreamTail(memberName);
+					}
+					for (const memberName of [...pendingTextDeltas.keys()]) {
+						if (!nextWatched.has(memberName)) flushPendingTextDelta(memberName);
+					}
+				}
+				reply(id, true, { mode: streamMode, watched: [...watchedStreamMembers] });
+				return;
+			}
 			case "dispose": {
 				const name = String(cmd.name);
 				await changeSession(name, async () => {
 					const entry = sessions.get(name);
 					if (!entry) return;
 					flushPendingTextDelta(name);
+					streamTailBuffers.delete(name);
+					watchedStreamMembers.delete(name);
 					await abortMember(entry);
 					entry.session.dispose();
 					entry.checkout?.db.close();

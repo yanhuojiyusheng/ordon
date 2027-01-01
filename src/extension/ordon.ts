@@ -1592,6 +1592,9 @@ export default function (pi: ExtensionAPI) {
 				},
 				getViewConfig: () =>
 					({ ...runtime?.config.view, language: runtime?.config.language ?? "en" }) as ViewConfig,
+				setWatchedStreamMembers: (members) => {
+					runtime?.setWatchedStreamMembers(members);
+				},
 			});
 			unregisterDialogGuard = registerDialogGuard({
 				before: () => viewController?.suspend(),

@@ -741,16 +741,56 @@ function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
 	return normalized;
 }
 
+const DISK_TASK_LEDGER_CACHE_LIMIT = 32;
+const diskTaskLedgerCache = new Map<
+	string,
+	{ stamp: string; tasks: readonly DiskTaskRecord[]; diagnostics: readonly string[] }
+>();
+
+/** Clear the process-local stat-validated `readDiskTaskLedger` cache (primarily for tests). */
+export function clearDiskTaskLedgerCache(): void {
+	diskTaskLedgerCache.clear();
+}
+
+function ledgerFileStamp(path: string): string | undefined {
+	try {
+		const st = statSync(path, { bigint: true });
+		return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
+		return undefined;
+	}
+}
+
 export function readDiskTaskLedger(ordonRoot: string): DiskLedgerRead {
 	const primaryPath = join(ordonRoot, "tasks.json");
 	const legacyPath = join(ordonRoot, "assigned-tasks.json");
+	const primaryStamp = ledgerFileStamp(primaryPath);
+	const legacyStamp = ledgerFileStamp(legacyPath);
+	// Cache v2 primary-only reads keyed by exact `(dev, ino, mtimeNs, size)` — atomic renames always change
+	// inode/mtimeNs/size so cached entries are never stale, while broken/legacy reads stay uncached.
+	const cacheableStamp =
+		primaryStamp !== undefined && legacyStamp === "missing" ? `${primaryStamp}|${legacyStamp}` : undefined;
+	if (cacheableStamp !== undefined) {
+		const hit = diskTaskLedgerCache.get(ordonRoot);
+		if (hit && hit.stamp === cacheableStamp) {
+			return {
+				ok: true,
+				tasks: hit.tasks.map((rec) => ({ ...rec })),
+				diagnostics: [...hit.diagnostics],
+			};
+		}
+	}
 	let tasks: DiskTaskRecord[] = [];
 	let version: 0 | 1 | 2 = 0;
 	const migrated = new Set<string>();
 	const primaryDiagnostics: string[] = [];
 	if (existsSync(primaryPath)) {
 		const primary = readStrictTaskLedger(primaryPath);
-		if (!primary.ok) return { ok: false, path: primary.path, reason: primary.reason };
+		if (!primary.ok) {
+			diskTaskLedgerCache.delete(ordonRoot);
+			return { ok: false, path: primary.path, reason: primary.reason };
+		}
 		tasks = primary.tasks;
 		version = primary.version;
 		for (const taskId of primary.migrated) migrated.add(taskId);
@@ -791,7 +831,30 @@ export function readDiskTaskLedger(ordonRoot: string): DiskLedgerRead {
 		tasks = [...merged.values()];
 		if (legacy.invalid.length > 0) diagnostics.push(legacyUnmergedMessage(legacyPath, legacy.invalid));
 	}
-	return { ok: true, tasks: tasks.map(normalizeDiskTaskRecord), diagnostics };
+	const normalized = tasks.map(normalizeDiskTaskRecord);
+	if (cacheableStamp !== undefined) {
+		// Re-stat after reading to avoid caching content against a stale pre-write stamp on concurrent atomic replace.
+		const afterPrimaryStamp = ledgerFileStamp(primaryPath);
+		const afterLegacyStamp = ledgerFileStamp(legacyPath);
+		if (afterPrimaryStamp === primaryStamp && afterLegacyStamp === legacyStamp) {
+			diskTaskLedgerCache.delete(ordonRoot);
+			diskTaskLedgerCache.set(ordonRoot, {
+				stamp: cacheableStamp,
+				tasks: normalized.map((rec) => ({ ...rec })),
+				diagnostics: [...diagnostics],
+			});
+			while (diskTaskLedgerCache.size > DISK_TASK_LEDGER_CACHE_LIMIT) {
+				const oldest = diskTaskLedgerCache.keys().next().value;
+				if (oldest === undefined) break;
+				diskTaskLedgerCache.delete(oldest);
+			}
+		} else {
+			diskTaskLedgerCache.delete(ordonRoot);
+		}
+	} else {
+		diskTaskLedgerCache.delete(ordonRoot);
+	}
+	return { ok: true, tasks: normalized, diagnostics };
 }
 
 /**

@@ -795,6 +795,7 @@ export type RackCommand =
 			waitIdleMs?: number;
 	  }
 	| { id: string; type: "status"; name: string }
+	| { id: string; type: "set-stream-mode"; mode: "all" | "focused"; watched?: string[] }
 	| { id: string; type: "dispose"; name: string }
 	| { id: string; type: "shutdown" }
 	/** One-way response frame of the foreground to a member's synchronous RPC request (no outer command id). */
@@ -869,6 +870,8 @@ export interface MemberFinishTaskItem {
 /** Events the rack pushes proactively, already trimmed to the shape the foreground needs. */
 export type RackEvent =
 	| { kind: "text_delta"; text: string; thinking?: boolean; generation?: number }
+	/** Low-frequency streaming liveness/phase heartbeat emitted instead of `text_delta` for unwatched members when adaptive `focused` mode is active. */
+	| { kind: "stream_heartbeat"; phase: "reasoning" | "working"; generation?: number }
 	/** Start/end of a model request: while a request is open, silence means waiting on the network/first packet and is not judged as a hang. */
 	| { kind: "request_start"; generation?: number }
 	| { kind: "request_end"; generation?: number }
@@ -1074,6 +1077,7 @@ export type RackEvent =
 
 const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	text_delta: true,
+	stream_heartbeat: true,
 	request_start: true,
 	request_end: true,
 	retry_start: true,
