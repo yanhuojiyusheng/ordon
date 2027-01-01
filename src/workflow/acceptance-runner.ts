@@ -61,7 +61,12 @@ import {
 } from "./verification.js";
 import { recordTaskVerification } from "./verification-store.js";
 import { isDepartmentWorktree, projectWorktreeNodeModules, type WorktreeRecord } from "./worktree.js";
-import { computeWorktreeContentDigest, computeWorktreeContentFingerprint, isPathWithinRoot } from "./worktree-fingerprint.ts";
+import {
+	computeWorktreeContentDigest,
+	computeWorktreeContentFingerprint,
+	computeWorktreeVerificationSnapshotsAsync,
+	isPathWithinRoot,
+} from "./worktree-fingerprint.ts";
 import { PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 
 export {
@@ -1626,6 +1631,58 @@ export function observeMemberVerificationForHost(
 	const fingerprint = computeWorktreeContentFingerprint(canonicalBase);
 	if (!fingerprint) return;
 	const contentDigest = computeWorktreeContentDigest(canonicalBase);
+	const exitCode = event.ok ? 0 : 1;
+	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
+	recordTaskVerification(host.paths, ledgerTaskId, {
+		command: event.command,
+		relCwd,
+		fingerprint,
+		...(contentDigest ? { contentDigest } : {}),
+		ok: event.ok,
+		exitCode,
+		durationMs: event.durationMs,
+		source,
+		actor: member,
+		...(summary.length > 0 ? { summary } : {}),
+		at: Date.now(),
+	});
+}
+
+/**
+ * Non-blocking host handler for live `verification_observed` events: resolves target worktree synchronously,
+ * then computes git fingerprint + content digest asynchronously so foreground Boss TUI never blocks on `execFileSync("git")`.
+ */
+export async function observeMemberVerificationAsyncForHost(
+	host: RuntimeHost,
+	member: string,
+	active: Member,
+	event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+): Promise<void> {
+	if (host.closing || host.stopped) return;
+	if (!isTrustworthyVerificationCommand(event.command)) return;
+	const trackedTaskId = host.tracker.get(member)?.taskId;
+	let rec = trackedTaskId ? host.assignedTasks.get(trackedTaskId) : undefined;
+	if (!rec || rec.target !== member) {
+		const activeOwn = host.assignedTasksOf(member).filter(
+			(r) => !r.waitingDependency && (r.state === "active" || r.state === "queued"),
+		);
+		if (activeOwn.length === 1) rec = activeOwn[0];
+	}
+	if (!rec) return;
+	const worktreeTaskId = rec.workflowId ?? rec.reviewOf ?? rec.taskId;
+	const ledgerTaskId = rec.reviewOf ?? rec.taskId;
+	const source: VerificationSource =
+		rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
+	const targetRec = rec.reviewOf ? host.assignedTasks.get(rec.reviewOf) : rec;
+	const baseRoot = resolveTaskDeliveryWorktree(host, worktreeTaskId, targetRec?.target ?? active.name).root;
+	const canonicalBase = resolve(baseRoot);
+	const canonicalCwd = resolve(event.cwd || baseRoot);
+	if (!isPathWithinRoot(canonicalBase, canonicalCwd)) {
+		return;
+	}
+	const relCwd = canonicalCwd === canonicalBase ? "." : relative(canonicalBase, canonicalCwd).replace(/\\/g, "/");
+	const { fingerprint, contentDigest } = await computeWorktreeVerificationSnapshotsAsync(canonicalBase);
+	if (!fingerprint || host.closing || host.stopped) return;
 	const exitCode = event.ok ? 0 : 1;
 	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
 	recordTaskVerification(host.paths, ledgerTaskId, {

@@ -60,6 +60,15 @@ const TEXT = {
  * without starving the Node.js event loop or keyboard input when 10+ members stream concurrently.
  */
 const RENDER_MIN_GAP_MS = 100;
+/**
+ * Minimum interval between passive Boss-page status-bar redraws (milliseconds).
+ *
+ * When focused on Boss (`focus === undefined`), `tui.requestRender()` re-lays out Pi's entire conversation
+ * history (which can grow to thousands of messages over multi-hour sessions). Throttling passive background
+ * count updates (`running`, `bgRunning`) to 1s prevents background member churn from saturating the single
+ * foreground Node.js thread while keeping explicit focus/attach interactions instant.
+ */
+const BOSS_PASSIVE_RENDER_MIN_GAP_MS = 1_000;
 
 /** The optional probes on the host context that relate to "busy or not" (different pi versions expose different fields). */
 export interface BossProbe {
@@ -253,6 +262,7 @@ export class OrdonUI {
 		this.onModeChange?.(false);
 		if (this.renderTimer) clearTimeout(this.renderTimer);
 		this.renderTimer = undefined;
+		this.lastRenderAt = 0;
 		this.lastBossPanelSig = undefined;
 		const ctx = this.getCtx();
 		const previousEditor = this.previousEditor;
@@ -286,6 +296,7 @@ export class OrdonUI {
 		if (!this.active) {
 			if (!this.apply()) return;
 			this.active = true;
+			this.lastRenderAt = 0;
 			this.lastBossPanelSig = undefined;
 			this.onModeChange?.(true);
 		}
@@ -315,15 +326,48 @@ export class OrdonUI {
 			return;
 		}
 		// On the Boss page (`focus === undefined`), `tui.requestRender()` re-renders Pi's entire conversation view.
-		// Skip requesting a redraw whenever every visible field of the Boss panel is unchanged since the last render.
+		// Coalesce passive background updates to 1s BEFORE computing `bossPanelSignature()` so bursts of 50+
+		// `onChange()` events neither re-stat ledgers nor saturate the foreground main thread with full redraws.
 		if (!focus && typeof this.runtime.bossPanelSignature === "function") {
-			const sig = this.runtime.bossPanelSignature();
-			if (sig === this.lastBossPanelSig) return;
-			this.lastBossPanelSig = sig;
-		} else {
-			this.lastBossPanelSig = undefined;
+			const now = Date.now();
+			const wait = this.lastRenderAt > 0 ? BOSS_PASSIVE_RENDER_MIN_GAP_MS - (now - this.lastRenderAt) : 0;
+			if (wait <= 0) {
+				this.flushBossPassiveRefresh();
+				return;
+			}
+			if (this.renderTimer) return;
+			this.renderTimer = setTimeout(() => {
+				this.renderTimer = undefined;
+				this.flushBossPassiveRefresh();
+			}, wait);
+			this.renderTimer.unref?.();
+			return;
 		}
+		this.lastBossPanelSig = undefined;
 		this.renderPanel();
+	}
+
+	private flushBossPassiveRefresh(): void {
+		if (!this.active || !this.tui) return;
+		if (this.isOverlayOpen?.()) {
+			this.lastBossPanelSig = undefined;
+			return;
+		}
+		if (this.runtime.focus) {
+			this.lastBossPanelSig = undefined;
+			this.renderPanel();
+			return;
+		}
+		if (typeof this.runtime.bossPanelSignature !== "function") {
+			this.lastRenderAt = Date.now();
+			this.tui.requestRender();
+			return;
+		}
+		const sig = this.runtime.bossPanelSignature();
+		if (sig === this.lastBossPanelSig) return;
+		this.lastBossPanelSig = sig;
+		this.lastRenderAt = Date.now();
+		this.tui.requestRender();
 	}
 
 	/** Coalesce streaming updates and animation frames so every token does not re-lay out the terminal. */

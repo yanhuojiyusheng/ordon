@@ -6,9 +6,10 @@
  * (`src/rack/member-tasks.ts`) compute the exact same live worktree fingerprint.
  */
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readlinkSync, rmSync } from "node:fs";
+import { lstat, open as openAsync, readFile, readlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { safeHostGitEnv } from "../project/git-env.ts";
@@ -370,6 +371,266 @@ export function computeWorktreeContentDigest(
 		}
 	}
 	return `dirty:${hash.digest("hex")}`;
+}
+
+function runGitTextAsync(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): Promise<string | undefined> {
+	if (!verifyLinkedWorktreeGitIntegrity(cwd, { requireBackPointer: false }).ok) return Promise.resolve(undefined);
+	return new Promise((resolvePromise) => {
+		execFile(
+			"git",
+			["-c", "core.quotePath=false", ...args],
+			{
+				cwd,
+				encoding: "utf8",
+				timeout: GIT_EXEC_TIMEOUT_MS,
+				maxBuffer,
+				env: safeHostGitEnv(),
+			},
+			(error, stdout) => {
+				if (error) {
+					resolvePromise(undefined);
+					return;
+				}
+				resolvePromise(stdout);
+			},
+		);
+	});
+}
+
+function streamGitOutputIntoHashesAsync(
+	cwd: string,
+	args: string[],
+	hashes: ReadonlyArray<ReturnType<typeof createHash>>,
+): Promise<boolean> {
+	return new Promise((resolvePromise) => {
+		let settled = false;
+		const finish = (ok: boolean): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolvePromise(ok);
+		};
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn("git", ["-c", "core.quotePath=false", ...args], {
+				cwd,
+				stdio: ["ignore", "pipe", "ignore"],
+				env: safeHostGitEnv(),
+			});
+		} catch {
+			resolvePromise(false);
+			return;
+		}
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Ignore kill errors.
+			}
+			finish(false);
+		}, GIT_EXEC_TIMEOUT_MS);
+		timer.unref?.();
+		child.stdout?.on("data", (chunk: Buffer) => {
+			for (const h of hashes) h.update(chunk);
+		});
+		child.on("error", () => finish(false));
+		child.on("close", (code, signal) => finish(code === 0 && !signal));
+	});
+}
+
+async function hashFileContentAsyncInto(
+	hashes: ReadonlyArray<ReturnType<typeof createHash>>,
+	absPath: string,
+): Promise<void> {
+	const handle = await openAsync(absPath, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(FINGERPRINT_HASH_CHUNK_BYTES);
+		while (true) {
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+			if (bytesRead <= 0) break;
+			const slice = bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
+			for (const h of hashes) h.update(slice);
+		}
+	} finally {
+		await handle.close();
+	}
+}
+
+/**
+ * Non-blocking async counterpart to `computeWorktreeContentFingerprint` + `computeWorktreeContentDigest`:
+ * computes both hashes in a single shared pass (streaming git diffs directly into SHA-256 without temp files
+ * or `execFileSync`), producing byte-for-byte identical outputs without blocking the foreground Boss event loop.
+ */
+export async function computeWorktreeVerificationSnapshotsAsync(
+	worktreePath: string,
+): Promise<{ fingerprint?: string; contentDigest?: string }> {
+	if (!worktreePath || !existsSync(worktreePath)) return {};
+	const probeRaw = await runGitTextAsync(worktreePath, [
+		"status",
+		"--porcelain=v2",
+		"--branch",
+		"--untracked-files=all",
+		"--",
+		...STATE_PATHSPECS,
+	]);
+	let head: string | undefined;
+	let isKnownClean = false;
+	if (probeRaw !== undefined) {
+		let parsedHead: string | undefined;
+		let clean = true;
+		for (const line of probeRaw.split(/\r?\n/)) {
+			if (!line) continue;
+			if (line.startsWith("# ")) {
+				if (line.startsWith("# branch.oid ")) {
+					const oid = line.slice("# branch.oid ".length).trim();
+					if (HEX_OID_RE.test(oid)) parsedHead = oid;
+				}
+				continue;
+			}
+			clean = false;
+		}
+		if (parsedHead) {
+			head = parsedHead;
+			isKnownClean = clean;
+		}
+	}
+
+	let status = "";
+	let untrackedRaw = "";
+	if (!isKnownClean) {
+		if (!head) {
+			head = (await runGitTextAsync(worktreePath, ["rev-parse", "HEAD"]))?.trim();
+			if (!head) return {};
+		}
+		const statusRes = await runGitTextAsync(worktreePath, [
+			"status",
+			"--porcelain=v1",
+			"--untracked-files=all",
+			"--",
+			...STATE_PATHSPECS,
+		]);
+		if (statusRes === undefined) return {};
+		status = statusRes;
+		if (status === "") {
+			isKnownClean = true;
+		} else {
+			const untrackedRes = await runGitTextAsync(worktreePath, [
+				"ls-files",
+				"--others",
+				"--exclude-standard",
+				"-z",
+				"--",
+				...STATE_PATHSPECS,
+			]);
+			if (untrackedRes === undefined) return {};
+			untrackedRaw = untrackedRes;
+		}
+	}
+
+	const treeShaRaw = (await runGitTextAsync(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]))?.trim();
+	const validTreeSha = treeShaRaw && HEX_OID_RE.test(treeShaRaw) ? treeShaRaw : undefined;
+
+	const fpHash = createHash("sha256");
+	fpHash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
+	fpHash.update(`HEAD:${head}\n`);
+	fpHash.update(`STATUS:${status}\n`);
+	fpHash.update("STAGED:");
+
+	let digestHash: ReturnType<typeof createHash> | undefined;
+	if (!isKnownClean && validTreeSha) {
+		digestHash = createHash("sha256");
+		digestHash.update(`TREE:${validTreeSha}\n`);
+		digestHash.update(`STATUS:${status}\n`);
+		digestHash.update("STAGED:");
+	}
+
+	if (!isKnownClean) {
+		const targets = digestHash ? [fpHash, digestHash] : [fpHash];
+		const stagedOk = await streamGitOutputIntoHashesAsync(
+			worktreePath,
+			["diff", "--cached", "--full-index", "--", ...STATE_PATHSPECS],
+			targets,
+		);
+		if (!stagedOk) return {};
+		fpHash.update("\nUNSTAGED:");
+		digestHash?.update("\nUNSTAGED:");
+		const unstagedOk = await streamGitOutputIntoHashesAsync(
+			worktreePath,
+			["diff", "--full-index", "--", ...STATE_PATHSPECS],
+			targets,
+		);
+		if (!unstagedOk) return {};
+		fpHash.update("\n");
+		digestHash?.update("\n");
+	} else {
+		fpHash.update("\nUNSTAGED:\n");
+	}
+
+	const canonicalRoot = resolve(worktreePath);
+	for (const lockName of LOCKFILE_CANDIDATES) {
+		const abs = resolve(canonicalRoot, lockName);
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
+		try {
+			const st = await lstat(abs);
+			if (st.isSymbolicLink() || !st.isFile()) continue;
+			fpHash.update(`LOCK:${lockName}:${st.size}\n`);
+			if (st.size > 0 && st.size <= MAX_LOCKFILE_HASH_BYTES) {
+				fpHash.update(await readFile(abs));
+			} else if (st.size > MAX_LOCKFILE_HASH_BYTES) {
+				fpHash.update(`MTIME:${Math.floor(st.mtimeMs)}\n`);
+			}
+		} catch {
+			// Lockfile absent or unreadable.
+		}
+	}
+
+	let digestFailed = false;
+	for (const rel of splitGitNulPaths(untrackedRaw).sort()) {
+		fpHash.update(`UNTRACKED:${rel}\n`);
+		const abs = resolve(canonicalRoot, rel);
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
+		try {
+			const st = await lstat(abs);
+			if (st.isSymbolicLink()) {
+				let target: string | undefined;
+				try {
+					target = await readlink(abs);
+				} catch {
+					target = undefined;
+				}
+				fpHash.update(target === undefined ? "SYMLINK:unreadable\n" : `SYMLINK:${target.length}:${target}\n`);
+				if (digestHash && !digestFailed) {
+					if (target === undefined) digestFailed = true;
+					else digestHash.update(`UNTRACKED_LINK:${rel}\0${target}\n`);
+				}
+				continue;
+			}
+			if (!st.isFile()) continue;
+			fpHash.update(`SIZE:${st.size}\n`);
+			if (digestHash && !digestFailed) {
+				digestHash.update(`UNTRACKED_FILE:${rel}\0${st.size}\0`);
+				if (st.size > 0) {
+					await hashFileContentAsyncInto([fpHash, digestHash], abs);
+				}
+				digestHash.update("\n");
+			} else if (st.size > 0) {
+				await hashFileContentAsyncInto([fpHash], abs);
+			}
+		} catch {
+			digestFailed = true;
+		}
+	}
+
+	const fingerprint = fpHash.digest("hex");
+	let contentDigest: string | undefined;
+	if (validTreeSha) {
+		if (isKnownClean) {
+			contentDigest = `git:${validTreeSha}`;
+		} else if (digestHash && !digestFailed) {
+			contentDigest = `dirty:${digestHash.digest("hex")}`;
+		}
+	}
+	return { fingerprint, ...(contentDigest ? { contentDigest } : {}) };
 }
 
 export interface NonGitArtifactDigestNode {

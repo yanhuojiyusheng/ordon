@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BgOverlayComponent, type BgOverlayHostBridge } from "../../src/tui/bg-overlay.ts";
 import { OrdonUI } from "../../src/tui/ui.ts";
@@ -10,6 +13,11 @@ import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 import { appendTokenTrace, readTokenTrace, readTokenTraceReadonly } from "../../src/workflow/token-trace.ts";
+import {
+	computeWorktreeContentDigest,
+	computeWorktreeContentFingerprint,
+	computeWorktreeVerificationSnapshotsAsync,
+} from "../../src/workflow/worktree-fingerprint.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 describe("high-concurrency TUI & host responsiveness optimizations", () => {
@@ -299,5 +307,87 @@ describe("high-concurrency TUI & host responsiveness optimizations", () => {
 		expect(diskTeam.members.w2?.usage?.total).toBe(2300);
 		expect(diskTeam.members.w1?.cost).toBeCloseTo(0.01, 6);
 		expect(diskTeam.members.w2?.cost).toBeCloseTo(0.02, 6);
+	});
+
+	it("OrdonUI coalesces Boss-page passive refresh bursts to 1s before even computing bossPanelSignature()", () => {
+		let renderCalls = 0;
+		let sigCalls = 0;
+		let sig = "42\x1e10\x1e0";
+		const fakeTui = {
+			requestRender: () => {
+				renderCalls += 1;
+			},
+		};
+		const fakeTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+		const fakeUi = {
+			getEditorComponent: () => undefined,
+			notify: () => {},
+			setWidget: (_key: string, factory: unknown) => {
+				if (typeof factory === "function") {
+					(factory as (tui: unknown, theme: unknown) => unknown)(fakeTui, fakeTheme);
+				}
+			},
+			setEditorComponent: (factory: unknown) => {
+				if (typeof factory === "function") {
+					(factory as (tui: unknown, theme: unknown, kb: unknown) => unknown)(fakeTui, fakeTheme, { matches: () => false });
+				}
+			},
+		};
+		const ui = new OrdonUI(
+			{ sendUserMessage: () => {} } as never,
+			{
+				focus: undefined,
+				config: DEFAULT_CONFIG,
+				bossPanelSignature: () => {
+					sigCalls += 1;
+					return sig;
+				},
+			} as never,
+			() => ({ mode: "tui", hasUI: true, theme: fakeTheme, ui: fakeUi }) as never,
+		);
+		ui.attach();
+		expect(renderCalls).toBe(1);
+		expect(sigCalls).toBe(1);
+
+		// Burst of 50 rapid onChange events with changing running counts inside the 1s throttle window:
+		// neither bossPanelSignature() nor requestRender() runs synchronously during the burst.
+		for (let i = 0; i < 50; i += 1) {
+			sig = `42\x1e${10 + (i % 5)}\x1e0`;
+			ui.refresh();
+		}
+		expect(renderCalls).toBe(1);
+		expect(sigCalls).toBe(1);
+		ui.exit();
+	});
+
+	it("computeWorktreeVerificationSnapshotsAsync matches sync fingerprint and content digest byte-for-byte on clean and dirty repos", async () => {
+		const { dir } = freshProject("ordon-async-fp-parity");
+		execFileSync("git", ["init", "-q"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "demo", version: "1.0.0" }), "utf8");
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+		execFileSync("git", ["add", "-A"], { cwd: dir });
+		execFileSync("git", ["commit", "-qm", "init"], { cwd: dir });
+
+		// 1) Clean repo parity
+		const syncCleanFp = computeWorktreeContentFingerprint(dir);
+		const syncCleanDigest = computeWorktreeContentDigest(dir);
+		const asyncClean = await computeWorktreeVerificationSnapshotsAsync(dir);
+		expect(asyncClean.fingerprint).toBe(syncCleanFp);
+		expect(asyncClean.contentDigest).toBe(syncCleanDigest);
+
+		// 2) Dirty repo (staged + unstaged + untracked + lockfile edit) parity
+		writeFileSync(join(dir, "a.ts"), "export const a = 2;\n", "utf8");
+		execFileSync("git", ["add", "a.ts"], { cwd: dir });
+		writeFileSync(join(dir, "a.ts"), "export const a = 3;\n", "utf8");
+		writeFileSync(join(dir, "untracked.txt"), "hello world\n", "utf8");
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "demo", version: "1.0.1" }), "utf8");
+
+		const syncDirtyFp = computeWorktreeContentFingerprint(dir);
+		const syncDirtyDigest = computeWorktreeContentDigest(dir);
+		const asyncDirty = await computeWorktreeVerificationSnapshotsAsync(dir);
+		expect(asyncDirty.fingerprint).toBe(syncDirtyFp);
+		expect(asyncDirty.contentDigest).toBe(syncDirtyDigest);
 	});
 });

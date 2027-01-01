@@ -91,6 +91,7 @@ import {
 	AcceptanceRunner,
 	computeWorktreeContentDigest,
 	computeWorktreeContentFingerprint,
+	observeMemberVerificationAsyncForHost,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
 import { GateQueue, type GatePermit } from "./gate-queue.js";
@@ -1250,7 +1251,11 @@ export class OrdonRuntime {
 				return;
 			}
 			if (event.kind === "verification_observed") {
-				this.observeMemberVerification(member, active, event);
+				this.trackMemberCallbackPromise(
+					"runtime-verification-observed",
+					member,
+					observeMemberVerificationAsyncForHost(this.host, member, active, event),
+				);
 				return;
 			}
 			if (event.kind === "turn_trace") {
@@ -3104,7 +3109,8 @@ export class OrdonRuntime {
 	// // ---- Task lifecycle and the execution engine (delegated to TaskController) ----
 
 	/** @internal Also used by white-box verification-reuse tests. */
-	private observeMemberVerification(
+	/** @internal Synchronous white-box verification helper retained for deterministic unit tests (live events use `observeMemberVerificationAsyncForHost`). */
+	observeMemberVerification(
 		member: string,
 		active: Member,
 		event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
@@ -5529,7 +5535,9 @@ export class OrdonRuntime {
 		}
 		const { total, running, alerts } = counts;
 		const bgRunning = this.bgTasks?.runningCountAll?.() ?? 0;
-		const bossPlan = this.bossActivePlan()?.plan;
+		const bossRec = this.bossCurrentRecord();
+		const bossPlan = bossRec?.plan;
+		const currentTask = (bossRec ? resolveTaskGoal(bossRec) : undefined) ?? this.planState.task;
 		const planSig = bossPlan
 			? `${bossPlan.note ?? ""}|${bossPlan.steps.map((s) => `${s.status}:${s.title}`).join("\x1f")}`
 			: "";
@@ -5542,7 +5550,7 @@ export class OrdonRuntime {
 			this.pauseReason ?? "",
 			fault ? `${fault.kind}:${fault.at}:${fault.en}` : "",
 			bgRunning,
-			this.currentTask ?? "",
+			currentTask ?? "",
 			this.bossLiveState,
 			this.config.language ?? "en",
 			this.paths.teamName,
