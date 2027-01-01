@@ -12,6 +12,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { isSuperiorOf } from "../../team/authz.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../../team/types.js";
 import { normalizeWriteScopeList } from "../brief.js";
+import { classifyProviderApiFault } from "../boss-fault.js";
 import { parseReviewVerdict, resolveReviewVerdict } from "../deliverable.js";
 import type { TaskLifecycleState } from "../inject.js";
 import {
@@ -60,6 +61,24 @@ export function describeForeignDeliveries(items: readonly { taskId: string; vers
 	return items
 		.map((item) => (typeof item.version === "number" ? `task ${item.taskId} (v${item.version})` : `task ${item.taskId}`))
 		.join(", ");
+}
+
+/** Sleep for `ms` unless aborted via `signal` (unref'd so retry waits never keep Node alive on shutdown). */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) return Promise.resolve(false);
+	if (ms <= 0) return Promise.resolve(true);
+	return new Promise<boolean>((resolve) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(!signal.aborted);
+		}, ms);
+		timer.unref?.();
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 /**
@@ -1552,6 +1571,7 @@ export async function executeTaskBodyForHost(
 	let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
 	let cleanupWarning: string | undefined;
 	let retries = 0;
+	let pausedByProviderFault = false;
 	let beforeUsage = host.usageOf(target);
 	let memberRole: Role = "worker";
 	let memberDepartment = "";
@@ -1807,6 +1827,90 @@ export async function executeTaskBodyForHost(
 			}
 			outcome = await runOrHoldWait();
 		}
+		// Upstream provider/API failures (402 insufficient balance, 401/403 auth, 429 rate limit, 5xx/529 overloaded,
+		// network cuts) are retried up to 3 times with exponential backoff; if all retries still fail and the member
+		// has not already delivered, auto-pause the entire team + Boss instead of marking workflow nodes FAILED so
+		// `/ordon resume` can recover every in-flight member together once quota/network is restored.
+		const retryDelays = host.providerRetryDelaysMs();
+		if (
+			retryDelays.length > 0 &&
+			!cancellation.signal.aborted &&
+			!pending.settledByFinish &&
+			!host.stopped &&
+			!host.closing &&
+			!host.isPaused &&
+			!host.assignedTasks.get(taskId)?.reportedDone
+		) {
+			let fault = classifyProviderApiFault(outcome);
+			let apiRetryAttempt = 0;
+			while (fault && apiRetryAttempt < retryDelays.length) {
+				if (
+					!active() ||
+					host.isPaused ||
+					cancellation.signal.aborted ||
+					host.assignedTasks.get(taskId)?.reportedDone
+				) {
+					break;
+				}
+				const delayMs = retryDelays[apiRetryAttempt] ?? 0;
+				apiRetryAttempt += 1;
+				host.tracker.observe(target, {
+					kind: "retry_start",
+					attempt: apiRetryAttempt,
+					maxAttempts: retryDelays.length,
+					delayMs,
+					reason: fault.en,
+				});
+				const slept = await sleepAbortable(delayMs, cancellation.signal);
+				if (
+					!slept ||
+					!active() ||
+					host.isPaused ||
+					cancellation.signal.aborted ||
+					host.assignedTasks.get(taskId)?.reportedDone
+				) {
+					host.tracker.observe(target, { kind: "retry_end", success: false, attempt: apiRetryAttempt });
+					break;
+				}
+				retries += 1;
+				try {
+					outcome =
+						activeResumeWait && typeof host.pool.resumeWait === "function"
+							? await runOrHoldWait()
+							: await host.pool.runTask(
+									target,
+									"[ordon] Previous API request failed; continue the active task from where you left off.",
+									host.config.taskTimeoutMs,
+									cancellation.signal,
+									host.config.maxTaskDurationMs,
+									taskStreaming,
+								);
+				} catch (error) {
+					outcome = { status: "failed", text: "", error: (error as Error).message };
+				}
+				const stillFault =
+					!cancellation.signal.aborted && !host.assignedTasks.get(taskId)?.reportedDone
+						? classifyProviderApiFault(outcome)
+						: undefined;
+				host.tracker.observe(target, {
+					kind: "retry_end",
+					success: outcome.status !== "failed",
+					attempt: apiRetryAttempt,
+				});
+				fault = stillFault;
+			}
+			if (
+				fault &&
+				apiRetryAttempt >= retryDelays.length &&
+				!cancellation.signal.aborted &&
+				!pending.settledByFinish &&
+				!host.stopped &&
+				!host.closing &&
+				!host.assignedTasks.get(taskId)?.reportedDone
+			) {
+				pausedByProviderFault = host.triggerProviderFaultPause(target, taskId, fault, apiRetryAttempt);
+			}
+		}
 		// When a write workflow step ends cleanly with plain text right after a superior `talk` or `report(blocker)`
 		// (e.g. replying "Got it" to a manager update without re-calling `deliver`), give the worker one in-turn nudge
 		// while the worktree is still bound instead of immediately failing the workflow step.
@@ -1879,12 +1983,16 @@ export async function executeTaskBodyForHost(
 		releaseMainWriter?.();
 		if (
 			(cancellation.signal.aborted || pending.settledByFinish) &&
+			!pausedByProviderFault &&
 			!host.stopped &&
 			!host.isPaused &&
 			host.tracker.get(target)?.taskId === taskId
 		) {
 			host.tracker.finish(target, cancellation.signal.aborted && !pending.settledByFinish ? "cancelled" : undefined);
 		}
+	}
+	if (pausedByProviderFault) {
+		return;
 	}
 	if (active() && !pending.settledByFinish) {
 		const preSettleRow = host.assignedTasks.get(taskId);

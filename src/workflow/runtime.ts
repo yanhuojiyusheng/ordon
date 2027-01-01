@@ -94,7 +94,11 @@ import {
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
 import { GateQueue } from "./gate-queue.js";
-import type { BossFault } from "./boss-fault.js";
+import {
+	DEFAULT_PROVIDER_RETRY_DELAYS_MS,
+	formatMemberFaultPauseReason,
+	type BossFault,
+} from "./boss-fault.js";
 import {
 	BgTaskManager,
 	extractBgCheckSummary,
@@ -923,7 +927,48 @@ export class OrdonRuntime {
 			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
 			activeWorkflowIdsForOwner: (owner) => rt.activeWorkflowIdsForOwner(owner),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
+			providerRetryDelaysMs: () => rt.providerRetryDelaysMs(),
+			triggerProviderFaultPause: (actor, taskId, fault, retries) =>
+				rt.triggerProviderFaultPause(actor, taskId, fault, retries),
 		};
+	}
+
+	/** Prevents overlapping member provider-fault auto-pause triggers during concurrent 402/429 storms. */
+	private providerFaultPauseInFlight = false;
+	private providerFaultPausePromise?: Promise<void>;
+
+	/** Await any in-flight automatic pause triggered by exhausted member provider retries (useful in tests and shutdown). */
+	async whenProviderFaultPauseSettled(): Promise<void> {
+		if (this.providerFaultPausePromise) await this.providerFaultPausePromise;
+	}
+
+	private providerRetryDelaysMs(): readonly number[] {
+		return this.options.providerRetryDelaysMs ?? DEFAULT_PROVIDER_RETRY_DELAYS_MS;
+	}
+
+	private triggerProviderFaultPause(actor: string, taskId: string, fault: BossFault, retries: number): boolean {
+		if (this.closing || this.stopped) return false;
+		if (this.pause.isPaused || this.providerFaultPauseInFlight) return true;
+		this.providerFaultPauseInFlight = true;
+		const codename = this.codenameOf(actor);
+		const reason = formatMemberFaultPauseReason(codename, fault, retries);
+		const pauseTask = this.pauseWork(reason, { pauseBoss: true, bossFault: fault })
+			.then((result) => {
+				if (result.ok) {
+					this.options.onProviderFaultPause?.({ actor, codename, taskId, fault, retries, result });
+				}
+			})
+			.catch((error) => {
+				this.options.onWarning?.(`Auto-pause after provider fault failed: ${(error as Error).message}`);
+			})
+			.finally(() => {
+				this.providerFaultPauseInFlight = false;
+				if (this.providerFaultPausePromise === pauseTask) {
+					this.providerFaultPausePromise = undefined;
+				}
+			});
+		this.providerFaultPausePromise = pauseTask;
+		return true;
 	}
 
 	/** /** Write tasks that have already started. Queued write tasks are looked up from pending. */

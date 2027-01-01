@@ -57,6 +57,7 @@ import { shellJoin } from "../workflow/readonly.js";
 import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import {
 	classifyBossFault,
+	DEFAULT_PROVIDER_RETRY_DELAYS_MS,
 	formatBossFaultLabel,
 	formatBossFaultPauseReason,
 	type BossFault,
@@ -1460,6 +1461,16 @@ export default function (pi: ExtensionAPI) {
 		bossWait = undefined;
 	};
 
+	let bossProviderRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	let bossProviderRetryAttempt = 0;
+	const cancelBossProviderRetry = (resetCount = true): void => {
+		if (bossProviderRetryTimer) {
+			clearTimeout(bossProviderRetryTimer);
+			bossProviderRetryTimer = undefined;
+		}
+		if (resetCount) bossProviderRetryAttempt = 0;
+	};
+
 	let bossWakingTimer: ReturnType<typeof setTimeout> | undefined;
 	const clearBossWakingGuard = (): void => {
 		if (bossWakingTimer) {
@@ -1745,6 +1756,7 @@ export default function (pi: ExtensionAPI) {
 		// Capture the language before `runtime` is cleared: the cleanup diagnostics below are human-visible and must keep the user's configured language.
 		const previousLang = currentLang(previous?.config);
 		cancelBossWait();
+		cancelBossProviderRetry();
 		clearBossWakingGuard();
 		syncBossTools(false, false);
 		const previousView = viewController;
@@ -1934,6 +1946,36 @@ export default function (pi: ExtensionAPI) {
 				onWarning: (message) => {
 					logRuntimeWarning(warnPaths, message);
 					if (lastCtx?.hasUI) notify(lastCtx, message, "warning");
+				},
+				onProviderFaultPause: ({ codename, fault, retries, result }) => {
+					cancelBossWait();
+					cancelBossProviderRetry();
+					clearBossWakingGuard();
+					runtime?.releaseWaitBarrier("boss", "interrupted", true);
+					if (lastCtx && typeof lastCtx.isIdle === "function" && lastCtx.isIdle() === false) {
+						try {
+							lastCtx.abort?.();
+						} catch {
+							// Best-effort abort of an active foreground Boss turn when a member's provider fault pauses the team.
+						}
+					}
+					runtime?.setBossState("idle", { skipTailWake: true });
+					if (lastCtx) live.requestReanchor(sessionKey(lastCtx));
+					ui?.refresh();
+					const activeLang = currentLang(runtime?.config);
+					const faultLabel = formatBossFaultLabel(fault, activeLang);
+					const cleanWho = sanitizeCellText(codename);
+					const notice = pickLang(activeLang, {
+						en: `Member ${cleanWho} hit ${faultLabel} after ${retries} retries; team auto-paused (${result.pausedTasks} task(s) saved). Fix quota/model and run /ordon resume to continue everyone together.`,
+						zh: `成员 ${cleanWho} 连续重试 ${retries} 次仍遇 ${faultLabel}，团队已自动暂停（保留 ${result.pausedTasks} 项在途任务）。恢复额度或切换模型后运行 /ordon resume 即可全员一起恢复。`,
+					});
+					viewFeed.pushMessage({
+						from: "system",
+						to: "boss",
+						kind: "system",
+						summary: notice,
+					});
+					if (lastCtx) notify(lastCtx, notice, "warning");
 				},
 				getBossSessionEntries: () => bossCloneEntries((lastCtx ?? ctx).sessionManager),
 				getBossSessionFile: () => (lastCtx ?? ctx).sessionManager?.getSessionFile?.(),
@@ -2554,10 +2596,12 @@ export default function (pi: ExtensionAPI) {
 					onPause: () => {
 						const bossActive =
 							Boolean(bossWait) ||
+							Boolean(bossProviderRetryTimer) ||
 							runtime.bossState === "running" ||
 							runtime.bossState === "waiting" ||
 							(typeof ctx.isIdle === "function" && ctx.isIdle() === false);
 						cancelBossWait();
+						cancelBossProviderRetry();
 						runtime.releaseWaitBarrier("boss", "interrupted", true);
 						if (typeof ctx.isIdle === "function" && ctx.isIdle() === false) {
 							try {
@@ -2571,6 +2615,7 @@ export default function (pi: ExtensionAPI) {
 						return bossActive || runtime.hasActiveWorkToPause();
 					},
 					onResume: (info) => {
+						cancelBossProviderRetry();
 						commandUi.refresh();
 						if (runtime.flushFollowUps("boss")) return;
 						const shouldWakeBoss =
@@ -2688,6 +2733,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		rebindStaleRuntime?.(ctx);
 		cancelBossWait();
+		cancelBossProviderRetry(false);
 		clearBossWakingGuard();
 		bossAwaitingReply = false;
 		runtime?.setBossState("running");
@@ -2744,6 +2790,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		// Receipts and reports come from the extension and go straight to the boss, avoiding triggering recovery or being forwarded to the focused member.
 		if (event.source !== "interactive" && event.source !== "rpc") return;
+		cancelBossProviderRetry();
 		rebindStaleRuntime?.(ctx);
 		// README "Talking to a member directly": while a focused member can take work, every sentence (including a bare "continue") is ordinary talk to that member;
 		// the natural-language resume trigger belongs to the boss focus, otherwise resume would silently reset the focus and wake an unrelated paused task.
@@ -2851,6 +2898,7 @@ export default function (pi: ExtensionAPI) {
 		bossTrace.onTurnStart(false);
 		bossPlanReminder.onTurnStart();
 		cancelBossWait();
+		cancelBossProviderRetry(false);
 		clearBossWakingGuard();
 		runtime?.clearBossFault();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
@@ -2955,6 +3003,7 @@ export default function (pi: ExtensionAPI) {
 		// avoiding setting waiting synchronously and tripping checkWaitStalls() as a false orphan, or leaving a waiting state behind when aborted/pending hits.
 		if (event.aborted) {
 			cancelBossWait();
+			cancelBossProviderRetry();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			// User aborted the foreground turn: stay idle rather than letting a due `[Tail-alert]` immediately auto-wake boss.
 			runtime?.setBossState("idle", { skipTailWake: true });
@@ -2962,14 +3011,17 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (ctx.hasPendingMessages?.()) {
 			cancelBossWait();
+			cancelBossProviderRetry(false);
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			// Pi already has a pending message and is starting the next turn immediately: keep bossState="running" so arriving
 			// steers merge in steerBatcher instead of bypassing into separate one-at-a-time steers.
 			markBossWaking();
 			return;
 		}
-		// Abnormal boss stop (e.g. 429 rate limit, network failure, provider 5xx after Pi's own auto-retries exhausted):
-		// halt boss wait/follow-up re-wakes immediately, record the redacted fault for the status bar, and auto-pause active team work.
+		// Abnormal boss stop (e.g. 402 insufficient_balance, 429 rate limit, network failure, provider 5xx):
+		// - Pi's AgentSession already retries 429/5xx/network, so those pause immediately once exhausted;
+		// - For auth/quota errors (402/401/403) that Pi does not auto-retry, retry up to 3 times with exponential
+		//   backoff (2s -> 4s -> 8s) before auto-pausing the team so transient billing/proxy hiccups self-heal.
 		if (settledOutcome?.stopReason === "error" && runtime && !runtime.isClosing) {
 			const fault = classifyBossFault(settledOutcome.errorMessage);
 			const lang = currentLang(runtime.config);
@@ -2979,6 +3031,46 @@ export default function (pi: ExtensionAPI) {
 			runtime.setBossState("idle", { skipTailWake: true });
 			runtime.setBossFault(fault);
 			ui?.refresh();
+			if (
+				fault.kind === "auth_quota" &&
+				!runtime.isPaused &&
+				bossProviderRetryAttempt < DEFAULT_PROVIDER_RETRY_DELAYS_MS.length
+			) {
+				const delayMs = DEFAULT_PROVIDER_RETRY_DELAYS_MS[bossProviderRetryAttempt] ?? 2_000;
+				bossProviderRetryAttempt += 1;
+				const attemptNow = bossProviderRetryAttempt;
+				const maxAttempts = DEFAULT_PROVIDER_RETRY_DELAYS_MS.length;
+				const retryNotice = pickLang(lang, {
+					en: `Boss hit ${faultLabel}; retrying (${attemptNow}/${maxAttempts}) in ${Math.round(delayMs / 1000)}s...`,
+					zh: `boss 遇到 ${faultLabel}，将在 ${Math.round(delayMs / 1000)}s 后自动重试（${attemptNow}/${maxAttempts}）…`,
+				});
+				viewFeed.pushMessage({
+					from: "system",
+					to: "boss",
+					kind: "system",
+					summary: retryNotice,
+				});
+				notify(ctx, retryNotice, "warning");
+				cancelBossProviderRetry(false);
+				bossProviderRetryTimer = setTimeout(() => {
+					bossProviderRetryTimer = undefined;
+					if (!runtime || runtime.isClosing || runtime.isPaused) return;
+					if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+					if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
+					markBossWaking();
+					pi.sendMessage(
+						{
+							customType: "ordon-retry",
+							content: "[ordon] Previous API request failed; continue from where you left off.",
+							display: false,
+						},
+						{ triggerTurn: true, deliverAs: "followUp" },
+					);
+				}, delayMs);
+				bossProviderRetryTimer.unref();
+				return;
+			}
+			cancelBossProviderRetry();
 			if (runtime.hasActiveWorkToPause()) {
 				const pauseRes = await runtime.pauseWork(formatBossFaultPauseReason(fault), {
 					pauseBoss: true,
@@ -3012,6 +3104,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			return;
 		}
+		cancelBossProviderRetry();
 		if (runtime?.isPaused) {
 			cancelBossWait();
 			runtime.setBossState("idle", { skipTailWake: true });

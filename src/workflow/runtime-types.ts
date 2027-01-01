@@ -295,6 +295,17 @@ export interface OrdonRuntimeOptions {
 	onViz?: (event: VizEvent) => void;
 	/** /** Non-blocking runtime warnings (e.g. a member's model config falling back to the default model). */
 	onWarning?: (message: string) => void;
+	/** Optional override for host-level provider API retry backoff delays (ms). Defaults to `[2000, 4000, 8000]` (3 retries); pass `[]` to disable retry/auto-pause. */
+	providerRetryDelaysMs?: readonly number[];
+	/** Fired after a member exhausts host provider retries and auto-pauses the whole team (used by the foreground extension to abort/notify Boss). */
+	onProviderFaultPause?: (info: {
+		actor: string;
+		codename: string;
+		taskId: string;
+		fault: import("./boss-fault.js").BossFault;
+		retries: number;
+		result: PauseResult;
+	}) => void;
 	/** /** Optional: read the foreground Boss session's active entries (used by `hire(..., { cloneFrom: "boss" })` to extract read-only research and recent conclusions). */
 	getBossSessionEntries?: () => readonly unknown[];
 	/** /** Optional: read the foreground Boss session file path (written into the cloned session's `parentSession` metadata). */
@@ -853,4 +864,6 @@ export interface RuntimeHost {
 		activated: Array<{ taskId: string; target: string; codename: string }>;
 		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
 	};
+	providerRetryDelaysMs(): readonly number[];
+	triggerProviderFaultPause(actor: string, taskId: string, fault: import("./boss-fault.js").BossFault, retries: number): boolean;
 }

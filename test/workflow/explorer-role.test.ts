@@ -248,7 +248,7 @@ it("explorer/runtime: failed explorer task stays pending_review, keeps its conte
 		hireMembers(team, paths, [{ name: "e1", codename: "Echo", role: "explorer", department: "" }]);
 		saveTeam(paths, team);
 
-		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-fail", deliverToBoss: () => {} }));
+		const rt = rtOf(new OrdonRuntime({ cwd: dir, sessionId: "sess-explorer-fail", providerRetryDelaysMs: [], deliverToBoss: () => {} }));
 		const order: string[] = [];
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};

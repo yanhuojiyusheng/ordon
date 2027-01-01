@@ -439,7 +439,7 @@ it("task-model/fallback: when a member ends its turn without report(done), the f
 it("task-model/redact: a failed turn\'s lastReportText must be redacted before persisting (idempotently) while the real reason is kept", async () => {
 	const { dir } = freshProject("tm-fail-redact");
 	buildSampleTeam(dir);
-	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, deliverToBoss: () => {} }));
+	const rt: TestRuntime = rtOf(new OrdonRuntime({ cwd: dir, providerRetryDelaysMs: [], deliverToBoss: () => {} }));
 	const bearer = "ghp_abcdefghij1234567890";
 	// A failing outcome's error flows from the host into the ledger: feed an unmasked error straight into the execution pipeline to verify the on-disk fallback.
 	rt.pool.runTask = async () => ({ status: "failed", text: "", error: `upstream 401: Authorization: Bearer ${bearer}` });

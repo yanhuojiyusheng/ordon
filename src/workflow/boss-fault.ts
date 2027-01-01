@@ -39,7 +39,7 @@ function sanitizeSingleLine(raw: string): string {
 
 const RATE_LIMIT_RE = /\b429\b|rate[\s_-]?limit|too many requests|requests per (min|minute|sec|second|day)|\b(rpm|tpm)\b/i;
 const AUTH_QUOTA_RE =
-	/\b(401|402|403)\b|unauthorized|forbidden|invalid[\s_-]?api[\s_-]?key|authentication|insufficient[\s_-]?quota|quota[\s_-]?exceeded|billing|credit balance|payment required/i;
+	/\b(401|402|403)\b|unauthorized|forbidden|invalid[\s_-]?api[\s_-]?key|authentication|insufficient[\s_-]?quota|insufficient[\s_-]?balance|quota[\s_-]?exceeded|billing|credit balance|payment required/i;
 const CONTEXT_OVERFLOW_RE =
 	/context[\s_-]?length|context[\s_-]?window|context[\s_-]?overflow|maximum context|too many tokens|prompt is too long|input is too long/i;
 const OVERLOADED_RE =
@@ -119,9 +119,46 @@ export function sanitizeBossFault(raw: unknown): BossFault | undefined {
 	};
 }
 
+/** Default exponential backoff schedule (3 retries: 2s -> 4s -> 8s) for upstream API/provider failures before auto-pausing the team. */
+export const DEFAULT_PROVIDER_RETRY_DELAYS_MS: readonly number[] = [2_000, 4_000, 8_000];
+
+const LOCAL_RACK_TIMEOUT_RE = /^rack\s+\S+:\s*timeout\b/i;
+
+/** Whether a classified fault kind represents an upstream provider/network/quota failure eligible for host retry + team auto-pause. */
+export function isProviderRetryableFaultKind(kind: BossFaultKind): boolean {
+	return kind === "auth_quota" || kind === "rate_limit" || kind === "overloaded" || kind === "network";
+}
+
+/**
+ * Classify a failed member task outcome into a retryable upstream provider fault, excluding:
+ * - rack process crashes (handled separately by crash recovery);
+ * - local Ordon task idle/max duration timeouts (`timeoutContext` or local rack RPC timeout);
+ * - context overflow or generic non-API errors.
+ */
+export function classifyProviderApiFault(outcome: {
+	status: string;
+	error?: string;
+	crash?: boolean;
+	timeoutContext?: unknown;
+}): BossFault | undefined {
+	if (outcome.status !== "failed") return undefined;
+	if (outcome.crash === true) return undefined;
+	if (outcome.timeoutContext !== undefined) return undefined;
+	const raw = typeof outcome.error === "string" ? outcome.error.trim() : "";
+	if (!raw || LOCAL_RACK_TIMEOUT_RE.test(raw)) return undefined;
+	const fault = classifyBossFault(raw);
+	return isProviderRetryableFaultKind(fault.kind) ? fault : undefined;
+}
+
 /** English-only pause reason stored in `pause.json` and injected into model-facing `[ORDON ACTIVE]` blocks. */
 export function formatBossFaultPauseReason(fault: BossFault): string {
 	return `Boss interrupted (${fault.en})`;
+}
+
+/** English-only pause reason when a member exhausts host retries on an upstream provider/API fault. */
+export function formatMemberFaultPauseReason(codename: string, fault: BossFault, retries: number): string {
+	const cleanName = sanitizeSingleLine(codename) || "member";
+	return `Member ${cleanName} failed with ${fault.en} after ${retries} retries`;
 }
 
 /** Human-facing bilingual summary for notifications and TUI status banners. */
