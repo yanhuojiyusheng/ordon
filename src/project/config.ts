@@ -12,6 +12,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
+import { isValidMemberExtensionList, normalizeMemberExtensionAllowlist } from "../rack/member-extensions.js";
 import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
@@ -173,6 +174,13 @@ export function mergeRawConfigs(
 			// Other illegal types/out-of-range values do not override: keep the previous layer's effective value.
 		}
 		merged.memberCompaction = combinedMc;
+	}
+	if ("memberExtensions" in projectRaw) {
+		if (projectRaw.memberExtensions === null) {
+			merged.memberExtensions = null;
+		} else if (isValidMemberExtensionList(projectRaw.memberExtensions)) {
+			merged.memberExtensions = normalizeMemberExtensionAllowlist(projectRaw.memberExtensions);
+		}
 	}
 	if (isRecord(globalRaw.gateQueue) || isRecord(projectRaw.gateQueue)) {
 		const baseGq = isRecord(globalRaw.gateQueue) ? globalRaw.gateQueue : {};
@@ -390,6 +398,14 @@ export function pickConfig(raw: unknown, path: string, base: OrdonConfig = DEFAU
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
+	const pickMemberExtensions = (): string[] | undefined => {
+		if (raw.memberExtensions === null) return undefined;
+		if (isValidMemberExtensionList(raw.memberExtensions)) {
+			return normalizeMemberExtensionAllowlist(raw.memberExtensions);
+		}
+		return base.memberExtensions ? [...base.memberExtensions] : undefined;
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
 	const managerModels = pickManagerModels();
@@ -398,6 +414,7 @@ export function pickConfig(raw: unknown, path: string, base: OrdonConfig = DEFAU
 	const managerSkills = pickManagerSkills();
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
+	const memberExtensions = pickMemberExtensions();
 	const rack = pickRack();
 	const gateQueue = pickGateQueue();
 
@@ -430,6 +447,7 @@ export function pickConfig(raw: unknown, path: string, base: OrdonConfig = DEFAU
 		deptAutoCheckpoint: typeof raw.deptAutoCheckpoint === "boolean" ? raw.deptAutoCheckpoint : base.deptAutoCheckpoint,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
 		memberCompaction,
+		...(memberExtensions ? { memberExtensions } : {}),
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(managerModels ? { managerModels } : {}),
@@ -716,6 +734,7 @@ export interface ConfigPatch {
 		triggerRatio?: number;
 		maxTokens?: number | null;
 	};
+	memberExtensions?: string[] | null;
 	view?: {
 		motion?: "on" | "off";
 		ascii?: boolean;
@@ -1061,6 +1080,15 @@ function applyConfigPatch(
 		}
 		if (Object.keys(prevMap).length === 0) delete next[mapKey];
 		else next[mapKey] = prevMap;
+	}
+
+	if (patch.memberExtensions !== undefined) {
+		if (patch.memberExtensions === null) {
+			if (clearWithNull) next.memberExtensions = null;
+			else delete next.memberExtensions;
+		} else if (isValidMemberExtensionList(patch.memberExtensions)) {
+			next.memberExtensions = normalizeMemberExtensionAllowlist(patch.memberExtensions);
+		}
 	}
 
 	if (patch.roleSkills) {

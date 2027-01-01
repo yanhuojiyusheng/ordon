@@ -27,7 +27,7 @@ import type {
 	SettingsManager as SettingsManagerType,
 } from "@earendil-works/pi-coding-agent";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -35,6 +35,11 @@ import { normalizeWriteScopeList, type WriteScopeEntry } from "../workflow/brief
 import { compactMalformedToolArgErrors, LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createBoundedClose } from "./bounded-close.ts";
+import {
+	normalizeMemberExtensionAllowlist,
+	selectAllowedMemberExtensionPaths,
+	type ResolvedExtensionCandidate,
+} from "./member-extensions.ts";
 
 // Take over `process.stdout.write` before any user-level global extension loads:
 // the private `writeProtocolLine` owns the JSONL protocol channel exclusively, and every other third-party extension's `console.log` / `stdout.write`
@@ -78,9 +83,11 @@ const { sdk: piCodingAgentSdk, sdkEntryPath } = await loadPiCodingAgent();
 const {
 	createAgentSession,
 	createCodemodeExtension,
+	DefaultPackageManager,
 	DefaultResourceLoader,
 	generateSummary,
 	getAgentDir,
+	loadProjectContextFiles,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -933,6 +940,67 @@ function fileStamp(path: string): string {
 	} catch {
 		return "missing";
 	}
+}
+
+function dirEntriesStamp(dirPath: string): string {
+	try {
+		const dirStat = statSync(dirPath);
+		if (!dirStat.isDirectory()) return "not-dir";
+		const names = readdirSync(dirPath).sort();
+		return `${dirStat.mtimeMs}:${names.join(",")}`;
+	} catch {
+		return "missing";
+	}
+}
+
+let cachedResolvedExtensions:
+	| { key: string; promise: Promise<readonly ResolvedExtensionCandidate[]> }
+	| undefined;
+
+/**
+ * Resolve installed Pi extension candidate paths once per `(loaderCwd, settingsStamp, extDirStamp, allowBili)`.
+ * Performs pure path resolution with zero `jiti` compilation, staying real-time whenever `settings.json` or
+ * `extensions/` changes on disk.
+ */
+function resolveCachedExtensionCandidates(
+	loaderCwd: string,
+	agentDir: string,
+	settingsManager: SettingsManagerType,
+	allowBili: boolean,
+): Promise<readonly ResolvedExtensionCandidate[]> {
+	if (typeof DefaultPackageManager !== "function") {
+		return Promise.resolve([]);
+	}
+	const key = [
+		loaderCwd,
+		agentDir,
+		allowBili ? "bili" : "nobili",
+		fileStamp(join(agentDir, "settings.json")),
+		fileStamp(join(loaderCwd, ".pi", "settings.json")),
+		dirEntriesStamp(join(agentDir, "extensions")),
+		dirEntriesStamp(join(loaderCwd, ".pi", "extensions")),
+	].join("|");
+	if (cachedResolvedExtensions?.key === key) return cachedResolvedExtensions.promise;
+	const pkgManager = new DefaultPackageManager({
+		cwd: loaderCwd,
+		agentDir,
+		settingsManager,
+	});
+	const promise = pkgManager
+		.resolve()
+		.then((res) =>
+			res.extensions.map((ext) => ({
+				path: ext.path,
+				enabled: ext.enabled,
+				...(ext.metadata?.source ? { metadata: { source: ext.metadata.source } } : {}),
+			})),
+		)
+		.catch((error) => {
+			if (cachedResolvedExtensions?.promise === promise) cachedResolvedExtensions = undefined;
+			throw error;
+		});
+	cachedResolvedExtensions = { key, promise };
+	return promise;
 }
 
 function getSharedModelRuntime(agentDir: string): Promise<ModelRuntimeType> {
@@ -2184,10 +2252,42 @@ async function openMemberSession(
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const allowedSkills = isValidSkillList(cmd.skills) ? normalizeSkillNames(cmd.skills) : [];
+	const memberExtensionAllowlist = normalizeMemberExtensionAllowlist(cmd.memberExtensions);
+	// Pin `DefaultResourceLoader` cwd to `projectRoot` so Pi's `extensionCache` stays warm across all isolated
+	// `wt/wf-*` worktrees (preventing `jiti({ moduleCache: false })` recompilation per worktree), while keeping
+	// `AGENTS.md` context files bound to the real worktree `cwd` via `agentsFilesOverride`.
+	const loaderCwd = projectRoot && existsSync(projectRoot) ? projectRoot : cwd;
+	let extSelection: { loadAll: boolean; paths: string[] };
+	if (memberExtensionAllowlist.includes("*") || typeof DefaultPackageManager !== "function") {
+		extSelection = { loadAll: true, paths: [] };
+	} else {
+		try {
+			const candidates = await resolveCachedExtensionCandidates(loaderCwd, agentDir, settingsManager, allowBili);
+			extSelection = selectAllowedMemberExtensionPaths(candidates, {
+				allowlist: memberExtensionAllowlist,
+				allowBili,
+				isBiliSource: isBiliPackageSource,
+			});
+		} catch {
+			// Fail-safe fallback: if package discovery unexpectedly throws, keep normal Pi extension resolution.
+			extSelection = { loadAll: true, paths: [] };
+		}
+	}
 	const loader = new DefaultResourceLoader({
-		cwd,
+		cwd: loaderCwd,
 		agentDir,
 		settingsManager,
+		// Headless member sessions never render TUI themes or slash prompt templates.
+		noThemes: true,
+		noPromptTemplates: true,
+		// Strip non-whitelisted foreground/personal global extensions BEFORE `jiti` compiles them, while automatically
+		// keeping `bili` (when enabled), Provider-registering extensions (e.g. `magpie.ts`), and `memberExtensions`.
+		...(!extSelection.loadAll
+			? {
+					noExtensions: true,
+					...(extSelection.paths.length > 0 ? { additionalExtensionPaths: extSelection.paths } : {}),
+				}
+			: {}),
 		// Disable the models API when codemode is enabled on the member side (prevents bypassing the role model layering and saves tool-description tokens).
 		extensionFactories,
 		// Order the Ordon inline extension before all user global extensions so that `before_agent_start` path stabilization and
@@ -2211,6 +2311,14 @@ async function openMemberSession(
 			skills: filterMemberSkills(result.skills, allowedSkills),
 			diagnostics: allowedSkills.length === 0 ? [] : result.diagnostics,
 		}),
+		// Preserve live per-worktree `AGENTS.md` context files when `loaderCwd` is pinned to `projectRoot`.
+		...(loaderCwd !== cwd && typeof loadProjectContextFiles === "function"
+			? {
+					agentsFilesOverride: () => ({
+						agentsFiles: loadProjectContextFiles({ cwd, agentDir }),
+					}),
+				}
+			: {}),
 		// Role rules go through an appended system prompt (not an override): the host's tool manual stays,
 		// and our role constraints are appended after it.
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt

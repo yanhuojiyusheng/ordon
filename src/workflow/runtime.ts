@@ -490,6 +490,7 @@ export class OrdonRuntime {
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
+			...(this.config.memberExtensions ? { memberExtensions: this.config.memberExtensions } : {}),
 			...(this.config.rack?.env ? { rackEnv: this.config.rack.env } : {}),
 			onWarning: (message) => this.options.onWarning?.(message),
 			// A repaired sessions link must restore dispatch in the same process: the pool re-asks the roster right before it starts a marked member.
@@ -1688,6 +1689,7 @@ export class OrdonRuntime {
 		const prevLowConcurrencyAlertMs = this.config.lowConcurrencyAlertMs;
 		const prevMemberLongTaskAlertMs = this.config.memberLongTaskAlertMs;
 		const prevCompactionKey = JSON.stringify(this.config.memberCompaction);
+		const prevMemberExtensionsKey = JSON.stringify(this.config.memberExtensions ?? []);
 		const prevRoleModelsKey = JSON.stringify(this.config.roleModels ?? {});
 		const prevRoleThinkingKey = JSON.stringify(this.config.roleThinking ?? {});
 		const prevManagerModelsKey = JSON.stringify(this.config.managerModels ?? {});
@@ -1713,6 +1715,8 @@ export class OrdonRuntime {
 		else delete this.config.roleSkills;
 		if (next.managerSkills) this.config.managerSkills = { ...next.managerSkills };
 		else delete this.config.managerSkills;
+		if (next.memberExtensions) this.config.memberExtensions = [...next.memberExtensions];
+		else delete this.config.memberExtensions;
 		if (next.view) this.config.view = { ...next.view };
 		else delete this.config.view;
 		if (next.rack?.env) this.config.rack = { env: { ...next.rack.env } };
@@ -1726,6 +1730,7 @@ export class OrdonRuntime {
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
+			memberExtensions: this.config.memberExtensions,
 			rackEnv: this.config.rack?.env,
 		});
 
@@ -1733,7 +1738,8 @@ export class OrdonRuntime {
 		const rackSessionChanged =
 			codemodeChanged ||
 			this.config.readonlySandbox !== prevSandbox ||
-			JSON.stringify(this.config.memberCompaction) !== prevCompactionKey;
+			JSON.stringify(this.config.memberCompaction) !== prevCompactionKey ||
+			JSON.stringify(this.config.memberExtensions ?? []) !== prevMemberExtensionsKey;
 		const modelBindingChanged =
 			JSON.stringify(this.config.roleModels ?? {}) !== prevRoleModelsKey ||
 			JSON.stringify(this.config.roleThinking ?? {}) !== prevRoleThinkingKey ||

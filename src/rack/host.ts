@@ -99,6 +99,8 @@ export interface HostOptions {
 	readonlySandbox?: boolean;
 	/** Context compaction config for member sessions (whether to load billion-context and the Pi native compaction cap). */
 	memberCompaction?: MemberCompactionSpec;
+	/** Optional allowlist of global Pi extensions/packages to load inside headless member sessions. */
+	memberExtensions?: string[];
 	/** User-configured environment overrides injected into newly spawned rack child processes (`null` unsets). */
 	rackEnv?: Record<string, string | null>;
 	/** Grace delay (ms) before shutting down an empty rack child process (`0` disables; default 15s). */
@@ -803,6 +805,8 @@ export class RackProcess {
 	readonly roleTier: RackRoleTier;
 	/** Context compaction config for member sessions. */
 	private memberCompaction: MemberCompactionSpec | undefined;
+	/** Allowlist of global Pi extensions/packages permitted in headless member sessions. */
+	private memberExtensions: string[] | undefined;
 	/** User-configured rack environment overrides (takes effect on the next spawn/respawn). */
 	private rackEnv: Record<string, string | null> | undefined;
 	/** Adaptive stream mode (`"all"` for small teams, `"focused"` when many members run concurrently). */
@@ -865,12 +869,16 @@ export class RackProcess {
 		codemode?: boolean;
 		readonlySandbox?: boolean;
 		memberCompaction?: MemberCompactionSpec;
+		memberExtensions?: string[];
 		rackEnv?: Record<string, string | null>;
 	}): void {
 		if (typeof next.codemode === "boolean") this.codemode = next.codemode;
 		if (typeof next.readonlySandbox === "boolean") this.readonlySandbox = next.readonlySandbox;
 		if (next.memberCompaction !== undefined) {
 			this.memberCompaction = this.allowBili ? { ...next.memberCompaction } : { ...next.memberCompaction, bili: false };
+		}
+		if ("memberExtensions" in next) {
+			this.memberExtensions = next.memberExtensions ? [...next.memberExtensions] : undefined;
 		}
 		if ("rackEnv" in next) {
 			this.rackEnv = next.rackEnv ? { ...next.rackEnv } : undefined;
@@ -888,7 +896,7 @@ export class RackProcess {
 		codemode = true,
 		ordonRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean; roleTier?: RackRoleTier; rackEnv?: Record<string, string | null> } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; memberExtensions?: string[]; sessionsDir?: string; allowBili?: boolean; roleTier?: RackRoleTier; rackEnv?: Record<string, string | null> } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -904,6 +912,7 @@ export class RackProcess {
 		this.memberCompaction = this.allowBili
 			? options.memberCompaction
 			: { ...options.memberCompaction, bili: false };
+		this.memberExtensions = options.memberExtensions ? [...options.memberExtensions] : undefined;
 		this.rackEnv = options.rackEnv ? { ...options.rackEnv } : undefined;
 	}
 
@@ -1386,6 +1395,7 @@ export class RackProcess {
 			...(this.allowBili
 				? (this.memberCompaction ? { memberCompaction: this.memberCompaction } : {})
 				: { memberCompaction: { ...this.memberCompaction, bili: false } }),
+			...(this.memberExtensions ? { memberExtensions: this.memberExtensions } : {}),
 			...(this.ordonRoot ? { ordonRoot: this.ordonRoot } : {}),
 			// The pool owns the sessions root (`options.sessionsDir` may be custom); the rack validates the session file against the real one instead of
 			// deriving `join(ordonRoot, "sessions")` and wrongly refusing a legal custom layout.
@@ -2454,6 +2464,7 @@ export class RackPool implements Host {
 				memberCompaction: allowBili
 					? this.options.memberCompaction
 					: { ...this.options.memberCompaction, bili: false },
+				...(this.options.memberExtensions ? { memberExtensions: this.options.memberExtensions } : {}),
 				sessionsDir: this.options.sessionsDir,
 				allowBili,
 				roleTier,
@@ -3674,6 +3685,7 @@ export class RackPool implements Host {
 		codemode?: boolean;
 		readonlySandbox?: boolean;
 		memberCompaction?: MemberCompactionSpec;
+		memberExtensions?: string[];
 		rackEnv?: Record<string, string | null>;
 	}): void {
 		if (typeof next.rackSize === "number" && Number.isFinite(next.rackSize) && next.rackSize >= 1) {
@@ -3682,6 +3694,9 @@ export class RackPool implements Host {
 		if (typeof next.codemode === "boolean") this.options.codemode = next.codemode;
 		if (typeof next.readonlySandbox === "boolean") this.options.readonlySandbox = next.readonlySandbox;
 		if (next.memberCompaction !== undefined) this.options.memberCompaction = { ...next.memberCompaction };
+		if ("memberExtensions" in next) {
+			this.options.memberExtensions = next.memberExtensions ? [...next.memberExtensions] : undefined;
+		}
 		if ("rackEnv" in next) {
 			this.options.rackEnv = next.rackEnv ? { ...next.rackEnv } : undefined;
 		}

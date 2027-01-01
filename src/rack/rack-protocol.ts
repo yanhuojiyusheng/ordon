@@ -764,6 +764,7 @@ export type RackCommand =
 			codemode?: boolean;
 			readonlySandbox?: boolean;
 			memberCompaction?: MemberCompactionSpec;
+			memberExtensions?: string[];
 			initialContext?: MemberContextBlock | null;
 			roleDistill?: RoleDistillSpec;
 			/** Whether the current task is a read-only analysis task (used to restore the task-level read-only guard when the rack relaunches). */

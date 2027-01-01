@@ -404,6 +404,8 @@ export interface OrdonConfig {
 	cloneInlineTokenLimit: number;
 	/** Context compaction config for member sessions (whether to load the user's installed billion-context extension and the Pi native compaction trigger cap). */
 	memberCompaction: MemberCompactionConfig;
+	/** Optional allowlist of global Pi extensions/packages to load inside headless member sessions (`[]`/unset = Ordon inline + codemode + bili (if enabled) + auto-detected Provider extensions only; `["*"]` = load all global extensions; never affects foreground Boss). */
+	memberExtensions?: string[];
 	/** Optional config for the `/ordon view` visualization. */
 	view?: {
 		/** Motion switch: with `off` arrows do not fly — the whole line appears and disappears after 1 second. */

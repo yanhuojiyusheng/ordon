@@ -1,0 +1,137 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { describe, expect, it } from "vitest";
+import { loadConfigForHost, patchConfigFile } from "../../src/project/config.js";
+import { ordonPaths } from "../../src/project/paths.js";
+import {
+	clearProviderExtensionCache,
+	detectProviderExtensionFile,
+	normalizeMemberExtensionAllowlist,
+	selectAllowedMemberExtensionPaths,
+} from "../../src/rack/member-extensions.ts";
+import { isBiliPackageSource } from "../../src/rack/rack-protocol.ts";
+
+describe("member-extensions filtering and Provider auto-detection", () => {
+	it("normalizes allowlists and short-circuits wildcard '*'", () => {
+		expect(normalizeMemberExtensionAllowlist(undefined)).toEqual([]);
+		expect(normalizeMemberExtensionAllowlist([" magpie ", "", "MAGPIE", "my-ext"])).toEqual(["magpie", "my-ext"]);
+		expect(normalizeMemberExtensionAllowlist(["magpie", "*", "other"])).toEqual(["*"]);
+	});
+
+	it("auto-detects direct and thin re-export Provider extensions and invalidates cache on file edit", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ordon-prov-ext-"));
+		try {
+			clearProviderExtensionCache();
+			const directProvider = join(dir, "magpie.ts");
+			const realProvider = join(dir, "real-provider.ts");
+			const reexportProvider = join(dir, "wrapper-provider.ts");
+			const tuiPlugin = join(dir, "ask-dialog.ts");
+
+			writeFileSync(directProvider, `export default function (pi) { pi.registerProvider("magpie-x", {}); }\n`, "utf8");
+			writeFileSync(realProvider, `export default function (pi) { pi.registerNativeProvider("native-x", {}); }\n`, "utf8");
+			writeFileSync(reexportProvider, `export { default } from "${pathToFileURL(realProvider).href}";\n`, "utf8");
+			writeFileSync(tuiPlugin, `export default function (pi) { pi.registerTool({ name: "ask_user" }); }\n`, "utf8");
+
+			expect(detectProviderExtensionFile(directProvider)).toBe(true);
+			expect(detectProviderExtensionFile(reexportProvider)).toBe(true);
+			expect(detectProviderExtensionFile(tuiPlugin)).toBe(false);
+
+			// Editing tuiPlugin on disk to register a provider must invalidate the stat cache immediately.
+			writeFileSync(
+				tuiPlugin,
+				`export default function (pi) { pi.registerProvider("live-added", {}); }\n`,
+				"utf8",
+			);
+			expect(detectProviderExtensionFile(tuiPlugin)).toBe(true);
+		} finally {
+			clearProviderExtensionCache();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("strips foreground plugins by default while preserving bili (when allowed), Provider extensions, and explicit allowlists", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ordon-ext-select-"));
+		try {
+			clearProviderExtensionCache();
+			const magpie = join(dir, "magpie.ts");
+			const contextLoom = join(dir, "context-loom.ts");
+			const askUser = join(dir, "rpiv-ask-user-question.ts");
+			const bili = join(dir, "billion-context", "index.ts");
+
+			writeFileSync(magpie, `export default (pi) => { pi.registerProvider("magpie-systemone", {}); };\n`, "utf8");
+			writeFileSync(contextLoom, `export default (pi) => { pi.on("session_start", () => {}); };\n`, "utf8");
+			writeFileSync(askUser, `export default (pi) => { pi.registerTool({ name: "ask_user_question" }); };\n`, "utf8");
+
+			const candidates = [
+				{ path: magpie, enabled: true },
+				{ path: contextLoom, enabled: true },
+				{ path: askUser, enabled: true, metadata: { source: "npm:@juicesharp/rpiv-ask-user-question" } },
+				{ path: bili, enabled: true, metadata: { source: "/opt/billion-context" } },
+				{ path: "builtin:core", enabled: true },
+				{ path: join(dir, "disabled.ts"), enabled: false },
+			];
+
+			// Default allowlist with allowBili = true: keeps magpie (Provider) + bili, drops context-loom & ask-user.
+			const withBili = selectAllowedMemberExtensionPaths(candidates, {
+				allowlist: [],
+				allowBili: true,
+				isBiliSource: isBiliPackageSource,
+			});
+			expect(withBili).toEqual({ loadAll: false, paths: [magpie, bili] });
+
+			// Explorer (allowBili = false): keeps magpie (Provider), drops bili + context-loom + ask-user.
+			const explorer = selectAllowedMemberExtensionPaths(candidates, {
+				allowlist: [],
+				allowBili: false,
+				isBiliSource: isBiliPackageSource,
+			});
+			expect(explorer).toEqual({ loadAll: false, paths: [magpie] });
+
+			// Explicit allowlist adds context-loom while still excluding bili when allowBili = false.
+			const custom = selectAllowedMemberExtensionPaths(candidates, {
+				allowlist: ["context-loom"],
+				allowBili: false,
+				isBiliSource: isBiliPackageSource,
+			});
+			expect(custom).toEqual({ loadAll: false, paths: [magpie, contextLoom] });
+
+			// Wildcard "*" restores full Pi extension loading.
+			const all = selectAllowedMemberExtensionPaths(candidates, {
+				allowlist: ["*"],
+				allowBili: true,
+				isBiliSource: isBiliPackageSource,
+			});
+			expect(all).toEqual({ loadAll: true, paths: [] });
+		} finally {
+			clearProviderExtensionCache();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("config.memberExtensions layering and null clearing", () => {
+	it("merges global and project memberExtensions and supports null clearing in project layer", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ordon-cfg-ext-"));
+		try {
+			const globalCfg = join(dir, "global-config.json");
+			const paths = ordonPaths(dir);
+			patchConfigFile(globalCfg, { memberExtensions: ["magpie", "custom-tool"] });
+			const fromGlobal = loadConfigForHost(paths, globalCfg);
+			expect(fromGlobal.config.memberExtensions).toEqual(["magpie", "custom-tool"]);
+
+			// Project layer overrides global list.
+			patchConfigFile(paths.config, { memberExtensions: ["*"] }, { clearWithNull: true });
+			const overridden = loadConfigForHost(paths, globalCfg);
+			expect(overridden.config.memberExtensions).toEqual(["*"]);
+
+			// Project layer `null` clears inherited global allowlist back to default (undefined).
+			patchConfigFile(paths.config, { memberExtensions: null }, { clearWithNull: true });
+			const cleared = loadConfigForHost(paths, globalCfg);
+			expect(cleared.config.memberExtensions).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
