@@ -8,10 +8,13 @@ import { ordonPaths } from "../../src/project/paths.js";
 import {
 	clearProviderExtensionCache,
 	detectProviderExtensionFile,
+	discoverGlobalExtensionOptions,
 	normalizeMemberExtensionAllowlist,
 	selectAllowedMemberExtensionPaths,
 } from "../../src/rack/member-extensions.ts";
 import { isBiliPackageSource } from "../../src/rack/rack-protocol.ts";
+import { DEFAULT_CONFIG } from "../../src/team/types.js";
+import { formatSettingsSummary, parseSettingCliAssignment } from "../../src/tui/settings.js";
 
 describe("member-extensions filtering and Provider auto-detection", () => {
 	it("normalizes allowlists and short-circuits wildcard '*'", () => {
@@ -165,6 +168,52 @@ describe("config.memberExtensions layering and null clearing", () => {
 			const cleared = loadConfigForHost(paths, globalCfg);
 			expect(cleared.config.memberExtensions).toBeUndefined();
 		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("discovers global/project extensions for /ordon settings and parses memberExtensions CLI assignments", () => {
+		const dir = mkdtempSync(join(tmpdir(), "ordon-settings-ext-"));
+		try {
+			clearProviderExtensionCache();
+			const agentDir = join(dir, "agent");
+			const extDir = join(agentDir, "extensions");
+			mkdirSync(extDir, { recursive: true });
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					packages: ["npm:@juicesharp/rpiv-ask-user-question", "/opt/billion-context"],
+				}),
+				"utf8",
+			);
+			writeFileSync(join(extDir, "magpie.ts"), `export default (pi) => { pi.registerProvider("m1", {}); };\n`, "utf8");
+			writeFileSync(join(extDir, "context-loom.ts"), `export default (pi) => { pi.on("turn_end", () => {}); };\n`, "utf8");
+
+			const discovered = discoverGlobalExtensionOptions(agentDir, undefined, isBiliPackageSource);
+			expect(discovered).toEqual([
+				{ name: "rpiv-ask-user-question", kind: "extension", source: "global" },
+				{ name: "billion-context", kind: "bili", source: "global" },
+				{ name: "context-loom", kind: "extension", source: "global" },
+				{ name: "magpie", kind: "provider", source: "global" },
+			]);
+
+			const setList = parseSettingCliAssignment("memberExtensions", "context-loom,my-ext", "en");
+			expect(setList.ok).toBe(true);
+			if (setList.ok) expect(setList.patch).toEqual({ memberExtensions: ["context-loom", "my-ext"] });
+
+			const setAll = parseSettingCliAssignment("memberExtensions", "*", "en");
+			expect(setAll.ok).toBe(true);
+			if (setAll.ok) expect(setAll.patch).toEqual({ memberExtensions: ["*"] });
+
+			const setClear = parseSettingCliAssignment("memberExtensions", "default", "en");
+			expect(setClear.ok).toBe(true);
+			if (setClear.ok) expect(setClear.patch).toEqual({ memberExtensions: null });
+
+			const summary = formatSettingsSummary({ ...DEFAULT_CONFIG, memberExtensions: ["context-loom"] }, "/tmp/config.json");
+			expect(summary).toContain("memberExtensions");
+			expect(summary).toContain("context-loom");
+		} finally {
+			clearProviderExtensionCache();
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});

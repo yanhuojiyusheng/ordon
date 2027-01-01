@@ -64,6 +64,7 @@ export const SETTINGS_SCOPE_COMPARE_KEYS: readonly string[] = [
 	"managerThinking",
 	"roleSkills",
 	"managerSkills",
+	"memberExtensions",
 	"maxTeamSize",
 	"maxDepartmentDepth",
 	"directSpanRemindThreshold",
@@ -338,4 +339,21 @@ export function summarizeThinkingOverrides(cfg: OrdonConfig, lang: OrdonLanguage
 	if (pairs.length === 0) return pickLang(lang, { en: "All follow leader/Boss", zh: "全部默认继承" });
 	if (pairs.length <= 2) return pairs.join(", ");
 	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
+}
+
+export function formatMemberExtensionsValue(list: readonly string[] | undefined, lang: OrdonLanguage): string {
+	if (!list || list.length === 0) {
+		return pickLang(lang, {
+			en: "Default (auto: inline + Provider + bili)",
+			zh: "默认（仅内置 + Provider + bili）",
+		});
+	}
+	if (list.includes("*")) {
+		return pickLang(lang, { en: "All global (*)", zh: "全部全局扩展 (*)" });
+	}
+	if (list.length <= 3) return list.join(", ");
+	return pickLang(lang, {
+		en: `${list.length} allowed (${list.slice(0, 2).join(", ")}…)`,
+		zh: `已放行 ${list.length} 项（${list.slice(0, 2).join(", ")}…）`,
+	});
 }

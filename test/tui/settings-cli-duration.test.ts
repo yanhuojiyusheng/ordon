@@ -640,8 +640,8 @@ it("settings/scope isolation: switching Save Scope to Global or Project inside a
 			expect(rt.config.roleModels?.worker).toBe("openai/gpt-5-mini");
 			panel.handleInput("\x1b"); // exit RoleModelsSubmenu
 
-			// Move down to Max Team Size (10 -> 11 roleThinking -> 12 roleSkills -> 13 maxTeamSize)
-			for (let i = 0; i < 3; i += 1) panel.handleInput("\x1b[B");
+			// Move down to Max Team Size (10 -> 11 roleThinking -> 12 roleSkills -> 13 memberExtensions -> 14 maxTeamSize)
+			for (let i = 0; i < 4; i += 1) panel.handleInput("\x1b[B");
 			const beforeStepLine = panel.render(160).find((ln) => ln.includes("Max Team Size")) ?? "";
 			expect(beforeStepLine).toContain("20");
 			// Step Right twice: 20 -> 25 -> 30 (previously stuck because syncAllValues snapped back to team's 25!)

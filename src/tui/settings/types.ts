@@ -32,6 +32,12 @@ export interface AvailableSkillOption {
 	source?: string;
 }
 
+export interface AvailableExtensionOption {
+	name: string;
+	source?: string;
+	kind?: "provider" | "bili" | "extension";
+}
+
 export interface SettingsApplyResult {
 	ok: boolean;
 	message: string;
@@ -47,5 +53,6 @@ export interface OrdonSettingsBridge {
 	describeOverrides?(scope: ConfigScope, lang?: OrdonLanguage): string;
 	getAvailableModels(): readonly AvailableModelOption[];
 	getAvailableSkills?(): readonly AvailableSkillOption[];
+	getAvailableExtensions?(): readonly AvailableExtensionOption[];
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;
 }

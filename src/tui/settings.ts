@@ -14,6 +14,7 @@ export {
 } from "./settings/format.js";
 export { openOrdonSettingsDialog, OrdonSettingsComponent } from "./settings/panel.js";
 export type {
+	AvailableExtensionOption,
 	AvailableModelOption,
 	AvailableSkillOption,
 	SettingsApplyResult,

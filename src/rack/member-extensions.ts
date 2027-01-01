@@ -10,8 +10,8 @@
  * - any extension explicitly named in `config.memberExtensions` (or `"*"` to opt back into all global extensions).
  */
 
-import { closeSync, constants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROVIDER_REGISTER_RE = /\bregister(?:Native)?Provider\s*\(/;
@@ -300,4 +300,169 @@ export function selectAllowedMemberExtensionPaths(
 		paths.push(item.path);
 	}
 	return { loadAll: false, paths };
+}
+
+export interface DiscoveredExtensionOption {
+	name: string;
+	source?: string;
+	kind: "provider" | "bili" | "extension";
+}
+
+function displayNameForExtensionSpec(raw: string): string {
+	const cleaned = raw.trim().replace(/^npm:/i, "").replace(/^git:/i, "").replace(/\/+$/, "");
+	if (!cleaned) return "";
+	const norm = cleaned.replace(/\\/g, "/");
+	const parts = norm.split("/").filter(Boolean);
+	if (parts.length === 0) return "";
+	const last = parts[parts.length - 1]!;
+	const ext = extname(last);
+	if (ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+		const stem = last.slice(0, -ext.length);
+		if (stem === "index" && parts.length >= 2) return parts[parts.length - 2]!;
+		return stem;
+	}
+	return last;
+}
+
+function resolvePackageEntryForProviderCheck(dirPath: string): string | undefined {
+	const pkgJsonPath = join(dirPath, "package.json");
+	if (existsSync(pkgJsonPath)) {
+		try {
+			const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+				pi?: { extensions?: unknown };
+				main?: unknown;
+			};
+			if (Array.isArray(pkg.pi?.extensions)) {
+				for (const rel of pkg.pi.extensions) {
+					if (typeof rel !== "string") continue;
+					const target = resolve(dirPath, rel);
+					if (existsSync(target) && detectProviderExtensionFile(target)) return target;
+				}
+			}
+			if (typeof pkg.main === "string") {
+				const target = resolve(dirPath, pkg.main);
+				if (existsSync(target)) return target;
+			}
+		} catch {
+			// Ignore malformed package.json.
+		}
+	}
+	for (const idx of ["index.ts", "index.js", "index.mjs"]) {
+		const target = join(dirPath, idx);
+		if (existsSync(target)) return target;
+	}
+	return undefined;
+}
+
+/**
+ * Synchronously discover installed global/project Pi extensions & packages for `/ordon settings` display
+ * (zero `jiti` compilation). Tags `bili` and auto-detected Provider extensions so the user can see what
+ * runs automatically vs what can be toggled via `memberExtensions`.
+ */
+export function discoverGlobalExtensionOptions(
+	agentDir: string,
+	projectRoot?: string,
+	isBiliSource?: (spec: string) => boolean,
+): DiscoveredExtensionOption[] {
+	const out: DiscoveredExtensionOption[] = [];
+	const seen = new Set<string>();
+	const add = (name: string, kind: DiscoveredExtensionOption["kind"], source?: string): void => {
+		const trimmed = name.trim();
+		if (!trimmed) return;
+		const key = trimmed.toLowerCase();
+		if (key === "ordon" || seen.has(key)) return;
+		seen.add(key);
+		out.push({ name: trimmed, kind, ...(source ? { source } : {}) });
+	};
+
+	const scanSettingsFile = (settingsPath: string, baseDir: string, scopeLabel: string): void => {
+		if (!existsSync(settingsPath)) return;
+		try {
+			const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+				packages?: unknown;
+				extensions?: unknown;
+			};
+			const rawEntries: string[] = [];
+			if (Array.isArray(parsed.packages)) {
+				for (const item of parsed.packages) {
+					if (typeof item === "string") rawEntries.push(item);
+					else if (item && typeof item === "object" && typeof (item as { source?: unknown }).source === "string") {
+						rawEntries.push((item as { source: string }).source);
+					}
+				}
+			}
+			if (Array.isArray(parsed.extensions)) {
+				for (const item of parsed.extensions) {
+					if (typeof item === "string") rawEntries.push(item);
+				}
+			}
+			for (const spec of rawEntries) {
+				const name = displayNameForExtensionSpec(spec);
+				if (!name) continue;
+				if (isBiliSource?.(spec)) {
+					add(name, "bili", scopeLabel);
+					continue;
+				}
+				let isProvider = false;
+				if (!spec.startsWith("npm:") && !spec.startsWith("git:") && !spec.startsWith("https://")) {
+					const resolved = isAbsolute(spec) ? spec : resolve(baseDir, spec);
+					try {
+						const st = statSync(resolved);
+						if (st.isFile()) isProvider = detectProviderExtensionFile(resolved);
+						else if (st.isDirectory()) {
+							const entry = resolvePackageEntryForProviderCheck(resolved);
+							if (entry) isProvider = detectProviderExtensionFile(entry);
+						}
+					} catch {
+						// Ignore missing local path.
+					}
+				}
+				add(name, isProvider ? "provider" : "extension", scopeLabel);
+			}
+		} catch {
+			// Ignore unreadable settings.json.
+		}
+	};
+
+	const scanExtensionsDir = (extDir: string, scopeLabel: string): void => {
+		if (!existsSync(extDir)) return;
+		let entries: string[];
+		try {
+			entries = readdirSync(extDir).sort();
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (entry.startsWith(".")) continue;
+			const full = join(extDir, entry);
+			let st: ReturnType<typeof statSync>;
+			try {
+				st = statSync(full);
+			} catch {
+				continue;
+			}
+			const name = displayNameForExtensionSpec(entry);
+			if (!name) continue;
+			if (isBiliSource?.(full) || isBiliSource?.(name)) {
+				add(name, "bili", scopeLabel);
+				continue;
+			}
+			let isProvider = false;
+			if (st.isFile()) {
+				isProvider = detectProviderExtensionFile(full);
+			} else if (st.isDirectory()) {
+				const target = resolvePackageEntryForProviderCheck(full);
+				if (target) isProvider = detectProviderExtensionFile(target);
+			}
+			add(name, isProvider ? "provider" : "extension", scopeLabel);
+		}
+	};
+
+	scanSettingsFile(join(agentDir, "settings.json"), agentDir, "global");
+	scanExtensionsDir(join(agentDir, "extensions"), "global");
+	if (projectRoot) {
+		scanSettingsFile(join(projectRoot, ".pi", "settings.json"), join(projectRoot, ".pi"), "project");
+		scanExtensionsDir(join(projectRoot, ".pi", "extensions"), "project");
+	}
+	return out;
 }

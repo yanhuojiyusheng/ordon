@@ -1,4 +1,5 @@
 import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	configLockPath,
@@ -36,6 +37,8 @@ import { loadTeam, writeJsonAtomic } from "../team/team.js";
 import { DEFAULT_CONFIG, type Role, type OrdonConfig } from "../team/types.js";
 import { withDialogGuard } from "../tui/dialog.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
+import { discoverGlobalExtensionOptions } from "../rack/member-extensions.js";
+import { isBiliPackageSource } from "../rack/rack-protocol.js";
 import {
 	formatSettingsSummary,
 	openOrdonSettingsDialog,
@@ -1182,6 +1185,11 @@ export async function handleSettingsCommand(rest: string[], deps: OrdonCommandDe
 			describeShadowed(scope, lang ?? currentLang(), SETTINGS_SCOPE_COMPARE_KEYS),
 		getAvailableModels: () => collectAvailableModels(ctx),
 		getAvailableSkills: () => deps.getAvailableSkills?.() ?? [],
+		getAvailableExtensions: () => {
+			if (deps.getAvailableExtensions) return deps.getAvailableExtensions();
+			const agentDir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+			return discoverGlobalExtensionOptions(agentDir, ctx.cwd, isBiliPackageSource);
+		},
 		applyPatch: (patch, scope) => {
 			const res = applyHotPatch(patch, scope);
 			return { ...res, config: scopeConfigOf(scope) };

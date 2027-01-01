@@ -5,6 +5,7 @@ import type { ConfigPatch, ConfigScope } from "../../project/config.js";
 import type { BossDelivery, OrdonConfig } from "../../team/types.js";
 import { withDialogGuard } from "../dialog.js";
 import {
+	formatMemberExtensionsValue,
 	languageDisplayLabel,
 	parseLanguageDisplay,
 	scopeDisplayLabel,
@@ -19,7 +20,7 @@ import {
 	stepDurationMs,
 	stepNumericValue,
 } from "./numeric.js";
-import { RoleModelsSubmenu, RoleSkillsSubmenu, RoleThinkingSubmenu } from "./role-submenus.js";
+import { MemberExtensionsSubmenu, RoleModelsSubmenu, RoleSkillsSubmenu, RoleThinkingSubmenu } from "./role-submenus.js";
 import type { SettingsThemeLike, OrdonSettingsBridge } from "./types.js";
 import {
 	BorderLine,
@@ -331,6 +332,26 @@ export class OrdonSettingsComponent extends Container {
 						() => done(summarizeSkillOverrides(this.getScopeConfig(), this.lang)),
 					),
 			},
+			{
+				id: "memberExtensions",
+				label: pickLang(lang, { en: "Member Extensions", zh: "成员全局扩展白名单" }),
+				description:
+					pickLang(lang, {
+						en: "Control which global Pi extensions load inside headless member sessions (Provider extensions, bili, and codemode stay active automatically; Boss unchanged)",
+						zh: "控制后台成员加载哪些全局 Pi 扩展（自定义 Provider 扩展、bili 与 codemode 始终自动保留；前台 Boss 不受影响）",
+					}),
+				currentValue: formatMemberExtensionsValue(cfg.memberExtensions, lang),
+				submenu: (_cur, done) =>
+					new MemberExtensionsSubmenu(
+						this.bridge.getAvailableExtensions?.() ?? [],
+						() => this.getScopeConfig().memberExtensions,
+						() => this.getScopeConfig().memberCompaction.bili,
+						this.lang,
+						this.theme,
+						(exts) => this.applyAndSync({ memberExtensions: exts }),
+						() => done(formatMemberExtensionsValue(this.getScopeConfig().memberExtensions, this.lang)),
+					),
+			},
 			numeric("maxTeamSize"),
 			numeric("maxDepartmentDepth"),
 			numeric("directSpanRemindThreshold"),
@@ -380,6 +401,7 @@ export class OrdonSettingsComponent extends Container {
 		this.settingsList.updateValue("roleModels", summarizeModelOverrides(cfg, lang));
 		this.settingsList.updateValue("roleThinking", summarizeThinkingOverrides(cfg, lang));
 		this.settingsList.updateValue("roleSkills", summarizeSkillOverrides(cfg, lang));
+		this.settingsList.updateValue("memberExtensions", formatMemberExtensionsValue(cfg.memberExtensions, lang));
 		for (const spec of NUMERIC_SPECS) {
 			this.settingsList.updateValue(spec.id, spec.formatDisplay(cfg, lang));
 		}

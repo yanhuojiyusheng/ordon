@@ -610,6 +610,7 @@ export interface OrdonCommandDeps {
 	switchTeam?(teamName: string, options?: { skipPause?: boolean }): Promise<{ ok: boolean; message: string }>;
 	/** Return all skills currently loaded by Pi (for `/ordon settings` per-role/level skill selection). */
 	getAvailableSkills?(): readonly import("../tui/settings.js").AvailableSkillOption[];
+	getAvailableExtensions?(): readonly import("../tui/settings.js").AvailableExtensionOption[];
 }
 
 /**

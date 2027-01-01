@@ -1,6 +1,7 @@
 import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import type { ConfigPatch } from "../../project/config.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../../rack/model-spec.js";
+import { normalizeMemberExtensionAllowlist } from "../../rack/member-extensions.js";
 import { isThinkingLevel, type MemberRole, type OrdonConfig } from "../../team/types.js";
 import {
 	allDisabledSkillsLabel,
@@ -8,6 +9,7 @@ import {
 	followBossLabel,
 	followLeaderLabel,
 	formatDurationMs,
+	formatMemberExtensionsValue,
 	formatRatio,
 	formatSkillListCompact,
 	formatTokenCount,
@@ -524,8 +526,48 @@ export function parseSettingCliAssignment(
 					display: `roleSkills.${role} = ${formatSkillListCompact(skills, lang)}`,
 				};
 			}
+			if (key === "memberExtensions") {
+				const lower = val.toLowerCase();
+				if (
+					lower === "clear" ||
+					lower === "default" ||
+					lower === "auto" ||
+					lower === "null" ||
+					lower === "none" ||
+					lower === "off" ||
+					lower === "[]"
+				) {
+					return {
+						ok: true,
+						patch: { memberExtensions: null },
+						display: `memberExtensions = ${formatMemberExtensionsValue(undefined, lang)}`,
+					};
+				}
+				if (lower === "all" || val === "*") {
+					return {
+						ok: true,
+						patch: { memberExtensions: ["*"] },
+						display: `memberExtensions = ${formatMemberExtensionsValue(["*"], lang)}`,
+					};
+				}
+				const exts = normalizeMemberExtensionAllowlist(val.split(","));
+				if (exts.length === 0) {
+					return {
+						ok: false,
+						message: pickLang(lang, {
+							en: "memberExtensions requires comma-separated extension names, default/clear, or all/*",
+							zh: "memberExtensions 请传入逗号分隔的扩展名、default/clear（恢复默认自动）或 all/*",
+						}),
+					};
+				}
+				return {
+					ok: true,
+					patch: { memberExtensions: exts },
+					display: `memberExtensions = ${formatMemberExtensionsValue(exts, lang)}`,
+				};
+			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / deptAutoCheckpoint / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / lowConcurrencyAlertMs / memberLongTaskAlertMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / memberExtensions / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / deptAutoCheckpoint / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / lowConcurrencyAlertMs / memberLongTaskAlertMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -565,6 +607,7 @@ export function formatSettingsSummary(cfg: OrdonConfig, configPath: string): str
 		`  roleModels / managerModels      ${summarizeModelOverrides(cfg, lang)}`,
 		`  roleThinking / managerThinking  ${summarizeThinkingOverrides(cfg, lang)}`,
 		`  roleSkills / managerSkills      ${summarizeSkillOverrides(cfg, lang)}`,
+		`  memberExtensions                ${formatMemberExtensionsValue(cfg.memberExtensions, lang)}`,
 		`  maxTeamSize                     ${cfg.maxTeamSize}`,
 		`  maxDepartmentDepth              ${cfg.maxDepartmentDepth}`,
 		`  directSpanRemindThreshold       ${cfg.directSpanRemindThreshold <= 0 ? offLabel(lang) : cfg.directSpanRemindThreshold}`,

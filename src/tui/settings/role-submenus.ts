@@ -1,6 +1,7 @@
 import { Container, type SelectItem, type SettingItem, Spacer, Text } from "@earendil-works/pi-tui";
 import { pickLang, type OrdonLanguage } from "../../i18n/index.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../../rack/model-spec.js";
+import { normalizeMemberExtensionAllowlist } from "../../rack/member-extensions.js";
 import type { MemberRole, OrdonConfig, ThinkingLevel } from "../../team/types.js";
 import {
 	allDisabledSkillsLabel,
@@ -11,11 +12,13 @@ import {
 	effectiveManagerSkillsForLevel,
 	followBossLabel,
 	followLeaderLabel,
+	formatMemberExtensionsValue,
 	formatSkillTierValue,
 	managerLevelLabel,
 	ROLE_LABELS,
 } from "./format.js";
 import {
+	type AvailableExtensionOption,
 	type AvailableModelOption,
 	type AvailableSkillOption,
 	CLEAR_VALUE,
@@ -637,6 +640,229 @@ export class RoleSkillsSubmenu extends Container {
 			},
 		);
 		this.addChild(this.list);
+	}
+
+	handleInput(data: string): void {
+		this.list.handleInput(data);
+	}
+}
+
+const EXT_ACTION_DEFAULT = "__ext_default__";
+const EXT_ACTION_ALL = "__ext_all__";
+const EXT_ITEM_PREFIX = "ext:";
+
+/** Interactive multi-select submenu for `config.memberExtensions` (mirrors `SkillMultiSelectSubmenu`). */
+export class MemberExtensionsSubmenu extends Container {
+	private readonly list: InteractiveSettingsList;
+	private readonly summaryText: Text;
+	private readonly availableExtensions: readonly AvailableExtensionOption[];
+	private readonly getConfigured: () => readonly string[] | undefined;
+	private readonly getBiliEnabled: () => boolean;
+	private readonly lang: OrdonLanguage;
+	private readonly theme: SettingsThemeLike | undefined;
+	private readonly onUpdate: (extensions: string[] | null) => void;
+
+	constructor(
+		availableExtensions: readonly AvailableExtensionOption[],
+		getConfigured: () => readonly string[] | undefined,
+		getBiliEnabled: () => boolean,
+		lang: OrdonLanguage,
+		theme: SettingsThemeLike | undefined,
+		onUpdate: (extensions: string[] | null) => void,
+		onDone: () => void,
+	) {
+		super();
+		this.availableExtensions = availableExtensions;
+		this.getConfigured = getConfigured;
+		this.getBiliEnabled = getBiliEnabled;
+		this.lang = lang;
+		this.theme = theme;
+		this.onUpdate = onUpdate;
+
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"accent",
+					pickLang(lang, { en: "Member Extensions Allowlist", zh: "成员扩展白名单（memberExtensions）" }),
+					true,
+				),
+				0,
+				0,
+			),
+		);
+		this.summaryText = new Text(this.renderSummaryLine(), 0, 0);
+		this.addChild(this.summaryText);
+		this.addChild(new Spacer(1));
+
+		const items = this.buildItems();
+		this.list = new InteractiveSettingsList(
+			items,
+			Math.min(Math.max(items.length, 4), 12),
+			buildSettingsListTheme(theme),
+			(id) => this.handleToggle(id),
+			onDone,
+			{
+				enableSearch: items.length > 6,
+				hintText: () =>
+					pickLang(lang, {
+						en: "  ↑↓ navigate · Enter/Space toggle · Esc back",
+						zh: "  ↑↓ 移动 · Enter/空格 切换 · Esc 返回",
+					}),
+			},
+		);
+		this.addChild(this.list);
+	}
+
+	private renderSummaryLine(): string {
+		const configured = this.getConfigured();
+		const text = formatMemberExtensionsValue(configured, this.lang);
+		return paint(
+			this.theme,
+			"dim",
+			pickLang(this.lang, {
+				en: `Current: ${text} (Ordon inline, codemode, and Provider extensions always stay active)`,
+				zh: `当前：${text}（Ordon 内联、codemode 与 Provider 扩展始终自动保留）`,
+			}),
+		);
+	}
+
+	private buildItems(): SettingItem[] {
+		const configured = normalizeMemberExtensionAllowlist(this.getConfigured());
+		const isDefault = configured.length === 0;
+		const isWildcard = configured.includes("*");
+		const selectedLower = new Set(configured.map((s) => s.toLowerCase()));
+		const items: SettingItem[] = [
+			{
+				id: EXT_ACTION_DEFAULT,
+				label: pickLang(this.lang, {
+					en: "✕ Default (auto: inline + Provider + bili)",
+					zh: "✕ 恢复默认（仅内置 + Provider + bili）",
+				}),
+				description: pickLang(this.lang, {
+					en: "Prune foreground/personal plugins before jiti compiles them; keeps all foreground models and bili working",
+					zh: "在 jiti 编译前自动剥离前台/个人插件，保留全部前台模型 Provider 与 bili（推荐默认，省内存）",
+				}),
+				currentValue: isDefault
+					? pickLang(this.lang, { en: "Active", zh: "当前生效" })
+					: pickLang(this.lang, { en: "Reset", zh: "恢复默认" }),
+				values: ["__toggle__"],
+			},
+			{
+				id: EXT_ACTION_ALL,
+				label: pickLang(this.lang, { en: "✓ Enable all global extensions (*)", zh: "✓ 启用全部全局扩展 (*)" }),
+				description: pickLang(this.lang, {
+					en: "Load every installed global Pi extension into member sessions (higher RAM usage; Boss is always unaffected)",
+					zh: "在后台成员中加载全部已安装的全局 Pi 扩展（内存占用更高；前台 Boss 始终不受影响）",
+				}),
+				currentValue: isWildcard
+					? pickLang(this.lang, { en: "Active (*)", zh: "当前生效 (*)" })
+					: pickLang(this.lang, { en: "Enable all", zh: "全部放行" }),
+				values: ["__toggle__"],
+			},
+		];
+
+		const discoveredLower = new Set<string>();
+		for (const ext of this.availableExtensions) {
+			const lower = ext.name.toLowerCase();
+			discoveredLower.add(lower);
+			if (ext.kind === "provider") {
+				const pinned = selectedLower.has(lower);
+				items.push({
+					id: `${EXT_ITEM_PREFIX}${ext.name}`,
+					label: `[auto] ${ext.name}`,
+					description: pickLang(this.lang, {
+						en: "Auto-detected custom Provider extension (always loaded so members can use all foreground models)",
+						zh: "自动识别的自定义 Provider 扩展（始终自动加载，确保后台成员可用前台全部模型）",
+					}),
+					currentValue: pinned
+						? pickLang(this.lang, { en: "Auto · pinned", zh: "自动 · 已显式勾选" })
+						: pickLang(this.lang, { en: "Auto · provider", zh: "自动 · Provider" }),
+					values: ["__toggle__"],
+				});
+				continue;
+			}
+			if (ext.kind === "bili") {
+				const biliOn = this.getBiliEnabled();
+				items.push({
+					id: `${EXT_ITEM_PREFIX}${ext.name}`,
+					label: `${biliOn ? "[auto]" : "[off]"} ${ext.name}`,
+					description: pickLang(this.lang, {
+						en: "Controlled by memberCompaction.bili (explorer always isolates without bili)",
+						zh: "由 memberCompaction.bili 开关控制（explorer 始终隔离禁用 bili）",
+					}),
+					currentValue: biliOn
+						? pickLang(this.lang, { en: "On · via bili", zh: "已启用 · 由 bili 控制" })
+						: pickLang(this.lang, { en: "Off · via bili", zh: "已关闭 · 由 bili 控制" }),
+					values: ["__toggle__"],
+				});
+				continue;
+			}
+			const checked = isWildcard || selectedLower.has(lower);
+			const stateLabel = checked
+				? pickLang(this.lang, { en: "On", zh: "已放行" })
+				: pickLang(this.lang, { en: "Pruned", zh: "默认剥离" });
+			items.push({
+				id: `${EXT_ITEM_PREFIX}${ext.name}`,
+				label: `${checked ? "[✓]" : "[ ]"} ${ext.name}`,
+				description: pickLang(this.lang, {
+					en: `Installed ${ext.source ?? "global"} Pi extension/package (toggle to include in member sessions)`,
+					zh: `已安装的${ext.source === "project" ? "项目" : "全局"} Pi 扩展/包（勾选后放行到后台成员）`,
+				}),
+				currentValue: ext.source ? `${stateLabel} · ${ext.source}` : stateLabel,
+				values: ["__toggle__"],
+			});
+		}
+
+		for (const name of configured) {
+			if (name === "*" || discoveredLower.has(name.toLowerCase())) continue;
+			items.push({
+				id: `${EXT_ITEM_PREFIX}${name}`,
+				label: `[✓] ${name}`,
+				description: pickLang(this.lang, {
+					en: "Configured allowlist pattern not matched in local scan (toggle to remove)",
+					zh: "已配置的扩展白名单项（未在本地扩展目录扫描到；再次勾选可移除）",
+				}),
+				currentValue: pickLang(this.lang, { en: "On · custom", zh: "已放行 · 自定义" }),
+				values: ["__toggle__"],
+			});
+		}
+		return items;
+	}
+
+	private handleToggle(id: string): void {
+		if (id === EXT_ACTION_DEFAULT) {
+			this.onUpdate(null);
+			this.refresh(id);
+			return;
+		}
+		if (id === EXT_ACTION_ALL) {
+			this.onUpdate(["*"]);
+			this.refresh(id);
+			return;
+		}
+		if (!id.startsWith(EXT_ITEM_PREFIX)) return;
+		const extName = id.slice(EXT_ITEM_PREFIX.length);
+		const matched = this.availableExtensions.find((e) => e.name.toLowerCase() === extName.toLowerCase());
+		if (matched?.kind === "bili") {
+			// Controlled by `memberCompaction.bili`; ignore toggle here cleanly.
+			return;
+		}
+		const configured = normalizeMemberExtensionAllowlist(this.getConfigured());
+		const base = configured.includes("*")
+			? this.availableExtensions.filter((e) => e.kind === "extension").map((e) => e.name)
+			: [...configured];
+		const lower = extName.toLowerCase();
+		const idx = base.findIndex((s) => s.toLowerCase() === lower);
+		if (idx >= 0) base.splice(idx, 1);
+		else base.push(extName);
+		this.onUpdate(base.length === 0 ? null : base);
+		this.refresh(id);
+	}
+
+	private refresh(preserveId: string): void {
+		this.summaryText.setText(this.renderSummaryLine());
+		this.list.replaceItems(this.buildItems(), preserveId);
 	}
 
 	handleInput(data: string): void {
