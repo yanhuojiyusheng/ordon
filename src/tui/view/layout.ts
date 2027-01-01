@@ -60,7 +60,6 @@ export interface ViewLayout {
 	/** Y row of the message bus below boss (undefined in list mode). */
 	busY: number | undefined;
 	deptArea: Rect;
-	recallBar: Rect | undefined;
 	timelineRect: Rect | undefined;
 	bottomBar: Rect;
 	page: number;
@@ -143,12 +142,9 @@ export function computeLayout(
 	const busY = mode === "list" ? undefined : bossY + bossH;
 	const deptTop = busY !== undefined ? busY + 1 : bossY + bossH;
 
-	// Bottom area: bottom bar (1) + timeline + away bar (if any).
-	const hasRecalls = snapshot.recalls.length > 0 && H >= 14;
-	const recallH = hasRecalls ? 1 : 0;
-
+	// Bottom area: bottom bar (1) + timeline.
 	let timelineH = 0;
-	const remainingAfterTop = Math.max(1, H - 1 - deptTop - recallH);
+	const remainingAfterTop = Math.max(1, H - 1 - deptTop);
 	if (options.timelineMode === "expanded") {
 		timelineH = Math.max(4, Math.min(Math.floor(remainingAfterTop * 0.45), remainingAfterTop - 3));
 	} else if (options.timelineMode === "compact" && remainingAfterTop >= 6) {
@@ -159,11 +155,8 @@ export function computeLayout(
 	const timelineRect: Rect | undefined = timelineH > 0
 		? { x: 0, y: H - 1 - timelineH, w: W, h: timelineH }
 		: undefined;
-	const recallBar: Rect | undefined = hasRecalls
-		? { x: 0, y: H - 1 - timelineH - recallH, w: W, h: 1 }
-		: undefined;
 
-	const deptAreaH = Math.max(1, H - 1 - timelineH - recallH - deptTop);
+	const deptAreaH = Math.max(1, H - 1 - timelineH - deptTop);
 	// Leave 2 columns on each side: columns 0 / W-1 are the outer frame verticals, columns 1 / W-2 are the edge corridors (links never cover the frame).
 	const deptArea: Rect = { x: 2, y: deptTop, w: Math.max(1, W - 4), h: deptAreaH };
 
@@ -192,7 +185,6 @@ export function computeLayout(
 			systemNode,
 			busY,
 			deptArea,
-			recallBar,
 			timelineRect,
 			bottomBar,
 			anchors,
@@ -440,7 +432,6 @@ export function computeLayout(
 		systemNode,
 		busY,
 		deptArea,
-		recallBar,
 		timelineRect,
 		bottomBar,
 		page,
@@ -467,7 +458,6 @@ function computeListLayout(input: {
 	systemNode: Rect;
 	busY: number | undefined;
 	deptArea: Rect;
-	recallBar: Rect | undefined;
 	timelineRect: Rect | undefined;
 	bottomBar: Rect;
 	anchors: Map<string, NodeAnchor>;
@@ -522,7 +512,6 @@ function computeListLayout(input: {
 		systemNode: input.systemNode,
 		busY: input.busY,
 		deptArea: input.deptArea,
-		recallBar: input.recallBar,
 		timelineRect: input.timelineRect,
 		bottomBar: input.bottomBar,
 		page: 0,

@@ -1,8 +1,8 @@
 /**
- * Contract gate for the CLI/tool `dept dissolve` split (task #9):
- * the CLI only offers `dept suspend` (whole-department temporary leave), while `dissolve` is a model-side
- * tool action that only retires an empty-shell department. The old CLI `dissolve` alias silently ran
- * `suspendDepartment`, so one word meant two actions; it was removed and must stay removed.
+ * Contract gate for the CLI/tool `dept dissolve` boundary:
+ * the CLI `/ordon dept dissolve` permanently dissolves either an empty or occupied department (firing any members,
+ * archiving their workspaces, and deleting its board), while the model-side `dept({ action: "dissolve" })` tool
+ * only retires empty-shell departments.
  */
 import { describe, expect, it } from "vitest";
 import { handleDeptCommand } from "../../src/extension/commands.js";
@@ -17,16 +17,16 @@ const cjk = /[\u4e00-\u9fff]/;
 /** Minimal department line shape accepted by `runtime.departmentLines()` (the confirm copy only reads name/parent/members). */
 type DeptLine = { name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean };
 
-/** Minimal command deps: counts suspendDepartment calls and records confirm dialogs instead of touching disk. */
+/** Minimal command deps: counts dissolveDepartment calls and records confirm dialogs instead of touching disk. */
 function makeDeps(language: "en" | "zh", opts: { departments?: DeptLine[] } = {}) {
 	const notes: Array<{ msg: string; level?: string }> = [];
 	const confirms: Array<{ title: string; body: string }> = [];
-	let suspends = 0;
+	let dissolves = 0;
 	const runtime: Record<string, unknown> = {
 		config: { bossDelivery: "auto", language },
-		suspendDepartment: async (department: string) => {
-			suspends += 1;
-			return { ok: true, message: `suspended ${department}`, messageZh: `已整部门暂离「${department}」` };
+		dissolveDepartment: async (department: string) => {
+			dissolves += 1;
+			return { ok: true, message: `dissolved ${department}`, messageZh: `已解散「${department}」` };
 		},
 	};
 	if (opts.departments) runtime.departmentLines = () => opts.departments;
@@ -42,94 +42,88 @@ function makeDeps(language: "en" | "zh", opts: { departments?: DeptLine[] } = {}
 		},
 		runtime,
 	};
-	return { deps: deps as unknown as CommandDeps, notes, confirms, count: () => suspends };
+	return { deps: deps as unknown as CommandDeps, notes, confirms, count: () => dissolves };
 }
 
 describe("CLI dept dissolve semantics", () => {
-	it("no longer accepts `dept dissolve`: zero side effects, a warning that names `suspend` and the model-side empty-shell dissolve", async () => {
+	it("rejects the removed `dept suspend` subcommand with zero side effects and points at dissolve", async () => {
 		for (const language of ["en", "zh"] as const) {
 			const { deps, notes, count } = makeDeps(language);
-			await handleDeptCommand(["dissolve", "ops"], deps);
+			await handleDeptCommand(["suspend", "ops"], deps);
 			const out = notes.at(-1);
-			expect(count(), `dept dissolve must not call suspendDepartment (${language})`).toBe(0);
-			expect(out?.level, `dept dissolve must warn instead of acting (${language})`).toBe("warning");
-			if (language === "zh") {
-				expect(out?.msg.includes("没有 `dept dissolve`") && out?.msg.includes("/ordon dept suspend"), `zh warning must point at suspend: ${out?.msg}`).toBe(true);
-			} else {
-				expect(out?.msg.includes("no `dept dissolve`") && out?.msg.includes("/ordon dept suspend") && !cjk.test(out?.msg ?? ""), `en warning must point at suspend and carry no CJK: ${out?.msg}`).toBe(true);
-			}
+			expect(count(), `dept suspend must not call dissolveDepartment (${language})`).toBe(0);
+			expect(out?.level, `dept suspend must warn instead of acting (${language})`).toBe("warning");
+			expect(out?.msg, `warning must list dissolve (${language})`).toContain("dissolve");
 		}
 	});
 
-	it("still suspends a whole department through `dept suspend`", async () => {
+	it("dissolves a whole department through `dept dissolve`", async () => {
 		const { deps, notes, count } = makeDeps("en");
-		await handleDeptCommand(["suspend", "ops", "phase closed"], deps);
-		expect(count(), "dept suspend must still call suspendDepartment").toBe(1);
-		expect(notes.at(-1)?.msg, "dept suspend must echo the backend receipt").toBe("suspended ops");
+		await handleDeptCommand(["dissolve", "ops", "phase closed"], deps);
+		expect(count(), "dept dissolve must call dissolveDepartment").toBe(1);
+		expect(notes.at(-1)?.msg, "dept dissolve must echo the backend receipt").toBe("dissolved ops");
 	});
 
-	it("warns before dissolving a memberless department: no recall promise, and the board deletion is spelled out", async () => {
+	it("warns before dissolving a memberless department and spells out board deletion", async () => {
 		for (const language of ["en", "zh"] as const) {
 			const { deps, confirms, count } = makeDeps(language, {
 				departments: [{ name: "ops", manager: "", members: [], vacancy: true }],
 			});
-			await handleDeptCommand(["suspend", "ops"], deps);
+			await handleDeptCommand(["dissolve", "ops"], deps);
 			expect(count(), `the memberless department must still be retired after confirmation (${language})`).toBe(1);
 			const confirm = confirms[0];
 			expect(confirm, `a confirmation dialog must be opened (${language})`).toBeDefined();
 			if (language === "zh") {
-				expect(confirm?.title.includes("解散空部门「ops」"), `zh title must say dissolve, not suspend: ${confirm?.title}`).toBe(true);
+				expect(confirm?.title.includes("解散空部门「ops」"), `zh title must say dissolve empty department: ${confirm?.title}`).toBe(true);
 				expect(
-					confirm?.body.includes("没有成员") && confirm?.body.includes("不可召回") && confirm?.body.includes("部门看板会被删除"),
+					confirm?.body.includes("没有成员") && confirm?.body.includes("永久解散") && confirm?.body.includes("删除部门看板"),
 					`zh body must state the irreversible dissolve and board deletion: ${confirm?.body}`,
 				).toBe(true);
-				expect(confirm?.body.includes("30 分钟内可以整部门召回"), `zh body must not promise a recall: ${confirm?.body}`).toBe(false);
 			} else {
-				expect(confirm?.title.includes("Dissolve empty department"), `en title must say dissolve, not suspend: ${confirm?.title}`).toBe(true);
+				expect(confirm?.title.includes("Dissolve empty department"), `en title must say dissolve empty department: ${confirm?.title}`).toBe(true);
 				expect(
-					confirm?.body.includes("has no members") && confirm?.body.includes("no recall") && confirm?.body.includes("department board is deleted"),
+					confirm?.body.includes("has no members") && confirm?.body.includes("permanently dissolves") && confirm?.body.includes("deletes its department board"),
 					`en body must state the irreversible dissolve and board deletion: ${confirm?.body}`,
 				).toBe(true);
-				expect(confirm?.body.includes("recalled within 30 minutes"), `en body must not promise a recall: ${confirm?.body}`).toBe(false);
 				expect(cjk.test(confirm?.body ?? ""), `en body must not contain Chinese: ${confirm?.body}`).toBe(false);
 			}
 		}
 	});
 
-	it("tells the user that suspending a parent re-parents its sub-departments and a recall will not restore the hierarchy", async () => {
+	it("tells the user that dissolving a parent re-parents its sub-departments and fires occupied members permanently", async () => {
 		const { deps, confirms, count } = makeDeps("en", {
 			departments: [
 				{ name: "ops", manager: "m1", members: ["m1", "w1"], vacancy: false },
 				{ name: "sub", parent: "ops", depth: 2, manager: "s1", members: ["s1"], vacancy: false },
 			],
 		});
-		await handleDeptCommand(["suspend", "ops"], deps);
-		expect(count(), "a department with members must still be suspended through suspendDepartment").toBe(1);
+		await handleDeptCommand(["dissolve", "ops"], deps);
+		expect(count(), "a department with members must be dissolved through dissolveDepartment").toBe(1);
 		const confirm = confirms[0];
-		expect(confirm?.title, `a live department keeps the suspend title: ${confirm?.title}`).toContain('Suspend "ops"');
+		expect(confirm?.title, `an occupied department uses the dissolve title: ${confirm?.title}`).toContain('Dissolve "ops"');
 		expect(
-			confirm?.body.includes("1 sub-department(s)") && confirm?.body.includes("will not restore the original hierarchy"),
-			`the confirm body must warn about the permanent hierarchy change: ${confirm?.body}`,
+			confirm?.body.includes("permanently dissolves") && confirm?.body.includes("1 sub-department(s)"),
+			`the confirm body must warn about permanent dissolution and sub-department reparenting: ${confirm?.body}`,
 		).toBe(true);
 	});
 });
 
-describe("help and tool descriptions keep the two actions apart", () => {
-	it("CLI help documents suspend as temporary leave and never advertises the removed dissolve alias", () => {
+describe("help and tool descriptions document permanent dissolution cleanly", () => {
+	it("CLI help documents `dept dissolve` as permanent dissolution and never advertises suspend or recall", () => {
 		const en = formatSubcommandHelp("dept") ?? "";
 		const zh = formatSubcommandHelp("dept", "zh") ?? "";
-		expect(en.includes("alias dissolve"), `en help must not advertise the removed alias: ${en}`).toBe(false);
-		expect(zh.includes("别名 dissolve"), `zh help must not advertise the removed alias: ${zh}`).toBe(false);
-		expect(en.includes("temporary leave") && en.includes("CLI has no `dissolve` subcommand"), `en help must state the boundary: ${en}`).toBe(true);
-		expect(zh.includes("整部门暂离") && zh.includes("CLI 没有 `dissolve`"), `zh help must state the boundary: ${zh}`).toBe(true);
+		expect(en.includes("dept suspend"), `en help must not advertise dept suspend: ${en}`).toBe(false);
+		expect(zh.includes("dept suspend"), `zh help must not advertise dept suspend: ${zh}`).toBe(false);
+		expect(en.includes("permanently dissolve") && en.includes("/ordon dept dissolve"), `en help must state permanent dissolve: ${en}`).toBe(true);
+		expect(zh.includes("永久解散") && zh.includes("/ordon dept dissolve"), `zh help must state permanent dissolve: ${zh}`).toBe(true);
 	});
 
-	it("model-side dept tools describe dissolve as empty-shell only and point live leave at the CLI suspend", () => {
+	it("model-side dept tools describe dissolve as empty-shell only and point occupied dissolution at CLI dissolve", () => {
 		const boss = createDeptTool((() => ({})) as unknown as Parameters<typeof createDeptTool>[0]);
 		const action = (boss.parameters.properties.action as unknown as { description?: string }).description ?? "";
-		expect(action.includes("empty-shell") && action.includes("CLI-only /ordon dept suspend"), `boss dept action must state the boundary: ${action}`).toBe(true);
+		expect(action.includes("empty-shell") && action.includes("CLI /ordon dept dissolve"), `boss dept action must state the boundary: ${action}`).toBe(true);
 		const member = createMemberDeptTool(1, (() => false) as unknown as EmitMemberEvent, undefined);
 		const memberAction = (member.parameters.properties.action as unknown as { description?: string }).description ?? "";
-		expect(memberAction.includes("empty-shell") && memberAction.includes("CLI-only /ordon dept suspend"), `member dept action must state the boundary: ${memberAction}`).toBe(true);
+		expect(memberAction.includes("empty-shell") && memberAction.includes("CLI /ordon dept dissolve"), `member dept action must state the boundary: ${memberAction}`).toBe(true);
 	});
 });

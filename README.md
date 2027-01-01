@@ -96,9 +96,8 @@ New to `ordon`? Follow these five steps to see a full multi-agent run end to end
 | `/ordon help` | Session & modes | Show the full /ordon command overview or the help of a given subcommand |
 | `/ordon status` | Team & departments | Show the current roster, states and pending hire approvals |
 | `/ordon hire` | Team & departments | Hire members into the roster in batch |
-| `/ordon fire` | Team & departments | Suspend or fire the given members (recallable within 30 minutes) |
-| `/ordon dept` | Team & departments | Manage multi-level department trees (list, create, move members, appoint leads, suspend a department) |
-| `/ordon recall` | Team & departments | Show the recall list, or recall suspended members / a whole department |
+| `/ordon fire` | Team & departments | Permanently fire the given members and archive their scene |
+| `/ordon dept` | Team & departments | Manage multi-level department trees (list, create, move members, appoint leads, dissolve a department) |
 | `/ordon pause` | Tasks & control | Pause all working members and persist their breakpoints (idle members stay put) |
 | `/ordon resume` | Tasks & control | Resume paused members and their in-flight tasks |
 | `/ordon stop` | Tasks & control | Force-stop the current task of the given members or everyone |
@@ -119,7 +118,7 @@ New to `ordon`? Follow these five steps to see a full multi-agent run end to end
 Key CLI notes:
 - `/ordon attach` re-opens the panel without touching the current task (attach no longer clears the task title above the editor; a bare `/ordon` clears it).
 - `/ordon delivery auto|steer|queue`: a bad argument only prints the current value and usage, never a half-written config.
-- `/ordon plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/ordon bg` opens the half-screen background `bg_task` output viewer (`/ordon bg --plain` prints plain text); `/ordon doctor` (alias `/ordon reconcile`) runs read-only local environment readiness checks (`--env` for environment only) and previews cross-ledger consistency repairs by default, running safe idempotent state repairs with `--fix` / `--apply` (never auto-modifying environment or config); `/ordon dept suspend <dept>` puts a whole department on temporary leave (the CLI has no `dissolve` subcommand; memberless departments dissolve permanently without recall); `/ordon wipe` / `/ordon reset` remain legacy names for `/ordon team clear`.
+- `/ordon plan` opens the view's `[3] Plans` tab (`--plain` or non-interactive prints localized text); `/ordon bg` opens the half-screen background `bg_task` output viewer (`/ordon bg --plain` prints plain text); `/ordon doctor` (alias `/ordon reconcile`) runs read-only local environment readiness checks (`--env` for environment only) and previews cross-ledger consistency repairs by default, running safe idempotent state repairs with `--fix` / `--apply` (never auto-modifying environment or config); `/ordon dept dissolve <dept>` permanently dissolves a department (stopping and firing its members, archiving their scene, and deleting its board); `/ordon wipe` / `/ordon reset` remain legacy names for `/ordon team clear`.
 
 **Ordon mode is required to use Ordon**: installing the plugin leaves regular `pi` sessions completely untouched (no Boss tools in the model's tool list, no Boss prompt injection, and no tool interception). Enter Ordon mode with `/ordon <task>`, `/ordon start`, or `/ordon attach` to activate the foreground Boss tools, Boss prompt, and status bar — once on, every input goes straight to the boss. Leaving with `/ordon exit` (or `Esc` on an empty idle input) unloads the Ordon tools and restores your regular `pi` session immediately, while any running background team tasks continue to completion and still write their reports.
 
@@ -314,7 +313,7 @@ We **deliberately** keep `bash`: review needs to run tests, read git history and
 - `reviewer` may report upward past their manager with `report({ to: "boss" })`.
 - Conversation and panels always address members by codename; each newly hired member owns `members/<department>-<role>-<codename>-<name>/` for generation 1 (omitting empty department for Boss direct reports and deduplicating `<codename>` when it matches `<name>`) and appends `-g<generation>` from generation 2 onward — or `--g<generation>` on a collision — holding `session.jsonl`, `status.json`, `notes.md`, `worktrees/<taskId>/`, and `deliverables/<taskId>.v<N>.md` (existing recorded member folders remain pinned as-is).
 - Review is **selective**: the boss or manager decides at dispatch time whether an independent reviewer or explorer pass is needed.
-- Departments are **standing headcount**, not a grouping for one task: membership persists across tasks, department members are managed by their manager, and with the manager seat vacant the department enters a "awaiting appointment" state (receipts and reports during the vacancy are persisted per department and delivered in arrival order after an appointment or recall).
+- Departments are **standing headcount**, not a grouping for one task: membership persists across tasks, department members are managed by their manager, and with the manager seat vacant the department enters a "awaiting appointment" state (receipts and reports during the vacancy are persisted per department and delivered in arrival order after an appointment).
 
 ## Redaction on disk: status only keeps tool names (M13)
 
@@ -371,27 +370,19 @@ Departments persist across tasks and support **multi-level nesting** (default `m
 - The first line of a member's prompt states its affiliation (`You are a member of the "研发部" department.` / `You are a member directly reporting to boss.`).
 - The fallback department `general` in old rosters is migrated to "direct to boss" on load (`migrateDirect()`).
 
-### Suspension, dissolution, and recall
+### Firing, dissolution, and archival
 
-`fire` **is not destruction**, it is suspension: the person stops, the tasks stop, the scene is archived, and it can be recalled within 30 minutes.
+`fire` and `/ordon dept dissolve` permanently remove members from the active roster: in-flight work stops, the handover scene is archived, and historical reports and session logs remain readable.
 
 ```
-/ordon fire 阿岩              # suspend one person; returns the archive file path
+/ordon fire 阿岩              # permanently fire one person; returns the archive file path
 /ordon fire "Ada Lovelace"   # quote a codename containing spaces (or use the internal member id)
-/ordon dept suspend 研发部    # suspend a whole department; returns dept-<hash>-<time>.md
-/ordon recall                 # see who is still inside the recall window (minutes left)
-/ordon recall 阿岩            # recall one person (restores role/department/codename/session file)
-/ordon recall --dept 研发部   # recall a whole department
+/ordon dept dissolve 研发部   # permanently dissolve a department; returns dept-<hash>-<time>.md
 ```
 
-- Archives live in `.pi/ordon/teams/<name>/archive/`: one per member, listing **what was in hand when it stopped** (running / queued / reported + the report summary),
-  the session file and the recall deadline. Dissolving a department writes one more whole-department list.
-- Running and queued tasks stop at the moment of suspension (`stopMemberWork()`); no further receipts arrive.
+- Archives live in `.pi/ordon/teams/<name>/archive/`: one per member, listing **what was in hand when it stopped** (running / queued / reported + the report summary) and the session file. Dissolving a department writes one more whole-department archive (including the department board).
+- Running and queued tasks stop at the moment of firing (`stopMemberWorkForHost()`); no further receipts arrive.
 - **Quote codenames that contain spaces** (e.g. `/ordon fire "Ada Lovelace"`, `/ordon compact "Ada Lovelace" keep API notes`); an unquoted spelling that could also be split into multiple members or a target plus instructions is refused with a hint to quote it or use the internal id, so destructive commands never silently pick the wrong member.
-- **The 30 minutes are wall-clock**, the deadline is stored with the project (`recalls` in `team.json`); after it the member leaves automatically, while archives and historical reports stay readable.
-- Recall **only checks the hard headcount cap** (30 by default) and needs no approval; it restores the same person: original codename, role, department,
-  and the same session file (continuing the previous memory). If the original department was dissolved when recalling one person, that person returns to "direct to boss".
-- A whole-department recall brings the manager back too; if the manager was fully deregistered during those 30 minutes, `/ordon dept lead <dept> <member>` appoints a new one.
 
 ## Model Tools
 
@@ -404,7 +395,7 @@ Departments persist across tasks and support **multi-level nesting** (default `m
 | `pause({ reason? })` | boss | `model-only` | — | [model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members. |
 | `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause; idle members stay idle. |
 | `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — | Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom). |
-| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Suspend (fire) one or more members and archive their state (recallable via /ordon recall for 30 min). |
+| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Permanently fire one or more members, stopping their in-flight work and archiving their handover state. |
 | `dept({ action, name?, department?, manager?, members?, workflows?, preview?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` \| `transfer` | Organize seated members into departments or transfer live workflows/members to a manager (create/move/lead/dissolve/transfer). |
 | `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` | Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire). |
 | `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` | Leave a silent persistent per-member constraint/reminder in [NOTES] without waking them (optional wfId auto-clears on finish_wf). |

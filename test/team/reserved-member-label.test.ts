@@ -3,8 +3,7 @@ import { expect, it } from "vitest";
 import { checkBossDirectCommandGate } from "../../src/team/authz.ts";
 import { assertDepartmentName } from "../../src/team/department.ts";
 import { validateNewPoolName } from "../../src/team/pool.ts";
-import { CodenameError, TeamError, assertCodename, loadTeam, restoreMember, validateHireMembers } from "../../src/team/team.ts";
-import type { RecallEntry } from "../../src/team/types.ts";
+import { CodenameError, assertCodename, loadTeam, validateHireMembers } from "../../src/team/team.ts";
 import { isUserDirectDispatch, isUserOriginLabel } from "../../src/workflow/user-origin.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
@@ -101,31 +100,6 @@ it("reserved-member-label: a legacy roster member with role=boss loads as worker
 	expect(w1Gate, "the downgraded member must no longer slip through the Boss direct-report gate").toBeTruthy();
 	expect(w1Gate, "the refusal must name the serving manager").toContain("Mia(m1)");
 	expect(checkBossDirectCommandGate(team, "w2", "create_wf"), "baseline: an ordinary department worker is gated the same way").toContain("Mia(m1)");
-});
-
-it("reserved-member-label: recalling an archived user/you member is refused until the entry is renamed", () => {
-	const { team } = freshProject("reserved-recall");
-	const archived = (name: string, codename: string): RecallEntry => ({
-		name,
-		member: { name, codename, role: "worker", department: "", generation: 1, hiredAt: "", sessionFile: "" },
-		firedAt: Date.now() - 1000,
-		deadline: Date.now() + 60_000,
-		reason: "fire",
-	});
-	for (const label of ["user", "you", "\u4f60"]) {
-		const entry = archived("a1", label);
-		const error = captureThrow(() => restoreMember(team, entry));
-		expect(error, `recalling codename ${label} must be refused`).toBeInstanceOf(TeamError);
-		expect(error?.message, "the refusal must name the user-origin mechanism").toMatch(/user-origin sender label/);
-	}
-	const idEntry = archived("user", "Ada");
-	const idError = captureThrow(() => restoreMember(team, idEntry));
-	expect(idError, "recalling a user id must be refused").toBeInstanceOf(TeamError);
-	expect(idError?.message, `the refusal must echo the id: ${idError?.message}`).toMatch(/cannot recall user: its id reads as a user-origin sender label/);
-	// No regression: an ordinary archived member is still recallable.
-	const ordinary = archived("a2", "Max");
-	expect(() => restoreMember(team, ordinary), "an ordinary archive must still be recallable").not.toThrow();
-	expect(team.members.a2?.codename, "the recalled member keeps its codename").toBe("Max");
 });
 
 it("reserved-member-label: self / me / owner are uniformly reserved across member ids, codenames, pool names, and department names", () => {

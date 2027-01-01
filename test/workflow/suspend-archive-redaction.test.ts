@@ -29,7 +29,6 @@ function archiveFixture(overrides?: Partial<ArchiveFile>): ArchiveFile {
 		department: "docs",
 		reason: "fire",
 		firedAt,
-		deadline: firedAt + 30 * 60_000,
 		sessionFile: "sessions/alex.jsonl",
 		tasks: [
 			{
@@ -52,16 +51,16 @@ describe("suspend archive redaction", () => {
 		for (const secret of [SECRET_TASK, SECRET_REPORT, SECRET_NOTE, SECRET_SUMMARY]) {
 			expect(md, `secret ${secret} must not appear in rendered archive`).not.toContain(secret);
 		}
-		expect(md).toContain("# Suspension archive: Alex (alex)");
+		expect(md).toContain("# Departure archive: Alex (alex)");
 		expect(md).toContain("## Handover notes");
 		expect(md).toContain("Handover heading stays");
 		expect(md).toContain("- next step stays readable");
-		expect(md).toContain("## Work in hand at suspension");
+		expect(md).toContain("## Work in hand at departure");
 		expect(md).toContain("- Task: deploy service with password=[REDACTED] and keep title");
 		expect(md).toContain("- Report: curl https://[REDACTED]@example.com/report");
 		expect(md).toContain("- Note: use token=[REDACTED] before retry");
 		expect(md).toContain("- keep second line");
-		expect(md).toContain("> Recall: `/ordon recall alex` (or whole department");
+		expect(md).not.toContain("/ordon recall");
 	});
 
 	it("redacts before clipping the 400-char task line so a straddling credential cannot leak a prefix", () => {

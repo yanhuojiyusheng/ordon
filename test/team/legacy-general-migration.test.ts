@@ -45,7 +45,7 @@ function diskTeam(paths: ReturnType<typeof ordonPaths>) {
 	return JSON.parse(readFileSync(paths.team, "utf8")) as {
 		departments: Array<{ name: string }>;
 		members: Record<string, { department?: string }>;
-		recalls?: Array<{ name: string; member: { department?: string } }>;
+		archived?: Record<string, number>;
 	};
 }
 
@@ -83,7 +83,7 @@ describe("legacy general department migration on loadTeam", () => {
 		expect(departmentOf(again.members.g1!)).toBe("");
 	});
 
-	it("rt.fire and rt.recall never write the unmigrated general roster back to memory or disk", async () => {
+	it("rt.fire never writes the unmigrated general roster back to memory or disk", async () => {
 		const { dir, paths } = makePaths("ordon-legacy-general-fire-");
 		writeFileSync(paths.team, JSON.stringify(legacyRoster(dir)), "utf8");
 
@@ -99,19 +99,10 @@ describe("legacy general department migration on loadTeam", () => {
 		const afterFire = diskTeam(paths);
 		expect(afterFire.departments.some((d) => d.name === "general"), "no general department on disk after fire").toBe(false);
 		expect(afterFire.members.w1?.department, "on-disk w1 must be boss-direct after fire").toBe("");
-		expect(afterFire.recalls?.find((r) => r.name === "w2")?.member.department, "the recall snapshot is migrated too").toBe("");
-
-		// Recall the fired member: commitRecall re-reads the roster from disk again before restoring.
-		const recalled = await rt.recall("w2");
-		expect(recalled.ok, recalled.message).toBe(true);
-		expect(departmentOf(rt.reload().members.w2!), "recalled w2 stays boss-direct").toBe("");
-		const afterRecall = diskTeam(paths);
-		expect(afterRecall.departments.some((d) => d.name === "general"), "no general department on disk after recall").toBe(false);
-		expect(afterRecall.members.w2?.department, "on-disk w2 must be boss-direct after recall").toBe("");
 	});
 
-	it("a legacy recall snapshot holding department general is migrated on load and recall", async () => {
-		const { dir, paths } = makePaths("ordon-legacy-general-recall-");
+	it("legacy team.json containing a recalls array loads cleanly without error", () => {
+		const { dir, paths } = makePaths("ordon-legacy-recalls-ignored-");
 		const now = Date.now();
 		writeFileSync(
 			paths.team,
@@ -134,55 +125,11 @@ describe("legacy general department migration on loadTeam", () => {
 		);
 
 		const loaded = loadTeam(paths);
-		expect(loaded.recalls?.[0]?.member.department, "the load-time migration clears the recall snapshot").toBe("");
-
-		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall", deliverToBoss: () => {} });
-		trackRuntime(rt);
-		const recalled = await rt.recall("w3");
-		expect(recalled.ok, recalled.message).toBe(true);
-		expect(departmentOf(rt.reload().members.w3!), "the recalled member is boss-direct").toBe("");
-		const disk = diskTeam(paths);
-		expect(disk.departments.some((d) => d.name === "general"), "no general department is resurrected on disk").toBe(false);
-		expect(disk.members.w3?.department, "on-disk recalled member stays boss-direct").toBe("");
+		expect(loaded.members.g1?.department).toBe("");
+		expect(Object.hasOwn(loaded, "recalls")).toBe(false);
 	});
 
-	it("demotes a recalled legacy general manager to worker so boss-direct never holds a manager", async () => {
-		const { dir, paths } = makePaths("ordon-legacy-general-recall-mgr-");
-		const now = Date.now();
-		writeFileSync(
-			paths.team,
-			JSON.stringify(
-				legacyRoster(dir, {
-					departments: [],
-					members: { w1: legacyMember("w1", "Ada", "worker", "") },
-					recalls: [
-						{
-							name: "gm1",
-							member: legacyMember("gm1", "Olaf", "manager", "general"),
-							firedAt: now,
-							deadline: now + 30 * 60_000,
-							reason: "fire",
-						},
-					],
-				}),
-			),
-			"utf8",
-		);
-
-		const loaded = loadTeam(paths);
-		expect(loaded.recalls?.[0]?.member.department).toBe("");
-		expect(loaded.recalls?.[0]?.member.role).toBe("worker");
-
-		const rt = new OrdonRuntime({ cwd: dir, sessionId: "sess-legacy-general-recall-mgr", deliverToBoss: () => {} });
-		trackRuntime(rt);
-		const recalled = await rt.recall("gm1");
-		expect(recalled.ok, recalled.message).toBe(true);
-		const restored = rt.reload().members.gm1!;
-		expect(departmentOf(restored)).toBe("");
-		expect(restored.role).toBe("worker");
-	});
-
-	it("teardown safety: a normal roster round-trips through fire/recall unchanged", async () => {
+	it("teardown safety: a normal roster round-trips through fire unchanged", async () => {
 		const { dir, paths } = makePaths("ordon-legacy-general-normal-");
 		writeFileSync(
 			paths.team,
@@ -202,10 +149,9 @@ describe("legacy general department migration on loadTeam", () => {
 		trackRuntime(rt);
 		const fired = await rt.fire(["w1"], "boss");
 		expect(fired.ok, fired.message).toBe(true);
-		const recalled = await rt.recall("w1");
-		expect(recalled.ok, recalled.message).toBe(true);
 		const disk = diskTeam(paths);
 		expect(disk.departments.map((d) => d.name)).toEqual(["docs"]);
-		expect(disk.members.w1?.department, "a real department survives fire/recall").toBe("docs");
+		expect(disk.members.w1).toBeUndefined();
+		expect(disk.archived?.w1).toBeGreaterThan(0);
 	});
 });

@@ -271,22 +271,16 @@ export function clearDepartmentHandover(paths: OrdonPaths, department: string): 
 
 /**
  * Drop handover inboxes of departments that can never be delivered again: the name is marked dissolved in the fresh
- * roster, no live department holds it, and no live recall snapshot still references it (a department on temporary leave
- * keeps its inbox for the recall window, so a recall can still hand those messages to the returning manager).
+ * roster and no live department holds it.
  *
- * Roster and handover book are read under the same state lock, so a concurrent department create/recall is serialized
- * against the sweep, and re-running it after a crash between expiry persistence and cleanup converges (idempotent).
+ * Roster and handover book are read under the same state lock, so a concurrent department create is serialized
+ * against the sweep, and re-running it after a crash between dissolve persistence and cleanup converges (idempotent).
  */
 export function clearOrphanedDepartmentHandovers(paths: OrdonPaths): string[] {
 	return withStateLock(paths, () => {
 		const team = loadTeam(paths);
 		const book = loadHandover(paths);
 		const liveDepartments = new Set(team.departments.map((dept) => normalizeDepartmentKey(dept.name)));
-		const recalledDepartments = new Set(
-			(team.recalls ?? [])
-				.map((entry) => normalizeDepartmentKey(entry.member.department ?? ""))
-				.filter((name) => name.length > 0),
-		);
 		const dissolved = new Set(
 			Object.keys(team.dissolvedDep ?? {})
 				.map((name) => normalizeDepartmentKey(name))
@@ -296,7 +290,7 @@ export function clearOrphanedDepartmentHandovers(paths: OrdonPaths): string[] {
 		for (const key of Object.keys(book.departments)) {
 			const department = normalizeDepartmentKey(key);
 			if (!department) continue;
-			if (liveDepartments.has(department) || recalledDepartments.has(department)) continue;
+			if (liveDepartments.has(department)) continue;
 			if (!dissolved.has(department)) continue;
 			delete book.departments[key];
 			removed.push(department);

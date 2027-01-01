@@ -28,7 +28,7 @@ import {
 	deliverableFileHash,
 	readDeliverableDocumentBody,
 } from "../../src/workflow/deliverable.ts";
-import { departmentBoardSnapshotFile, readReportDigest, takeDepartmentBoardSnapshot } from "../../src/workflow/suspend.ts";
+import { readReportDigest } from "../../src/workflow/suspend.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 function hasMkfifo(): boolean {
@@ -86,22 +86,9 @@ describe("FIFO-safe leftover state and log readers", () => {
 		expect(elapsedMs(start), "buildBossPrompt must not block on FIFOs").toBeLessThan(1_000);
 	});
 
-	it("suspension snapshot and report digest readers degrade immediately on FIFOs", (ctx) => {
+	it("report digest reader degrades immediately on FIFOs", (ctx) => {
 		if (!hasMkfifo()) return ctx.skip("mkfifo is not available");
 		const { paths } = freshProject("fifo-suspend-readers");
-		const snapshot = departmentBoardSnapshotFile(paths, "docs");
-		mkdirSync(dirname(snapshot), { recursive: true });
-		writeFileSync(
-			snapshot,
-			JSON.stringify({ department: "docs", content: "board body", deadline: Date.now() + 60_000 }),
-			"utf8",
-		);
-		expect(takeDepartmentBoardSnapshot(paths, "docs"), "a regular unexpired snapshot still restores").toBe("board body");
-		installFifo(snapshot);
-		let start = performance.now();
-		expect(takeDepartmentBoardSnapshot(paths, "docs"), "a FIFO snapshot degrades to undefined").toBeUndefined();
-		expect(elapsedMs(start), "takeDepartmentBoardSnapshot must not block on the FIFO").toBeLessThan(1_000);
-
 		const report = join(paths.root, "report.md");
 		writeFileSync(report, "# Deliverable: x\n\n## Summary\n\ndigest body\n", "utf8");
 		expect(readReportDigest(report), "a regular report still yields its digest").toMatchObject({
@@ -109,7 +96,7 @@ describe("FIFO-safe leftover state and log readers", () => {
 			result: "digest body",
 		});
 		installFifo(report);
-		start = performance.now();
+		const start = performance.now();
 		expect(readReportDigest(report), "a FIFO report degrades to an empty digest").toEqual({});
 		expect(elapsedMs(start), "readReportDigest must not block on the FIFO").toBeLessThan(1_000);
 	});

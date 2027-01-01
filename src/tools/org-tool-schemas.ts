@@ -24,8 +24,8 @@ function makeDeptBaseFields(scope: ToolScope) {
 	return {
 		action: stringEnum(["create", "move", "lead", "dissolve", "transfer"], {
 			description: isBoss
-				? "create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only, transfer=hand live workflows (+ optional members & worktrees) to a dept manager with preview:true (live leave is CLI-only /ordon dept suspend)"
-				: "create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only, transfer=hand live workflows (+ optional members & worktrees) to a direct sub-dept manager with preview:true (live leave is CLI-only /ordon dept suspend)",
+				? "create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only (CLI /ordon dept dissolve also dissolves occupied depts), transfer=hand live workflows (+ optional members & worktrees) to a dept manager with preview:true"
+				: "create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only (CLI /ordon dept dissolve also dissolves occupied depts), transfer=hand live workflows (+ optional members & worktrees) to a direct sub-dept manager with preview:true",
 		}),
 		name: Type.Optional(
 			Type.String({
@@ -92,19 +92,19 @@ export function deptToolDocs(scope: ToolScope): { description: string; promptSni
 // ---------------------------------------------------------------------------
 
 export const bossFireParametersSchema = Type.Object({
-	names: Type.Array(Type.String(), { minItems: 1, description: "Member names to suspend (fire)" }),
+	names: Type.Array(Type.String(), { minItems: 1, description: "Member names to fire" }),
 });
 
 export const memberFireParametersSchema = Type.Object({
-	names: Type.Array(Type.String(), { minItems: 1, description: "Department member names to suspend (fire)" }),
+	names: Type.Array(Type.String(), { minItems: 1, description: "Department member names to fire" }),
 });
 
 export function fireToolDocs(scope: ToolScope): { description: string } {
 	return {
 		description:
 			scope === "boss"
-				? "[model-only] Suspend (fire) one or more members and archive their state (recallable via /ordon recall for 30 min)."
-				: "[model-only] Suspend (fire) ordinary members of your department and archive their workspace (boss can recall within 30 min).",
+				? "[model-only] Permanently fire one or more members, stopping their in-flight work and archiving their handover state."
+				: "[model-only] Permanently fire ordinary members of your department, stopping their in-flight work and archiving their workspace.",
 	};
 }
 

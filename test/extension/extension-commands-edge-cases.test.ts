@@ -260,7 +260,7 @@ describe("ordon-fire-cli-invalid-name", () => {
 			const after = loadTeam(paths);
 			expect(Object.keys(after.members), "no member may be removed by the rejected fire commands").toEqual(["w1"]);
 			expect(after.members.w1?.codename, "w1 stays intact").toBe("Alex");
-			expect(after.recalls, "no recall entry may be created").toBe(undefined);
+			expect(after.archived?.w1, "no archive stamp may be created").toBe(undefined);
 		} finally {
 			runtime.stop();
 			rmSync(dir, { recursive: true, force: true });

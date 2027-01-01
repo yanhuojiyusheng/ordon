@@ -10,7 +10,7 @@
 | [tools/](tools/AGENTS.md) | Declares the Boss and member tool parameters, descriptions, validation and the `model-only` isolation boundary on both sides. |
 | [prompts/](prompts/AGENTS.md) | Holds the five-role shared built-in templates and the shared org/workflow partials, and assembles the static role prompts. |
 | [workflow/](workflow/AGENTS.md) | Orchestrates `OrdonRuntime`, the unified task ledger, layered boards, hire/dispatch/rework/finish, receipt merging and nested worktrees. |
-| [team/](team/AGENTS.md) | Manages roster concurrent merge, the multi-level standing department tree, the hire approval quota, unified `authorize()` and the 30-minute recall. |
+| [team/](team/AGENTS.md) | Manages roster concurrent merge, the multi-level standing department tree, the hire approval quota, and unified `authorize()`. |
 | [rack/](rack/AGENTS.md) | Pools member `AgentSession` subprocesses, the JSONL protocol, model resolution, directory stripping and the worktree/read-only guards. |
 | [tui/](tui/AGENTS.md) | Terminal editor panel, hire approval dialog, and the `/ordon view` / `/ordon cost` full-screen read-only views. |
 | [docs/](docs/reference-renderer.ts) | Renders the source-derived bilingual reference blocks (`/ordon` subcommands, role tool matrix, live tool specs and `DEFAULT_CONFIG`) into `README.md` / `README.zh-CN.md` for `pnpm docs:sync`. |

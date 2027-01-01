@@ -508,9 +508,7 @@ it("/ordon clear (tmp cleanup only) and /ordon team clear (wipes a team) stay se
 				createDepartment: async () => ({ ok: true, message: "" }),
 				appointManager: async () => ({ ok: true, message: "" }),
 				departmentLines: () => [],
-				suspendDepartment: async () => ({ ok: true, message: "" }),
-				recall: async () => ({ ok: true, message: "" }),
-				recalls: () => [],
+				dissolveDepartment: async () => ({ ok: true, message: "" }),
 				directMembers: () => [],
 				codenameOf: (n: string) => n,
 				stopAndWait: async () => {},
@@ -693,11 +691,9 @@ it("/ordon dept and recall only signal external state changes when a mutation su
 			directMembers: () => ["d0"],
 			codenameOf: (n: string) => n,
 			moveMembers: async () => reply(),
-			suspendDepartment: async () => reply(),
+			dissolveDepartment: async () => reply(),
 			createDepartment: async () => reply(),
 			appointManager: async () => reply(),
-			recall: async () => reply(),
-			recalls: () => [],
 		},
 		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
 		ctx: {
@@ -721,36 +717,32 @@ it("/ordon dept and recall only signal external state changes when a mutation su
 	expect(await run("dept") === 0, "the dept listing is read-only and must not re-anchor").toBeTruthy();
 	expect(await run("dept bogus") === 0, "an unknown dept subcommand must not re-anchor").toBeTruthy();
 	expect(await run("dept move") === 0, "a dept usage error must not re-anchor").toBeTruthy();
-	expect(await run("recall") === 0, "the recall listing is read-only and must not re-anchor").toBeTruthy();
-	expect(await run("recall --dept") === 0, "a recall usage error must not re-anchor").toBeTruthy();
 	confirmOk = false;
-	expect(await run("dept suspend eng") === 0, "a cancelled suspend must not re-anchor").toBeTruthy();
+	expect(await run("dept dissolve eng") === 0, "a cancelled dissolve must not re-anchor").toBeTruthy();
 	confirmOk = true;
 
 	// Failed mutations must not re-anchor either.
 	failOps = true;
-	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept suspend eng", "recall w1", "recall --dept eng"]) {
+	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept dissolve eng"]) {
 		expect(await run(input) === 0, `failed mutation "${input}" must not re-anchor`).toBeTruthy();
 	}
 	failOps = false;
 
 	// Successful mutations signal exactly once.
-	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept suspend eng", "recall w1", "recall --dept eng"]) {
+	for (const input of ["dept move eng w1", "dept new eng l2", "dept lead eng l2", "dept dissolve eng"]) {
 		expect(await run(input) === 1, `successful mutation "${input}" must re-anchor exactly once`).toBeTruthy();
 	}
 });
 
 
-it("/ordon dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
-	const { handleDeptCommand, handleRecallCommand } = __load8;
+it("/ordon dept echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
+	const { handleDeptCommand } = __load8;
 	// The backend receipt carries both an en `message` and a zh `messageZh` (same convention as the workflow layer); the command layer picks by UI language.
 	const backend = {
 		move: { en: "Moved w1 to eng.", zh: "已将 w1 调至 eng。" },
-		suspend: { en: "Sent department \"ops\" on temporary leave", zh: "已将部门「ops」整批暂离" },
+		dissolve: { en: "Dissolved \"ops\"; fired w1", zh: "已解散「ops」，已解雇 w1" },
 		create: { en: "Created department \"eng\" under l1", zh: "已建部门「eng」，部长 l1" },
 		lead: { en: "Manager of \"eng\" is now l2", zh: "「eng」的部长已换成 l2" },
-		recallDept: { en: "Recalled department \"eng\"", zh: "已整部门召回「eng」" },
-		recallMember: { en: "Recalled w1", zh: "已召回 w1" },
 	} as const;
 	const makeDeps = (language: "en" | "zh") => {
 		const notes: Array<{ msg: string; level?: string }> = [];
@@ -763,22 +755,18 @@ it("/ordon dept / recall echo wiring: zh echoes the backend messageZh verbatim, 
 			runtime: {
 				config: { bossDelivery: "auto", language },
 				moveMembers: async () => reply("move"),
-				suspendDepartment: async () => reply("suspend"),
+				dissolveDepartment: async () => reply("dissolve"),
 				createDepartment: async () => reply("create"),
 				appointManager: async () => reply("lead"),
-				recall: async (_target: string, opts?: { department?: boolean }) => reply(opts?.department ? "recallDept" : "recallMember"),
-				recalls: () => [],
 			},
 		};
 		return { deps: deps as unknown as CommandDeps, notes };
 	};
 	const cases: Array<{ key: keyof typeof backend; run: (deps: CommandDeps) => Promise<void> }> = [
 		{ key: "move", run: (d) => handleDeptCommand(["move", "eng", "w1"], d) },
-		{ key: "suspend", run: (d) => handleDeptCommand(["suspend", "ops"], d) },
+		{ key: "dissolve", run: (d) => handleDeptCommand(["dissolve", "ops"], d) },
 		{ key: "create", run: (d) => handleDeptCommand(["new", "eng", "l1"], d) },
 		{ key: "lead", run: (d) => handleDeptCommand(["lead", "eng", "l2"], d) },
-		{ key: "recallDept", run: (d) => handleRecallCommand(["--dept", "eng"], "", d) },
-		{ key: "recallMember", run: (d) => handleRecallCommand([], "w1", d) },
 	];
 	const cjk = /[\u4e00-\u9fff]/;
 	for (const language of ["zh", "en"] as const) {
@@ -934,9 +922,7 @@ it("/ordon clear --cache and --all clean .pi/ordon/sandbox-cache/ selectively, a
 				createDepartment: async () => ({ ok: true, message: "" }),
 				appointManager: async () => ({ ok: true, message: "" }),
 				departmentLines: () => [],
-				suspendDepartment: async () => ({ ok: true, message: "" }),
-				recall: async () => ({ ok: true, message: "" }),
-				recalls: () => [],
+				dissolveDepartment: async () => ({ ok: true, message: "" }),
 				directMembers: () => [],
 				codenameOf: (n: string) => n,
 				stopAndWait: async () => {},

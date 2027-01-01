@@ -99,7 +99,7 @@ describe("temporary department manager departure resolves in the live session", 
 		const after = rt.reload();
 		expect(after.departments.some((d) => d.name === "squad"), "no orphan temporary department remains").toBe(false);
 		expect(after.members.tm, "the fired manager is off the roster").toBeUndefined();
-		expect(after.recalls?.find((entry) => entry.name === "tm")?.departmentTemporary, "the manager stays recallable").toBe(true);
+		expect(after.archived?.tm, "the fired manager is archived").toBeGreaterThan(0);
 	});
 
 	it("moving the sole manager to boss direct dissolves the orphan temporary department in the live session", async () => {

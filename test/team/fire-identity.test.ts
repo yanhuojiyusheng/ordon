@@ -151,7 +151,6 @@ it("FIRE identity (2): after a same-name re-hire gets a new generation, the old 
 		department: "core",
 		reason: "fire",
 		firedAt: Date.now(),
-		deadline: Date.now() + 60_000,
 		sessionFile: "sessions/w1.jsonl",
 		tasks: [{ text: `${"z".repeat(399)}😀tail`, status: "running" }],
 		reports: [],
@@ -248,7 +247,7 @@ it("FIRE identity (4): department dissolution must also clear every pause entry 
 	expect(f.runtime.pausedTarget("w1") === true, "After pausing, w1 must be considered a paused identity").toBeTruthy();
 
 // Dissolve the whole department: members leave the roster as a batch, and paused entries must go with them.
-	const dissolved = await f.runtime.suspendDepartment("core");
+	const dissolved = await f.runtime.dissolveDepartment("core");
 	expect(dissolved.ok, `dissolving the department should succeed: ${dissolved.message}`).toBeTruthy();
 	expect(f.runtime.members().length === 0, `all core members should have left: ${f.runtime.members().join(",")}`).toBeTruthy();
 	expect(

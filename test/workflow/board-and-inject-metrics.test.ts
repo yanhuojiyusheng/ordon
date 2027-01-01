@@ -8,7 +8,6 @@ import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as __load3 from "../../src/workflow/inject.ts";
 import { buildOrdonState as buildOrdonStateImpl } from "../../src/workflow/inject.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
-import * as __load12 from "../../src/workflow/suspend.ts";
 import * as __load7 from "../../src/extension/ordon.ts";
 import * as __load10 from "../../src/workflow/metrics.ts";
 import * as __load11 from "../../src/project/paths.ts";
@@ -23,7 +22,7 @@ const buildMemberState = (input: Record<string, unknown>) =>
 	__load3.buildMemberState(input as unknown as Parameters<typeof __load3.buildMemberState>[0]);
 const __ctx = { DEFAULT_CONFIG, freshProject, OrdonRuntime, hireMembers, loadTeam, saveTeam, runOrdonCommand };
 
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 
 // ---- metrics / usage / board scope / injection cache (second half) ----
 
@@ -1261,10 +1260,9 @@ it("unified status-block ordering: Boss and members share [TEAM] -> [BOARD] -> [
 	expect(memberUpdated.scope === memberState.scope && memberUpdated.lazyScope === memberState.lazyScope, "a member [PLAN] update must not change scope/lazyScope").toBeTruthy();
 });
 
-it("department board dissolve and recall: a dissolve with members archives and is restored by a whole-department recall; dissolving an empty department cleans up too and leaves nothing for a later same-named department", async () => {
+it("department board dissolve: a dissolve with members archives the board and clears the live file; dissolving an empty department cleans up too and leaves nothing for a later same-named department", async () => {
 	const { loadTeam, saveTeam, hireMembers, readDepartmentBoard, writeDepartmentBoard } = __load0;
-	const { saveDepartmentBoardSnapshot, takeDepartmentBoardSnapshot } = __load12;
-	const { dir, paths } = freshProject("dept-board-dissolve-recall");
+	const { dir, paths } = freshProject("dept-board-dissolve");
 	try {
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -1285,54 +1283,20 @@ it("department board dissolve and recall: a dissolve with members archives and i
 		try {
 			// 1) Dissolving an empty department must clean its board too, leaving nothing behind for a later same-named department
 			writeDepartmentBoard(paths, "空部门", "# old empty-department board\nold content");
-			const emptyRes = await rt.suspendDepartment("空部门");
+			const emptyRes = await rt.dissolveDepartment("空部门");
 			expect(emptyRes.ok, `dissolving an empty department must succeed: ${emptyRes.message}`).toBeTruthy();
 			expect(readDepartmentBoard(paths, "空部门"), "the live board must be cleaned up after dissolving an empty department").toBe("");
 
-			// 2) Dissolving a department with members: the board is archived and the active file cleared, and recalling the whole department restores it automatically with members seeing it immediately
+			// 2) Dissolving a department with members: the board is archived and the active file cleared
 			const boardText = "# dev schedule\nclose out the fractal board and nested worktrees first";
 			writeDepartmentBoard(paths, "研发部", boardText);
-			const dissolved = await rt.suspendDepartment("研发部", "temporary-leave test");
+			const dissolved = await rt.dissolveDepartment("研发部", "dissolve test");
 			expect(dissolved.ok && dissolved.archive, `dissolving 研发部 must succeed and produce an archive: ${dissolved.message}`).toBeTruthy();
 			expect(readFileSync(String(dissolved.archive), "utf8").includes("close out the fractal board and nested worktrees first"), "the dissolve archive must contain the department board snapshot").toBeTruthy();
 			expect(readDepartmentBoard(paths, "研发部"), "after a dissolve the live department board must be cleaned up, so a later same-named department does not inherit it by mistake").toBe("");
-
-			const recalled = await rt.recall("研发部", { department: true });
-			expect(recalled.ok, `a whole-department recall within the window must succeed: ${recalled.message}`).toBeTruthy();
-			expect(readDepartmentBoard(paths, "研发部"), `a whole-department recall must restore the original department board, actual: ${readDepartmentBoard(paths, "研发部")}`).toBe(boardText);
-			expect(rt.memberContextOf("w1")?.state.includes("close out the fractal board and nested worktrees first"), "after a recall the restored department board must be visible in the member context immediately").toBeTruthy();
-
-			// 3) A stale snapshot must not be restored and should be cleaned up
-			const now = Date.now();
-			saveDepartmentBoardSnapshot(paths, "过期部", "old content", now - 1000);
-			expect(takeDepartmentBoardSnapshot(paths, "过期部", now), "a board snapshot past its recall deadline must not be restored").toBe(undefined);
 		} finally {
 			rt.stop();
 		}
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("suspend: a department-snapshot rename failure cleans only this run's tmp, keeping the old target and the original error", async () => {
-	const { saveDepartmentBoardSnapshot, departmentBoardSnapshotFile } = __load12;
-	const { dir, paths } = freshProject("suspend-snapshot-tmp");
-	try {
-		// Write a real file first to get its path, then replace the target with a directory: rename file->directory always fails, so the fault is reproducible.
-		const file = saveDepartmentBoardSnapshot(paths, "qa", "old snapshot", 1000);
-		expect(readFileSync(file, "utf8").includes("old snapshot"), "precondition: the snapshot must already be on disk").toBeTruthy();
-		expect(file, "precondition: the on-disk path must be the registered archive path").toBe(departmentBoardSnapshotFile(paths, "qa"));
-		rmSync(file);
-		mkdirSync(file, { recursive: true });
-		let failed;
-		try {
-			saveDepartmentBoardSnapshot(paths, "qa", "new snapshot", 2000);
-		} catch (error) {
-			failed = error;
-		}
-		expect(failed, "the write must fail when the target is occupied by a directory (the old code threw on rename but left tmp behind)").toBeTruthy();
-		expect(statSync(file).isDirectory(), "a failed write must not touch the old target").toBeTruthy();
-		expect(!readdirSync(paths.archive).some((name) => name.endsWith(".tmp")), `a failed rename must not leave tmp behind: ${JSON.stringify(readdirSync(paths.archive))}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

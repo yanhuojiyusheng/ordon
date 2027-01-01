@@ -3,12 +3,12 @@ import { dirname } from "node:path";
 import { ordonPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type OrdonPaths } from "../project/paths.ts";
 import { type NotPromise, withPathLock, withStateLock } from "../project/lock.ts";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.ts";
-import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
+import { alignDepartments, departmentBy, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.ts";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.ts";
 import { redactCommandSecrets } from "../workflow/report.ts";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.ts";
 import { isPoolRole, type MemberPool } from "./types.ts";
-import { isRole, isStaffRole, RESERVED_TARGET_KEYWORDS, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.ts";
+import { isRole, isStaffRole, RESERVED_TARGET_KEYWORDS, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type Role, type Team, type ThinkingLevel } from "./types.ts";
 
 /** Thrown when the team.json structure is invalid. */
 export class TeamError extends Error {
@@ -194,7 +194,6 @@ export function cloneTeam(team: Team): Team {
 	copy.members = bareRecord(copy.members);
 	if (copy.retired) copy.retired = bareRecord(copy.retired);
 	if (copy.tombstones) copy.tombstones = bareRecord(copy.tombstones);
-	if (copy.revived) copy.revived = bareRecord(copy.revived);
 	if (copy.archived) copy.archived = bareRecord(copy.archived);
 	if (copy.dissolvedDep) copy.dissolvedDep = bareRecord(copy.dissolvedDep);
 	if (copy.dissolvedPools) copy.dissolvedPools = bareRecord(copy.dissolvedPools);
@@ -237,7 +236,7 @@ function parseUsage(value: unknown): MemberUsage | undefined {
 }
 
 /** Optional container field: when present it must be an "array of records" or a "record"; bad entries are skipped one by one. */
-const RECORD_MAPS = ["retired", "tombstones", "revived", "archived", "dissolvedDep", "dissolvedPools"] as const;
+const RECORD_MAPS = ["retired", "tombstones", "archived", "dissolvedDep", "dissolvedPools"] as const;
 
 /** Validate one member record; return it when valid, otherwise the reason (plain words, goes into the warning). */
 function checkMember(
@@ -330,27 +329,6 @@ function checkMember(
 		...(typeof value.pool === "string" && value.pool.trim() ? { pool: value.pool.trim() } : {}),
 	};
 	return warn ? { ok: true, member, warn } : { ok: true, member };
-}
-
-/** Validate one temporary-departure record (internal members take the same validation: same entry path, so skipping it would blow up anyway). */
-function checkRecall(value: unknown, warnings?: string[]): RecallEntry | undefined {
-	if (!isRecord(value)) return undefined;
-	if (typeof value.name !== "string" || !value.name) return undefined;
-	const checked = checkMember(value.name, value.member);
-	if (!checked.ok) return undefined;
-	if (typeof value.firedAt !== "number" || typeof value.deadline !== "number") return undefined;
-	if (checked.warn) warnings?.push(`roster suspension record "${value.name}": ${checked.warn}`);
-	const reason = value.reason === "suspend" ? "suspend" : "fire";
-	const department = typeof value.department === "string" ? value.department.trim() : "";
-	return {
-		name: value.name,
-		member: checked.member,
-		firedAt: value.firedAt,
-		deadline: value.deadline,
-		reason,
-		...(department ? { department } : {}),
-		...(value.departmentTemporary === true ? { departmentTemporary: true } : {}),
-	};
 }
 
 /**
@@ -492,16 +470,6 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		...(bossActiveMs !== undefined ? { bossActiveMs } : {}),
 		...(bossLastEventAt !== undefined ? { bossLastEventAt } : {}),
 	};
-
-	if (Array.isArray(raw.recalls)) {
-		const recalls: RecallEntry[] = [];
-		raw.recalls.forEach((value, index) => {
-			const parsed = checkRecall(value, warnings);
-			if (parsed) recalls.push(parsed);
-			else warnings.push(`unusable roster suspension record #${index + 1}, skipped`);
-		});
-		if (recalls.length) team.recalls = recalls;
-	}
 
 	for (const field of RECORD_MAPS) {
 		const value = raw[field];
@@ -655,18 +623,12 @@ export function normalizeSessionFiles(
 		set.add(who);
 	};
 	for (const member of Object.values(team.members)) noteClaimant(member.name, member.sessionFile);
-	for (const entry of team.recalls ?? []) noteClaimant(entry.name, entry.member.sessionFile);
 
 	const adoptLegacySessions = options.adoptLegacySessions !== false;
 	for (const member of Object.values(team.members)) {
 		const recordedDir = recordedMemberDirName(member.sessionFile || undefined);
 		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
 		normalizeMemberSessionFile(team, paths, member, { contested, warnings, adoptLegacySessions });
-	}
-	for (const entry of team.recalls ?? []) {
-		const recordedDir = recordedMemberDirName(entry.member.sessionFile);
-		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
-		normalizeMemberSessionFile(team, paths, entry.member, { contested, warnings, adoptLegacySessions });
 	}
 }
 
@@ -873,13 +835,12 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 			}
 			continue;
 		}
-		if (tombstones[name] || retiredTable[name] || current.recalls?.some((entry) => entry.name === name)) continue;
+		if (tombstones[name] || retiredTable[name]) continue;
 		members[name] = previous;
 	}
 	for (const [name, count] of Object.entries(older?.retired ?? {})) {
 		retiredTable[name] = Math.max(retiredTable[name] ?? 0, count);
 	}
-	const recalls = current.recalls?.filter((entry) => !members[entry.name] && !archivedTable[entry.name]);
 	const departments = current.departments.map((dept) => ({ ...dept }));
 	// `supersede` also drops the memory-side departments: a pre-wipe snapshot may carry departments that no longer exist in
 	// the cleared roster, and union-merging them back would resurrect the department tree under an emptied member table.
@@ -912,13 +873,11 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 		tombstones,
 		// The marker tables are handed back too, not just filtered through: a snapshot written by a pre-fix process still carries a plain
 		// table, and `...current` would spread that plain prototype straight into the merged roster.
-		...(current.revived ? { revived: bareRecord(current.revived) } : {}),
 		...(current.dissolvedDep ? { dissolvedDep: dissolvedTable } : {}),
 		...(current.dissolvedPools ? { dissolvedPools: dissolvedPoolsTable } : {}),
 		...(current.archived ? { archived: archivedTable } : {}),
 		departments,
 		...(pools.length > 0 ? { pools } : {}),
-		recalls: recalls?.length ? recalls : undefined,
 		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
 		...(bestBossCost > 0 || current.bossCost !== undefined ? { bossCost: bestBossCost } : {}),
 		...(bestBossSession ? { bossSession: bestBossSession } : {}),
@@ -1011,31 +970,6 @@ export function hireMember(
 	if (Object.hasOwn(team.members, codename)) {
 		throw new TeamError(`codename "${codename}" is the id of on-duty member ${codename}, pick another`, paths.team);
 	}
-	const recalls = liveRecalls(team);
-	const recalledCodenameOwner = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
-	if (recalledCodenameOwner) {
-		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameOwner.deadline - Date.now()) / 60000));
-		throw new TeamError(
-			`member id "${name}" is the codename of suspended member ${recalledCodenameOwner.name} (recallable for ${remainMinutes} more minutes); pick another id or wait for the window to end`,
-			paths.team,
-		);
-	}
-	const recalledCodenameTaken = recalls.find((entry) => entry.name !== name && entry.member.codename === codename);
-	if (recalledCodenameTaken) {
-		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameTaken.deadline - Date.now()) / 60000));
-		throw new TeamError(
-			`codename "${codename}" is held by suspended member ${recalledCodenameTaken.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
-			paths.team,
-		);
-	}
-	const recalledIdOwner = recalls.find((entry) => entry.name !== name && entry.name === codename);
-	if (recalledIdOwner) {
-		const remainMinutes = Math.max(1, Math.ceil((recalledIdOwner.deadline - Date.now()) / 60000));
-		throw new TeamError(
-			`codename "${codename}" is the id of suspended member ${recalledIdOwner.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
-			paths.team,
-		);
-	}
 	const department = (input.department ?? "").trim();
 	const temporary = input.temporary === true;
 	const member: Member = {
@@ -1058,8 +992,6 @@ export function hireMember(
 	team.members[name] = member;
 	if (team.tombstones) delete team.tombstones[name];
 	if (team.archived) delete team.archived[name];
-	if (team.revived) delete team.revived[name];
-	team.recalls = team.recalls?.filter((entry) => entry.name !== name);
 
 	if (member.department) {
 		let dept = team.departments.find((d) => d.name === member.department);
@@ -1121,9 +1053,9 @@ export function fireMember(team: Team, paths: OrdonPaths, name: string, warnings
 	delete team.members[name];
 	// The name stays in retired: a rehire uses it to know a fresh session is needed rather than continuing the old account.
 	team.retired = withEntry(team.retired, name, Math.max((team.retired?.[name] ?? 0) + 1, member.generation ?? 1));
-	team.tombstones = withEntry(team.tombstones, name, Date.now());
-	if (team.revived) delete team.revived[name];
-	if (team.archived) delete team.archived[name];
+	const now = Date.now();
+	team.tombstones = withEntry(team.tombstones, name, now);
+	team.archived = withEntry(team.archived, name, now);
 
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);
@@ -1180,8 +1112,6 @@ export function validateHireMembers(
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
-	const recalls = liveRecalls(team);
-	const remainingRecallMinutes = (entry: RecallEntry) => Math.max(1, Math.ceil((entry.deadline - Date.now()) / 60000));
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
@@ -1224,13 +1154,6 @@ export function validateHireMembers(
 		if (batchCodenameHolder) {
 			throw new TeamError(`member id "${name}" is already the codename of ${batchCodenameHolder} in this batch, pick another id`, paths.team);
 		}
-		const recalledCodenameHolder = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
-		if (recalledCodenameHolder) {
-			throw new TeamError(
-				`member id "${name}" is the codename of suspended member ${recalledCodenameHolder.name} (recallable for ${remainingRecallMinutes(recalledCodenameHolder)} more minutes); pick another id or wait for the window to end`,
-				paths.team,
-			);
-		}
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
@@ -1246,23 +1169,6 @@ export function validateHireMembers(
 		}
 		if (code !== name && names.has(code)) {
 			throw new TeamError(`codename "${code}" is the id of another member in this batch, pick another`, paths.team);
-		}
-		// People inside the leave window are not in members but may be recalled at any time (and get their identity back): hiring either identifier
-		// would make findCodename/locate match two people at once and target resolve to the wrong person. Rehiring the same name is not blocked (hireMember
-		// strips that person's old recall entry on the way, which amounts to swapping in a new occupant of the same generation slot).
-		const recalled = recalls.find((entry) => entry.name !== name && entry.member.codename === code);
-		if (recalled) {
-			throw new TeamError(
-				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainingRecallMinutes(recalled)} more minutes); pick another or wait for the window to end`,
-				paths.team,
-			);
-		}
-		const recalledById = recalls.find((entry) => entry.name !== name && entry.name === code);
-		if (recalledById) {
-			throw new TeamError(
-				`codename "${code}" is the id of suspended member ${recalledById.name} (recallable for ${remainingRecallMinutes(recalledById)} more minutes); pick another or wait for the window to end`,
-				paths.team,
-			);
 		}
 		names.add(name);
 		codes.set(code, name);
@@ -1321,189 +1227,6 @@ export function fireMembers(team: Team, paths: OrdonPaths, names: string[], warn
 	return unique.map((name) => fireMember(team, paths, name, warnings));
 }
 
-/** Recall window: 30 minutes (product rule, measured in real time, saved with the project). */
-export const RECALL_WINDOW_MS = 30 * 60 * 1000;
-
-function pruneRecalls(team: Team, now: number): Team["recalls"] {
-	const list = (team.recalls ?? []).filter((entry) => entry.deadline > now);
-	return list.length > 0 ? list : undefined;
-}
-
-/** Record one temporary departure (called by the firing entry). Repeated departures of the same name keep the newest copy. */
-export function addRecall(
-	team: Team,
-	member: Member,
-	reason: "fire" | "suspend",
-	options: { windowMs?: number; now?: number; departmentTemporary?: boolean } = {},
-): RecallEntry {
-	const now = options.now ?? Date.now();
-	const deadline = now + (options.windowMs ?? RECALL_WINDOW_MS);
-	const department = departmentOf(member);
-	const snapshot = member.department === department ? member : { ...member, department };
-	const entry: RecallEntry = {
-		name: member.name,
-		member: snapshot,
-		firedAt: now,
-		deadline,
-		reason,
-		...(department ? { department } : {}),
-		...(options.departmentTemporary ? { departmentTemporary: true } : {}),
-	};
-	const rest = (team.recalls ?? []).filter((item) => item.name !== member.name && item.deadline > now);
-	team.recalls = [...rest, entry];
-	return entry;
-}
-
-/** Temporary-departure records still inside the window (expired ones are cleaned up on the way). */
-export function recallsOf(team: Team, now = Date.now()): RecallEntry[] {
-	const list = pruneRecalls(team, now);
-	team.recalls = list;
-	return list ?? [];
-}
-
-/** Whether a member can be recalled (inside the window and no member with the same name on the roster). */
-export function recallable(team: Team, name: string, now = Date.now()): RecallEntry | undefined {
-	return recallsOf(team, now).find((entry) => entry.name === name);
-}
-
-/** Temporary-departure records still inside the recall window (read-only snapshot: expired entries are not cleaned up, so a validation function carries no write side effect). */
-function liveRecalls(team: Team, now = Date.now()): RecallEntry[] {
-	return (team.recalls ?? []).filter((entry) => entry.deadline > now);
-}
-
-/** Recall: put the member snapshot back into the roster, restore its department, then remove it from the departure table. */
-export function restoreMember(team: Team, entry: RecallEntry): Member {
-	// No path passed: this is only a semantic conflict of "the name is already on the roster", so TeamError's second argument may be empty.
-	if (Object.hasOwn(team.members, entry.name)) throw new TeamError(`member already active: ${entry.name}`, "");
-	// The hiring side refuses these labels, but the recall snapshot was written before that check existed: putting it back
-	// would restore a member whose dispatches the ledger reads as user-direct (rebind sweep and settlement guard skipped).
-	// Refusing here is the only safe outcome — the caller must fix the archived entry (rename the id/codename) before recalling.
-	if (isUserOriginReserved(entry.name)) {
-		throw new TeamError(
-			`cannot recall ${entry.name}: its id reads as a user-origin sender label, so every dispatch from it would look user-direct (skipping the rebind sweep and the settlement guard); rename the archived entry to a stable id such as w1 before recalling`,
-			"",
-		);
-	}
-	if (isUserOriginReserved(entry.member.codename)) {
-		throw new TeamError(
-			`cannot recall ${entry.name}: its codename "${entry.member.codename}" reads as a user-origin sender label, so every dispatch from it would look user-direct (skipping the rebind sweep and the settlement guard); rename the archived codename to a human-like name such as "Ada" before recalling`,
-			"",
-		);
-	}
-	// The recall path must re-check both identifiers too: the hiring side (validateHireMembers) already blocks duplicate and cross-colliding names/codenames,
-	// but disk may hold rosters written by older versions where a leave-taker and an active member share or cross an identifier, and a direct recall would put two
-	// people in place and misresolve target.
-	const codenameHolder = findCodename(team, entry.member.codename);
-	if (codenameHolder && codenameHolder !== entry.name) {
-		throw new TeamError(
-			`codename "${entry.member.codename}" is held by an on-duty member ${codenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
-			"",
-		);
-	}
-	const activeCodenameHolder = findCodename(team, entry.name);
-	if (activeCodenameHolder && activeCodenameHolder !== entry.name) {
-		throw new TeamError(
-			`member id "${entry.name}" is already the codename of on-duty member ${activeCodenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
-			"",
-		);
-	}
-	if (Object.hasOwn(team.members, entry.member.codename) && entry.member.codename !== entry.name) {
-		throw new TeamError(
-			`codename "${entry.member.codename}" is the id of on-duty member ${entry.member.codename}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
-			"",
-		);
-	}
-	// Pool names share the dispatch-target namespace with member ids/codenames: a pool created while this member was away
-	// would shadow the recalled member on every bare dispatch target.
-	const namePoolClash = poolNameCollision(team, entry.name);
-	if (namePoolClash) {
-		throw new TeamError(
-			`member id "${entry.name}" collides with pool "${namePoolClash.name}", so ${entry.name} cannot be recalled: rename or dissolve the pool first`,
-			"",
-		);
-	}
-	const codePoolClash = poolNameCollision(team, entry.member.codename);
-	if (codePoolClash) {
-		throw new TeamError(
-			`codename "${entry.member.codename}" collides with pool "${codePoolClash.name}", so ${entry.name} cannot be recalled: rename or dissolve the pool first`,
-			"",
-		);
-	}
-	// Temporary-department membership rules must hold on the recall path too: hiring (checkDepartments) and both move paths
-	// (moveInto / moveMemberToDirect) refuse a non-temporary member in a temporary department and a temporary manager in a
-	// standing one, but the recall snapshot predates the department being dissolved and recreated under the same name.
-	const recalledDepartment = departmentOf(entry.member);
-	const finalDepartment =
-		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
-	const finalDept = finalDepartment ? departmentBy(team, finalDepartment) : undefined;
-	if (finalDept?.temporary && entry.member.temporary !== true) {
-		throw new TeamError(
-			`temporary department "${finalDept.name}" cannot accept non-temporary member "${entry.member.codename}" (${entry.name}), so ${entry.name} cannot be recalled: wait until the department is dissolved or make the member temporary`,
-			"",
-		);
-	}
-	// A manager snapshot keeps the manager seat only when the seat is vacant or already theirs (otherwise the restore below demotes it to worker).
-	if (
-		finalDept &&
-		!finalDept.temporary &&
-		entry.member.temporary === true &&
-		entry.member.role === "manager" &&
-		(!finalDept.manager || finalDept.manager === entry.name)
-	) {
-		throw new TeamError(
-			`standing department "${finalDept.name}" cannot have temporary member "${entry.member.codename}" (${entry.name}) as manager, so ${entry.name} cannot be recalled: appoint a standing manager first or wait until the department is dissolved`,
-			"",
-		);
-	}
-	const member: Member = { ...entry.member };
-	team.members[member.name] = member;
-	if (team.tombstones) delete team.tombstones[member.name];
-	if (team.archived) delete team.archived[member.name];
-	team.revived = withEntry(team.revived, member.name, Date.now());
-	if (member.department) {
-		const department = departmentOf(member);
-		const dept = department ? team.departments.find((d) => d.name === department) : undefined;
-		if (dept) {
-			member.department = dept.name;
-			if (!dept.members.includes(member.name)) dept.members.push(member.name);
-			if (member.role === "manager") {
-				if (dept.manager && dept.manager !== member.name) member.role = "worker";
-				else dept.manager = member.name;
-			}
-		} else {
-			member.department = "";
-			if (member.role === "manager") member.role = "worker";
-		}
-	} else if (member.role === "manager") {
-		member.role = "worker";
-	}
-	team.recalls = (team.recalls ?? []).filter((item) => item.name !== entry.name);
-	if (team.recalls.length === 0) team.recalls = undefined;
-	return member;
-}
-
-/**
- * Expiry sweep: leave records past the recall deadline leave for real (history only).
- *
- * Call sites: on start + every /ordon status + before a recall. Returns the names formally archived,
- * so the upper layer can write "who has really left" into receipts and panels.
- */
-export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
-	const alive: RecallEntry[] = [];
-	const expired: RecallEntry[] = [];
-	for (const entry of team.recalls ?? []) {
-		if (entry.deadline > now) alive.push(entry);
-		else expired.push(entry);
-	}
-	team.recalls = alive.length > 0 ? alive : undefined;
-	if (expired.length > 0) {
-		const archived = bareRecord(team.archived);
-		for (const entry of expired) archived[entry.name] = now;
-		team.archived = archived;
-	}
-	return expired;
-}
-
 /** Dissolve a department (an explicit marker: the merge write uses it to filter the old department off disk). */
 export function dissolveDepartment(team: Team, name: string, now = Date.now()): void {
 	const removed = team.departments.find((dept) => dept.name === name);
@@ -1524,7 +1247,7 @@ export function dissolveDepartment(team: Team, name: string, now = Date.now()): 
 	team.dissolvedDep = withEntry(team.dissolvedDep, name, now);
 }
 
-/** Clear the dissolve marker when creating a department or rebuilding one on recall. */
+/** Clear the dissolve marker when creating a department under a previously dissolved name. */
 export function reviveDepartment(team: Team, name: string): void {
 	// Rebuilding a department under a name an existing pool already owns would break the department/pool name exclusivity.
 	if (!departmentBy(team, name) && team.pools?.some((pool) => pool.name === name)) {
@@ -1547,11 +1270,6 @@ export function dissolvePoolRecord(team: Team, name: string, now = Date.now()): 
 	if (team.pools.length === 0) team.pools = undefined;
 	for (const m of Object.values(team.members)) {
 		if (m.pool === name) delete m.pool;
-	}
-	// Recall snapshots are not in `team.members`, but they are restored back into it: a dissolved pool must not
-	// leave a dangling pointer there that would later pull the recalled member into a same-named replacement pool.
-	for (const entry of team.recalls ?? []) {
-		if (entry.member.pool === name) delete entry.member.pool;
 	}
 	team.dissolvedPools = withEntry(team.dissolvedPools, name, now);
 }

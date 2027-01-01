@@ -6,20 +6,12 @@ import { authorize, locate } from "../../team/authz.js";
 import { childDepartments, departmentBy, departmentOf, membersOf } from "../../team/department.js";
 import { alignPools } from "../../team/pool.js";
 import {
-	addRecall,
 	dissolveDepartment,
-	expireRecalls,
 	fireMembers,
 	loadTeam,
-	normalizeMemberSessionFile,
-	RECALL_WINDOW_MS,
 	readDepartmentBoardResult,
-	recallsOf,
 	removeDepartmentBoard,
-	restoreMember,
-	reviveDepartment,
 	saveTeamNow,
-	writeDepartmentBoard,
 } from "../../team/team.js";
 import type { Member, Team } from "../../team/types.js";
 import { readHandover, vacate as vacateDepartment } from "../handover.js";
@@ -29,9 +21,6 @@ import {
 	type ArchiveFile,
 	type ArchiveTask,
 	readReportDigest,
-	removeDepartmentBoardSnapshot,
-	saveDepartmentBoardSnapshot,
-	takeDepartmentBoardSnapshot,
 	writeArchive,
 	writeDepartmentArchive,
 } from "../suspend.js";
@@ -74,20 +63,17 @@ export interface RecallHooks {
 		childDeptNames: readonly string[],
 		beforeBindings: ReadonlyMap<string, string>,
 	): Promise<void>;
-	deliverHandover(department: string): Promise<number>;
-	handoverSummary(department: string, delivered: number): string;
 }
 
 /**
  * Only **computes** the archive content, never persists: writing files must wait for roster re-validation (see `flushArchives`).
- * Writing early leaves an orphan archive nobody can recall if the re-validation fails.
+ * Writing early leaves an orphan archive if the re-validation fails.
  */
 export function collectArchiveForHost(
 	host: RuntimeHost,
 	member: Member,
-	reason: "fire" | "suspend",
+	reason: "fire" | "dissolve",
 	firedAt: number,
-	deadline: number,
 	customSummary?: string,
 ): ArchiveFile {
 	const tasks: ArchiveTask[] = [];
@@ -137,15 +123,14 @@ export function collectArchiveForHost(
 		department: member.department ?? "",
 		reason,
 		firedAt,
-		deadline,
 		sessionFile: member.sessionFile,
 		tasks,
 		reports,
 		summary:
 			customSummary ??
-			(reason === "suspend"
-				? `Department dissolved; ${member.codename} left along with the department.`
-				: `${member.codename} was fired (temporary leave); can be recalled within ${Math.round((deadline - firedAt) / 60000)} min.`),
+			(reason === "dissolve"
+				? `Department dissolved; ${member.codename} departed along with the department.`
+				: `${member.codename} was fired and archived.`),
 	};
 	return file;
 }
@@ -688,12 +673,11 @@ export async function fireForHost(
 		if (conflicts.length > 0) {
 			return {
 				ok: false,
-				message: `Temporary leave rejected: the following members still hold open tasks not dispatched by you and cannot be fired directly:\n${conflicts.join("\n")}\nWait for those tasks to settle, or contact the respective assigner / boss.`,
+				message: `Fire rejected: the following members still hold open tasks not dispatched by you and cannot be fired directly:\n${conflicts.join("\n")}\nWait for those tasks to settle, or contact the respective assigner / boss.`,
 			};
 		}
 	}
 	const firedAt = Date.now();
-	const deadline = firedAt + RECALL_WINDOW_MS;
 	// Stopping is async (abort / wind-down can take a long time) and the roster may change meanwhile. Record the generation of this moment first,
 	// then re-validate against the latest roster inside the lock when persisting: a generation mismatch fails the whole call, and people are never removed based on stale memory.
 	const generations = unique.map((name) => ({ name, generation: host.team.members[name]?.generation ?? 1 }));
@@ -701,7 +685,7 @@ export async function fireForHost(
 		const member = host.team.members[name];
 		if (!member) throw new Error(`unknown member: ${name}`);
 		// Compute only, never write: persisting is deferred to the finish callback (roster re-validated by then).
-		return collectArchiveForHost(host, member, "fire", firedAt, deadline);
+		return collectArchiveForHost(host, member, "fire", firedAt);
 	});
 	let rebindNames: string[] = [];
 	let beforeBindings = new Map<string, string>();
@@ -718,7 +702,7 @@ export async function fireForHost(
 			for (const target of generations) {
 				const live = disk.members[target.name];
 				if (!live || (live.generation ?? 1) !== target.generation) {
-					throw new Error(`Roster changed: ${target.name} is now a different generation; temporary leave was not executed`);
+					throw new Error(`Roster changed: ${target.name} is now a different generation; fire was not executed`);
 				}
 			}
 			// Irreversible ledger cleanup does not happen here: see afterSave below (in-lock, after `saveTeamNow`).
@@ -744,19 +728,13 @@ export async function fireForHost(
 						emptyTempPoolsToSweep.add(firedPool.name);
 					}
 				}
-				const department = departmentOf(member);
-				addRecall(disk, member, "fire", {
-					now: firedAt,
-					windowMs: RECALL_WINDOW_MS,
-					...(department && temporaryDepartments.has(department) ? { departmentTemporary: true } : {}),
-				});
 			}
 		}, () => {
 			// In-lock, after `saveTeamNow`: the ledger is only touched once the roster is final. Ledger deletion is irreversible and one step early may delete others' work.
 			removedStopped = clearStoppedLedgerForHost(host, stopped, assigned);
 		});
 		markCommitted();
-		flushStoppedTaskHistoryForHost(host, removedStopped, "member on temporary leave; task stopped");
+		flushStoppedTaskHistoryForHost(host, removedStopped, "member fired; task stopped");
 		const postCommitWarnings: string[] = [];
 		let archived: Array<{ file: ArchiveFile; path: string }> = [];
 		try {
@@ -808,10 +786,9 @@ export async function fireForHost(
 			ok: true,
 			targets,
 			message: [
-				`Put ${list} on temporary leave (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+				`Fired ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
 				...(archived.length > 0 ? [`Archived: ${archived.map((entry) => entry.path).join(", ")}`] : []),
-				`Can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: ${fired.map((member) => `/ordon recall ${member.name}`).join(", ")}; otherwise they leave automatically.`,
-				// Roster persisted but ledger cleanup or handover registration failed: boss must see "members paused but the wrap-up has warnings"; never report failure falsely or skip the memory cleanup.
+				// Roster persisted but ledger cleanup or handover registration failed: boss must see "members fired but the wrap-up has warnings"; never report failure falsely or skip the memory cleanup.
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
@@ -825,19 +802,6 @@ export async function fireForHost(
 		await hooks.refreshSubordinateBindings(rebindNames);
 	}
 	return out;
-}
-
-export function recallsForHost(
-	host: RuntimeHost,
-): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
-	host.reload();
-	return recallsOf(host.team).map((entry) => ({
-		name: entry.name,
-		codename: entry.member.codename,
-		department: departmentOf(entry.member),
-		deadline: entry.deadline,
-		reason: entry.reason,
-	}));
 }
 
 /**
@@ -876,25 +840,22 @@ function queuedPoolTasksBlockingDepartment(
 }
 
 function queuedPoolTasksRefusalMessage(
-	action: "Dissolve" | "Suspend",
 	department: string,
 	blocked: ReadonlyArray<QueuedPoolTasksInDepartment>,
 ): string {
 	const total = blocked.reduce((sum, item) => sum + item.count, 0);
 	const detail = blocked.map((item) => `${item.pool}: ${item.count}`).join(", ");
-	const tail = action === "Dissolve" ? "dissolving" : "putting the department on temporary leave";
-	return `${action} rejected: department "${department}" still has ${total} queued unclaimed pool task(s) (${detail}); cancel or settle them before ${tail}.`;
+	return `Dissolve rejected: department "${department}" still has ${total} queued unclaimed pool task(s) (${detail}); cancel or settle them before dissolving.`;
 }
 
 /**
  * Undelivered-handover guard shared by the paths that dissolve an empty department (`dept dissolve` and the empty-department
- * branch of `/ordon dept suspend`): an empty department creates no recall snapshot, so its handover inbox would be orphaned
- * and later dropped by `clearOrphanedDepartmentHandovers`. Refuse until a manager handles the backlog.
+ * branch of `/ordon dept dissolve`): an empty department has no manager to process its handover inbox, so refuse until a
+ * manager handles the backlog.
  */
 function handoverBacklogRefusal(
 	host: RuntimeHost,
 	department: string,
-	action: "Dissolve" | "Suspend",
 ): { ok: false; message: string } | undefined {
 	let count = 0;
 	try {
@@ -902,13 +863,13 @@ function handoverBacklogRefusal(
 	} catch (error) {
 		return {
 			ok: false,
-			message: `${action} rejected: cannot read the handover book of "${department}" (${(error as Error).message})`,
+			message: `Dissolve rejected: cannot read the handover book of "${department}" (${(error as Error).message})`,
 		};
 	}
 	if (count === 0) return undefined;
 	return {
 		ok: false,
-		message: `${action} rejected: department "${department}" still has ${count} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
+		message: `Dissolve rejected: department "${department}" still has ${count} undelivered handover message(s) in handover.json; appoint a manager via dept({ action: "lead", department: "${department}", manager }) to handle them first.`,
 	};
 }
 
@@ -950,7 +911,7 @@ export async function dissolveEmptyDepartmentForHost(
 		const who = snapMembers.map((m) => `${m.codename}(${m.name})`).join("、");
 		return {
 			ok: false,
-			message: `Dissolve rejected: department "${department}" still has ${snapMembers.length} active member(s) (${who}). dept dissolve only allows dissolving empty shells; move members out first with dept({ action: "move", ... }) (or put them on temporary leave with fire); to put the whole department on leave, use /ordon dept suspend ${department}.`,
+			message: `Dissolve rejected: department "${department}" still has ${snapMembers.length} active member(s) (${who}). dept dissolve only allows dissolving empty shells; move members out first with dept({ action: "move", ... }) (or fire them); to dissolve an occupied department directly, use /ordon dept dissolve ${department}.`,
 		};
 	}
 	const snapChildren = childDepartments(host.team, department);
@@ -960,7 +921,7 @@ export async function dissolveEmptyDepartmentForHost(
 			message: `Dissolve rejected: department "${department}" still has ${snapChildren.length} sub-department(s) (${snapChildren.map((c) => c.name).join(", ")}); dissolve or handle them first.`,
 		};
 	}
-	const backlogRefusal = handoverBacklogRefusal(host, department, "Dissolve");
+	const backlogRefusal = handoverBacklogRefusal(host, department);
 	if (backlogRefusal) return backlogRefusal;
 	let snapQueuedPools: QueuedPoolTasksInDepartment[];
 	try {
@@ -969,7 +930,7 @@ export async function dissolveEmptyDepartmentForHost(
 		return { ok: false, message: `Dissolve rejected: cannot read the task ledger to check queued pool tasks (${(error as Error).message})` };
 	}
 	if (snapQueuedPools.length > 0) {
-		return { ok: false, message: queuedPoolTasksRefusalMessage("Dissolve", department, snapQueuedPools) };
+		return { ok: false, message: queuedPoolTasksRefusalMessage(department, snapQueuedPools) };
 	}
 
 	let cleanedWorktreeId: string | undefined;
@@ -1024,11 +985,11 @@ export async function dissolveEmptyDepartmentForHost(
 			if (liveChildren.length > 0) {
 				throw new Error(`Dissolve rejected: department "${target.name}" still has sub-departments (${liveChildren.map((c) => c.name).join(", ")})`);
 			}
-			const liveBacklog = handoverBacklogRefusal(host, target.name, "Dissolve");
+			const liveBacklog = handoverBacklogRefusal(host, target.name);
 			if (liveBacklog) throw new Error(liveBacklog.message);
 			const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, target.name);
 			if (liveQueuedPools.length > 0) {
-				throw new Error(queuedPoolTasksRefusalMessage("Dissolve", target.name, liveQueuedPools));
+				throw new Error(queuedPoolTasksRefusalMessage(target.name, liveQueuedPools));
 			}
 			dissolveDepartment(disk, target.name);
 		});
@@ -1037,7 +998,6 @@ export async function dissolveEmptyDepartmentForHost(
 	}
 
 	removeDepartmentBoard(host.paths, department);
-	removeDepartmentBoardSnapshot(host.paths, department);
 	if (actor !== "boss") host.markBossExternalStateChange();
 	host.broadcastMemberContexts(false);
 	host.onChange();
@@ -1051,7 +1011,7 @@ export async function dissolveEmptyDepartmentForHost(
 	};
 }
 
-export async function suspendDepartmentForHost(
+export async function dissolveDepartmentForHost(
 	host: RuntimeHost,
 	hooks: Pick<RecallHooks, "teamBindingMap" | "refreshDissolvedChildDepartments">,
 	department: string,
@@ -1072,20 +1032,16 @@ export async function suspendDepartmentForHost(
 	try {
 		snapQueuedPools = queuedPoolTasksBlockingDepartment(host, host.team, dept.name);
 	} catch (error) {
-		return { ok: false, message: `Suspend rejected: cannot read the task ledger to check queued pool tasks (${(error as Error).message})` };
+		return { ok: false, message: `Dissolve rejected: cannot read the task ledger to check queued pool tasks (${(error as Error).message})` };
 	}
 	if (snapQueuedPools.length > 0) {
-		return { ok: false, message: queuedPoolTasksRefusalMessage("Suspend", dept.name, snapQueuedPools) };
+		return { ok: false, message: queuedPoolTasksRefusalMessage(dept.name, snapQueuedPools) };
 	}
 	const names = membersOf(host.team, department).map((member) => member.name);
 	if (names.length === 0) {
-		// An empty department leaves no recall snapshot behind, so its handover inbox would be orphaned: apply the same
-		// undelivered-handover guard as `dept dissolve` instead of silently dropping the messages.
-		const snapBacklogRefusal = handoverBacklogRefusal(host, dept.name, "Suspend");
+		const snapBacklogRefusal = handoverBacklogRefusal(host, dept.name);
 		if (snapBacklogRefusal) return snapBacklogRefusal;
-		// This outer "is it empty" judgement comes from the snapshot at `reload()`. Concurrently someone may have just put people into this department,
-		// created or dissolved it — a direct `save()` is judged stale by `mergeTeam` and overwritten with the disk version (the department comes back
-		// together with its `dissolvedDep` mark) while the receipt still reports success. So re-read and re-confirm emptiness inside the lock.
+		// This outer "is it empty" judgement comes from the snapshot at `reload()`. Re-read and re-confirm emptiness inside the lock.
 		let beforeBindings = new Map<string, string>();
 		let promotedChildDepartments: string[] = [];
 		try {
@@ -1097,12 +1053,12 @@ export async function suspendDepartmentForHost(
 				if (membersOf(disk, department).length !== 0) {
 					throw new Error(`Roster of "${department}" was just changed concurrently (it already has members); this dissolve did not run, please re-confirm the roster`);
 				}
-				const liveBacklog = handoverBacklogRefusal(host, department, "Suspend");
+				const liveBacklog = handoverBacklogRefusal(host, department);
 				if (liveBacklog) throw new Error(liveBacklog.message);
 				promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 				const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, department);
 				if (liveQueuedPools.length > 0) {
-					throw new Error(queuedPoolTasksRefusalMessage("Suspend", department, liveQueuedPools));
+					throw new Error(queuedPoolTasksRefusalMessage(department, liveQueuedPools));
 				}
 				dissolveDepartment(disk, department);
 			});
@@ -1111,7 +1067,6 @@ export async function suspendDepartmentForHost(
 		}
 		await hooks.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
 		removeDepartmentBoard(host.paths, department);
-		removeDepartmentBoardSnapshot(host.paths, department);
 		host.onChange();
 		const worktreeNotice = dissolvedWorktreeNotice(host, department);
 		return {
@@ -1121,14 +1076,13 @@ export async function suspendDepartmentForHost(
 		};
 	}
 	const firedAt = Date.now();
-	const deadline = firedAt + RECALL_WINDOW_MS;
 	// Like fire: concurrent changes during the stop are all stopped by "in-lock re-read + generation re-validation".
 	const generations = names.map((name) => ({ name, generation: host.team.members[name]?.generation ?? 1 }));
 	const archives = names.map((name) => {
 		const member = host.team.members[name];
 		if (!member) throw new Error(`unknown member: ${name}`);
 		// Compute only, never write: as with fire, persisting happens in the finish callback.
-		return collectArchiveForHost(host, member, "suspend", firedAt, deadline);
+		return collectArchiveForHost(host, member, "dissolve", firedAt);
 	});
 	let beforeBindings = new Map<string, string>();
 	let promotedChildDepartments: string[] = [];
@@ -1151,20 +1105,12 @@ export async function suspendDepartmentForHost(
 			// Like fire: ledger cleanup happens in afterSave (in-lock, after `saveTeamNow`).
 			const deptRec = disk.departments.find((entry) => entry.name === department);
 			manager = deptRec?.manager;
-			const deptTemp = deptRec?.temporary === true;
 			const liveQueuedPools = queuedPoolTasksBlockingDepartment(host, disk, department);
 			if (liveQueuedPools.length > 0) {
-				throw new Error(queuedPoolTasksRefusalMessage("Suspend", department, liveQueuedPools));
+				throw new Error(queuedPoolTasksRefusalMessage(department, liveQueuedPools));
 			}
 			promotedChildDepartments = childDepartments(disk, department).map((child) => child.name);
 			fired = fireMembers(disk, host.paths, names);
-			for (const member of fired) {
-				addRecall(disk, member, "suspend", {
-					now: firedAt,
-					windowMs: RECALL_WINDOW_MS,
-					...(deptTemp ? { departmentTemporary: true } : {}),
-				});
-			}
 			dissolveDepartment(disk, department);
 		}, () => {
 			removedStopped = clearStoppedLedgerForHost(host, stopped, assigned);
@@ -1180,7 +1126,7 @@ export async function suspendDepartmentForHost(
 				host.paths,
 				department,
 				flushArchivesForHost(host, archives),
-				note || "department dissolved; all members on temporary leave",
+				note || "department dissolved; all members fired and archived",
 				{ board: boardRead.warning ?? boardContent },
 			);
 		} catch (error) {
@@ -1188,17 +1134,8 @@ export async function suspendDepartmentForHost(
 			// (handover barrier, tracker drop, context broadcast) and the waiter notification must still run.
 			postCommitWarnings.push(`failed to write department archive: ${(error as Error).message}`);
 		}
-		try {
-			if (boardContent.trim()) {
-				saveDepartmentBoardSnapshot(host.paths, department, boardContent, deadline);
-			} else {
-				removeDepartmentBoardSnapshot(host.paths, department);
-			}
-		} catch (error) {
-			postCommitWarnings.push(`failed to persist department board snapshot: ${(error as Error).message}`);
-		}
 		if (boardRead.warning) {
-			// When the board is unreadable (permission denied / error placeholder), never store the warning text as the recall snapshot, and never delete the original file and lose manual recovery.
+			// When the board is unreadable (permission denied / error placeholder), never delete the original file and lose manual recovery.
 			postCommitWarnings.push(boardRead.warning);
 		} else {
 			removeDepartmentBoard(host.paths, department);
@@ -1242,16 +1179,14 @@ export async function suspendDepartmentForHost(
 			ok: true,
 			targets,
 			message: [
-				`Dissolved "${department}"; ${list} put on temporary leave together (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+				`Dissolved "${department}"; fired ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
 				...(archive ? [`Archived: ${archive}`] : []),
-				`Whole department can be recalled within ${Math.round(RECALL_WINDOW_MS / 60000)} min: /ordon recall --dept ${department}; otherwise members leave automatically.`,
 				...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
 			messageZh: [
-				`已解散「${department}」，${list} 一起暂离（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
+				`已解散「${department}」，已解雇 ${list}（停掉在跑的活${stopped.size ? `，取消 ${stopped.size} 条任务` : ""}）`,
 				...(archive ? [`归档：${archive}`] : []),
-				`${Math.round(RECALL_WINDOW_MS / 60000)} 分钟内可整部门召回：/ordon recall --dept ${department}；逾期自动离职。`,
 				...(cleanup ? [`⚠ 账本清理未完成（花名册已生效，晚到/残留的工单可能仍挂在账本里）：${cleanup.message}`] : []),
 				...postCommitWarnings.map((w) => `⚠ ${w}`),
 			].join("\n"),
@@ -1260,188 +1195,4 @@ export async function suspendDepartmentForHost(
 	}).catch((error: Error) => ({ ok: false, message: error.message }));
 	if (out.ok) await hooks.refreshDissolvedChildDepartments(promotedChildDepartments, beforeBindings);
 	return out;
-}
-
-/**
- * `recall()`'s in-lock commit: isomorphic to `commitRosterChange` (re-read the latest roster inside the lock, sync memory outside it),
- * but the **persist timing is left to `apply`**.
- *
- * Two kinds of recall outcome must be persisted together with the same disk copy read: really putting members back, and "the recall did not succeed
- * but an overdue record was cleaned". So it cannot reuse `commitRosterChange`'s unconditional `saveTeamNow` after `apply`,
- * nor can overdue cleanup be left outside the lock for a separate `save()` — that is exactly the window swallowed in reverse by `mergeTeam`'s stale merge.
- *
- * An `apply` error abandons the whole call (nothing written inside the lock); memory is not synced outside it; **only** synchronous code may run inside the lock.
- */
-function commitRecall(host: RuntimeHost, apply: (disk: Team) => void, warnings?: string[]): void {
-	const paths = host.paths;
-	const next = withStateLock(paths, () => {
-		const disk = loadTeam(paths, warnings);
-		apply(disk);
-		return disk;
-	});
-	Object.assign(host.team, next);
-	host.markRosterSaved();
-}
-
-export async function recallForHost(
-	host: RuntimeHost,
-	hooks: Pick<
-		RecallHooks,
-		"teamBindingMap" | "changedBindingNames" | "refreshSubordinateBindings" | "deliverHandover" | "handoverSummary"
-	>,
-	target: string,
-	options: { department?: boolean } = {},
-): Promise<{
-	ok: boolean;
-	message: string;
-	/** The original Chinese receipt text before migration (CLI human-visible side only; the model side strips it via `stripMessageZh`). */
-	messageZh?: string;
-}> {
-	host.reload();
-	const paths = host.paths;
-	const maxTeamSize = host.config.maxTeamSize;
-	let failure: string | undefined;
-	const restored: Member[] = [];
-	const revivedDepartments: string[] = [];
-	const recallStartedAt = Date.now();
-	let beforeBindings = new Map<string, string>();
-	const warnings: string[] = [];
-	try {
-		commitRecall(host, (disk) => {
-			// Overdue cleanup, budget check, putting members back, session-file recompute and persisting are all done inside the same lock against the same latest roster:
-			// changing memory and then `save()` would take the stale merge, and the tombstone on disk would delete just-recalled members in reverse.
-			const expired = expireRecalls(disk);
-			const departmentTarget = target.trim();
-			const wanted = options.department
-				? recallsOf(disk).filter((entry) => departmentOf(entry.member) === departmentTarget)
-				: recallsOf(disk).filter((entry) => entry.name === target || entry.member.codename === target);
-			if (wanted.length === 0) {
-				const why =
-					expired.length > 0
-						? ` (the ${Math.round(RECALL_WINDOW_MS / 60000)} min recall window has passed for ${expired.map((e) => e.name).join(", ")}; they left automatically)`
-						: "";
-				failure = `No member to recall "${target}"${why}`;
-				// Overdue archiving is itself a real change: it must be persisted even when this recall failed (existing behavior).
-				if (expired.length > 0) saveTeamNow(paths, disk);
-				return;
-			}
-			const active = Object.keys(disk.members).length;
-			if (active + wanted.length > maxTeamSize) {
-				failure = `Recall would exceed the hard active limit ${maxTeamSize} (currently ${active}, recalling ${wanted.length})`;
-				if (expired.length > 0) saveTeamNow(paths, disk);
-				return;
-			}
-			if (options.department) {
-				const names = [...new Set(wanted.map((entry) => departmentOf(entry.member)).filter(Boolean))];
-				for (const name of names) {
-					reviveDepartment(disk, name);
-					if (!disk.departments.some((dept) => dept.name === name)) {
-						const isTempDept = wanted.some(
-							(entry) => departmentOf(entry.member) === name && entry.departmentTemporary === true,
-						);
-						disk.departments.push({ name, manager: "", members: [], ...(isTempDept ? { temporary: true } : {}) });
-						revivedDepartments.push(name);
-					}
-				}
-			}
-			beforeBindings = hooks.teamBindingMap(disk);
-			const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
-			for (const entry of ordered) {
-				// Legacy temporary-department recall snapshots may omit the member's `temporary` flag (the recall entry
-				// carries `departmentTemporary: true` instead): normalize them so whole-department recall still restores
-				// into a recreated temporary department while direct recall of a non-temporary snapshot stays refused.
-				const dept = entry.member.department ? departmentBy(disk, entry.member.department) : undefined;
-				if (options.department && dept?.temporary && entry.departmentTemporary === true && entry.member.temporary !== true) {
-					entry.member = { ...entry.member, temporary: true };
-				}
-				restored.push(restoreMember(disk, entry));
-			}
-			// A manual recall revives the member/department explicitly: a stale hold marker from before the leave must not purge it on the next sweep.
-			for (const member of restored) {
-				delete member.autoReleasePending;
-				const dept = member.department ? departmentBy(disk, member.department) : undefined;
-				if (dept?.autoReleasePending) delete dept.autoReleasePending;
-			}
-			// The restore turn and the post-restart load must use the same session file: apply the same normalization
-			// (including legacy `sessions/...` adoption, ambiguous/escape refusal and the fail-closed unavailable marker)
-			// to the copy about to be written, otherwise a legacy recall snapshot points at a fresh empty canonical file
-			// while its old transcript stays orphaned.
-			for (const member of restored) {
-				normalizeMemberSessionFile(disk, paths, member, { warnings });
-			}
-			saveTeamNow(paths, disk);
-		}, warnings);
-	} catch (error) {
-		return { ok: false, message: (error as Error).message };
-	}
-	for (const warning of warnings) host.onWarning(warning);
-	if (failure) return { ok: false, message: failure };
-	// For whole-department recall of a department just restored, restore the original department board from the pause snapshot (before wire / broadcastMemberContexts, so members see it immediately).
-	for (const name of revivedDepartments) {
-		const existingBoard = readDepartmentBoardResult(paths, name);
-		if (existingBoard.warning || existingBoard.text.trim()) continue;
-		const snapshot = takeDepartmentBoardSnapshot(paths, name, recallStartedAt);
-		if (snapshot !== undefined) writeDepartmentBoard(paths, name, snapshot);
-	}
-	for (const member of restored) {
-		host.wire(member);
-		host.tracker.markAlive(member.name);
-		host.tracker.hydrateMember(member);
-	}
-	if (restored.length > 0) {
-		host.emitViz({
-			kind: "roster_event",
-			action: "recalled",
-			names: restored.map((m) => m.name),
-			actor: "boss",
-			actorLabel: "boss",
-			details: restored.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-		});
-		host.broadcastMemberContexts(false);
-	}
-	host.onChange();
-	const who = restored.map((m) => `${m.codename}(${m.name})`).join("、");
-	const direct = restored.filter((m) => !m.department).map((m) => m.codename);
-	const depts = [...new Set(restored.map((m) => m.department).filter(Boolean))] as string[];
-	const hints: string[] = [];
-	const hintsZh: string[] = [];
-	for (const name of depts) {
-		const dept = host.team.departments.find((d) => d.name === name);
-		if (dept && !dept.manager) {
-			hints.push(`"${name}" has no manager yet: /ordon dept lead ${name} <member>`);
-			hintsZh.push(`「${name}」还没有部长：/ordon dept lead ${name} <成员>`);
-		}
-	}
-	const head =
-		direct.length > 0
-			? `Recalled ${who} (original codename and session; original department not restored, now boss direct)`
-			: `Recalled ${who} (original department, codename and session restored)`;
-	const headZh =
-		direct.length > 0
-			? `已召回 ${who}（原代号、原会话；原部门未恢复，现在直属 boss）`
-			: `已召回 ${who}（恢复原部门、原代号、原会话）`;
-	for (const member of restored) {
-		if (member.role !== "manager" || !member.department) continue;
-		const dept = host.team.departments.find((d) => d.name === member.department);
-		if (!dept || dept.manager !== member.name) continue;
-		await host.reconcileHomeBinding(member.name);
-		const delivered = await hooks.deliverHandover(dept.name);
-		const summary = hooks.handoverSummary(dept.name, delivered);
-		if (summary) {
-			hints.push(`「${dept.name}」${summary}`);
-			hintsZh.push(`「${dept.name}」${summary}`);
-		}
-	}
-	if (restored.length > 0) {
-		const recalledDepartments = [...new Set(restored.map((member) => member.department).filter(Boolean))] as string[];
-		await hooks.refreshSubordinateBindings(
-			hooks.changedBindingNames(
-				recalledDepartments,
-				beforeBindings,
-				restored.map((member) => member.name),
-			),
-		);
-		host.reconcileDependentTasks();
-	}
-	return { ok: true, message: [head, ...hints].join("\n"), messageZh: [headZh, ...hintsZh].join("\n") };
 }

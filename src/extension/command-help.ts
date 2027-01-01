@@ -183,20 +183,16 @@ const HELP_ENTRIES = {
 	},
 	fire: {
 		group: "team",
-		summary: h("Suspend or fire the given members (recallable within 30 minutes)", "暂离/解雇指定成员（30 分钟内可召回）"),
+		summary: h("Permanently fire the given members and archive their scene", "永久解雇指定成员并归档现场"),
 		usage: [h("/ordon fire <name> [name ...]", "/ordon fire <name> [name ...]")],
 		details: [
 			h(
-				"Stops the target members' current work, archives their scene and removes them from the active roster.",
-				"停止目标成员当前工作并将其现场归档，移出在岗花名册。",
+				"Stops the target members' current work, writes their departure archive, and permanently removes them from the active roster.",
+				"停止目标成员当前工作、写入离职归档，并将其永久移出在岗花名册。",
 			),
 			h(
-				"Within 30 minutes `/ordon recall <name>` restores them as-is; after that they are archived as departed.",
-				"30 分钟内可用 `/ordon recall <name>` 原样召回；超时自动归档离职。",
-			),
-			h(
-				"Unknown switches (e.g. `--force`) are rejected on the spot with zero side effects instead of being silently treated as a plain suspend.",
-				"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用，不会静默当成普通暂离。",
+				"Unknown switches (e.g. `--force`) are rejected on the spot with zero side effects.",
+				"不接受任何开关（如 `--force`）：写了未知开关会当场拒绝且零副作用。",
 			),
 			h(
 				'Member codenames containing spaces must be quoted (e.g. `/ordon fire "Ada Lovelace"`); an unquoted spelling that could also be read as multiple members is refused with a hint to quote it or use the internal id, so nothing is fired by mistake.',
@@ -207,7 +203,7 @@ const HELP_ENTRIES = {
 	},
 	dept: {
 		group: "team",
-		summary: h("Manage multi-level department trees (list, create, move members, appoint leads, suspend a department)", "管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离）"),
+		summary: h("Manage multi-level department trees (list, create, move members, appoint leads, dissolve a department)", "管理多级树形部门（列表、建部/子部门、调人、补任部长、解散部门）"),
 		usage: [
 			h(
 				"/ordon dept                                          list every department and boss-direct member as a tree",
@@ -226,8 +222,8 @@ const HELP_ENTRIES = {
 				"/ordon dept lead <部门名> <成员名>                    部长空缺时补任或更换部门部长",
 			),
 			h(
-				"/ordon dept suspend <department> [note]                   put a whole department on temporary leave (every member steps away and can be recalled within 30 minutes; a department with no members is permanently dissolved instead)",
-				"/ordon dept suspend <部门名> [说明]                     整部门暂离（成员一起暂离，30 分钟内可整部门召回；没有成员的部门会直接解散，不可召回）",
+				"/ordon dept dissolve <department> [note]                  permanently dissolve a department (stops and fires any members, archives their workspaces, and deletes its board)",
+				"/ordon dept dissolve <部门名> [说明]                    永久解散部门（停止并解雇全部成员、归档现场并删除部门看板）",
 			),
 		],
 		details: [
@@ -244,12 +240,12 @@ const HELP_ENTRIES = {
 				'含空格的成员代号同样必须加引号（如 `/ordon dept move 研发部 "Ada Lovelace"`）；未加引号且可能被读成单个成员或多个成员的写法会被拒绝，并提示加引号或改用内部成员 ID。',
 			),
 			h(
-				"`/ordon dept suspend` is temporary whole-department leave; a department with no members cannot be put on leave, so the CLI dissolves it permanently instead (no recall; its department board is deleted). The CLI has no `dissolve` subcommand: the model-side boss/manager `dept({ action: \"dissolve\" })` also retires empty shells, and additionally refuses any with sub-departments, pending handover or unmerged worktrees.",
-				"`/ordon dept suspend` 是整部门暂离；没有成员的部门无法暂离，CLI 会直接永久解散它（不可召回，部门看板会被删除）。CLI 没有 `dissolve` 子命令：模型侧 boss/部长用 `dept({ action: \"dissolve\" })` 也能退掉空壳部门，并额外拒绝仍有子部门、待交接积压或未合入工作树的部门。",
+				"`/ordon dept dissolve` permanently dissolves either an empty or occupied department (stopping and firing its members, archiving their scene, and deleting its board). The model-side boss/manager `dept({ action: \"dissolve\" })` tool retires only empty shells and refuses any with active members, sub-departments, pending handover, or unmerged worktrees.",
+				"`/ordon dept dissolve` 会永久解散空部门或有成员的部门（停止并解雇成员、归档现场、删除部门看板）。模型侧 boss/部长用的 `dept({ action: \"dissolve\" })` 工具仅解散空壳部门，会拒绝仍有成员、子部门、待交接积压或未合入工作树的部门。",
 			),
 			h(
-				"Suspending a department that still has sub-departments re-parents them to the nearest surviving parent; a later recall brings members back but does not restore the original hierarchy.",
-				"暂离仍有子部门的部门时，子部门会上挂到最近的上级部门；后续召回只恢复成员，不恢复原层级。",
+				"Dissolving a department that still has sub-departments re-parents them to the nearest surviving parent.",
+				"解散仍有子部门的部门时，子部门会上挂到最近的上级部门。",
 			),
 			h(
 				"After department changes the affected members' identity and staffing blocks are refreshed with silent notifications; while a lead seat is vacant receipts and reports go to the handover ledger and are delivered in order once a lead is appointed.",
@@ -260,24 +256,8 @@ const HELP_ENTRIES = {
 			h("/ordon dept new 研发部 w1", "/ordon dept new 研发部 w1"),
 			h("/ordon dept new 平台组 w2 --parent 研发部", "/ordon dept new 平台组 w2 --parent 研发部"),
 			h("/ordon dept move 平台组 w3 w4", "/ordon dept move 平台组 w3 w4"),
-			h('/ordon dept suspend "AI 平台部" phase closed', '/ordon dept suspend "AI 平台部" 阶段任务已结案'),
+			h('/ordon dept dissolve "AI 平台部" phase closed', '/ordon dept dissolve "AI 平台部" 阶段任务已结案'),
 		],
-	},
-	recall: {
-		group: "team",
-		summary: h("Show the recall list, or recall suspended members / a whole department", "查看待召回名单，或召回暂离成员/整部门"),
-		usage: [
-			h("/ordon recall                          list recallable members within the 30-minute window", "/ordon recall                          查看 30 分钟窗口内可召回名单"),
-			h("/ordon recall <name|codename>           recall a single suspended member", "/ordon recall <name|代号>               召回单个暂离成员"),
-			h('/ordon recall --dept <department>          recall a whole department (also --dept="<name with spaces>")', "/ordon recall --dept <部门名>           整部门召回（支持 --dept=\"带空格名\"）"),
-		],
-		details: [
-			h(
-				"Recall is only bounded by the active headcount cap and needs no new approval; a member recalled on its own temporarily reports to boss while its department is still gone.",
-				"召回仅受在岗硬上限约束，免重新审批；单独召回时若原部门未恢复则暂归直属 boss。",
-			),
-		],
-		examples: [h("/ordon recall", "/ordon recall"), h("/ordon recall w1", "/ordon recall w1"), h('/ordon recall --dept "AI 平台部"', '/ordon recall --dept "AI 平台部"')],
 	},
 	pause: {
 		group: "tasks",

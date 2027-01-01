@@ -1,7 +1,6 @@
 import { expect, it } from "vitest";
 import { actingVacantDeptsOf } from "../../src/rack/member-tasks.js";
-import { addRecall, cloneTeam, dissolveDepartment, expireRecalls, fireMembers, hireMembers, loadTeam, mergeTeam, restoreMember, saveTeam, validateHireMembers } from "../../src/team/team.js";
-import type { RecallEntry, Team } from "../../src/team/types.js";
+import { cloneTeam, dissolveDepartment, fireMembers, hireMembers, loadTeam, mergeTeam, saveTeam, validateHireMembers } from "../../src/team/team.js";
 import { ViewFeed } from "../../src/tui/view/index.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
 import { freshProject, trackRuntime } from "../helpers/fixture.js";
@@ -90,49 +89,33 @@ it("prototype keys: mergeTeam keeps an older member whose name is inherited from
 	expect(merged.members.toString, "no inherited key may leak into the merged roster").toBe(undefined);
 });
 
-it("prototype keys: mergeTeam returns null-prototype revival and dissolve tables even when the newer snapshot is plain", () => {
+it("prototype keys: mergeTeam returns null-prototype archive and dissolve tables even when the newer snapshot is plain", () => {
 	const { paths, team } = freshProject("proto-merge-marks");
 	hireMembers(team, paths, [{ name: "constructor", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const older = loadTeam(paths);
 	const memory = loadTeam(paths);
 	// A pre-fix in-memory snapshot: the marker tables were rebuilt with object spreads, so their prototype is `Object.prototype`.
-	memory.revived = { constructor: Date.now() } as Record<string, number>;
+	memory.archived = { constructor: Date.now() } as Record<string, number>;
 	memory.dissolvedDep = { toString: Date.now() } as Record<string, number>;
 	memory.revision = (older.revision ?? 0) + 1;
 	const merged = mergeTeam(memory, older);
-	expect(merged.revived, "the revival table must survive the merge").toBeTruthy();
-	expect(isLiteralNullPrototype(merged.revived), "mergeTeam must hand back a null-prototype revival table").toBe(true);
+	expect(merged.archived, "the archived table must survive the merge").toBeTruthy();
+	expect(isLiteralNullPrototype(merged.archived), "mergeTeam must hand back a null-prototype archived table").toBe(true);
 	expect(isLiteralNullPrototype(merged.dissolvedDep), "mergeTeam must hand back a null-prototype dissolve table").toBe(true);
-	expect(merged.revived!.valueOf, "an unhired name must not read as revived through the prototype chain").toBe(undefined);
-	expect(Object.getOwnPropertyNames(merged.revived), "only the revived name may be present").toEqual(["constructor"]);
+	expect(merged.archived!.valueOf, "an unhired name must not read as archived through the prototype chain").toBe(undefined);
+	expect(Object.getOwnPropertyNames(merged.archived), "only the archived name may be present").toEqual(["constructor"]);
 });
 
-it("prototype keys: the recall sweep and dissolve marker keep null-prototype tables", () => {
-	const { paths, team } = freshProject("proto-recall");
+it("prototype keys: fire and dissolve marker keep null-prototype tables", () => {
+	const { paths, team } = freshProject("proto-fire-dissolve");
 	hireMembers(team, paths, [{ name: "constructor", role: "worker", department: "" }, { name: "isPrototypeOf", role: "worker", department: "" }]);
-	const fired = fireMembers(team, paths, ["constructor"]);
-	const entry = addRecall(team, fired[0]!, "fire");
-	expireRecalls(team, entry.deadline + 1);
-	expect(Object.getOwnPropertyNames(team.archived ?? {}), "only the expired name may be archived").toEqual(["constructor"]);
-	expect(isLiteralNullPrototype(team.archived), "expireRecalls must not spread the archive table back to Object.prototype").toBe(true);
+	fireMembers(team, paths, ["constructor"]);
+	expect(Object.getOwnPropertyNames(team.archived ?? {}), "only the fired name may be archived").toEqual(["constructor"]);
+	expect(isLiteralNullPrototype(team.archived), "fireMember must not spread the archive table back to Object.prototype").toBe(true);
 	dissolveDepartment(team, "constructor");
 	expect(isLiteralNullPrototype(team.dissolvedDep), "dissolveDepartment must keep the dissolve table null-prototype").toBe(true);
 	expect(lookup(team.dissolvedDep!, "toString"), "an undissolved prototype-key department must not read as dissolved").toBe(undefined);
-});
-
-it("prototype keys: restoreMember does not mistake an inherited member for an active one", () => {
-	const { paths, team } = freshProject("proto-recall-restore");
-	hireMembers(team, paths, [{ name: "propertyIsEnumerable", role: "worker", department: "" }]);
-	const fired = fireMembers(team, paths, ["propertyIsEnumerable"]);
-	const entry: RecallEntry = addRecall(team, fired[0]!, "fire");
-	// A snapshot whose member table lost the null prototype (the shape a pre-fix in-memory roster had after a clone).
-	const plain: Team = { ...team, members: { ...team.members } };
-	expect(plain.members.valueOf, "the fixture must really be a plain table").toBeTypeOf("function");
-	expect(plain.members.constructor, "the inherited lookup must be observable").toBeTypeOf("function");
-	const restored = restoreMember(plain, entry);
-	expect(restored.name, "recall must succeed instead of throwing 'member already active'").toBe("propertyIsEnumerable");
-	expect(lookup(plain.members, "propertyIsEnumerable")!.generation, "the recalled member keeps its generation").toBe(1);
 });
 
 it("prototype keys: a real runtime admits a prototype-key name into a fresh team directly, and persists it", async () => {

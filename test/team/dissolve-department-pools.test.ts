@@ -198,16 +198,12 @@ describe("Department dissolution cleans up its pools", () => {
 		});
 		expect(created.ok, created.message).toBe(true);
 
-		const suspended = await rt.suspendDepartment("qa", "pause");
-		expect(suspended.ok, suspended.message).toBe(true);
+		const dissolvedDept = await rt.dissolveDepartment("qa", "pause");
+		expect(dissolvedDept.ok, dissolvedDept.message).toBe(true);
 
 		const after = loadTeam(rt.paths);
 		expect(departmentBy(after, "qa")).toBeUndefined();
-		expect(after.pools ?? [], "the suspended (dissolved) department's pools must be removed").toEqual([]);
-		expect(
-			(after.recalls ?? []).every((entry) => entry.member.pool === undefined),
-			"recall snapshots must not keep a dangling pool pointer",
-		).toBe(true);
+		expect(after.pools ?? [], "the dissolved department's pools must be removed").toEqual([]);
 		expect(validateNewPoolName(after, "qapool").ok, "the pool name must be reusable").toBe(true);
 
 		const reuse = await rt.hire([{ name: "w_reuse", codename: "Reese", role: "worker", department: "" }]);
@@ -245,8 +241,8 @@ describe("Department dissolution cleans up its pools", () => {
 		const moved = await rt.moveMembers("", ["m1", "w1"]);
 		expect(moved.ok, moved.message).toBe(true);
 
-		const suspended = await rt.suspendDepartment("idle", "empty");
-		expect(suspended.ok, suspended.message).toBe(true);
+		const dissolved = await rt.dissolveDepartment("idle", "empty");
+		expect(dissolved.ok, dissolved.message).toBe(true);
 		const after = loadTeam(rt.paths);
 		expect(departmentBy(after, "idle")).toBeUndefined();
 		expect(after.pools ?? []).toEqual([]);
@@ -318,8 +314,8 @@ describe("Department dissolution cleans up its pools", () => {
 		const t2 = await rt.createTask("opspool", "Pool task 2", "m1", undefined, { readOnly: true });
 		expect(t2.waitingPool, "the second pool task must wait in the pool queue").toBe(true);
 
-		const refused = await rt.suspendDepartment("ops", "pause");
-		expect(refused.ok, "suspend must refuse while the department pool has queued unclaimed tasks").toBe(false);
+		const refused = await rt.dissolveDepartment("ops", "pause");
+		expect(refused.ok, "dissolve must refuse while the department pool has queued unclaimed tasks").toBe(false);
 		expect(refused.message).toContain("queued unclaimed pool task");
 		expect(refused.message).toContain("opspool");
 		const mid = loadTeam(rt.paths);
@@ -330,8 +326,8 @@ describe("Department dissolution cleans up its pools", () => {
 
 		const cancelled = await rt.finishTask("boss", t2.taskId, { outcome: "cancelled" });
 		expect(cancelled.ok, cancelled.message).toBe(true);
-		const suspended = await rt.suspendDepartment("ops", "pause");
-		expect(suspended.ok, suspended.message).toBe(true);
+		const dissolved = await rt.dissolveDepartment("ops", "pause");
+		expect(dissolved.ok, dissolved.message).toBe(true);
 		const after = loadTeam(rt.paths);
 		expect(departmentBy(after, "ops")).toBeUndefined();
 		expect(poolBy(after, "opspool")).toBeUndefined();

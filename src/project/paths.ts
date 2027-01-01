@@ -112,7 +112,7 @@ export interface OrdonPaths {
 	tokenTrace: string;
 	/** Hire approval requests waiting for the user (used for the first team build; kept across sessions and restarts) */
 	approval: string;
-	/** Archive of suspensions (fire/department dissolution): pending handover content and recall deadlines live here */
+	/** Departure archive (fire / department dissolution): handover summaries live here */
 	archive: string;
 }
 
@@ -795,7 +795,6 @@ function readRecordedRoster(
 		const raw = JSON.parse(teamText) as {
 			departments?: ReadonlyArray<{ name?: unknown }>;
 			members?: Record<string, unknown>;
-			recalls?: ReadonlyArray<unknown>;
 		};
 		const departmentNames = Array.isArray(raw?.departments)
 			? new Set(
@@ -807,15 +806,14 @@ function readRecordedRoster(
 		// Mirror `loadTeam`'s roster normalization without importing the team layer: `migrateDirect()` maps the
 		// legacy default-department aliases to boss-direct, and `alignDepartments()` detaches members whose
 		// department card is missing from the roster.
-		const normalizeDepartment = (value: unknown, isRecall = false): string => {
+		const normalizeDepartment = (value: unknown): string => {
 			const department = typeof value === "string" ? value.trim() : "";
 			if (!department || LEGACY_DIRECT_DEPARTMENTS.has(department)) return "";
-			// `alignDepartments` only detaches active members; recall snapshots keep their department until recalled.
-			return isRecall || departmentNames === undefined || departmentNames.has(department) ? department : "";
+			return departmentNames === undefined || departmentNames.has(department) ? department : "";
 		};
 		// Mirror `checkMember` validity and role defaults so the roster view matches what `loadTeam` actually keeps:
 		// missing role and legacy `role: "boss"` both become `worker`; invalid records are skipped entirely.
-		const normalizeRosterMember = (key: string, value: unknown, isRecall = false): NormalizedRosterMember | undefined => {
+		const normalizeRosterMember = (key: string, value: unknown): NormalizedRosterMember | undefined => {
 			if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 			const record = value as Record<string, unknown>;
 			if (typeof record.name !== "string" || !record.name || record.name !== key) return undefined;
@@ -844,10 +842,7 @@ function readRecordedRoster(
 			else return undefined;
 			const generation = record.generation === undefined ? 1 : record.generation;
 			if (typeof generation !== "number" || !Number.isInteger(generation) || generation < 1) return undefined;
-			const legacyDirect = LEGACY_DIRECT_DEPARTMENTS.has(rawDepartment);
-			const department = normalizeDepartment(rawDepartment, isRecall);
-			// `migrateDirect()` demotes recalled managers left on the legacy default department so boss-direct never holds one.
-			if (isRecall && legacyDirect && role === "manager") role = "worker";
+			const department = normalizeDepartment(rawDepartment);
 			return {
 				name: record.name,
 				codename: record.codename,
@@ -857,13 +852,6 @@ function readRecordedRoster(
 				sessionFile: typeof record.sessionFile === "string" ? record.sessionFile : "",
 				hiredAt: typeof record.hiredAt === "string" ? record.hiredAt : "",
 			};
-		};
-		const validRecallEntry = (value: unknown): { name: string; member: unknown } | undefined => {
-			if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-			const entry = value as Record<string, unknown>;
-			if (typeof entry.name !== "string" || !entry.name) return undefined;
-			if (typeof entry.firedAt !== "number" || typeof entry.deadline !== "number") return undefined;
-			return { name: entry.name, member: entry.member };
 		};
 		const buildOwners = (): SessionOwners | undefined => {
 			if (!raw || typeof raw !== "object" || !raw.members || typeof raw.members !== "object" || Array.isArray(raw.members)) return undefined;
@@ -888,21 +876,11 @@ function readRecordedRoster(
 				}
 				return clean;
 			};
-			const recalls: Array<{ name: string; member: SessionOwners["members"][string] }> = [];
-			if (Array.isArray(raw.recalls)) {
-				for (const value of raw.recalls) {
-					const entry = validRecallEntry(value);
-					if (!entry) continue;
-					const member = normalizeRosterMember(entry.name, entry.member, true);
-					if (member) recalls.push({ name: entry.name, member });
-				}
-			}
 			const retired = numericMap("retired");
 			const tombstones = numericMap("tombstones");
 			return {
 				members,
 				...(retired ? { retired } : {}),
-				...(recalls.length > 0 ? { recalls } : {}),
 				...(tombstones ? { tombstones } : {}),
 			};
 		};
@@ -910,7 +888,6 @@ function readRecordedRoster(
 		if (!owners) return undefined;
 		const ordered: NormalizedRosterMember[] = [];
 		for (const member of Object.values(owners.members)) ordered.push(member as NormalizedRosterMember);
-		for (const entry of owners.recalls ?? []) ordered.push(entry.member as NormalizedRosterMember);
 		const contestedRecordedDirs = new Set<string>();
 		const recordedClaimants = new Map<string, Set<string>>();
 		const noteClaimant = (who: string, sessionFilePath: string | undefined): void => {
@@ -937,10 +914,6 @@ function readRecordedRoster(
 function findRecordedTarget(owners: SessionOwners, name: string, generation: number) {
 	const active = Object.hasOwn(owners.members, name) ? owners.members[name] : undefined;
 	if (active && (active.generation ?? 1) === generation) return active;
-	for (const entry of owners.recalls ?? []) {
-		if (entry.name !== name) continue;
-		if ((entry.member.generation ?? 1) === generation) return entry.member;
-	}
 	return undefined;
 }
 
@@ -1208,8 +1181,7 @@ function sameNameIdentityExists(owners: SessionOwners, name: string, generation:
 	if (generation <= 1) return false;
 	const shadow = `${name}.${generation}`;
 	if (owners.members[shadow]) return true;
-	if (owners.retired?.[shadow] !== undefined) return true;
-	return (owners.recalls ?? []).some((entry) => entry.name === shadow);
+	return owners.retired?.[shadow] !== undefined;
 }
 
 /** Whether a recorded path is the legacy flat shape (`sessions/<stem>`) without depending on the team root. */
@@ -1218,18 +1190,12 @@ function isLegacyFlatStem(filePath: string | undefined, stem: string): boolean {
 	return basename(dirname(filePath)) === "sessions";
 }
 
-/** Whether any other active/recalled/retired identity naturally lands on (or already recorded) the legacy flat stem. */
+/** Whether any other active/retired identity naturally lands on (or already recorded) the legacy flat stem. */
 function legacyFlatStemTaken(owners: SessionOwners, ownName: string, stem: string): boolean {
-	const others: Array<{ who: string; member: { generation?: number; sessionFile?: string } }> = [];
 	for (const [key, member] of Object.entries(owners.members)) {
-		if (key !== ownName) others.push({ who: key, member });
-	}
-	for (const entry of owners.recalls ?? []) {
-		if (entry.name !== ownName) others.push({ who: entry.name, member: entry.member });
-	}
-	for (const { who, member } of others) {
+		if (key === ownName) continue;
 		if (isLegacyFlatStem(member.sessionFile, stem)) return true;
-		if (legacySessionStem(who, member.generation ?? 1) === stem) return true;
+		if (legacySessionStem(key, member.generation ?? 1) === stem) return true;
 	}
 	for (const [who, generation] of Object.entries(owners.retired ?? {})) {
 		if (who === ownName) continue;
@@ -1366,10 +1332,6 @@ export interface SessionOwners {
 		{ name: string; codename?: string; role?: string; department?: string; generation?: number; sessionFile?: string; hiredAt?: string }
 	>;
 	retired?: Record<string, number>;
-	recalls?: ReadonlyArray<{
-		name: string;
-		member: { name: string; codename?: string; role?: string; department?: string; generation?: number; sessionFile?: string };
-	}>;
 	/** Fired name → firing time; with `hiredAt` it proves whether a replaying directory predates this member. */
 	tombstones?: Record<string, number>;
 }
@@ -1487,12 +1449,12 @@ export function recordedMemberDirName(sessionFilePath: string | undefined): stri
 }
 
 /**
- * Whether `dirName` is already claimed by another active, recalled, or retired member identity.
+ * Whether `dirName` is already claimed by another active or retired member identity.
  *
  * - `"recorded"` checks whether `ownName` may keep its already-pinned `recordedDir`: another member that already
  *   resides in its own distinct `recordedDir` (e.g. a newly hired 4-segment `eng-worker-Bob-a`) never claims
  *   synthetic legacy 2-segment or bare names (`Bob-a`, `a-g2`) and therefore never evicts an existing member's folder.
- * - `"allocate"` checks whether a newly allocated folder name is free against active/recalled/retired identities.
+ * - `"allocate"` checks whether a newly allocated folder name is free against active/retired identities.
  */
 function memberDirTakenByOther(
 	owners: SessionOwners,
@@ -1521,15 +1483,6 @@ function memberDirTakenByOther(
 		const meta = member.department || member.role ? { department: member.department, role: member.role } : undefined;
 		if (claims(key, gen, member.codename, meta, member.sessionFile)) return true;
 	}
-	for (const entry of owners.recalls ?? []) {
-		if (entry.name === ownName) continue;
-		const gen = entry.member.generation ?? 1;
-		const meta =
-			entry.member.department || entry.member.role
-				? { department: entry.member.department, role: entry.member.role }
-				: undefined;
-		if (claims(entry.name, gen, entry.member.codename, meta, entry.member.sessionFile)) return true;
-	}
 	if (mode === "allocate") {
 		for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
 			if (who === ownName) continue;
@@ -1539,7 +1492,7 @@ function memberDirTakenByOther(
 	return false;
 }
 
-/** Whether any other identity (active, recalled, retired) already claims `dirName` during fresh allocation. */
+/** Whether any other identity (active, retired) already claims `dirName` during fresh allocation. */
 function memberDirTaken(owners: SessionOwners, ownName: string, dirName: string): boolean {
 	return memberDirTakenByOther(owners, ownName, dirName, "allocate") || retiredDirSuffixCollision(owners, ownName, dirName);
 }

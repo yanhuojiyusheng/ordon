@@ -7,7 +7,6 @@ import {
 	filterMessages,
 	formatClock,
 	formatCost,
-	formatDuration,
 	formatTokens,
 	messageKindLabel,
 } from "../messages.js";
@@ -143,23 +142,6 @@ export function drawBusLabel(
 		if (x >= end) break;
 		x += canvas.drawText(x, y, text, style, end - x, true, ascii);
 	}
-}
-
-export function drawRecallBar(
-	canvas: Canvas,
-	snapshot: ViewSnapshot,
-	rect: Rect,
-	palette: ViewPalette,
-	now: number,
-	lang: OrdonLanguage = "en",
-): void {
-	const dash = palette.ascii ? "-" : "┄";
-	const items = snapshot.recalls.map((r) => {
-		const remain = Math.max(0, r.deadline - now);
-		return fill(lang, TXT.recall.item, { name: r.codename, dur: formatDuration(remain) });
-	});
-	const line = fill(lang, TXT.recall.bar, { dash, items: items.join(" · ") });
-	canvas.drawText(rect.x + 1, rect.y, line, palette.style("muted", { dim: true }), Math.max(1, rect.w - 2), true, palette.ascii);
 }
 
 export function drawTimeline(

@@ -692,7 +692,6 @@ export class OrdonViewComponent implements Component {
 			hasActiveMember ||
 			snapshot.boss.state === "running" ||
 			snapshot.boss.state === "waiting" ||
-			snapshot.recalls.length > 0 ||
 			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "waiting" || this.tasksTab === "plans") && snapshot.tasks.length > 0) ||
 			liveWorkflowsVisible ||
 			(Boolean(this.detailId) && (this.detailMode === "tasks" || this.detailMode === "task_detail") && snapshot.tasks.length > 0);

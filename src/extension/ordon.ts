@@ -77,7 +77,6 @@ import {
 	handleDeliveryCommand,
 	handleDeptCommand,
 	handleDoctorCommand,
-	handleRecallCommand,
 	handleSettingsCommand,
 	handleSwitchCommand,
 	handleTeamClearCommand,
@@ -196,7 +195,6 @@ const SUBCOMMANDS = new Set([
 	"setting",
 	"switch",
 	"dept",
-	"recall",
 	"plan",
 	"profile",
 	"worktree",
@@ -503,10 +501,8 @@ export interface OrdonCommandDeps {
 		moveMembers?(department: string, members: string[]): Promise<{ ok: boolean; message: string; moved?: string[] }>;
 		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
 		departmentLines(): Array<{ name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean; temporary?: boolean }>;
-		// Leave and recall: dissolving a department returns an archive path; recall only checks the seated hard cap.
-		suspendDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
-		recall(target: string, options?: { department?: boolean }): Promise<{ ok: boolean; message: string }>;
-		recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }>;
+		// Permanent department dissolution: fires members (if any), writes departure archive, and deletes the department board.
+		dissolveDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
 		directMembers(): string[];
 		codenameOf(name: string): string;
 		bgTasks?: Pick<
@@ -832,9 +828,6 @@ export async function runOrdonCommand(args: string, deps: OrdonCommandDeps): Pro
 		}
 		case "dept":
 			await handleDeptCommand(rest, deps);
-			return;
-		case "recall":
-			await handleRecallCommand(rest, restText, deps);
 			return;
 		case "hire": {
 			if (!rest[0]) {
@@ -1550,7 +1543,6 @@ export default function (pi: ExtensionAPI) {
 		pendingApproval: () => rt.pendingApproval(),
 		statuses: () => new Map(rt.tracker.all().map((st) => [st.name, st])),
 		handoverCounts: () => handoverCountReaderOf(rt)(rt.team.departments),
-		recalls: () => rt.recalls(),
 		worktreeBranches: () => worktreeBranchReaderOf(rt)(),
 		pendingTasks: () => rt.pendingTaskSummaries(),
 		inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),

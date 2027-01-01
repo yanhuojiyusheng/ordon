@@ -718,7 +718,7 @@ check("Departments: every department-name sample in help and README is a functio
 	];
 	const value = `("[^"]*"|'[^']*'|<[^>]*>|[^\\s"'<>[\\]]+)`;
 	const flagValue = new RegExp(`(?:--部门|--dept)[=\\s]+${value}`, "g");
-	const deptValue = new RegExp(`dept\\s+(?:new|move|lead|suspend)\\s+${value}`, "g");
+	const deptValue = new RegExp(`dept\\s+(?:new|move|lead|dissolve)\\s+${value}`, "g");
 	const detailValue = /例如\s+`"([^"]+)"`/g;
 	const samples = [];
 	for (const [file, text] of [
@@ -810,66 +810,30 @@ check("UI: no full-screen frame, no footer takeover; the status line states the 
 	);
 });
 
-// Furlough / recall: the traps of this mechanism all come from "a merged write brings back what was deleted",
-// so docs must spell out the reverse markers.
-check("Furlough/recall: archived content, the 30-minute window and the merge-write reverse markers are all documented", () => {
+// Firing & dissolution archival: departure records and merge-write markers must stay documented and consistent.
+check("Firing/dissolution: departure archives and merge-write markers are documented", () => {
 	const suspend = read("src/workflow/suspend.ts");
 	for (const sym of ["archiveFile", "departmentArchiveFile", "renderArchive", "writeArchive", "writeDepartmentArchive", "readReportDigest"]) {
 		assert(new RegExp(`export function ${sym}\\(`).test(suspend), `suspend.ts must export ${sym}()`);
 	}
 	const team = read("src/team/team.ts");
-	for (const sym of ["addRecall", "recallsOf", "restoreMember", "expireRecalls", "dissolveDepartment", "reviveDepartment"]) {
+	for (const sym of ["fireMember", "fireMembers", "dissolveDepartment", "reviveDepartment"]) {
 		assert(new RegExp(`export function ${sym}\\(`).test(team), `team.ts must export ${sym}()`);
 	}
-	assert(/RECALL_WINDOW_MS/.test(team), "the recall window constant must be there");
 	const design = read("docs/DESIGN.md");
 	assert(
-		design.includes("暂离、解散与召回") || /Suspension, dissolution/i.test(design),
-		"DESIGN must have a furlough/recall section",
+		design.includes("解雇、解散与归档") || /Firing, dissolution/i.test(design),
+		"DESIGN must have a firing/dissolution archival section",
 	);
-	assert(design.includes("revived") && design.includes("dissolvedDep"), "DESIGN must spell out the reverse markers of merged writes");
-	assert(readme.includes("/ordon recall"), "README must document the recall command");
-	assert(/30 分钟|within 30 minutes/i.test(readme), "README must document the 30-minute window");
+	assert(design.includes("tombstones") && design.includes("dissolvedDep"), "DESIGN must spell out the merge-write departure markers");
 	assert(readme.includes("archive/"), "README must document the archive directory");
-});
-
-// Solo recall vs whole-department recall: both paths' department semantics must be documented and must not contradict each other.
-check("Recall: a solo recall leaves the member direct to the boss when the original department is not restored", () => {
-	const team = read("src/team/team.ts");
-	assert(/直属 boss/.test(team) || /member\.department = ""/.test(team), "restoreMember must be able to clear the department back to direct-to-boss");
-	const runtime = readRuntimeBundle();
-	assert(/if \(options\.department\) \{[\s\S]{0,400}?disk\.departments\.push\(/.test(runtime), "only a whole-department recall creates the department shell first");
-	assert(/restoreMember\(disk, entry\)/.test(runtime), "members still come back one by one through restoreMember");
-	assert(/原部门未恢复，现在直属 boss/.test(runtime), "the recall conclusion must state direct-to-boss");
-	// Phase 5 switched the model-side wording to English (head), keeping Chinese only in headZh; the English production
-	// wording must say "direct to the boss" just the same.
 	assert(
-		/original department not restored, now boss direct/.test(runtime),
-		"the English recall production wording must state direct-to-boss (original department not restored, now boss direct)",
-	);
-	assert(/原部门已解散的话，人回「直属 boss」|original department was dissolved[^\n]*direct to boss/i.test(readme), "README must document this rule");
-	assert(
-		/(?:直属 boss|boss direct|directly under boss|direct to the boss)/.test(read("docs/DESIGN.md")),
-		"DESIGN must document this rule",
-	);
-	// The restore order of a whole-department recall and the "recall = reappointment" handover were both found by audits;
-	// the mechanism must be written in DESIGN.
-	const design = read("docs/DESIGN.md");
-	assert(
-		design.includes("部长先") || design.includes("部长先、") || /manager first/i.test(design),
-		"DESIGN must state that a whole-department recall restores the manager first",
-	);
-	assert(
-		design.includes("召回即复任") || /recall[^.]{0,40}reinstatement/i.test(design),
-		"DESIGN must state that recalling a manager hands over the backlog on the spot",
-	);
-	// Docs are English now: recalling a manager also hands over (all three entries — appointment/recall/restore — retry the handover); same semantics, stricter wording.
-	assert(
-		/on appointment, recall and restore[^.]*retries the handover/.test(read("src/workflow/AGENTS.md")),
-		"workflow AGENTS.md must state that recalling a manager also hands over",
+		/on appointment and restore[^.]*retries the handover/.test(read("src/workflow/AGENTS.md")),
+		"workflow AGENTS.md must state that appointment and restore retry the handover",
 	);
 	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md must state that the manager index is derived back from the member table");
-	assert(/const delivered = await (?:this|hooks)\.deliverHandover\(dept\.name\)/.test(runtime), "recall / reappointment must retry the handover");
+	const runtime = readRuntimeBundle();
+	assert(/await (?:this|hooks)\.deliverHandover\(/.test(runtime), "reappointment must retry the handover");
 });
 
 // "Departments are standing headcount" is spread across README / tui AGENTS / boss prompts / hire parameter docs;

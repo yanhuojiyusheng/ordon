@@ -142,7 +142,6 @@ describe("finish_wf(cancelled) releases temporary participants", () => {
 		const team = loadTeam(rt.paths);
 		expect(team.members.r1, "cancelling the workflow must auto-release the temporary participant").toBeUndefined();
 		expect(team.archived?.r1, "the released temporary participant must be archived").toBeGreaterThan(0);
-		expect(team.recalls ?? [], "temporary release must not leave a 30-min recall entry").toEqual([]);
 		expect(cancelled.message).toContain("[temp released]");
 	});
 
@@ -168,7 +167,6 @@ describe("finish_wf(cancelled) releases temporary participants", () => {
 		expect(team.members.tm_lead).toBeUndefined();
 		expect(team.members.tm_staff).toBeUndefined();
 		expect(team.archived?.tm_lead).toBeGreaterThan(0);
-		expect(team.recalls ?? []).toEqual([]);
 	});
 
 	it("does not release a temporary member still referenced by another open workflow", async () => {
@@ -202,14 +200,12 @@ describe("finish_wf(cancelled) releases temporary participants", () => {
 		const heldTeam = loadTeam(rt.paths);
 		expect(heldTeam.members.r2, "an open workflow still referencing r2 must keep it on the roster").toBeDefined();
 		expect(heldTeam.archived?.r2).toBeUndefined();
-		expect(heldTeam.recalls ?? []).toEqual([]);
 
 		const cancelledSecond = await rt.finishWf("boss", { wfId: wf2, outcome: "cancelled" });
 		expect(cancelledSecond.ok, cancelledSecond.message).toBe(true);
 		const finalTeam = loadTeam(rt.paths);
 		expect(finalTeam.members.r2, "once the last referencing workflow is cancelled, r2 releases").toBeUndefined();
 		expect(finalTeam.archived?.r2).toBeGreaterThan(0);
-		expect(finalTeam.recalls ?? []).toEqual([]);
 	});
 });
 
@@ -242,7 +238,6 @@ describe("archive-failure recovery still releases temporary participants", () =>
 		await waitFor(() => loadTeam(rt.paths).members.r1 === undefined, 10_000, "temp reviewer released after reconcile");
 		const team = loadTeam(rt.paths);
 		expect(team.archived?.r1, "the reconciled release must archive the temporary member").toBeGreaterThan(0);
-		expect(team.recalls ?? [], "temporary release must not leave a 30-min recall entry").toEqual([]);
 		expect(readWorkflowLedger(rt.paths).workflows[wfId], "the reconciled workflow row must be archived").toBeUndefined();
 		expect(readWorkflowHistory(rt.paths).filter((r) => r.id === wfId)).toHaveLength(1);
 	});
@@ -297,7 +292,6 @@ describe("archive-failure recovery still releases temporary participants", () =>
 		const team = loadTeam(rt.paths);
 		expect(team.members.r1, "the terminal-leftover archive must release the temporary reviewer").toBeUndefined();
 		expect(team.archived?.r1).toBeGreaterThan(0);
-		expect(team.recalls ?? []).toEqual([]);
 		expect(readWorkflowLedger(rt.paths).workflows[wfId]).toBeUndefined();
 		expect(readWorkflowHistory(rt.paths).filter((r) => r.id === wfId)).toHaveLength(1);
 	});
@@ -349,7 +343,6 @@ describe("archive-failure recovery still releases temporary participants", () =>
 		const finalTeam = loadTeam(rt.paths);
 		expect(finalTeam.members.r2, "once the last referencing workflow is archived, r2 releases").toBeUndefined();
 		expect(finalTeam.archived?.r2).toBeGreaterThan(0);
-		expect(finalTeam.recalls ?? []).toEqual([]);
 	});
 });
 

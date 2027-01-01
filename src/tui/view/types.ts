@@ -69,7 +69,7 @@ export type VizEvent =
 	  }
 	| {
 			kind: "roster_event";
-			action: "hired" | "fired" | "recalled";
+			action: "hired" | "fired";
 			names: string[];
 			/** Initiator (defaults to `"boss"`; `"system"` for automatic system lifecycle releases; a manager name when the manager hired/fired on someone's behalf). */
 			actor?: string;
@@ -247,14 +247,6 @@ export interface DepartmentView {
 	alertCount: number;
 }
 
-export interface RecallView {
-	name: string;
-	codename: string;
-	department: string;
-	deadline: number;
-	reason: "fire" | "suspend";
-}
-
 export interface CardBubble {
 	msg: ViewMessage;
 	/** Extended summary used by whole-card message display (falls back to msg.summary). */
@@ -276,7 +268,6 @@ export interface ViewSnapshot {
 	alertCount: number;
 	boss: BossView;
 	departments: DepartmentView[];
-	recalls: RecallView[];
 	messages: ViewMessage[];
 	bubbles: Record<string, CardBubble>;
 	transitions: Record<string, CardTransition>;

@@ -35,24 +35,19 @@ function seedSuspendedDocsDepartment(dir: string) {
 	return { paths, runtime };
 }
 
-it("expired department recall archives its handover inbox so a rebuilt same-name department never receives old messages", async () => {
+it("dissolved department handover inbox is cleaned on startup so a rebuilt same-name department never receives old messages", async () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-expired-dept-handover-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
-	const suspended = await runtime.suspendDepartment("docs", "project pivot");
-	expect(suspended.ok, suspended.message).toBe(true);
+	const dissolved = await runtime.dissolveDepartment("docs", "project pivot");
+	expect(dissolved.ok, dissolved.message).toBe(true);
 	pushHandover(paths, "docs", { kind: "report", from: "Abe", to: "m1", text: "old docs message" });
-	expect(readHandover(paths, "docs").length, "precondition: the suspended department keeps its inbox during the recall window").toBe(1);
+	expect(readHandover(paths, "docs").length, "precondition: a late message landed in the dissolved department inbox").toBe(1);
 
-	// Force every recall deadline into the past, then let a fresh runtime start archive the expired department recalls.
-	const stale = loadTeam(paths);
-	for (const entry of stale.recalls ?? []) entry.deadline = Date.now() - 1_000;
-	saveTeam(paths, stale);
 	const restarted = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(restarted);
 	stubPool(restarted);
 	restarted.start();
-	expect(loadTeam(paths).recalls, "start() archives the expired recalls").toBe(undefined);
-	expect(readHandover(paths, "docs"), "the expired department's handover inbox must be cleared with it").toEqual([]);
+	expect(readHandover(paths, "docs"), "startup must clear the dissolved department's orphaned handover inbox").toEqual([]);
 
 	// Rebuild a same-name department with a brand-new manager: replaying its handover must not resurface the old messages.
 	const after = loadTeam(paths);
@@ -72,14 +67,13 @@ it("expired department recall archives its handover inbox so a rebuilt same-name
 	expect(inserted, `no old department message may reach the new manager: ${JSON.stringify(inserted)}`).toEqual([]);
 });
 
-it("hire rebuilding a same-name department during the recall window clears the old handover inbox", async () => {
+it("hire rebuilding a same-name department clears any leftover old handover inbox", async () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-hire-rebuilt-dept-handover-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
-	const suspended = await runtime.suspendDepartment("docs", "project pivot");
-	expect(suspended.ok, suspended.message).toBe(true);
+	const dissolved = await runtime.dissolveDepartment("docs", "project pivot");
+	expect(dissolved.ok, dissolved.message).toBe(true);
 	pushHandover(paths, "docs", { kind: "report", from: "Abe", to: "m1", text: "old docs message" });
 	expect(readHandover(paths, "docs").length, "precondition: the old department's inbox is still present").toBe(1);
-	// The old recalls are still inside their window; hire rebuilds the department under the same name with a new manager.
 	const hired = await runtime.hire([{ name: "n2", codename: "NewLead", role: "manager", department: "docs" }]);
 	expect(hired.ok, hired.message).toBe(true);
 	const after = loadTeam(paths);
@@ -97,7 +91,7 @@ it("hire rebuilding a same-name department during the recall window clears the o
 	expect(inserted, `no old department message may reach the new manager: ${JSON.stringify(inserted)}`).toEqual([]);
 });
 
-it("suspending an empty department refuses while its handover inbox still has undelivered messages (same guard as dept dissolve)", async () => {
+it("dissolving an empty department refuses while its handover inbox still has undelivered messages (same guard as dept dissolve)", async () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-empty-dept-suspend-handover-")));
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
@@ -117,34 +111,18 @@ it("suspending an empty department refuses while its handover inbox still has un
 	expect(saved, "the undelivered handover entry must be persisted").toBeDefined();
 	if (!saved) throw new Error("pushHandover returned no entry");
 
-	const refused = await runtime.suspendDepartment("docs");
-	expect(refused.ok, "empty-department suspend must refuse while the handover inbox has backlog").toBe(false);
+	const refused = await runtime.dissolveDepartment("docs");
+	expect(refused.ok, "empty-department dissolve must refuse while the handover inbox has backlog").toBe(false);
 	expect(refused.message).toContain("undelivered handover message");
 	expect(
 		loadTeam(paths).departments.some((dept) => dept.name === "docs"),
-		"a refused suspend must keep the empty department on the roster",
+		"a refused dissolve must keep the empty department on the roster",
 	).toBe(true);
 	expect(readHandover(paths, "docs").length, "the undelivered handover message must stay intact").toBe(1);
 
 	acknowledgeHandover(paths, "docs", saved.id);
-	const suspended = await runtime.suspendDepartment("docs");
-	expect(suspended.ok, `empty-department suspend should succeed once the backlog is cleared: ${suspended.message}`).toBe(true);
+	const dissolved = await runtime.dissolveDepartment("docs");
+	expect(dissolved.ok, `empty-department dissolve should succeed once the backlog is cleared: ${dissolved.message}`).toBe(true);
 	expect(loadTeam(paths).departments.some((dept) => dept.name === "docs"), "the empty department is dissolved").toBe(false);
 	expect(readHandover(paths, "docs"), "no orphaned handover inbox lingers after the dissolve").toEqual([]);
-});
-
-it("recall-triggered recall expiry also clears the orphaned department handover inbox", async () => {
-	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-expired-dept-handover-recall-")));
-	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
-	const suspended = await runtime.suspendDepartment("docs", "project pivot");
-	expect(suspended.ok, suspended.message).toBe(true);
-	pushHandover(paths, "docs", { kind: "report", from: "Abe", to: "m1", text: "old docs message" });
-	const stale = loadTeam(paths);
-	for (const entry of stale.recalls ?? []) entry.deadline = Date.now() - 1_000;
-	saveTeam(paths, stale);
-
-	const denied = await runtime.recall("m1");
-	expect(denied.ok, "recall must be refused once the window has passed").toBe(false);
-	expect(loadTeam(paths).recalls, "the refused recall still persists the expired archive").toBe(undefined);
-	expect(readHandover(paths, "docs"), "the expired department's inbox must be cleared by the same expiry sweep").toEqual([]);
 });

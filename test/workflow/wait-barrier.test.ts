@@ -1157,8 +1157,8 @@ it("department suspend settles a boss mode=all wait barrier with one aggregate r
 		f.runtime.setBossState("waiting");
 		f.bossMsgs.length = 0;
 
-		const suspended = await f.runtime.suspendDepartment("ops");
-		expect(suspended.ok, `suspend must succeed: ${suspended.message}`).toBe(true);
+		const dissolved = await f.runtime.dissolveDepartment("ops");
+		expect(dissolved.ok, `dissolve must succeed: ${dissolved.message}`).toBe(true);
 		expect(f.barrier("boss"), "the barrier must be settled and released").toBeFalsy();
 		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 		const msg = f.bossMsgs[0]!;
@@ -1236,8 +1236,8 @@ it("fire with a post-commit archive write failure still removes the member, sett
 	}
 });
 
-it("suspendDepartment with a post-commit archive write failure still dissolves the department, settles the wait barrier, and warns the caller", async (ctx) => {
-	const f = makeRuntime("suspend-archive-fail", [
+it("dissolveDepartment with a post-commit archive write failure still dissolves the department, settles the wait barrier, and warns the caller", async (ctx) => {
+	const f = makeRuntime("dissolve-archive-fail", [
 		{ name: "sm", codename: "Lead", role: "manager", department: "ops" },
 		{ name: "sw", codename: "Cy", role: "worker", department: "ops" },
 	]);
@@ -1249,13 +1249,12 @@ it("suspendDepartment with a post-commit archive write failure still dissolves t
 		f.bossMsgs.length = 0;
 		if (!lockArchiveDir(ctx, f.paths.archive)) return;
 
-		const suspended = await f.runtime.suspendDepartment("ops").finally(() => chmodSync(f.paths.archive, 0o755));
-		expect(suspended.ok, `the committed suspend must still report success with a warning: ${JSON.stringify(suspended)}`).toBe(true);
-		expect(suspended.message, `the archive write failure must not be swallowed: ${suspended.message}`).toContain("failed to write department archive");
-		expect(suspended.message, `no archived path may be claimed after a failed write: ${suspended.message}`).not.toContain("Archived:");
-		expect(suspended.messageZh?.split("\n")[1], "the recall instructions must follow the summary without an empty archive line").toContain("/ordon recall --dept ops");
-		expect(suspended.archive, "no archive path may be reported after a failed write").toBeUndefined();
-		expect(loadTeam(f.paths).members.sw, "the suspended member must be committed as removed").toBeUndefined();
+		const dissolved = await f.runtime.dissolveDepartment("ops").finally(() => chmodSync(f.paths.archive, 0o755));
+		expect(dissolved.ok, `the committed dissolve must still report success with a warning: ${JSON.stringify(dissolved)}`).toBe(true);
+		expect(dissolved.message, `the archive write failure must not be swallowed: ${dissolved.message}`).toContain("failed to write department archive");
+		expect(dissolved.message, `no archived path may be claimed after a failed write: ${dissolved.message}`).not.toContain("Archived:");
+		expect(dissolved.archive, "no archive path may be reported after a failed write").toBeUndefined();
+		expect(loadTeam(f.paths).members.sw, "the departed member must be committed as removed").toBeUndefined();
 		expect(f.barrier("boss"), "the wait barrier must be settled and released").toBeFalsy();
 		expect(f.bossMsgs.length, `exactly one aggregate receipt must be delivered: ${JSON.stringify(f.bossMsgs)}`).toBe(1);
 		const msg = f.bossMsgs[0]!;

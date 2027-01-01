@@ -96,9 +96,8 @@ pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行
 | `/ordon help` | 模式与会话 | 查看全部 /ordon 命令总览或指定子命令帮助 |
 | `/ordon status` | 团队与部门 | 查看当前团队花名册、状态与待处理雇佣审批 |
 | `/ordon hire` | 团队与部门 | 手动批量雇佣成员入册 |
-| `/ordon fire` | 团队与部门 | 暂离/解雇指定成员（30 分钟内可召回） |
-| `/ordon dept` | 团队与部门 | 管理多级树形部门（列表、建部/子部门、调人、补任部长、整部门暂离） |
-| `/ordon recall` | 团队与部门 | 查看待召回名单，或召回暂离成员/整部门 |
+| `/ordon fire` | 团队与部门 | 永久解雇指定成员并归档现场 |
+| `/ordon dept` | 团队与部门 | 管理多级树形部门（列表、建部/子部门、调人、补任部长、解散部门） |
 | `/ordon pause` | 任务与控制 | 暂停全部工作中的成员并保存断点（空闲成员不动） |
 | `/ordon resume` | 任务与控制 | 恢复已暂停的成员与在途任务 |
 | `/ordon stop` | 任务与控制 | 强制停止指定成员或全员当前任务 |
@@ -119,7 +118,7 @@ pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行
 常用 CLI 说明：
 - `/ordon attach` 重新挂上面板且保留当前任务标题（不清空任务；空 `/ordon` 才清空）。
 - `/ordon delivery auto|steer|queue`：参数写错只提示当前值与用法，不会把半截词写进配置。
-- `/ordon plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/ordon bg` 打开半屏分栏后台任务输出查看器（`/ordon bg --plain` 输出纯文本）；`/ordon doctor`（别名 `/ordon reconcile`）默认只读检查本地运行环境就绪状态（传 `--env` 仅查环境）并预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全状态修复（绝不自动修改环境或用户配置）；`/ordon dept suspend <部门>` 整部门暂离（CLI 无 `dissolve` 子命令，无成员部门直接永久解散且不可召回）；`/ordon wipe` / `/ordon reset` 为 `/ordon team clear` 兼容别名。
+- `/ordon plan` 打开视图 `[3] 计划` 页签（加 `--plain` 或非交互终端输出本地化纯文本）；`/ordon bg` 打开半屏分栏后台任务输出查看器（`/ordon bg --plain` 输出纯文本）；`/ordon doctor`（别名 `/ordon reconcile`）默认只读检查本地运行环境就绪状态（传 `--env` 仅查环境）并预览跨账本一致性修复计划，传入 `--fix` / `--apply` 幂等执行安全状态修复（绝不自动修改环境或用户配置）；`/ordon dept dissolve <部门>` 永久解散部门（停止并解雇全部成员、归档现场并删除部门看板）；`/ordon wipe` / `/ordon reset` 为 `/ordon team clear` 兼容别名。
 
 **必须进入 Ordon 模式才能使用 Ordon**：安装插件后，普通 `pi` 对话完全不受影响（不会向模型暴露 Boss 工具、不注入 Boss 提示词、不做工具拦截）。运行 `/ordon <任务>`、`/ordon start` 或 `/ordon attach` 进入模式后，才会向前台激活 Boss 工具、注入 Boss 系统提示词并挂上状态条；进入模式后所有输入都直接给 boss。用 `/ordon exit`（或在空闲空输入时按 `Esc`）退出模式会立即卸载 Ordon 工具并恢复普通 `pi` 会话，但已在跑的后台团队任务仍会继续完成并照常写回报告。
 
@@ -153,7 +152,7 @@ pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行
 
 ## 直接跟成员说话
 
-用 `/ordon switch <编号|代号|name>` 选中成员后，输入框里的每一句都直接送给那个人（若成员正在 `wait` 则作为补充信息送入当前任务，否则建单执行），boss 不再经手。输入框边框由 accent 变绿、状态条变成 `ordon · 对话对象 阿岩`、输入框上方提示 `▸ 正在和 阿岩 说话 · /ordon switch boss 回到 boss`，一眼能看出这句话给谁。编号按当前分组名单排列，人员或部门调整后以最新名单为准。代号重名时报错，请用内部 `name`。纯数字名字用 `/ordon switch name:1` 这样的写法。焦点绑定在具体的成员身份上：被开除、随部门暂离、自动离职或同名重聘（新一代）会清空焦点，输入回到 boss。
+用 `/ordon switch <编号|代号|name>` 选中成员后，输入框里的每一句都直接送给那个人（若成员正在 `wait` 则作为补充信息送入当前任务，否则建单执行），boss 不再经手。输入框边框由 accent 变绿、状态条变成 `ordon · 对话对象 阿岩`、输入框上方提示 `▸ 正在和 阿岩 说话 · /ordon switch boss 回到 boss`，一眼能看出这句话给谁。编号按当前分组名单排列，人员或部门调整后以最新名单为准。代号重名时报错，请用内部 `name`。纯数字名字用 `/ordon switch name:1` 这样的写法。焦点绑定在具体的成员身份上：被开除、随部门解散、自动离职或同名重聘（新一代）会清空焦点，输入回到 boss。
 
 派活与对话都会带上发送者前缀：boss 用 `[from boss]`（或 `[talk from boss]`），主管用自己的代号如 `[from 阿管]`，用户的输入用 `[from user]`。正式立项、单节点派活、并行批量与同 `wfId` 返工轮统一用 `create_wf`；在途契约修订用 `update_wf`；验收结算/合入/取消用 `finish_wf`；只读查询用 `get_wf`；纯沟通纠偏用 `talk`（不动工单状态）；正式版本化交卷用 `deliver`；在途进展与阻塞上报用 `report`（`kind` 必填）。
 
@@ -314,7 +313,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 - `reviewer` 可以用 `report({ to: "boss" })` 越级上报，不经部长。
 - 对话与面板里称呼成员一律用 codename；`name` 只出现在文件系统路径里（每位新招成员第 1 代独占 `members/<department>-<role>-<codename>-<name>/`（boss 直属成员省略空部门，`<codename>` 与 `<name>` 相同时去重），第 2 代起追加 `-g<generation>`——撞名时退避为 `--g<generation>`——内含 `session.jsonl`、`status.json`、`notes.md`、`worktrees/<taskId>/` 与 `deliverables/<taskId>.v<N>.md`；已记录的旧成员目录保持不变）。
 - 审查是**选审**：boss 或部长在派活时按需决定是否引入独立审查或探索验收。
-- 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任或召回后按序交接）。
+- 部门是**常驻编制**，不是一次任务的分组：成员归属跨任务保留，部门成员由部长管理，部长空缺时部门进入「待补任」状态（离任期间的回执与汇报按部门落盘，补任后按序交接）。
 
 ## 落盘脱敏：status 里只有工具名（M13）
 
@@ -371,27 +370,19 @@ fire({ names: ["w1", "w2"] })
 - 员工内置英文提示词（`src/prompts/*.md`）首段自动锚定其所属部门（或直属 boss）的身份与权限边界。
 - 老花名册里的兜底部门 `general` 会在加载时迁成「直属 boss」（`migrateDirect()`）。
 
-### 暂离、解散与召回
+### 解雇、解散与归档
 
-`fire` **不是销毁**，是暂离：人停手、任务停、现场写进归档，30 分钟内可以召回。
+`fire` 与 `/ordon dept dissolve` 会直接永久移出在岗花名册：在途任务停止、现场写进归档，历史报告与会话日志仍保留可查。
 
 ```
-/ordon fire 阿岩              # 暂离一个人；返回归档文件路径
+/ordon fire 阿岩              # 永久解雇一个人；返回归档文件路径
 /ordon fire "Ada Lovelace"   # 含空格的代号请加引号（或直接写内部成员 ID）
-/ordon dept suspend 研发部    # 整个部门暂离；返回 dept-<hash>-<时间>.md
-/ordon recall                 # 看还有谁在召回窗口里（剩几分钟）
-/ordon recall 阿岩            # 召回一个人（恢复原 role/部门/代号/会话文件）
-/ordon recall --dept 研发部   # 整个部门召回
+/ordon dept dissolve 研发部   # 永久解散整个部门；返回 dept-<hash>-<时间>.md
 ```
 
-- 归档写在 `.pi/ordon/teams/<name>/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）、
-  会话文件与召回截止时间。解散部门时多一份整部门清单。
-- 运行中与排队中的任务在暂离那一刻就停（`stopMemberWork()`），不再有新回执。
+- 归档写在 `.pi/ordon/teams/<name>/archive/`：每个成员一份，列出**停下时手上的活**（running / 排队 / 已出报告 + 报告摘要）与会话文件。解散部门时多一份整部门归档（附带部门看板内容）。
+- 运行中与排队中的任务在解雇那一刻即停止（`stopMemberWorkForHost()`），不再有新回执。
 - **含空格的代号请加引号**（如 `/ordon fire "Ada Lovelace"`、`/ordon compact "Ada Lovelace" 保留接口说明`）；未加引号且同时可能被拆成多个成员或“目标 + 压缩说明”的写法会被拒绝，并提示加引号或改用内部 ID，破坏性命令不会静默误选成员。
-- **30 分钟按实际时间算**，截止点随项目保存（`team.json` 的 `recalls`）；逾期自动离职，归档与历史报告仍可查。
-- 召回**只校验在岗人数硬上限**（默认 30），不再走审批；恢复的是同一个人：原代号、原角色、原部门、
-  同一份会话文件（接着上次的记忆）。单独召回时原部门已解散的话，人回「直属 boss」。
-- 整部门召回时部长一并回来；部长在那 30 分钟里已被彻底注销的，`/ordon dept lead <部门> <成员>` 补任。
 
 ## 模型工具
 
@@ -404,7 +395,7 @@ fire({ names: ["w1", "w2"] })
 | `pause({ reason? })` | boss | `model-only` | — | [model-only] Pause all currently working members, preserving current tasks, ledgers, and worktree state; idle members stay idle. A later call to resume restores the previously working members. |
 | `resume()` | boss | `model-only` | — | [model-only] Resume work paused by pause: wake only the members that were working before the pause; idle members stay idle. |
 | `hire({ departments?, pools?, members? })` | boss, manager | `model-only` | — | Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom). |
-| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Suspend (fire) one or more members and archive their state (recallable via /ordon recall for 30 min). |
+| `fire({ names })` | boss, manager | `model-only` | — | [model-only] Permanently fire one or more members, stopping their in-flight work and archiving their handover state. |
 | `dept({ action, name?, department?, manager?, members?, workflows?, preview?, temporary?, parent? })` | boss, manager | `model-only` | `action`: `create` \| `move` \| `lead` \| `dissolve` \| `transfer` | Organize seated members into departments or transfer live workflows/members to a manager (create/move/lead/dissolve/transfer). |
 | `pool({ action, name?, role?, members?, temporary?, releaseMembers? })` | boss, manager | `model-only` | `action`: `create` \| `add` \| `remove` \| `dissolve` \| `list`; `role`: `worker` \| `reviewer` \| `explorer` | Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire). |
 | `note({ target, text, wfId?, mode? })` | boss, manager | `model-only` | `mode`: `prepend` \| `replace` | Leave a silent persistent per-member constraint/reminder in [NOTES] without waking them (optional wfId auto-clears on finish_wf). |

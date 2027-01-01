@@ -213,11 +213,6 @@ export function describeTool(tool: string, args: unknown, lang: OrdonLanguage = 
 			if (names.length > 0) detail = names.join(listSep);
 			break;
 		}
-		case "recall": {
-			const target = pick("target", "name");
-			detail = target ? (a.department === true ? `--dept ${target}` : target) : undefined;
-			break;
-		}
 		case "wait": {
 			const mode = pick("mode");
 			const targets = [

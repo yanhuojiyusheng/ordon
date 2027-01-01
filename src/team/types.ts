@@ -181,11 +181,7 @@ export interface Team {
 	tombstones?: Record<string, number>;
 	/** Fired name → how many times it was used (the next hire derives a new generation from it; see fireMember in team.ts). */
 	retired?: Record<string, number>;
-	/** Recall window left by a temporary departure (firing): the whole member snapshot + deadline, recallable within 30 minutes. */
-	recalls?: RecallEntry[];
-	/** Time of the last recall; cleared on the next temporary departure or when a new generation is hired. */
-	revived?: Record<string, number>;
-	/** Time of the formal departure once the recall window expires. */
+	/** Time of permanent departure (firing, temporary auto-release, or department dissolution). */
 	archived?: Record<string, number>;
 	/**
 	 * Dissolved department names → time.
@@ -207,34 +203,6 @@ export interface Team {
 	bossActiveMs?: number;
 	/** Last active or settled timestamp of the foreground boss (epoch ms), so the idle timer does not restart from zero after a reboot. */
 	bossLastEventAt?: number;
-}
-
-/**
- * Leave records.
- *
- * "Firing" means **leave of absence** in the product: the person leaves the roster and their work stops, but identity and session remain,
- * and boss can recall them within 30 minutes (same department, codename and session); after that it is a real departure,
- * leaving only historical reports and handover files.
- *
- * Why store a whole `Member` snapshot instead of just the name: a recall restores the same person's
- * identity (codename / role / department / generation / sessionFile); keeping only the name would make
- * a recall equivalent to hiring someone new, who cannot inherit their own session — a different person in effect.
- */
-export interface RecallEntry {
-	/** Name of the departed member (also the name used when firing). */
-	name: string;
-	/** Full member snapshot: put back into the roster verbatim on recall. */
-	member: Member;
-	/** Fired (temporarily departed) time. */
-	firedAt: number;
-	/** Recall deadline (ms), default firedAt + 30 minutes; past it the member departs automatically. */
-	deadline: number;
-	/** Why it left: individual firing / department dissolved. */
-	reason: "fire" | "suspend";
-	/** The original department recorded when the department was dissolved; a whole-department recall needs it. */
-	department?: string;
-	/** Whether the suspended department was a temporary department (preserved across whole-department recall). */
-	departmentTemporary?: boolean;
 }
 
 /** Fine-grained live execution phase derived purely from runtime events (never requires manual `report`). */

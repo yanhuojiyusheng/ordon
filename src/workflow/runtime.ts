@@ -75,7 +75,7 @@ import { WfChangesTracker } from "./wf-changes.js";
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, loadTeam, saveTeam } from "../team/team.js";
+import { ensureDirs, loadTeam, saveTeam } from "../team/team.js";
 import {
 	DEFAULT_CONFIG,
 	type Member,
@@ -1017,9 +1017,8 @@ export class OrdonRuntime {
 		this.started = true;
 		this.tracker.hydrate();
 		this.tracker.start();
-		if (expireRecalls(this.team).length > 0) this.save();
-		// Expired department recalls archive their members above; drop the matching handover inboxes now (and heal any
-		// crash window where the roster was persisted but the inbox cleanup was not).
+		// Drop handover inboxes of dissolved departments (and heal any crash window where the roster was persisted
+		// before inbox cleanup ran).
 		this.roster.cleanupOrphanedHandovers();
 		for (const member of Object.values(this.team.members)) {
 			this.wire(member);
@@ -2111,8 +2110,8 @@ export class OrdonRuntime {
 			this.host,
 			{
 				commitRosterChange: (apply, afterSave) => commitRosterChangeForHost(this.host, apply, afterSave),
-				collectArchive: (member, reason, firedAt, deadline, summary) =>
-					collectArchiveForHost(this.host, member, reason, firedAt, deadline, summary),
+				collectArchive: (member, reason, firedAt, summary) =>
+					collectArchiveForHost(this.host, member, reason, firedAt, summary),
 				flushArchives: (files) => flushArchivesForHost(this.host, files),
 				stopMemberWork: (targetNames, finish) => stopMemberWorkForHost(this.host, targetNames, finish),
 				clearStoppedLedger: (stopped, assigned) => clearStoppedLedgerForHost(this.host, stopped, assigned),
@@ -2129,24 +2128,16 @@ export class OrdonRuntime {
 		return { ok: out.ok, message: out.message };
 	}
 
-	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
-		return this.roster.recalls();
-	}
-
-	async suspendDepartment(department: string, note = ""): Promise<{
+	async dissolveDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
 		messageZh?: string;
 		archive?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
-		const result = await this.roster.suspendDepartment(department, note);
+		const result = await this.roster.dissolveDepartment(department, note);
 		if (result.ok) this.pause.prunePausedIdentities(result.targets ?? []);
 		return result;
-	}
-
-	recall(target: string, options: { department?: boolean } = {}): Promise<{ ok: boolean; message: string; messageZh?: string }> {
-		return this.roster.recall(target, options);
 	}
 
 	// // ---- Messaging, wait barriers and receipt routing (delegated to DeliveryController) ----

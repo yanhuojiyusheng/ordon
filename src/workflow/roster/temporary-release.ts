@@ -27,7 +27,6 @@ import type { StoppedAssigned, StoppedTargetIdentity } from "../runtime-roster.j
 import type { RuntimeHost } from "../runtime-types.js";
 import {
 	type ArchiveFile,
-	removeDepartmentBoardSnapshot,
 	writeDepartmentArchive,
 } from "../suspend.js";
 import { readTaskLedger, type UnifiedTaskRecord } from "../task-store.js";
@@ -49,9 +48,8 @@ export interface TemporaryReleaseHooks {
 	commitRosterChange(apply: (disk: Team) => void, afterSave?: (disk: Team) => void): Error | undefined;
 	collectArchive(
 		member: Member,
-		reason: "fire" | "suspend",
+		reason: "fire" | "dissolve",
 		firedAt: number,
-		deadline: number,
 		note?: string,
 	): ArchiveFile;
 	flushArchives(files: ArchiveFile[]): Array<{ file: ArchiveFile; path: string }>;
@@ -155,8 +153,7 @@ export async function fireArchivedMembersForHost(
 			member,
 			"fire",
 			now,
-			now,
-			`Temporary pool released ${formatMemberRef(member.codename, member.name)}; archived without recall.`,
+			`Temporary pool released ${formatMemberRef(member.codename, member.name)}; archived.`,
 		);
 	});
 	return hooks.stopMemberWork(unique, (stopped, assigned, targets, markCommitted) => {
@@ -629,7 +626,6 @@ export async function autoReleaseTemporaryMemberForHost(
 			member,
 			"fire",
 			now,
-			now,
 			`Temporary member ${member.codename} completed assigned work and was released automatically.`,
 		);
 		const triggerActor = options.actor ?? "boss";
@@ -923,7 +919,6 @@ export async function autoDissolveTemporaryDepartmentForHost(
 					}
 				}
 				if (!boardRead.warning) removeDepartmentBoard(host.paths, d.name);
-				removeDepartmentBoardSnapshot(host.paths, d.name);
 				try {
 					clearDepartmentHandover(host.paths, d.name);
 				} catch {
@@ -977,8 +972,7 @@ export async function autoDissolveTemporaryDepartmentForHost(
 		const archives = subtreeMembers.map((m) =>
 			hooks.collectArchive(
 				m,
-				"suspend",
-				now,
+				"dissolve",
 				now,
 				`Temporary department "${deptName}" completed its mission and dissolved automatically.`,
 			),

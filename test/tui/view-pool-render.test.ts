@@ -123,7 +123,6 @@ function makeSource(team: Team): SnapshotSource {
 		pendingApproval: () => undefined,
 		statuses: () => statuses,
 		handoverCounts: () => new Map(),
-		recalls: () => [],
 		worktreeBranches: () => new Map(),
 		pendingTasks: () => new Map(),
 		inFlightTasks: () => [

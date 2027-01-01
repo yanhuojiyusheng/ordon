@@ -70,7 +70,6 @@ const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"plan",
 	"hire",
 	"fire",
-	"recall",
 	"wait",
 	"worktree",
 	"get_task",
@@ -883,11 +882,9 @@ export class ViewFeed {
 				this.lang,
 				event.action === "hired"
 					? TXT.feed.hired
-					: event.action === "recalled"
-						? TXT.feed.recalled
-						: from === "system"
-							? TXT.feed.autoReleased
-							: TXT.feed.fired,
+					: from === "system"
+						? TXT.feed.autoReleased
+						: TXT.feed.fired,
 			);
 			const localizedNote = event.note ? localizeRosterNote(event.note, this.lang) : "";
 			const noteSuffix = localizedNote ? fill(this.lang, TXT.feed.note, { note: localizedNote }) : "";

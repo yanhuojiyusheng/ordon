@@ -70,15 +70,13 @@ import {
 	collectArchiveForHost,
 	commitRosterChangeForHost,
 	compactWorkForHost,
+	dissolveDepartmentForHost,
 	dissolveEmptyDepartmentForHost,
 	fireForHost,
 	flushArchivesForHost,
 	flushStoppedTaskHistoryForHost,
-	recallForHost,
-	recallsForHost,
 	stopMemberWorkForHost,
 	stopWorkForHost,
-	suspendDepartmentForHost,
 	type RecallHooks,
 	type StoppedAssigned,
 	type StoppedTargetIdentity,
@@ -109,7 +107,7 @@ export type { StoppedAssigned, StoppedTargetIdentity };
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
 
 /**
- * Controller for team staffing, approvals, pause/recall and department handover.
+ * Controller for team staffing, approvals, firing, department dissolution and handover.
  */
 export class RosterController {
 	/** `preserveFollowUps` may persist only once, at shutdown. */
@@ -2112,8 +2110,6 @@ export class RosterController {
 			refreshSubordinateBindings: (names) => this.refreshSubordinateBindings(names),
 			refreshDissolvedChildDepartments: (childDeptNames, beforeBindings) =>
 				this.refreshDissolvedChildDepartments(childDeptNames, beforeBindings),
-			deliverHandover: (department) => this.deliverHandover(department),
-			handoverSummary: (department, delivered) => this.handoverSummary(department, delivered),
 		};
 	}
 
@@ -2139,10 +2135,6 @@ export class RosterController {
 		return fireForHost(this.host, this.recallHooks(), names, actor);
 	}
 
-	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
-		return recallsForHost(this.host);
-	}
-
 	dissolveEmptyDepartment(
 		rawDepartment: string,
 		options: { actor?: string } = {},
@@ -2150,29 +2142,17 @@ export class RosterController {
 		return dissolveEmptyDepartmentForHost(this.host, rawDepartment, options);
 	}
 
-	suspendDepartment(department: string, note = ""): Promise<{
+	dissolveDepartment(department: string, note = ""): Promise<{
 		ok: boolean;
 		message: string;
 		messageZh?: string;
 		archive?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
-		return suspendDepartmentForHost(this.host, this.recallHooks(), department, note);
+		return dissolveDepartmentForHost(this.host, this.recallHooks(), department, note);
 	}
 
-	recall(target: string, options: { department?: boolean } = {}): Promise<{
-		ok: boolean;
-		message: string;
-		messageZh?: string;
-	}> {
-		return recallForHost(this.host, this.recallHooks(), target, options).then((result) => {
-			// A recall attempt may archive overdue department recalls; clean their stale handover inboxes right away.
-			this.cleanupOrphanedHandovers();
-			return result;
-		});
-	}
-
-	/** Remove handover inboxes whose dissolved department's recall window has passed and that no live department/recall references. */
+	/** Remove handover inboxes of dissolved departments that no live department references. */
 	cleanupOrphanedHandovers(): string[] {
 		try {
 			const removed = clearOrphanedDepartmentHandovers(this.host.paths);
@@ -2188,8 +2168,8 @@ export class RosterController {
 		return {
 			releasingTempTargets: this.releasingTempTargets,
 			commitRosterChange: (apply, afterSave) => commitRosterChangeForHost(this.host, apply, afterSave),
-			collectArchive: (member, reason, firedAt, deadline, note) =>
-				collectArchiveForHost(this.host, member, reason, firedAt, deadline, note),
+			collectArchive: (member, reason, firedAt, note) =>
+				collectArchiveForHost(this.host, member, reason, firedAt, note),
 			flushArchives: (files) => flushArchivesForHost(this.host, files),
 			stopMemberWork: (names, finish) => stopMemberWorkForHost(this.host, names, finish),
 			clearStoppedLedger: (stopped, assigned) => clearStoppedLedgerForHost(this.host, stopped, assigned),

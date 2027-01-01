@@ -14,8 +14,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 
-/** The current registry size (31 at HEAD): extraction must never silently shrink it. */
-export const MIN_SUBCOMMANDS = 31;
+/** The current registry size (30 at HEAD): extraction must never silently shrink it. */
+export const MIN_SUBCOMMANDS = 30;
 
 /** Read `src/extension/ordon.ts` and return the literal entries of `const SUBCOMMANDS = new Set([...])`. */
 export function readOrdonSubcommands(srcDir: string): string[] {

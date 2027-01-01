@@ -120,12 +120,10 @@ describe("Authorization: who may do what to whom", () => {
 			reopened.pool.insert = async () => "";
 			reopened.pool.say = async () => {};
 			reopened.pool.setContext = async () => {};
+			reopened.pool.rebindRole = async () => true;
 			trackRuntime(reopened);
 			try {
 				expect((await reopened.appointManager("docs", "m2")).ok, "replace the manager").toBe(true);
-				expect((await reopened.recall("m1")).ok, "the original manager can be recalled").toBe(true);
-				const disk = loadTeam(paths);
-				expect(disk.members.m1?.role === "worker" && disk.departments[0]?.manager === "m2", "a recall keeps identity and session while management permission sits with the sitting manager").toBe(true);
 				const result = await reopened.approveHire();
 				expect(!result.ok && !loadTeam(paths).members.valid4, "after a restart, approval must also recheck that the original requester still holds the post").toBe(true);
 				expect(reopened.lastRequest?.decidedBy, "a failed permission recheck must persist a terminal state").toBe("recheck");

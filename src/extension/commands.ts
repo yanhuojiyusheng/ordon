@@ -458,73 +458,6 @@ export function parseCompactTargetArgs(
 	return { ok: true, target, ...(instructions ? { instructions } : {}) };
 }
 
-/** The two spellings of `--dept` (plus its Chinese alias in the zh catalog): a bare token, or the `--dept=…` equals form. */
-const DEPT_FLAG = /^(?:--部门|--dept)$/;
-const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
-
-/**
- * Parses the department name of `recall --dept <dept-name>` (`rest` has already dropped the subcommand word).
- *
- * Three spellings: `--dept AI Infra` (historical: every remaining token is the name, joined with single spaces),
- * `--dept "AI Infra"` / `--dept='AI Infra'` (quoted: joined across tokens, no stray words after the closing quote),
- * `--dept=AI Infra` / `--dept="AI Infra"` (equals form: the value follows the same rules as the bare spelling).
- * `undefined` means `--dept` was not given (not a whole-department recall).
- * Tokens before the flag are rejected (`recall w1 --dept docs`): dropping them would recall the whole department instead of `w1`.
- */
-export function parseRecallDepartment(rest: readonly string[], lang: OrdonLanguage = "zh"): string | undefined {
-	let index = -1;
-	let inline: string | undefined;
-	for (let i = 0; i < rest.length; i++) {
-		const arg = rest[i] ?? "";
-		if (DEPT_FLAG.test(arg)) {
-			index = i;
-			break;
-		}
-		const match = DEPT_INLINE.exec(arg);
-		if (match) {
-			index = i;
-			inline = match[1] ?? "";
-			break;
-		}
-	}
-	if (index < 0) return undefined;
-	// Tokens before the flag are just as unattributable as trailing ones (`recall w1 --dept docs`): the dept branch
-	// would run and recall the whole department while `w1` is silently dropped (the same silent-misattribution class
-	// as the hire ghost-member bug, rejected by `assertBareBoundary`).
-	if (index > 0) {
-		const leading = rest.slice(0, index).join(" ");
-		throw new DeptArgsError(
-			tr(
-				lang,
-				`Tokens before --dept ("${leading}") would be ignored; remove them or write them after the department name`,
-				`--dept 前面的「${leading}」会被忽略；请删掉它们，或写到部门名后面`,
-			),
-		);
-	}
-	const flag = "--dept";
-	// The equals form treats the value as the first token; cross-token and quoted reads match the bare spelling.
-	const tokens = inline === undefined ? rest.slice(index + 1) : [inline, ...rest.slice(index + 1)];
-	const head = tokens[0] ?? "";
-	if (head[0] === '"' || head[0] === "'") {
-		const read = readQuotedDeptName(flag, tokens, 0, lang);
-		const tail = tokens.slice(read.next).filter(Boolean);
-		if (tail.length > 0) {
-			throw new DeptArgsError(
-				tr(
-					lang,
-					`Department name "${read.value}" is followed by "${tail.join(" ")}"; remove it or move the closing quote to the end of the name`,
-					`部门名「${read.value}」的引号后面还有「${tail.join(" ")}」，请去掉或把引号括到名字结尾`,
-				),
-			);
-		}
-		return read.value;
-	}
-	// Bare token / bare equals value: historically every remaining token counts as the name (`--dept AI Infra`).
-	const name = tokens.join(" ").trim();
-	if (!name) throw new DeptArgsError(tr(lang, "recall --dept needs a department name", "recall --dept 后面要写部门名"));
-	return name;
-}
-
 /**
  * Parses `/ordon hire w1:rock w2:may --dept docs`.
  *
@@ -797,22 +730,16 @@ export async function handleDeptCommand(rest: string[], deps: OrdonCommandDeps):
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
-	// Only `suspend` lives on the CLI. The old `dissolve` alias was removed: it ran the same whole-department
-	// temporary leave as `suspend`, while the model-side `dept({ action: "dissolve" })` only retires empty shells.
-	// Keeping the alias made one word mean two different things across the CLI and the tools.
-	if (action === "suspend") {
+	if (action === "dissolve") {
 		const usage = tr(
 			lang,
-			'Usage: /ordon dept suspend <dept> [note] (quote department names that contain spaces: /ordon dept suspend "AI Infra" [note])',
-			'用法：/ordon dept suspend <部门名> [说明]（带空格的部门名请用引号：/ordon dept suspend "AI Infra" [说明]）',
+			'Usage: /ordon dept dissolve <dept> [note] (quote department names that contain spaces: /ordon dept dissolve "AI Infra" [note])',
+			'用法：/ordon dept dissolve <部门名> [说明]（带空格的部门名请用引号：/ordon dept dissolve "AI Infra" [说明]）',
 		);
-		// Space-bearing department names require quotes: a bare second word cannot be told apart from a note vs the name's tail;
-		// the old implementation took only the first token, so `dept suspend AI Infra` looked for a department named `AI`
-		// and `dept suspend "AI Infra"` looked one up with the quote still attached — both only answered "no such department".
 		let name: string;
 		let note: string;
 		try {
-			const read = readQuotedDeptName("suspend", rest, 1, lang);
+			const read = readQuotedDeptName("dissolve", rest, 1, lang);
 			name = read.value;
 			note = rest.slice(read.next).join(" ").trim();
 		} catch (error) {
@@ -823,10 +750,6 @@ export async function handleDeptCommand(rest: string[], deps: OrdonCommandDeps):
 			notify(ctx, usage, "warning");
 			return;
 		}
-		// A memberless department is not put on leave: `runtime.suspendDepartment` collapses that case into an irreversible
-		// dissolve (roster record, live board and board snapshot removed, no archive and no recall). Read the same tree the
-		// list view uses so the confirm copy cannot promise a recall that will never exist; `?.` keeps command stubs and
-		// older runtimes on the generic copy. The same tree tells us whether suspending changed the child hierarchy for good.
 		const deptLines = runtime.departmentLines?.();
 		const target = deptLines?.find((d) => d.name === name);
 		const empty = target !== undefined && target.members.length === 0;
@@ -834,30 +757,30 @@ export async function handleDeptCommand(rest: string[], deps: OrdonCommandDeps):
 		const childrenNote = children > 0
 			? tr(
 				lang,
-				` Its ${children} sub-department(s) will move up to the nearest surviving parent; a later recall will not restore the original hierarchy.`,
-				` 它的 ${children} 个子部门将上挂到最近的上级部门，后续召回不会恢复原层级。`,
+				` Its ${children} sub-department(s) will move up to the nearest surviving parent.`,
+				` 它的 ${children} 个子部门将上挂到最近的上级部门。`,
 			)
 			: "";
 		const confirmTitle = empty
 			? tr(lang, `Dissolve empty department "${name}"`, `解散空部门「${name}」`)
-			: tr(lang, `Suspend "${name}"`, `暂离「${name}」`);
+			: tr(lang, `Dissolve "${name}"`, `解散「${name}」`);
 		const confirmBody = empty
 			? tr(
 				lang,
-				`"${name}" has no members: this permanently dissolves the department (no recall, and its department board is deleted).${childrenNote} Continue?`,
-				`「${name}」没有成员：本次会直接解散该部门（不可召回，部门看板会被删除）。${childrenNote}继续？`,
+				`"${name}" has no members: this permanently dissolves the department and deletes its department board.${childrenNote} Continue?`,
+				`「${name}」没有成员：本次会永久解散该部门并删除部门看板。${childrenNote}继续？`,
 			)
 			: tr(
 				lang,
-				`Every member of this department steps away together (their current work pauses and their workspaces are archived); the whole department can be recalled within 30 minutes.${childrenNote} Continue?`,
-				`整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。${childrenNote}继续？`,
+				`This permanently dissolves "${name}", stops and fires all its members, archives their workspaces, and deletes its department board.${childrenNote} Continue?`,
+				`本次会永久解散「${name}」，停止并解雇全部成员、归档现场并删除部门看板。${childrenNote}继续？`,
 			);
 		const ok = await withDialogGuard(() => ctx.ui.confirm(confirmTitle, confirmBody));
 		if (!ok) {
 			notify(ctx, tr(lang, "Cancelled", "已取消"), "info");
 			return;
 		}
-		const result = await runtime.suspendDepartment(name, note);
+		const result = await runtime.dissolveDepartment(name, note);
 		if (result.ok) deps.onExternalStateChange?.();
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
@@ -939,97 +862,14 @@ export async function handleDeptCommand(rest: string[], deps: OrdonCommandDeps):
 		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 		return;
 	}
-	if (action === "dissolve") {
-		// `dissolve` is model-side only: it retires an empty-shell department. The CLI keeps `suspend` for
-		// putting a whole department on temporary leave; never silently map this word onto that other action.
-		notify(ctx,
-			tr(
-				lang,
-				"The CLI has no `dept dissolve`: to put a whole live department on temporary leave use /ordon dept suspend <dept> [note] (30-minute recall; a department with no members is permanently dissolved instead). Empty-shell dissolution is also available model-side: the boss/manager `dept({ action: \"dissolve\" })` tool retires a department that has no members and no sub-departments.",
-				"CLI 没有 `dept dissolve`：整部门暂离用 /ordon dept suspend <部门名> [说明]（30 分钟内可召回；没有成员的部门会直接解散、不可召回）。空壳部门解散也可在模型侧用 `dept({ action: \"dissolve\" })` 工具安全解散无成员、无子部门的空部门。",
-			),
-			"warning",
-		);
-		return;
-	}
 	notify(ctx,
 		tr(
 			lang,
-			`Unknown subcommand: dept ${action} (use new / move / lead / suspend, or no argument for the list)`,
-			`不认识的子命令：dept ${action}（用 new / move / lead / suspend，或不带参数看列表）`,
+			`Unknown subcommand: dept ${action} (use new / move / lead / dissolve, or no argument for the list)`,
+			`不认识的子命令：dept ${action}（用 new / move / lead / dissolve，或不带参数看列表）`,
 		),
 		"warning",
 	);
-}
-
-export async function handleRecallCommand(rest: string[], restText: string, deps: OrdonCommandDeps): Promise<void> {
-	const { runtime, ctx } = deps;
-	const lang = langOf(deps);
-	const deptUsage = tr(
-		lang,
-		'Usage: /ordon recall --dept <dept> (quote department names that contain spaces: /ordon recall --dept "AI Infra"; --dept="AI Infra" also works)',
-		"用法：/ordon recall --dept <部门名>（带空格的部门名请用引号：/ordon recall --dept \"AI Infra\"，也可写 --dept=\"AI Infra\"）",
-	);
-	let deptName: string | undefined;
-	try {
-		deptName = parseRecallDepartment(rest, lang);
-	} catch (error) {
-		notify(ctx, `${(error as Error).message}\n${deptUsage}`, "warning");
-		return;
-	}
-	if (deptName !== undefined) {
-		const name = deptName;
-		if (!name) {
-			notify(ctx, deptUsage, "warning");
-			return;
-		}
-		const result = await runtime.recall(name, { department: true });
-		if (result.ok) deps.onExternalStateChange?.();
-		notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
-		return;
-	}
-	const parsedTarget = unquoteSingleArg(restText, lang);
-	if (!parsedTarget.ok) {
-		notify(ctx, parsedTarget.message, "warning");
-		return;
-	}
-	const target = parsedTarget.value ? resolveMemberIdentifier(cliMemberRows(runtime), parsedTarget.value) : "";
-	if (!target) {
-		const list = runtime.recalls();
-		if (list.length === 0) {
-			notify(ctx,
-				tr(
-					lang,
-					"No members to recall (the away window is 30 minutes; expired ones have already left)",
-					"没有待召回的成员（暂离窗口 30 分钟，过期的已自动离职）",
-				),
-				"info",
-			);
-			return;
-		}
-		const now = Date.now();
-		notify(ctx,
-			list
-				.map((entry) => {
-					const left = Math.max(0, Math.round((entry.deadline - now) / 60000));
-					const where = entry.department || tr(lang, "Boss direct", "boss 直属");
-					const why = entry.reason === "suspend"
-						? tr(lang, "department dissolved", "部门解散")
-						: tr(lang, "individual dismissal", "个人解雇");
-					return tr(
-						lang,
-						`${sanitizeCellText(entry.codename)}(${sanitizeCellText(entry.name)}) · ${sanitizeCellText(where)} · ${why} · ${left} min left`,
-						`${sanitizeCellText(entry.codename)}(${sanitizeCellText(entry.name)}) · ${sanitizeCellText(where)} · ${why} · 还剩 ${left} 分钟`,
-					);
-				})
-				.join("\n"),
-			"info",
-		);
-		return;
-	}
-	const result = await runtime.recall(target);
-	if (result.ok) deps.onExternalStateChange?.();
-	notify(ctx, humanText(lang, result), result.ok ? "info" : "error");
 }
 
 export function handleDeliveryCommand(want: string, deps: OrdonCommandDeps): void {

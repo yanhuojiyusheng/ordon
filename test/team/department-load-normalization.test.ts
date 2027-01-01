@@ -79,12 +79,9 @@ it("loadTeam trims legacy padded member and recall departments", () => {
 	const team = rt.reload();
 	expect(team.members.lead?.department).toBe("Research");
 	expect(team.members.w1?.department).toBe("Research");
-	expect(team.recalls?.[0]?.department).toBe("Research");
-	expect(team.recalls?.[0]?.member.department).toBe("Research");
 
 	const reloaded = loadTeam(paths);
 	expect(reloaded.members.lead?.department).toBe("Research");
-	expect(reloaded.recalls?.[0]?.member.department).toBe("Research");
 });
 
 it("manager worktree RPC list succeeds for a legacy padded manager department", async () => {

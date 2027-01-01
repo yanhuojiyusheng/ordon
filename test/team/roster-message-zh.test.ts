@@ -43,13 +43,9 @@ it("Batch 3: department creation, member moves, appointments, department suspend
 		expect(appointed.ok, `replacing the manager should succeed: ${appointed.message}`).toBe(true);
 		expectBilingual(appointed, 'Manager of "研发部" is now ', "「研发部」的部长已换成 ");
 
-		const suspended = await rt.suspendDepartment("研发部");
-		expect(suspended.ok, `suspending the whole department should succeed: ${suspended.message}`).toBe(true);
-		expectBilingual(suspended, 'Dissolved "研发部"', "已解散「研发部」，");
-
-		const recalled = await rt.recall("研发部", { department: true });
-		expect(recalled.ok, `recall should succeed: ${recalled.message}`).toBe(true);
-		expectBilingual(recalled, "Recalled ", "已召回 ");
+		const dissolved = await rt.dissolveDepartment("研发部");
+		expect(dissolved.ok, `dissolving the whole department should succeed: ${dissolved.message}`).toBe(true);
+		expectBilingual(dissolved, 'Dissolved "研发部"', "已解散「研发部」，");
 
 		// Model-visible path: after stripping, no messageZh may remain, and the English receipt is kept as is.
 		const seenByModel = stripMessageZh(created as { messageZh?: string }) as Record<string, unknown>;

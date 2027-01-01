@@ -113,10 +113,6 @@ export const TXT = {
 		waitingReplies: { en: " waiting for {n} receipts", zh: " 等{n}回执" },
 		from: { en: " {icon} from {from}", zh: " {icon} 来自 {from}" },
 	},
-	recall: {
-		item: { en: "{name} ({dur} left)", zh: "{name}(剩 {dur})" },
-		bar: { en: " {dash} On leave {dash} {items}", zh: " {dash} 暂离 {dash} {items}" },
-	},
 	timeline: {
 		header: { en: " Timeline [{filter}]{unread} ", zh: " 时间线 [{filter}]{unread} " },
 		unread: { en: " · {n} while closed", zh: " · 关闭期间 {n} 条" },
@@ -461,8 +457,7 @@ export const TXT = {
 	},
 	feed: {
 		hired: { en: "hired", zh: "雇佣入册" },
-		recalled: { en: "recalled", zh: "召回入册" },
-		fired: { en: "fired", zh: "解雇暂离" },
+		fired: { en: "fired", zh: "解雇" },
 		autoReleased: { en: "auto-released", zh: "自动释放" },
 		note: { en: " ({note})", zh: "（{note}）" },
 		noteTemporaryAutoRelease: { en: "temporary auto-release", zh: "临时成员自动释放" },

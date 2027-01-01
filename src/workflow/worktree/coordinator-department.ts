@@ -508,8 +508,6 @@ export function resolveWorktreeDepartment(
 		if (!name) return undefined;
 		const active = team.members[name];
 		if (active) return (active.department ?? "").trim();
-		const recalled = team.recalls?.find((entry) => entry.name === name)?.member;
-		if (recalled) return (recalled.department ?? "").trim();
 		return undefined;
 	};
 	const taskRec = taskStore?.get(record.taskId);
@@ -521,10 +519,7 @@ export function resolveWorktreeDepartment(
 		const dept = lookupMemberDept(record.owner);
 		if (dept !== undefined) return dept.trim();
 	}
-	const ownerSession = record.owner
-		? (team.members[record.owner]?.sessionFile ??
-			team.recalls?.find((entry) => entry.name === record.owner)?.member.sessionFile)
-		: undefined;
+	const ownerSession = record.owner ? team.members[record.owner]?.sessionFile : undefined;
 	// Read-side degradation: the department lookup only enriches a verdict, so an escaped member directory falls back to
 	// the team-level file instead of aborting the resolver (the write side keeps `reportFile` strict).
 	const rpt =

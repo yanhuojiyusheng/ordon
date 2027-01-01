@@ -173,9 +173,7 @@ it("dedicated help: /ordon -h and every subcommand -h/--help print usage with no
 			createDepartment: async () => { sideEffects++; return { ok: true, message: "" }; },
 			appointManager: async () => { sideEffects++; return { ok: true, message: "" }; },
 			departmentLines: () => [],
-			suspendDepartment: async () => { sideEffects++; return { ok: true, message: "" }; },
-			recall: async () => { sideEffects++; return { ok: true, message: "" }; },
-			recalls: () => [],
+			dissolveDepartment: async () => { sideEffects++; return { ok: true, message: "" }; },
 			directMembers: () => [],
 			codenameOf: (n: string) => n,
 			stopAndWait: async () => { sideEffects++; },
@@ -435,14 +433,13 @@ it("quoted space-bearing member arguments work for stop, recall, switch, and pro
 	};
 
 	await runOrdonCommand('stop "Ada Lovelace"', deps as unknown as CommandDeps);
-	await runOrdonCommand('recall "Ada Lovelace"', deps as unknown as CommandDeps);
 	await runOrdonCommand('switch "Ada Lovelace"', deps as unknown as CommandDeps);
 	await runOrdonCommand('switch name:"w1"', deps as unknown as CommandDeps);
 	await runOrdonCommand('profile "Ada Lovelace" --module workflow', deps as unknown as CommandDeps);
 	expect(
 		calls.join("|"),
 		`quoted codenames must reach every single-target command: ${calls.join("|")}`,
-	).toBe("stop:w1|recall:w1:false|focus:w1|focus:w1|profile:w1:workflow");
+	).toBe("stop:w1|focus:w1|focus:w1|profile:w1:workflow");
 
 	notices.length = 0;
 	const before = calls.length;
@@ -501,16 +498,15 @@ it("broken team.json: switch boss does not read runtime.lines, and other CLI par
 	expect(calls.at(-1), `switch boss must still focus boss: ${JSON.stringify(calls)}`).toBe("focus:boss");
 
 	await run('stop "Ada Lovelace"');
-	await run('recall "Ada Lovelace"');
 	await run('profile "Ada Lovelace"');
 	await run('compact "Ada Lovelace" keep notes');
 	await run('fire "Ada Lovelace"');
 	await run("switch w1");
 	expect(
-		calls.slice(-6).join("|"),
+		calls.slice(-5).join("|"),
 		`commands must degrade to the original identifier when lines() fails: ${calls.join("|")}`,
 	).toBe(
-		"stop:Ada Lovelace|recall:Ada Lovelace|profile:Ada Lovelace|compact:Ada Lovelace:keep notes|fire:Ada Lovelace|focus:w1",
+		"stop:Ada Lovelace|profile:Ada Lovelace|compact:Ada Lovelace:keep notes|fire:Ada Lovelace|focus:w1",
 	);
 
 	notices.length = 0;

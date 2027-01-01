@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { parseRecallDepartment, parseWorktreeMergeArgs, renderRoster } from "../../src/extension/commands.js";
+import { parseWorktreeMergeArgs, renderRoster } from "../../src/extension/commands.js";
 import { runOrdonCommand } from "../../src/index.js";
 import { ordonPaths } from "../../src/project/paths.js";
 import * as dialogMod from "../../src/tui/dialog.js";
@@ -122,26 +122,6 @@ it("worktree merge --message= accepts quoted multi-word messages split by comman
 	expect(settles.length === 1 && settles[0]?.taskId === "t-123" && settles[0]?.options?.message === "fix typo", `the joined --message= must reach settle: ${JSON.stringify({ notices, settles })}`).toBeTruthy();
 });
 
-it("parseRecallDepartment rejects tokens before --dept in the bare and equals forms, in English", () => {
-	const messageOf = (rest: readonly string[]): string => {
-		try {
-			parseRecallDepartment(rest, "en");
-		} catch (error) {
-			return (error as Error).message;
-		}
-		throw new Error(`expected a rejection for ${JSON.stringify(rest)}`);
-	};
-	for (const rest of [["w1", "--dept", "docs"], ["w1", "--dept=docs"]]) {
-		const msg = messageOf(rest);
-		expect(msg, `the ignored tokens must be named: ${msg}`).toContain("w1");
-		expect(msg, `the English copy must say they would be ignored: ${msg}`).toContain("would be ignored");
-	}
-	// Forms without leading tokens keep parsing exactly as before.
-	expect(parseRecallDepartment(["--dept", "docs"], "en")).toBe("docs");
-	expect(parseRecallDepartment(["--dept=docs"], "en")).toBe("docs");
-	expect(parseRecallDepartment(["w1"], "en")).toBe(undefined);
-});
-
 it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => {
 	const { dir } = freshProject("line3-dialog-guard");
 	const events: string[] = [];
@@ -150,15 +130,15 @@ it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => 
 		after: () => events.push("after"),
 	});
 	try {
-		// 1) dept suspend
+		// 1) dept dissolve
 		await runOrdonCommand(
-			"dept suspend core",
+			"dept dissolve core",
 			fakeDeps(dir, {
 				departmentLines: () => [{ name: "core", members: [], manager: "", parent: undefined, depth: 1 }],
-				suspendDepartment: async () => ({ ok: true, message: "suspended" }),
+				dissolveDepartment: async () => ({ ok: true, message: "dissolved" }),
 			}),
 		);
-		expect(events, "dept suspend confirm must be guarded").toEqual(["before", "after"]);
+		expect(events, "dept dissolve confirm must be guarded").toEqual(["before", "after"]);
 
 		// 2) worktree drop --all
 		events.length = 0;

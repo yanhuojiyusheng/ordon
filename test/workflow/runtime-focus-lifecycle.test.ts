@@ -48,8 +48,8 @@ it("firing a member clears focus on that member without disturbing focus on anot
 	}
 });
 
-it("suspending a department clears focus on a member who left with it", async () => {
-	const entry = makeRuntime("suspend", [
+it("dissolving a department clears focus on a member who left with it", async () => {
+	const entry = makeRuntime("dissolve", [
 		{ name: "m1", codename: "Mina", role: "manager", department: "core" },
 		{ name: "w1", codename: "Ada", role: "worker", department: "core" },
 	]);
@@ -57,9 +57,9 @@ it("suspending a department clears focus on a member who left with it", async ()
 		entry.runtime.focusOn("w1");
 		expect(entry.runtime.focus).toBe("w1");
 
-		const suspended = await entry.runtime.suspendDepartment("core", "focus lifecycle test");
-		expect(suspended.ok, suspended.message).toBe(true);
-		expect(entry.runtime.focus, "a member suspended with its department must lose focus").toBeUndefined();
+		const dissolved = await entry.runtime.dissolveDepartment("core", "focus lifecycle test");
+		expect(dissolved.ok, dissolved.message).toBe(true);
+		expect(entry.runtime.focus, "a member departed with its dissolved department must lose focus").toBeUndefined();
 	} finally {
 		cleanup(entry);
 	}

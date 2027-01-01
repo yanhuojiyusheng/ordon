@@ -94,11 +94,6 @@ describe("temp-pool-archive", () => {
 		expect(poolBy(after, "burst")).toBeUndefined();
 		expect(after.members.tw1).toBeUndefined();
 		expect(after.archived?.tw1, "auto-released temporary pool member must be archived").toBeGreaterThan(0);
-		expect(after.recalls ?? [], "auto-released temporary pool member must not leave a recall entry").toEqual([]);
-		expect(rt.recalls().map((entry) => entry.name)).not.toContain("tw1");
-		const recallAttempt = await rt.recall("tw1");
-		expect(recallAttempt.ok, "archived temporary pool member must not be recallable").toBe(false);
-		expect(loadTeam(paths).members.tw1).toBeUndefined();
 
 		const autoFire = vizEvents.find(
 			(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
@@ -139,11 +134,6 @@ describe("temp-pool-archive", () => {
 		expect(poolBy(after, "burst2")).toBeUndefined();
 		expect(after.members.tw2).toBeUndefined();
 		expect(after.archived?.tw2, "dissolved temporary pool member must be archived").toBeGreaterThan(0);
-		expect(after.recalls ?? [], "dissolved temporary pool member must not leave a recall entry").toEqual([]);
-		expect(rt.recalls().map((entry) => entry.name)).not.toContain("tw2");
-		const recallAttempt = await rt.recall("tw2");
-		expect(recallAttempt.ok, "archived temporary pool member must not be recallable").toBe(false);
-		expect(loadTeam(paths).members.tw2).toBeUndefined();
 
 		const manualFire = vizEvents.find(
 			(ev): ev is Extract<VizEvent, { kind: "roster_event" }> =>
@@ -212,7 +202,7 @@ describe("temp-pool-archive", () => {
 		expect(loadTeam(paths).members.tm_lead).toBeUndefined();
 	});
 
-	it("ordinary fire keeps recall semantics (no archive entry, recallable within the window)", async () => {
+	it("ordinary fire permanently removes and archives the member", async () => {
 		const dir = initDir("ordon-temp-pool-archive-fire-");
 		const paths = ordonPaths(dir);
 		const team = loadTeam(paths);
@@ -225,12 +215,8 @@ describe("temp-pool-archive", () => {
 
 		const after = loadTeam(paths);
 		expect(after.members.w3).toBeUndefined();
-		expect(after.archived?.w3, "ordinary fire must not archive the member").toBeUndefined();
-		expect((after.recalls ?? []).map((entry) => entry.name)).toEqual(["w3"]);
-		expect(rt.recalls().map((entry) => entry.name)).toContain("w3");
-		const recalled = await rt.recall("w3");
-		expect(recalled.ok, recalled.message).toBe(true);
-		expect(loadTeam(paths).members.w3).toBeDefined();
+		expect(after.archived?.w3, "ordinary fire must stamp archived").toBeGreaterThan(0);
+		expect(after.tombstones?.w3, "ordinary fire must stamp tombstones").toBeGreaterThan(0);
 	});
 });
 
@@ -451,7 +437,6 @@ describe("temp-pool-readonly-autoclose", () => {
 		expect(team.pools?.find((p) => p.name === poolName), "the temporary pool must auto-dissolve").toBeUndefined();
 		expect(team.members[memberName], "the pooled member must be released from the roster").toBeUndefined();
 		expect(team.archived?.[memberName], "the released member must be archived").toBeGreaterThan(0);
-		expect(team.recalls ?? [], "temporary pool release must not leave a 30-min recall entry").toEqual([]);
 		expect(JSON.stringify(team), "no autoReleasePending hold may remain on the team").not.toContain("autoReleasePending");
 	}
 
@@ -657,7 +642,6 @@ describe("recovery-temp-pool-release", () => {
 			const team = loadTeam(fixture.paths);
 			expect(team.pools?.find((p) => p.name === "exp"), "the temporary pool must auto-dissolve").toBeUndefined();
 			expect(team.archived?.e1, "the released member must be archived").toBeGreaterThan(0);
-			expect(team.recalls ?? [], "temporary pool release must not leave a 30-min recall entry").toEqual([]);
 			expect(JSON.stringify(team), "no autoReleasePending hold may remain").not.toContain("autoReleasePending");
 
 			// A second recovery pass must not duplicate history or re-open the pool.

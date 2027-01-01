@@ -1,14 +1,12 @@
 import { expect, it } from "vitest";
 import type { RackProcess } from "../../src/rack/host.ts";
-import type { OrdonPaths } from "../../src/project/paths.ts";
-import type { Department, Member, Team } from "../../src/team/types.ts";
+import type { Team } from "../../src/team/types.ts";
 import * as __load1 from "../../src/project/config.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import * as __load2 from "../../src/rack/model-spec.ts";
 import * as __load4 from "../../src/rack/rack-protocol.ts";
 import * as __load0 from "../../src/team/hire.ts";
 import { evaluateHire } from "../../src/team/hire.ts";
-import * as teamModule from "../../src/team/team.ts";
 import { assertCodename, findCodename, fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
@@ -68,35 +66,14 @@ it("batch hire: a duplicate codename keeps the whole batch off disk", () => {
 	expect(Object.keys(team.members).length, "a failed batch must persist nobody").toBe(0);
 });
 
-it("batch hire: a codename still inside the suspension window counts as taken (same-name rehire excepted)", () => {
-	const { paths, team } = freshProject("dupc-recall");
+it("batch hire: codename is reusable immediately after a member is permanently fired, and same-name rehire bumps generation", () => {
+	const { paths, team } = freshProject("dupc-fire-reuse");
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
-	const member = team.members.w1!;
 	fireMembers(team, paths, ["w1"]);
-	teamModule.addRecall(team, member, "fire");
-	let threw = "";
-	try {
-		hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
-	} catch (error) {
-		threw = (error as Error).message;
-	}
-	expect(/held by suspended member w1/.test(threw), `a suspended member should block the same codename, got: ${threw || "(no error)"}`).toBeTruthy();
-	expect(!team.members.w2, "w2 must not be persisted when refused").toBeTruthy();
-	expect(Object.keys(team.members).length, "the roster should still be empty after the whole batch is refused").toBe(0);
-// Same-name rehire is not a conflict: this slot naturally drops the stale recall entry and switches to a new generation.
-	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }])[0];
-	expect(rehired!.generation, `a same-name rehire should be generation 2, got ${rehired!.generation}`).toBe(2);
-	expect(!team.recalls?.some((entry) => entry.name === "w1"), "a same-name rehire should drop the stale recall entry").toBeTruthy();
-});
-
-it("batch hire: the codename is reusable once the suspension window has expired", () => {
-	const { paths, team } = freshProject("dupc-recall-expired");
-	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "d" }]);
-	const member = team.members.w1!;
-	fireMembers(team, paths, ["w1"]);
-	teamModule.addRecall(team, member, "fire", { now: Date.now() - 31 * 60 * 1000 });
 	const hired = hireMembers(team, paths, [{ name: "w2", codename: "阿岩", role: "worker", department: "d" }]);
-	expect(hired.length === 1 && team.members.w2!.codename === "阿岩", "an expired record must no longer block a new hire").toBeTruthy();
+	expect(hired.length === 1 && team.members.w2!.codename === "阿岩", "a permanently fired member's codename is reusable").toBeTruthy();
+	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "新阿岩", role: "worker", department: "d" }])[0];
+	expect(rehired!.generation, `a same-name rehire should be generation 2, got ${rehired!.generation}`).toBe(2);
 });
 
 it("batch fire: 3 members are fired at once", () => {
@@ -465,116 +442,6 @@ it("session files: under the per-member directory layout members can still locat
 		expect(join(derived, "assigned-tasks.json"), "the derived ledger path must match the real ledger").toBe(paths.assignedTasks);
 	} finally {
 		pool.shutdown();
-	}
-});
-
-// ---- session-path ownership after a recall ----
-const recallMember = (
-	name: string,
-	codename: string,
-	generation: number,
-	sessionFile: string,
-	department = "",
-): Member => ({
-	name,
-	codename,
-	role: "worker",
-	department,
-	hiredAt: "2026-12-01T00:00:00.000Z",
-	generation,
-	sessionFile,
-});
-const seedRecallTeam = async (
-	paths: OrdonPaths,
-	dir: string,
-	recalls: Array<Record<string, unknown>>,
-	members: Record<string, Member> = {},
-	departments: Department[] = [],
-) => {
-	const { writeFileSync } = await import("node:fs");
-	writeFileSync(paths.team, JSON.stringify({ version: 1, root: dir, revision: 1, members, departments, recalls }, null, 2));
-};
-
-it("session files: on a recall directory clash the binding of the recall round matches the one after restart and never lands on the clashing file", async () => {
-	const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { dirname, join } = await import("node:path");
-	const { OrdonRuntime } = runtimeModule;
-	const { dir, paths } = freshProject("session-recall");
-	const clash = join(paths.members, "a-g2", "session.jsonl");
-	const sentinel = '{"type":"session","note":"ONLY-A-GEN2-HISTORY"}\n';
-	mkdirSync(dirname(clash), { recursive: true });
-	writeFileSync(clash, sentinel);
-	const now = Date.now();
-	await seedRecallTeam(paths, dir, [
-		{ name: "a", member: recallMember("a", "a", 2, clash), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "fire" },
-	], { "a-g2": recallMember("a-g2", "a-g2", 1, clash) });
-	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	try {
-		const recalled = await runtime.recall("a");
-		expect(recalled.ok, `the recall should succeed: ${recalled.message}`).toBeTruthy();
-		const bind = runtime.pool.sessionOf("a")!;
-		const restart = loadTeam(paths).members.a?.sessionFile;
-		expect(bind, `the recall-round binding must match the one after restart: ${bind} vs ${restart}`).toBe(restart);
-		expect(bind, `on a clash it must not bind to the clashing file, got ${bind}`).not.toBe(clash);
-		expect(bind.endsWith(join("a--g2", "session.jsonl")), `generation 2 of a should disambiguate to a--g2, got ${bind}`).toBeTruthy();
-		expect(readFileSync(clash, "utf8"), "a recall must not rewrite the clashing file").toBe(sentinel);
-		expect(existsSync(clash), "the clashing file must stay untouched").toBeTruthy();
-	} finally {
-		runtime.stop();
-	}
-});
-
-it("session files: without a clash the recall returns to the original per-member folder and preserves history", async () => {
-	const { mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
-	const { dirname, join } = await import("node:path");
-	const { OrdonRuntime } = runtimeModule;
-	const { dir, paths } = freshProject("session-recall-keep");
-	const orig = join(paths.members, "a", "session.jsonl");
-	const sentinel = '{"type":"session","note":"BEFORE-FIRE"}\n';
-	mkdirSync(dirname(orig), { recursive: true });
-	writeFileSync(orig, sentinel);
-	await seedRecallTeam(paths, dir, [], { a: recallMember("a", "甲", 1, orig) });
-	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	try {
-		runtime.start();
-		const fired = await runtime.fire(["a"]);
-		expect(fired.ok, `fire should succeed: ${fired.message}`).toBeTruthy();
-		const recalled = await runtime.recall("a");
-		expect(recalled.ok, `the recall should succeed: ${recalled.message}`).toBeTruthy();
-		const bind = runtime.pool.sessionOf("a")!;
-		expect(bind, `without a clash the recall returns to the original path, got ${bind}`).toBe(orig);
-		expect(bind, `the persisted path should match the binding, got ${loadTeam(paths).members.a!.sessionFile}`).toBe(loadTeam(paths).members.a!.sessionFile);
-		expect(readFileSync(orig, "utf8"), "the session file must be preserved byte for byte").toBe(sentinel);
-	} finally {
-		runtime.stop();
-	}
-});
-
-it("session files: after a whole-department recall batch restore, every member's binding matches the one after restart", async () => {
-	const { mkdirSync, writeFileSync } = await import("node:fs");
-	const { dirname, join } = await import("node:path");
-	const { OrdonRuntime } = runtimeModule;
-	const { dir, paths } = freshProject("session-recall-dept");
-	const clash = join(paths.members, "b-g2", "session.jsonl");
-	mkdirSync(dirname(clash), { recursive: true });
-	writeFileSync(clash, '{"type":"session","note":"ONLY-B-GEN2-HISTORY"}\n');
-	const now = Date.now();
-	await seedRecallTeam(paths, dir, [
-		{ name: "b", member: recallMember("b", "乙", 2, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
-		{ name: "b-g2", member: recallMember("b-g2", "点乙", 1, clash, "ops"), firedAt: now, deadline: now + 30 * 60 * 1000, reason: "suspend" },
-	], {}, [{ name: "ops", manager: "", members: [] }]);
-	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	try {
-		const recalled = await runtime.recall("ops", { department: true });
-		expect(recalled.ok, `the department recall should succeed: ${recalled.message}`).toBeTruthy();
-		const disk = loadTeam(paths);
-		for (const name of ["b", "b-g2"]) {
-			const bind = runtime.pool.sessionOf(name)!;
-			expect(bind, `${name}'s binding for this round must match the one after restart: ${bind} vs ${disk.members[name]!.sessionFile}`).toBe(disk.members[name]!.sessionFile);
-		}
-		expect(runtime.pool.sessionOf("b"), "two members of the same batch must not share one session file").not.toBe(runtime.pool.sessionOf("b-g2"));
-	} finally {
-		runtime.stop();
 	}
 });
 

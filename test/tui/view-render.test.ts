@@ -720,14 +720,13 @@ it("view/runtime: onViz telemetry covers hiring, notes, leave, recall and system
 		await runtime.fire(["w1"]);
 		expect(events.some((e) => e.kind === "roster_event" && e.action === "fired" && e.names?.includes("w1")), "fire should emit roster_event(fired)").toBeTruthy();
 
-		await runtime.recall("w1");
-		expect(events.some((e) => e.kind === "roster_event" && e.action === "recalled" && e.names?.includes("w1")), "recall should emit roster_event(recalled)").toBeTruthy();
-
 		const rosterTimeline = feed.allMessages().filter((m) => m.kind === "roster");
-		expect(rosterTimeline.length, `hiring/firing/recall should all land on the timeline, actual ${rosterTimeline.length}`).toBe(3);
+		expect(rosterTimeline.length, `hiring/firing should both land on the timeline, actual ${rosterTimeline.length}`).toBe(2);
 		expect(nth(rosterTimeline, 0).ok === true && nth(rosterTimeline, 0).summary.includes("雇佣入册") && nth(rosterTimeline, 0).summary.includes("Wang"), `timeline records hiring：${nth(rosterTimeline, 0)?.summary}`).toBeTruthy();
-		expect(nth(rosterTimeline, 1).ok === false && nth(rosterTimeline, 1).summary.includes("解雇暂离") && nth(rosterTimeline, 1).summary.includes("Wang"), `timeline records firing：${nth(rosterTimeline, 1)?.summary}`).toBeTruthy();
-		expect(nth(rosterTimeline, 2).ok === true && nth(rosterTimeline, 2).summary.includes("召回入册") && nth(rosterTimeline, 2).summary.includes("Wang"), `timeline records recall：${nth(rosterTimeline, 2)?.summary}`).toBeTruthy();
+		expect(nth(rosterTimeline, 1).ok === false && nth(rosterTimeline, 1).summary.includes("解雇") && nth(rosterTimeline, 1).summary.includes("Wang"), `timeline records firing：${nth(rosterTimeline, 1)?.summary}`).toBeTruthy();
+
+		// Re-hire w1 as next generation for finish_task animation check.
+		await runtime.hire([{ name: "w1", codename: "Wang", role: "worker", department: "" }]);
 
 		// finish_task: a member task closing must emit a finish animation event and enter the timeline.
 		runtime.pool.runTask = () => new Promise(() => {});
@@ -765,7 +764,7 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ o
 	expect(zhMsg.summary).toContain("自动释放");
 	expect(zhMsg.summary).toContain("临时成员自动释放");
 	expect(zhMsg.summary, "zh summary must localize canonical note without English mix").not.toContain("temporary auto-release");
-	expect(zhMsg.summary).not.toContain("解雇暂离");
+	expect(zhMsg.summary).not.toContain("解雇");
 	expect(filterMessages([zhMsg], "selected", "boss")).toEqual([]);
 	expect(filterMessages([zhMsg], "no-system")).toHaveLength(1);
 
@@ -796,7 +795,7 @@ it("view/feed: system-initiated temporary auto-release displays as system (⚙ o
 	);
 	const manualFireMsg = nth(zhFeed.allMessages(), 2);
 	expect(manualFireMsg.ok, "manual firing by boss remains ok: false").toBe(false);
-	expect(manualFireMsg.summary).toContain("解雇暂离");
+	expect(manualFireMsg.summary).toContain("解雇");
 
 	const enFeed = new ViewFeed();
 	enFeed.setLanguage("en");

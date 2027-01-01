@@ -1136,26 +1136,25 @@ async function deptHarness(tag: string, seed: { department?: string } = {}) {
 		await runOrdonCommand(args, { runtime, ui, ctx } as unknown as OrdonCommandDeps);
 		return heard.at(-1) ?? "";
 	};
-		/** State left by one command: department names, members per department, active members, recall pool (joined item by item into comparable strings). */
+		/** State left by one command: department names, members per department, active members (joined item by item into comparable strings). */
 	const snap = () => {
 		const team = loadTeam(paths);
 		const depts = (team.departments ?? []).map((d) => `${d.name}:${d.manager}:${(d.members ?? []).join("+")}`);
-		const recalls = (team.recalls ?? []).map((entry) => `${entry.name}@${entry.department ?? ""}`);
-		return `depts=[${depts.join("|")}] members=[${Object.keys(team.members).sort().join(",")}] recalls=[${recalls.join(",")}]`;
+		const archived = Object.keys(team.archived ?? {}).sort();
+		return `depts=[${depts.join("|")}] members=[${Object.keys(team.members).sort().join(",")}] archived=[${archived.join(",")}]`;
 	};
-	const resumeRecallable = () => (loadTeam(paths).recalls ?? []).length;
+	const archivedCount = () => Object.keys(loadTeam(paths).archived ?? {}).length;
 	const cleanup = () => {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
 	};
-	return { runtime, paths, run, snap, resumeRecallable, cleanup, heard };
+	return { runtime, paths, run, snap, archivedCount, cleanup, heard };
 }
 
-it("dept params: a quoted department name with a space can be suspended (real entry point, on-disk change as expected)", async () => {
-	// One project per spelling: suspension is irreversible in this fixture (the members leave the roster and enter the recall pool).
+it("dept params: a quoted department name with a space can be dissolved (real entry point, on-disk change as expected)", async () => {
 	for (const [label, args, tag] of [
-		["double-quoted suspend", 'dept suspend "AI Infra"', "quote"],
-		["single-quoted suspend", "dept suspend 'AI Infra'", "single"],
+		["double-quoted dissolve", 'dept dissolve "AI Infra"', "quote"],
+		["single-quoted dissolve", "dept dissolve 'AI Infra'", "single"],
 	]) {
 		const h = await deptHarness(`dept-quote-${tag}`, { department: "AI Infra" });
 		const before = h.snap();
@@ -1163,22 +1162,14 @@ it("dept params: a quoted department name with a space can be suspended (real en
 		expect(before, `${label} must really change the roster: ${args} -> ${msg}`).not.toBe(h.snap());
 		expect(/已解散「AI Infra」/.test(msg), `${label} must state that AI Infra is what got dissolved: ${msg}`).toBeTruthy();
 		expect(h.snap().includes("depts=[]"), `${label} must leave no department after dissolving: ${h.snap()}`).toBeTruthy();
-		expect(h.resumeRecallable(), `${label} all three members must enter the recall pool: ${h.snap()}`).toBe(3);
+		expect(h.archivedCount(), `${label} all three members must be archived on departure: ${h.snap()}`).toBe(3);
 		h.cleanup();
 	}
-	// The removed CLI spelling must be a zero-write warning at the real entry point too (not just at the command-handler unit level).
-	const dissolved = await deptHarness("dept-dissolve-cli", { department: "AI Infra" });
-	const beforeDissolve = dissolved.snap();
-	const dissolveMsg = await dissolved.run('dept dissolve "AI Infra"');
-	expect(beforeDissolve, `dept dissolve must change nobody: ${dissolveMsg} / ${dissolved.snap()}`).toBe(dissolved.snap());
-	expect(dissolved.resumeRecallable(), `dept dissolve must not populate the recall pool: ${dissolved.snap()}`).toBe(0);
-	expect(dissolveMsg.includes("没有 `dept dissolve`") && dissolveMsg.includes("/ordon dept suspend"), `dept dissolve must warn and point at suspend: ${dissolveMsg}`).toBeTruthy();
-	dissolved.cleanup();
-	const h = await deptHarness("dept-bare-suspend", { department: "AI Infra" });
+	const h = await deptHarness("dept-bare-dissolve", { department: "AI Infra" });
 	// Unquoted: in department commands everything from the second word on is the description, so this looks for a department named AI (which does not exist) —
 	// the point is that it **issues no write**, not splitting the real department apart.
 	const before = h.snap();
-	const bare = await h.run("dept suspend AI Infra");
+	const bare = await h.run("dept dissolve AI Infra");
 	expect(before, `the unquoted form must change nobody: ${bare} / ${h.snap()}`).toBe(h.snap());
 	h.cleanup();
 });
@@ -1209,51 +1200,11 @@ it("dept params: a quoted department name really works for dept new/lead, while 
 	}
 });
 
-it("dept params: all six recall --dept forms (separated/equals × single/double quotes × English/Chinese alias) recall the members", async () => {
-	const variants = [
-		["separated · bare", "recall --dept AI Infra"],
-		["separated · double quotes", 'recall --dept "AI Infra"'],
-		["separated · single quotes", "recall --dept 'AI Infra'"],
-		["separated · Chinese alias", "recall --部门 AI Infra"],
-		["equals · bare", "recall --dept=AI Infra"],
-		["equals · double quotes", 'recall --dept="AI Infra"'],
-		["equals · Chinese alias with quotes", 'recall --部门="AI Infra"'],
-	];
-	for (const [label, args] of variants) {
-		const h = await deptHarness(`dept-recall-${label}`, { department: "AI Infra" });
-		await h.runtime.suspendDepartment("AI Infra");
-		const before = h.snap();
-		const msg = await h.run(must(args, "command-line arguments are missing"));
-		expect(before, `${label} must really recall: ${args} -> ${msg}`).not.toBe(h.snap());
-		expect(/已召回/.test(msg), `${label} receipt must report the recall: ${msg}`).toBeTruthy();
-		expect(h.snap().includes("members=[d1,d2,w0]"), `${label} all three members must be back on duty: ${h.snap()}`).toBeTruthy();
-		h.cleanup();
-	}
-	// Consecutive spaces: `parseOrdonCommand` already collapses whitespace, so a department name persisted as `AI  Infra` **cannot** be addressed by any bare form.
-	// This is a limitation left by the existing layering (collapse, then parse); recorded truthfully: only the single-space persisted form is recallable.
-	const spaced = await deptHarness("dept-recall-dblspace", { department: "AI  Infra" });
-	await spaced.runtime.suspendDepartment("AI  Infra");
-	const miss = await spaced.run('recall --dept="AI  Infra"');
-	expect(/No member to recall/.test(miss), `repeated spaces inside quotes are collapsed too, so it must honestly report not found: ${miss}`).toBeTruthy();
-	expect(spaced.snap().includes("recalls=") && spaced.resumeRecallable() === 3, `a miss must not touch the recall pool: ${spaced.snap()}`).toBeTruthy();
-	spaced.cleanup();
-});
-
-it("dept params: existing working forms do not regress (bare multi-word member recall, single-word department names, suspend with multi-word notes)", async () => {
-	// (1) Bare multi-word member recall: the whole restText is still the target (legacy semantics).
-	const member = await deptHarness("dept-recall-bare", { department: "AI Infra" });
-	await member.runtime.suspendDepartment("AI Infra");
-	const beforeMember = member.snap();
-	const recall = await member.run("recall Dee One");
-	expect(beforeMember, `a bare member recall must succeed: ${recall}`).not.toBe(member.snap());
-	expect(recall.includes("Dee One"), `the receipt must name the recalled member: ${recall}`).toBeTruthy();
-	expect(member.snap().includes("members=[d1]"), `Dee One alone must be back on duty: ${member.snap()}`).toBeTruthy();
-	expect(member.resumeRecallable(), `the other two stay in the recall pool: ${member.snap()}`).toBe(2);
-	member.cleanup();
-	// (2) Single-word department name: bare and quoted forms both still work (one project each, dissolving is irreversible).
+it("dept params: existing working forms do not regress (single-word department names, dissolve with multi-word notes)", async () => {
+	// (1) Single-word department name: bare and quoted forms both still work (one project each, dissolving is irreversible).
 	for (const [label, args, tag] of [
-		["bare", "dept suspend docs", "bare"],
-		["quoted", 'dept suspend "docs"', "quoted"],
+		["bare", "dept dissolve docs", "bare"],
+		["quoted", 'dept dissolve "docs"', "quoted"],
 	]) {
 		const h = await deptHarness(`dept-single-${tag}`, { department: "docs" });
 		const before = h.snap();
@@ -1262,68 +1213,32 @@ it("dept params: existing working forms do not regress (bare multi-word member r
 		expect(/已解散「docs」/.test(msg), `the single-word department ${label} receipt must name docs: ${msg}`).toBeTruthy();
 		h.cleanup();
 	}
-	// (3) The description of suspend: words left after a quoted department name all become the description.
-	const noteH = await deptHarness("dept-suspend-note", { department: "AI Infra" });
+	// (2) The description of dissolve: words left after a quoted department name all become the description.
+	const noteH = await deptHarness("dept-dissolve-note", { department: "AI Infra" });
 	const noteBefore = noteH.snap();
-	const noteMsg = await noteH.run('dept suspend "AI Infra" hand over to group two, continue tomorrow');
+	const noteMsg = await noteH.run('dept dissolve "AI Infra" hand over to group two, continue tomorrow');
 	expect(/已解散「AI Infra」/.test(noteMsg), `dissolving with a note must work: ${noteMsg}`).toBeTruthy();
 	expect(noteBefore, `a dissolve with a note must really hit the disk: ${noteMsg}`).not.toBe(noteH.snap());
-	const archive = (loadTeam(noteH.paths).recalls ?? []).length;
-	expect(archive, `a note-based dissolve also fills the recall pool: ${noteH.snap()}`).toBe(3);
+	expect(noteH.archivedCount(), `a note-based dissolve also archives departed members: ${noteH.snap()}`).toBe(3);
 	noteH.cleanup();
 });
 
-it("dept params: an unclosed quote / empty quotes / missing value always fail with zero writes and no write operation is started", async () => {
+it("dept params: an unclosed quote / empty quotes always fail with zero writes and no write operation is started", async () => {
 	const cases: Array<[string, string, string]> = [
-		['suspend unclosed quote', 'dept suspend "AI Infra', "引号没有闭合"],
-		['suspend empty quotes', 'dept suspend ""', "只有空白"],
-		['suspend whitespace-only quotes', "dept suspend '   '", "只有空白"],
+		['dissolve unclosed quote', 'dept dissolve "AI Infra', "引号没有闭合"],
+		['dissolve empty quotes', 'dept dissolve ""', "只有空白"],
+		['dissolve whitespace-only quotes', "dept dissolve '   '", "只有空白"],
 		["lead unclosed quote", 'dept lead "AI Infra', "引号没有闭合"],
 		["new empty quotes", 'dept new "" d2', "只有空白"],
-		["recall unclosed quote", 'recall --dept "', "引号没有闭合"],
-		["recall empty quotes", 'recall --dept=""', "只有空白"],
-		["recall missing value", "recall --dept", "要写部门名"],
-		["recall equals missing value", "recall --dept=", "要写部门名"],
 	];
 	for (const [label, args, expectText] of cases) {
 		const h = await deptHarness(`dept-bad-${label}`, { department: "AI Infra" });
-		await h.runtime.suspendDepartment("AI Infra");
 		const before = h.snap();
 		const msg = await h.run(must(args, "command-line arguments are missing"));
-		expect(before, `${label} must not change the roster or the recall pool: ${msg} / ${h.snap()}`).toBe(h.snap());
+		expect(before, `${label} must not change the roster: ${msg} / ${h.snap()}`).toBe(h.snap());
 		expect(msg.includes(expectText), `the error for ${label} must contain "${expectText}": ${msg}`).toBeTruthy();
 		expect(msg.includes("用法：/ordon"), `${label} must show the valid usage: ${msg}`).toBeTruthy();
-		// An unclosed quote must never treat the trailing half of the name as a department to look up, let alone issue a write with the quote attached.
-		expect(!msg.includes("已解散") && !msg.includes("已召回"), `${label} must not report success: ${msg}`).toBeTruthy();
-		h.cleanup();
-	}
-	// Stray words after a quote: a description for suspend (valid), an ambiguity for recall (error).
-	const trail = await deptHarness("dept-recall-trail", { department: "AI Infra" });
-	await trail.runtime.suspendDepartment("AI Infra");
-	const trailBefore = trail.snap();
-	const trailMsg = await trail.run('recall --dept "AI Infra" extra');
-	expect(trailBefore, `trailing words after a quote must not trigger a recall: ${trailMsg}`).toBe(trail.snap());
-	expect(trailMsg.includes("引号后面还有"), `trailing words after a quote must be reported explicitly: ${trailMsg}`).toBeTruthy();
-	trail.cleanup();
-});
-
-it("dept params: tokens written before --dept are rejected in the bare and equals forms, with zero roster change", async () => {
-	// Regression: `parseRecallDepartment` scanned for the flag and kept only `rest.slice(index + 1)`, so `recall w1 --dept docs`
-	// silently dropped `w1` and recalled the whole department: the same silent-misattribution class as the P1 hire ghost-member bug.
-	for (const [label, args] of [
-		["bare", "recall w1 --dept AI Infra"],
-		["equals", "recall w1 --dept=AI Infra"],
-		["Chinese alias", "recall w1 --部门 AI Infra"],
-	] as Array<[string, string]>) {
-		const h = await deptHarness(`dept-recall-leading-${label}`, { department: "AI Infra" });
-		await h.runtime.suspendDepartment("AI Infra");
-		const before = h.snap();
-		const msg = await h.run(must(args, "command-line arguments are missing"));
-		expect(before, `${label}: leading tokens must leave the roster and the recall pool untouched: ${msg} / ${h.snap()}`).toBe(h.snap());
-		expect(msg.includes("w1"), `${label}: the ignored tokens must be named: ${msg}`).toBeTruthy();
-		expect(msg.includes("会被忽略"), `${label}: the error must say those tokens are ignored: ${msg}`).toBeTruthy();
-		expect(msg.includes("用法：/ordon"), `${label}: must show the usage: ${msg}`).toBeTruthy();
-		expect(!msg.includes("已召回"), `${label}: must not report a recall: ${msg}`).toBeTruthy();
+		expect(!msg.includes("已解散"), `${label} must not report success: ${msg}`).toBeTruthy();
 		h.cleanup();
 	}
 });

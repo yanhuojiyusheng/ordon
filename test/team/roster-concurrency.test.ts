@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { withStateLock } from "../../src/project/lock.ts";
 import { reportFile, ordonPaths } from "../../src/project/paths.ts";
-import { hireMembers, loadTeam, saveTeam, fireMembers, recallable, saveTeamNow } from "../../src/team/team.ts";
+import { hireMembers, loadTeam, saveTeam, fireMembers, saveTeamNow } from "../../src/team/team.ts";
 import * as handoverModule from "../../src/workflow/handover.ts";
 import * as runtimeModule from "../../src/workflow/runtime.ts";
 import * as __load0 from "../../src/workflow/task-journal.ts";
@@ -212,20 +212,14 @@ it("M6: an older roster written over the disk does not lose members (merge + rev
 		expect(fired.ok, fired.message).toBeTruthy();
 		let disk = loadTeam(paths);
 		expect(!disk.members["w3"], `a fired member came back from the dead: members=${Object.keys(disk.members).join(",")}`).toBeTruthy();
-		expect(disk.recalls?.some((entry) => entry.name === "w3"), "the recall record of the fired member was dropped entirely").toBeTruthy();
-		expect(recallable(disk, "w3"), "a fired member should still be recallable within the 30-minute window").not.toBe(undefined);
 		expect(disk.tombstones?.w3, "a tombstone should be persisted by this firing").not.toBe(undefined);
-// After a same-generation recall, write the stale in-memory snapshot from "the firing moment" (person deleted, recall record present) back to disk once more:
-// the already-recalled same-generation member must not be deleted again (this is exactly the chain where the timestamp heuristic misfires).
-		const deletedSnapshot = JSON.parse(JSON.stringify(disk));
-		const back = await r1.recall("w3");
-		expect(back.ok, back.message).toBeTruthy();
-		const gen = loadTeam(paths).members["w3"]?.generation ?? 1;
-		r1.team = JSON.parse(JSON.stringify(deletedSnapshot)); // swap the old object back by hand: simulating a save built on a stale snapshot
+		expect(disk.archived?.w3, "an archived timestamp should be persisted by this firing").not.toBe(undefined);
+		// Writing a stale pre-fire snapshot back to disk must not resurrect the fired member.
+		const preFireSnapshot = JSON.parse(JSON.stringify(baseTeam));
+		r1.team = preFireSnapshot;
 		r1.save();
 		disk = loadTeam(paths);
-		expect(disk.members["w3"]?.generation, `a recalled member of the same generation was deleted or demoted by the stale snapshot: ${JSON.stringify(disk.members["w3"])}`).toBe(gen);
-		expect(!(disk.recalls ?? []).some((entry) => entry.name === "w3"), "an on-duty member should no longer sit in the recall window").toBeTruthy();
+		expect(disk.members["w3"], "a stale pre-fire snapshot must not resurrect a fired member").toBe(undefined);
 	} finally {
 		r1.stop();
 	}
@@ -398,18 +392,12 @@ it("stop: when the roster is already persisted but ledger cleanup fails, memory 
 		expect(cleanupError, "precondition: the cleanup step should really have thrown").not.toBe(undefined);
 		expect(out.message.includes("Ledger cleanup incomplete"), `the receipt must surface the cleanup failure, got: ${out.message}`).toBeTruthy();
 		expect(out.message.includes("the ledger is being rewritten by another process"), `the receipt should carry the original error, got: ${out.message}`).toBeTruthy();
-// On disk: the member is away and on the recall list (the evidence that it really happened).
+// On disk: the member is fired and archived.
 		const disk = loadTeam(paths);
-		expect(disk.members.k1, "precondition: k1 should already be suspended on disk").toBe(undefined);
-		expect(recallable(disk, "k1") !== undefined || (disk.recalls ?? []).some((entry) => entry.name === "k1"), "precondition: a recall record for k1 should remain on disk").toBeTruthy();
+		expect(disk.members.k1, "precondition: k1 should already be fired on disk").toBe(undefined);
+		expect(disk.archived?.k1, "precondition: k1 should be archived on disk").toBeGreaterThan(0);
 // Memory must agree with disk (the bullseye of this case): **no reload**, assert on the current in-memory state directly.
-// The old implementation threw the error out of the lock here and skipped `Object.assign` and `markRosterSaved()`,
-// leaving "away on disk, in office in memory", and recall/archive/dispatch all follow memory — a permanent fork.
-		expect(runtime.team.members.k1, "k1 must also be suspended in memory (otherwise recall/archive/dispatch take the wrong path)").toBe(undefined);
-		const recalled = await runtime.recall("k1");
-		expect(recalled.ok, `recall must still work after a cleanup failure, got: ${recalled.message}`).toBeTruthy();
-		expect(runtime.team.members.k1, "after recalling, k1 should be back on duty").not.toBe(undefined);
-		expect(loadTeam(paths).members.k1, "after recalling, k1 should also be on duty on disk").not.toBe(undefined);
+		expect(runtime.team.members.k1, "k1 must also be removed in memory (otherwise archive/dispatch take the wrong path)").toBe(undefined);
 	} finally {
 		tasksOf(runtime).mutateAssignedTasks = realMutate;
 		await runtime.stopAndWait?.();
@@ -519,7 +507,7 @@ it("stop: a whole department is suspended and the recheck fails, so members stay
 			other.members.sw!.department = "unit-d";
 			saveTeam(paths, other);
 		});
-		const out = await runtime.suspendDepartment("unit-c", "concurrency test");
+		const out = await runtime.dissolveDepartment("unit-c", "concurrency test");
 		expect(!out.ok, `the batch suspension recheck must fail explicitly, got: ${out.message}`).toBeTruthy();
 		expect(out.message.includes("Roster changed"), `the failure should state that the roster changed: ${out.message}`).toBeTruthy();
 		expect(loadTeam(paths).members.sw, "the suspended member must still be on the roster after a failed recheck").not.toBe(undefined);
@@ -1077,7 +1065,7 @@ it("stop: when the roster write fails nothing is deleted from the ledger and the
 		expect(disk.members.k1, "after a failed roster write k1 must still be on duty on disk").not.toBe(undefined);
 		expect(disk.members.k1!.generation, `the generation of k1 on disk should not change: ${generationBefore} -> ${disk.members.k1!.generation}`).toBe(generationBefore);
 		expect(runtime.team.members.k1, "after a failed roster write k1 must also still be on duty in memory").not.toBe(undefined);
-		expect(!(disk.recalls ?? []).some((entry) => entry.name === "k1"), "the roster was not persisted, so no recall record may be left").toBeTruthy();
+		expect(disk.archived?.k1, "the roster was not persisted, so no archive stamp may be left").toBe(undefined);
 	} finally {
 		rmSync(blockPath, { recursive: true, force: true });
 		runtime.stop();
@@ -1123,7 +1111,7 @@ it("concurrency: dissolving an empty department collides with a stale write, so 
 		revisionAfterInject = loadTeam(paths).revision ?? 0;
 	});
 	try {
-		const out = await runtime.suspendDepartment("empty-camp");
+		const out = await runtime.dissolveDepartment("empty-camp");
 // The injection must really happen after the entry under test's reload and before its disk write, and must really push the revision past it.
 		expect(revisionAfterInject, `the concurrent inject must bump the revision first: ${revisionBefore} → ${revisionAfterInject}`).toBeGreaterThan((revisionBefore ?? 0));
 // The receipt may only be "explicitly failed" or "really succeeded"; "said success while still on disk" is forbidden.
@@ -1132,54 +1120,6 @@ it("concurrency: dissolving an empty department collides with a stale write, so 
 // After settling, memory and disk must agree (no half-write).
 		expect(!runtime.team.departments.some((dept) => dept.name === "empty-camp"), `the department must be gone from memory too: ${runtime.team.departments.map((d) => d.name).join(",")}`).toBeTruthy();
 		expect(runtime.team.members.x9, "the member the concurrent writer added must not be lost").not.toBe(undefined);
-	} finally {
-		runtime.stop();
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-// ---------------------------------------------------------------- FIX-4: in-lock commit for recall / department creation / re-appointment
-// Defect: all three entry points "mutate memory first, then `save()`"; once another foreground commits in between (revision pushed up),
-// `saveTeam()` does a stale merge against the on-disk version — the recall is undone by the on-disk tombstone, and the roles/department index of
-// creation / re-appointment are overwritten by old values. All three cases inject one real disk write between "the entry read memory" and "it really writes".
-
-it("concurrency: a recall collides with another foreground's write, so it must really happen in memory and on disk (the old implementation was swallowed by the tombstone)", async () => {
-	const { OrdonRuntime } = runtimeModule;
-	const { dir, paths, team } = freshProject("roster-recall-race");
-	hireMembers(team, paths, [
-		{ name: "w1", codename: "Abe", role: "worker", department: "" },
-		{ name: "w2", codename: "Bo", role: "worker", department: "" },
-	]);
-	saveTeam(paths, team);
-	const runtime = new OrdonRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	try {
-		const fired = await runtime.fire(["w2"]);
-		expect(fired.ok, fired.message).toBeTruthy();
-		const revisionBefore = loadTeam(paths).revision ?? 0;
-		let revisionAfterInject = 0;
-		injectAfterReload(runtime, () => {
-// Concurrent side: re-read inside the lock, settle w1's usage and write — the revision definitely passes the snapshot recall holds.
-			concurrentWrite(paths, (disk) => {
-				disk.members.w1!.usage = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 };
-			});
-			revisionAfterInject = loadTeam(paths).revision ?? 0;
-		});
-		const out = await runtime.recall("w2");
-		expect(out.ok, out.message).toBeTruthy();
-		expect(revisionAfterInject, `the concurrent inject must bump the revision first: ${revisionBefore} → ${revisionAfterInject}`).toBeGreaterThan(revisionBefore);
-// (1) Memory: the member must be in office (the old implementation got undone here by the stale-merged tombstone).
-		expect(runtime.team.members.w2, `w2 should be recalled in memory, got members=${Object.keys(runtime.team.members).join(",")}`).not.toBe(undefined);
-		expect(runtime.team.members.w2!.generation, "recall should keep the original generation").toBe(1);
-// (2) On disk: the member really is in office.
-		const disk = loadTeam(paths);
-		expect(disk.members.w2, `w2 should be recalled on disk, got members=${Object.keys(disk.members).join(",")}`).not.toBe(undefined);
-		expect(disk.members.w1!.usage?.total, "the concurrent writer's usage must not be overwritten by the recall").toBe(3);
-// (3) No recall window/tombstone may be left on disk.
-		expect(!(disk.recalls ?? []).some((entry) => entry.name === "w2"), `w2 is still left in the recall list on disk: ${JSON.stringify((disk.recalls ?? []).map((entry) => entry.name))}`).toBeTruthy();
-		expect(disk.tombstones?.w2, `w2 is still left in the tombstones on disk: ${JSON.stringify(disk.tombstones)}`).toBe(undefined);
-// (4) Restart semantics: reading disk again still shows "away -> back in office after recall".
-		const restarted = loadTeam(paths);
-		expect(restarted.members.w2 !== undefined && restarted.members.w2!.generation === 1, "after a restart w2 must be on duty in the same generation").toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

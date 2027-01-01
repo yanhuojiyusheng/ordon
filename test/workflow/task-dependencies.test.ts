@@ -6,7 +6,7 @@ import { afterEach, expect, it } from "vitest";
 import { ordonPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
-import { addRecall, fireMembers, hireMembers, saveTeam } from "../../src/team/team.js";
+import { fireMembers, hireMembers, saveTeam } from "../../src/team/team.js";
 import {
 	buildCapacityFooter,
 	FooterDeltaTracker,
@@ -772,70 +772,6 @@ it("fired target member missing -> dependent blocked -> re-hire -> dependent aut
 	const waitW2 = Date.now() + 5_000;
 	while (Date.now() < waitW2 && !started.includes("w2")) await new Promise((r) => setTimeout(r, 15));
 	expect(started, "dependent must be dispatched to the re-hired member").toContain("w2");
-	const afterRow = readTaskLedger(rt.paths).get(down.taskId)!;
-	expect(afterRow.waitingDependency).toBeUndefined();
-	expect(afterRow.dependencyBlock).toBeUndefined();
-
-	gates.get("w2")!.resolve({ status: "done", text: "done follow-up" });
-	await rt.settlePending(5_000);
-});
-
-it("recall of a fired target member unblocks and dispatches their waiting dependent", async () => {
-	const dir = freshGitRepo("task-deps-recall");
-	const rt = new OrdonRuntime({
-		cwd: dir,
-		sessionId: "sess-deps-recall",
-		idleCoalesceMs: 0,
-		deliverToBoss: () => true,
-	});
-	runtimes.push(rt);
-	rt.pool.say = async () => {};
-	rt.pool.insert = async () => "";
-	rt.pool.releaseMemberDir = async () => {};
-	rt.pool.setMemberDir = async () => {};
-
-	hireMembers(rt.team, rt.paths, [
-		{ name: "w1", codename: "W1", role: "worker", department: "" },
-		{ name: "w2", codename: "W2", role: "worker", department: "" },
-	]);
-	saveTeam(rt.paths, rt.team);
-
-	const started: string[] = [];
-	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
-	rt.pool.runTask = async (member) => {
-		started.push(member);
-		const g = deferred<{ status: "done"; text: string }>();
-		gates.set(member, g);
-		return await g.promise;
-	};
-	rt.start();
-
-	const up = await rt.createTask("w1", "Upstream work");
-	const down = await rt.createTask("w2", "Follow-up on upstream", undefined, undefined, {
-		dependsOn: [{ taskId: up.taskId, condition: "accepted" }],
-	});
-	expect(down.waitingDependency).toBe(true);
-	const waitW1 = Date.now() + 5_000;
-	while (Date.now() < waitW1 && !gates.has("w1")) await new Promise((r) => setTimeout(r, 15));
-	expect(started).toEqual(["w1"]);
-
-	// Same incomplete ledger cleanup window as the re-hire case, plus the recall record a real fire writes.
-	const [removed] = fireMembers(rt.team, rt.paths, ["w2"]);
-	if (!removed) throw new Error("expected fired member snapshot");
-	addRecall(rt.team, removed, "fire");
-	saveTeam(rt.paths, rt.team);
-
-	gates.get("w1")!.resolve({ status: "done", text: "delivered upstream" });
-	await rt.settlePending(5_000);
-	const fin = await rt.finishTask("boss", up.taskId, { outcome: "done" });
-	expect(fin.ok, fin.message).toBe(true);
-	expect(readTaskLedger(rt.paths).get(down.taskId)?.dependencyBlock?.reason).toContain("target member w2 is no longer active");
-
-	const recalled = await rt.recall("w2");
-	expect(recalled.ok, recalled.message).toBe(true);
-	const waitW2 = Date.now() + 5_000;
-	while (Date.now() < waitW2 && !started.includes("w2")) await new Promise((r) => setTimeout(r, 15));
-	expect(started, "dependent must be dispatched to the recalled member").toContain("w2");
 	const afterRow = readTaskLedger(rt.paths).get(down.taskId)!;
 	expect(afterRow.waitingDependency).toBeUndefined();
 	expect(afterRow.dependencyBlock).toBeUndefined();

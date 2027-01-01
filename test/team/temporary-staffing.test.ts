@@ -726,7 +726,6 @@ describe("Temporary members and temporary task-force departments", () => {
 
 		const teamAfterRev = loadTeam(rt.paths);
 		expect(teamAfterRev.members.temp_rev).toBeUndefined();
-		expect(teamAfterRev.recalls?.some((r) => r.name === "temp_rev")).not.toBe(true);
 		expect(teamAfterRev.archived?.temp_rev).toBeGreaterThan(0);
 		// Deliverable, archive, and task history are all preserved!
 		const history = readTaskHistoryAll(rt.paths);
@@ -777,7 +776,6 @@ describe("Temporary members and temporary task-force departments", () => {
 		const teamAfter = loadTeam(rt.paths);
 		expect(teamAfter.members.temp_exp).toBeUndefined();
 		expect(teamAfter.archived?.temp_exp).toBeGreaterThan(0);
-		expect(teamAfter.recalls?.some((r) => r.name === "temp_exp")).not.toBe(true);
 		expect(readTaskHistoryAll(rt.paths).some((h) => h.taskId === tExp.taskId && h.outcome === "done")).toBe(true);
 	});
 
@@ -873,8 +871,6 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(finalTeam.members.sub_r1).toBeUndefined();
 		// Standing member untouched!
 		expect(finalTeam.members.perm_w).toBeDefined();
-		// No 30-min recall clutter; archived cleanly.
-		expect(finalTeam.recalls).toBeUndefined();
 		expect(finalTeam.archived?.rel_lead).toBeGreaterThan(0);
 		expect(finalTeam.archived?.sub_r1).toBeGreaterThan(0);
 		expect(readdirSync(rt.paths.archive).some((f) => f.startsWith("dept-release-squad-"))).toBe(true);
@@ -1190,88 +1186,6 @@ describe("Temporary members and temporary task-force departments", () => {
 		await waitFor(() => loadTeam(second.paths).members.cr_fix === undefined);
 	});
 
-	it("manual fire/recall clears stale department hold markers so a recalled temporary manager is not purged on the next sweep", async () => {
-		const dir = freshGitRepo("temp-recall-dept-marker");
-		const rt = makeRuntime(dir);
-		const seed = await rt.hire([
-			{ name: "rc_lead", codename: "RcLead", role: "manager", department: "recall-squad", temporary: true, departmentTemporary: true },
-			{ name: "rc_staff", codename: "RcStaff", role: "reviewer", department: "recall-squad", temporary: true, departmentTemporary: true },
-		]);
-		expect(seed.ok, seed.message).toBe(true);
-		rt.pool.runTask = async () => ({ status: "done", text: "done" });
-
-		const mgrTask = await rt.createTask("rc_lead", "Coordinate recall-squad", "boss");
-		await rt.settlePending(5_000);
-		const staffTask = await rt.createTask("rc_staff", "Staff work", "boss");
-		await rt.settlePending(5_000);
-		const mgrFin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
-		expect(mgrFin.ok, mgrFin.message).toBe(true);
-		expect(departmentBy(loadTeam(rt.paths), "recall-squad")?.autoReleasePending).toBe(true);
-
-		const fired = await rt.fire(["rc_lead"]);
-		expect(fired.ok, fired.message).toBe(true);
-		const recalled = await rt.recall("rc_lead");
-		expect(recalled.ok, recalled.message).toBe(true);
-		expect(loadTeam(rt.paths).members.rc_lead).toBeDefined();
-		expect(departmentBy(loadTeam(rt.paths), "recall-squad")?.autoReleasePending).toBeUndefined();
-
-		// The staff finish would trigger a sweep if the stale pending flag survived recall, purging the just-recalled manager.
-		const staffFin = await rt.finishTask("boss", staffTask.taskId, { outcome: "done" });
-		expect(staffFin.ok, staffFin.message).toBe(true);
-		const after = loadTeam(rt.paths);
-		expect(departmentBy(after, "recall-squad")).toBeDefined();
-		expect(after.members.rc_lead).toBeDefined();
-		expect(after.members.rc_staff).toBeDefined();
-	});
-
-	it("manual fire/recall clears a standalone temporary member hold marker so a later worktree settle does not purge the recalled member", async () => {
-		const dir = freshGitRepo("temp-recall-member-marker");
-		const rt = makeRuntime(dir);
-		const seed = await rt.hire([
-			{ name: "temp_fix", codename: "TempFix", role: "worker", department: "", temporary: true },
-		]);
-		expect(seed.ok, seed.message).toBe(true);
-		const boundDirs = new Map<string, string>();
-		rt.pool.setMemberDir = async (member, cwd) => {
-			if (cwd) boundDirs.set(member, cwd);
-		};
-		rt.pool.runTask = async (member) => {
-			if (member === "temp_fix") {
-				const wtDir = boundDirs.get(member) ?? dir;
-				writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
-				gitIn(wtDir, "add", "app.ts");
-				gitIn(wtDir, "commit", "-m", "temp fix");
-			}
-			return { status: "done", text: "done" };
-		};
-
-		const fixTask = await rt.createTask("temp_fix", "Patch app.ts", "boss", undefined, { isolate: true });
-		await rt.settlePending(5_000);
-		// Cancel the isolated task while keeping its unmerged worktree, then finish a second non-isolated task
-		// so temp_fix triggers `[temp hold]` on the unmerged worktree.
-		const cancelFix = await rt.finishTask("boss", fixTask.taskId, { outcome: "cancelled" });
-		expect(cancelFix.ok, cancelFix.message).toBe(true);
-		const noteTask = await rt.createTask("temp_fix", "Summarize patch", "boss");
-		await rt.settlePending(5_000);
-		const fin = await rt.finishTask("boss", noteTask.taskId, { outcome: "done" });
-		expect(fin.ok, fin.message).toBe(true);
-		expect(fin.message).toContain("[temp hold]");
-		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBe(true);
-
-		const fired = await rt.fire(["temp_fix"]);
-		expect(fired.ok, fired.message).toBe(true);
-		const recalled = await rt.recall("temp_fix");
-		expect(recalled.ok, recalled.message).toBe(true);
-		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBeUndefined();
-
-		// Settling the unmerged worktree triggers the deferred-release sweep; a stale hold marker would purge the recalled temp member here.
-		const merged = await rt.settleWorktree(fixTask.taskId, "merge");
-		expect(merged.ok, merged.message).toBe(true);
-		const after = loadTeam(rt.paths);
-		expect(after.members.temp_fix).toBeDefined();
-		expect(after.recalls?.some((entry) => entry.name === "temp_fix")).not.toBe(true);
-	});
-
 	it("surfaces [temp] badges across View snapshot, CLI roster lines, departmentLines, and approval dialog", async () => {
 		const dir = freshGitRepo("ui-badges");
 		const rt = makeRuntime(dir);
@@ -1299,7 +1213,6 @@ describe("Temporary members and temporary task-force departments", () => {
 				pendingApproval: () => undefined,
 				statuses: () => new Map(),
 				handoverCounts: () => new Map(),
-				recalls: () => [],
 				worktreeBranches: () => new Map(),
 				pendingTasks: () => new Map(),
 				reload: () => {},

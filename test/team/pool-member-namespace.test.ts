@@ -9,13 +9,10 @@ import { poolBy, validateNewPoolName } from "../../src/team/pool.ts";
 import { evaluateDispatchTargetPolicy, locateMemberLike } from "../../src/team/target-policy.ts";
 import { resolveTargetInScope } from "../../src/workflow/graph/context.ts";
 import {
-	addRecall,
 	ensureDirs,
-	fireMembers,
 	hireMember,
 	hireMembers,
 	loadTeam,
-	restoreMember,
 	saveTeam,
 	TeamError,
 } from "../../src/team/team.ts";
@@ -140,27 +137,6 @@ it("namespace: distinct member and pool names still hire and pool normally", asy
 	expect(reloaded.pools?.some((p) => p.name === "docs"), "the pool must be persisted").toBe(true);
 	hireMembers(reloaded, paths, [{ name: "w2", codename: "W2", role: "worker", department: "" }]);
 	expect(Object.keys(reloaded.members).sort(), "a non-colliding hire still succeeds").toEqual(["w1", "w2"]);
-});
-
-it("namespace: recalling a member whose id or codename is now a pool name is refused", () => {
-	const { paths, team } = freshTeam("pool-ns-recall-");
-	hireMembers(team, paths, [{ name: "docs", codename: "Dana", role: "worker", department: "" }]);
-	const fired = fireMembers(team, paths, ["docs"])[0]!;
-	const entry = addRecall(team, fired, "fire");
-	// A pool created while the member was away takes the same name (the hire/restore namespace is shared).
-	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
-	seedPool(team, "docs", "w1");
-	seedPool(team, "Dana", "w1");
-
-	const refused = captureThrow(() => restoreMember(team, entry));
-	expect(refused, "recalling a member whose id equals a pool name must be refused").toBeInstanceOf(TeamError);
-	expect(refused?.message).toMatch(/member id "docs" collides with pool "docs"/);
-	expect(Object.hasOwn(team.members, "docs"), "the refused recall must not restore the member").toBe(false);
-
-	const codeEntry = addRecall(team, { ...fired, name: "d2", codename: "Dana" }, "fire");
-	const codeRefused = captureThrow(() => restoreMember(team, codeEntry));
-	expect(codeRefused, "recalling a member whose codename equals a pool name must be refused").toBeInstanceOf(TeamError);
-	expect(codeRefused?.message).toMatch(/codename "Dana" collides with pool/);
 });
 
 it("namespace: a legacy roster holding both a member and a same-named pool fails closed on a bare dispatch target", async () => {

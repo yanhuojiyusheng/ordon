@@ -50,10 +50,10 @@ it("M7: duplicate fire targets are side-effect free (without dedupe only one is 
 	expect(dup.ok, `duplicate targets must succeed after dedupe, actual: ${dup.message}`).toBe(true);
 	expect(aborted.length, `exactly one abort must happen, actual: ${aborted.length}`).toBe(1);
 	expect(!loadTeam(paths).members["w1"], "w1 must be removed").toBeTruthy();
-	// In the product, "fire" means a leave of absence: the message states that work stops, the archive path and the 30-minute recall window.
-	expect(/on temporary leave/.test(dup.message), dup.message).toBeTruthy();
+	// Fire permanently removes the member and writes a departure archive.
+	expect(/^Fired /.test(dup.message), dup.message).toBeTruthy();
 	expect(/Archived/.test(dup.message), `the receipt must say where it was archived: ${dup.message}`).toBeTruthy();
-	expect(/Can be recalled within 30 min/.test(dup.message), `the receipt must state the recall window: ${dup.message}`).toBeTruthy();
+	expect(dup.message).not.toContain("/ordon recall");
 	// With an unknown name in the batch: the whole batch is untouched, not even abort happens.
 	hireMembers(loadTeam(paths), paths, []); // the empty batch only exists so the file is present
 	const team2 = loadTeam(paths);

@@ -130,7 +130,6 @@ it("task history hash cache: serves O(1) map/id lookups with incremental byte-of
 		alertCount: 0,
 		boss: { state: "idle", inMode: true, lastEventAt: 0, recent: [], cost: 0, tokens: 0 },
 		departments: [],
-		recalls: [],
 		messages: [],
 		bubbles: {},
 		transitions: {},

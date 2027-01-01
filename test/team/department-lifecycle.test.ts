@@ -8,7 +8,6 @@ import {
 	__load15,
 	__load16,
 	__load17,
-	__load18,
 	__load5,
 	__load6,
 	__load7,
@@ -690,7 +689,7 @@ it("Department: when a parent department with members is dissolved, the sub-depa
 		const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
 		try {
 			const beforeDissolve = bound.length;
-			const dissolved = await rt.suspendDepartment("p", "parent dissolution binding regression");
+			const dissolved = await rt.dissolveDepartment("p", "parent dissolution binding regression");
 			expect(dissolved.ok, `dissolution should succeed: ${msgOf(dissolved)}`).toBeTruthy();
 			const after = loadTeam(paths);
 			expect(!after.departments.some((dept) => dept.name === "p"), "Parent department p should already be dissolved").toBeTruthy();
@@ -746,7 +745,7 @@ it("Department: dissolving an empty parent department still refreshes the parent
 		const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
 		try {
 			const beforeDissolve = bound.length;
-			const dissolved = await rt.suspendDepartment("e");
+			const dissolved = await rt.dissolveDepartment("e");
 			expect(dissolved.ok, `dissolving the empty parent department should succeed: ${msgOf(dissolved)}`).toBeTruthy();
 			const after = loadTeam(paths);
 			expect(!after.departments.some((dept) => dept.name === "e"), "Empty parent department e should already be dissolved").toBeTruthy();
@@ -766,8 +765,8 @@ it("Department: dissolving an empty parent department still refreshes the parent
 	}
 });
 
-it("Department: after recalling the original manager, remaining members (including ordinary members of vacant sub-departments) follow the binding", async () => {
-	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-recall-bind-")));
+it("Department: after firing the original manager and appointing a replacement, remaining members (including ordinary members of vacant sub-departments) follow the binding", async () => {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reappoint-bind-")));
 	try {
 		const paths = ordonPaths(dir);
 		ensureDirs(paths);
@@ -800,10 +799,9 @@ it("Department: after recalling the original manager, remaining members (includi
 			expect(latestUp("w1"), `after the manager leaves w1 should bind to boss, got ${latestUp("w1")}`).toBe("boss");
 			expect(latestUp("w2"), `after the manager leaves w2 in the vacant sub-department should bind to boss, got ${latestUp("w2")}`).toBe("boss");
 
-			const recalled = await rt.recall("m1");
-			expect(recalled.ok, `recall should succeed: ${msgOf(recalled)}`).toBeTruthy();
-			expect(latestUp("w1"), `after recalling the original manager w1 should rebind to m1, got ${latestUp("w1")}`).toBe("m1");
-			expect(latestUp("w2"), `after recalling the original manager w2 in the vacant sub-department should rebind to m1, got ${latestUp("w2")}`).toBe("m1");
+			const appointed = await rt.appointManager("d", "w1");
+			expect(appointed.ok, `appointManager should succeed: ${msgOf(appointed)}`).toBeTruthy();
+			expect(latestUp("w2"), `after appointing w1 as manager, w2 in the vacant sub-department should rebind to w1, got ${latestUp("w2")}`).toBe("w1");
 		} finally {
 			rt.stop();
 		}
@@ -929,9 +927,9 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 		try {
 			const bossDeptTool = createDeptTool(() => rt);
 
-// 1) While members are still in office, dissolution is refused with a hint to use dept move or /ordon dept suspend
+// 1) While members are still in office, dissolution is refused with a hint to use dept move or /ordon dept dissolve
 			const hasMember = await runTool(bossDeptTool, "d-1", { action: "dissolve", department: "quality" }, undefined, undefined, {});
-			expect(hasMember.isError && textOf(hasMember).includes("active member") && textOf(hasMember).includes("dept suspend"), `dissolution must be rejected while active members remain: ${textOf(hasMember)}`).toBeTruthy();
+			expect(hasMember.isError && textOf(hasMember).includes("active member") && textOf(hasMember).includes("dept dissolve"), `dissolution must be rejected while active members remain: ${textOf(hasMember)}`).toBeTruthy();
 
 // 2) Moving m2 back to the parent empties the frontend group, but the parent R&D dept (after also moving m1 to a direct post temporarily) still has sub-departments, so dissolving the parent is still refused
 			await rt.moveMembers("research", ["m2"]);
@@ -1127,10 +1125,9 @@ it("Usage attribution: if a member is moved out of the department while running 
 	}
 });
 
-it("Department dissolution: when the department board is unreadable, the warning text must not be stored in the recall snapshot, and the original placeholder file is kept", async () => {
+it("Department dissolution: when the department board is unreadable, the receipt warns and the original placeholder file is kept", async () => {
 	const { existsSync, mkdirSync } = await import("node:fs");
 	const { departmentBoardFile } = __load17;
-	const { takeDepartmentBoardSnapshot } = __load18;
 	const { dir, paths } = freshProject("dept-dissolve-unreadable-board");
 	const team = loadTeam(paths);
 	hireMembers(team, paths, [
@@ -1146,12 +1143,10 @@ it("Department dissolution: when the department board is unreadable, the warning
 	inner(rt).pool.insert = async () => "";
 	inner(rt).pool.setContext = async () => {};
 	try {
-		const res = await rt.suspendDepartment("eng", "test dissolving with an unreadable board");
+		const res = await rt.dissolveDepartment("eng", "test dissolving with an unreadable board");
 		expect(res.ok, `dissolution should succeed: ${JSON.stringify(res)}`).toBeTruthy();
 		expect(msgOf(res).includes("unreadable"), `the dissolution receipt should explicitly warn that the board is unreadable: ${msgOf(res)}`).toBeTruthy();
 		expect(existsSync(boardPath), "An unreadable placeholder path must not be silently deleted during dissolution").toBeTruthy();
-		const snapshot = takeDepartmentBoardSnapshot(paths, "eng", Date.now());
-		expect(snapshot, `the unreadable warning text must not be saved as the department board recall snapshot: ${JSON.stringify(snapshot)}`).toBe(undefined);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

@@ -1101,15 +1101,6 @@ export function migrateDirect(team: Team): boolean {
 			changed = true;
 		}
 	}
-	// Recall snapshots carry the member's pre-leave department: clear the legacy fallback there too so a recall
-	// cannot resurrect the fake department either.
-	for (const entry of team.recalls ?? []) {
-		if (LEGACY_DIRECT.has((entry.member?.department ?? "").trim())) {
-			entry.member.department = DIRECT;
-			if (entry.member.role === "manager") entry.member.role = "worker";
-			changed = true;
-		}
-	}
 	const before = team.departments.length;
 	team.departments = team.departments.filter((d) => !LEGACY_DIRECT.has(d.name));
 	if (team.departments.length !== before) changed = true;

@@ -84,7 +84,6 @@ export type {
 	GateCheckLogEntry,
 	GateOutputView,
 	MemberView,
-	RecallView,
 	Rect,
 	RoleTaskEntry,
 	SizeMode,

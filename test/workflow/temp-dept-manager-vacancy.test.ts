@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { departmentBy } from "../../src/team/department.ts";
-import { loadTeam, saveTeamNow } from "../../src/team/team.ts";
+import { loadTeam } from "../../src/team/team.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshTemplateRepo, trackRuntime } from "../helpers/fixture.ts";
 
@@ -231,38 +231,6 @@ describe("Temporary department manager vacancy", () => {
 		expect(departmentBy(kept, "hi-squad")?.manager).toBe("hi_next");
 		expect(kept.members.hi_staff?.autoReleasePending).toBeUndefined();
 		expect(kept.members.hi_next).toBeDefined();
-	});
-
-	it("does not sweep a recalled managerless temporary department without departure markers", async () => {
-		const dir = freshGitRepo("vacancy-recall");
-		const rt = makeRuntime(dir);
-		const seed = await rt.hire([
-			{ name: "rc_mgr", codename: "RcMgr", role: "manager", department: "rc-squad", temporary: true, departmentTemporary: true },
-			{ name: "rc_staff", codename: "RcStaff", role: "worker", department: "rc-squad", temporary: true, departmentTemporary: true },
-		]);
-		expect(seed.ok, seed.message).toBe(true);
-
-		expect((await rt.fire(["rc_mgr"])).ok).toBe(true);
-		// Drop the fired manager's recall entry so the whole-department recall revives the department without a manager.
-		const beforeSuspend = loadTeam(rt.paths);
-		beforeSuspend.recalls = beforeSuspend.recalls?.filter((entry) => entry.name !== "rc_mgr");
-		if (!beforeSuspend.recalls?.length) delete beforeSuspend.recalls;
-		saveTeamNow(rt.paths, beforeSuspend);
-
-		const suspended = await rt.suspendDepartment("rc-squad");
-		expect(suspended.ok, suspended.message).toBe(true);
-		const recalled = await rt.recall("rc-squad", { department: true });
-		expect(recalled.ok, recalled.message).toBe(true);
-		const revived = loadTeam(rt.paths);
-		expect(departmentBy(revived, "rc-squad")?.temporary).toBe(true);
-		expect(departmentBy(revived, "rc-squad")?.manager).toBe("");
-		expect(revived.members.rc_staff?.autoReleasePending).toBeUndefined();
-
-		const notes = await sweepDeferred(rt);
-		expect(notes).toEqual([]);
-		const after = loadTeam(rt.paths);
-		expect(departmentBy(after, "rc-squad")).toBeDefined();
-		expect(after.members.rc_staff).toBeDefined();
 	});
 
 	it("keeps a held temporary department and its replacement manager after dept lead swaps the manager", async () => {

@@ -11,7 +11,6 @@ import {
 	drawBusLine,
 	drawFrame,
 	drawHelpOverlay,
-	drawRecallBar,
 	drawTimeline,
 	drawTopBar,
 } from "./chrome.js";
@@ -88,7 +87,6 @@ export function renderViewToCanvas(
 	}
 	drawBusLabel(canvas, layout, palette, mainView ? state : undefined, selectedRelatedIds);
 
-	if (layout.recallBar) drawRecallBar(canvas, snapshot, layout.recallBar, palette, state.now, state.lang ?? "en");
 	if (layout.timelineRect) drawTimeline(canvas, snapshot, layout.timelineRect, palette, state, selectedRelatedIds);
 	drawBottomBar(canvas, snapshot, layout, palette, state);
 

@@ -139,8 +139,6 @@ it("member-dir layout: a retired codename dir never hands its session/deliverabl
 	writeFileSync(oldDeliverable, "# Old deliverable\n", "utf8");
 
 	fireMembers(team, paths, ["a"]);
-	// Simulate a retirement long past the recall window: only `retired["a"]` survives, its old codename is gone from the roster.
-	team.recalls = undefined;
 	saveTeam(paths, team);
 
 	const fresh = hireMembers(team, paths, [{ name: "B-C-a", codename: "B-C-a", role: "worker", department: "" }])[0]!;
@@ -831,40 +829,6 @@ it("member-dir layout: legacy default-department aliases normalize like migrateD
 	}
 });
 
-it("member-dir layout: a legacy recall snapshot with a default-department manager mirrors the migrateDirect role downgrade in derived paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-recall-manager-"));
-	tmpDirs.push(dir);
-	const paths = ordonPaths(dir);
-	ensureDirs(paths);
-	const now = Date.now();
-	writeFileSync(
-		paths.team,
-		`${JSON.stringify({
-			departments: [],
-			members: {},
-			recalls: [
-				{
-					name: "gm1",
-					member: { name: "gm1", codename: "Olaf", role: "manager", department: "general", generation: 1, sessionFile: "sessions/gm1.jsonl" },
-					firedAt: now,
-					deadline: now + 30 * 60_000,
-					reason: "fire",
-				},
-			],
-		})}\n`,
-		"utf8",
-	);
-	const team = loadTeam(paths);
-	const expected = join(paths.members, "worker-Olaf-gm1");
-	expect(team.recalls?.[0]?.member.role, "loadTeam demotes a recalled legacy default-department manager to worker").toBe("worker");
-	expect(team.recalls?.[0]?.member.sessionFile, "loadTeam normalizes the recall snapshot's session path").toBe(
-		join(expected, "session.jsonl"),
-	);
-	expect(memberDir(paths, "gm1", 1), "derived path for a recall snapshot must follow the downgraded worker role").toBe(expected);
-	expect(reportFile(paths, "t-1", "gm1", 1)).toBe(join(expected, "deliverables", "t-1.md"));
-	expect(statusFile(paths, "gm1", 1)).toBe(join(expected, "status.json"));
-});
-
 it("member-dir layout: legacy missing role and role=boss rosters match loadTeam in derived paths and TaskStore v1 reportPath lift", () => {
 	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-legacy-role-lift-"));
 	tmpDirs.push(dir);
@@ -932,52 +896,6 @@ it("member-dir layout: legacy missing role and role=boss rosters match loadTeam 
 	expect(ledger.get("t-lift-3")?.reportPath, "TaskStore v1 lift must derive the missing-role/department member's canonical reportPath").toBe(
 		join(expected.w3, "deliverables", "t-lift-3.md"),
 	);
-});
-
-it("member-dir layout: recall snapshots with missing role or role=boss normalize with warnings and matching derived paths", () => {
-	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-recall-role-warning-"));
-	tmpDirs.push(dir);
-	const paths = ordonPaths(dir);
-	ensureDirs(paths);
-	const now = Date.now();
-	writeFileSync(
-		paths.team,
-		`${JSON.stringify({
-			departments: [{ name: "eng", manager: "", members: [] }],
-			members: {},
-			recalls: [
-				{
-					name: "gm1",
-					member: { name: "gm1", codename: "Olaf", role: "boss", department: "eng", generation: 1, sessionFile: "sessions/gm1.jsonl" },
-					firedAt: now,
-					deadline: now + 30 * 60_000,
-					reason: "fire",
-				},
-				{
-					name: "gm2",
-					member: { name: "gm2", codename: "Ada", department: "eng", generation: 1, sessionFile: "sessions/gm2.jsonl" },
-					firedAt: now,
-					deadline: now + 30 * 60_000,
-					reason: "fire",
-				},
-			],
-		})}\n`,
-		"utf8",
-	);
-	const warnings: string[] = [];
-	const team = loadTeam(paths, warnings);
-	const expectedBoss = join(paths.members, "eng-worker-Olaf-gm1");
-	const expectedMissing = join(paths.members, "eng-worker-Ada-gm2");
-	expect(team.recalls?.[0]?.member.role, "a recalled legacy role=boss manager normalizes to worker").toBe("worker");
-	expect(team.recalls?.[0]?.member.sessionFile).toBe(join(expectedBoss, "session.jsonl"));
-	expect(team.recalls?.[1]?.member.role, "a recalled missing-role manager defaults to worker").toBe("worker");
-	expect(team.recalls?.[1]?.member.sessionFile).toBe(join(expectedMissing, "session.jsonl"));
-	expect(warnings.find((line) => line.includes('"gm1"')) ?? "", "a recall snapshot's role=boss downgrade must be warned").toMatch(/role "boss"/);
-	expect(warnings.find((line) => line.includes('"gm2"')) ?? "", "a recall snapshot's missing role must be warned").toMatch(/missing role/);
-	expect(memberDir(paths, "gm1", 1)).toBe(expectedBoss);
-	expect(memberDir(paths, "gm2", 1)).toBe(expectedMissing);
-	expect(reportFile(paths, "t-1", "gm1", 1)).toBe(join(expectedBoss, "deliverables", "t-1.md"));
-	expect(statusFile(paths, "gm2", 1)).toBe(join(expectedMissing, "status.json"));
 });
 
 it("member-dir layout: a recorded retired-identity directory is rejected by derived paths and TaskStore v1 lift like loadTeam", () => {
@@ -1156,40 +1074,21 @@ it("member-dir layout: collision and bare-name claim rosters follow loadTeam's s
 	);
 });
 
-it("member-dir layout: Object.prototype keys are not mistaken for roster members while recall-only prototype names derive canonical paths", () => {
+it("member-dir layout: Object.prototype keys are not mistaken for roster members", () => {
 	const dir = mkdtempSync(join(tmpdir(), "ordon-layout-prototype-keys-"));
 	tmpDirs.push(dir);
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
-	const now = Date.now();
 	writeFileSync(
 		paths.team,
 		`${JSON.stringify({
 			departments: [{ name: "eng", manager: "", members: [] }],
 			members: { w1: { name: "w1", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/w1.jsonl" } },
-			recalls: [
-				{
-					name: "toString",
-					member: { name: "toString", codename: "Ada", role: "worker", department: "eng", generation: 1, sessionFile: "sessions/toString.jsonl" },
-					firedAt: now,
-					deadline: now + 30 * 60_000,
-					reason: "fire",
-				},
-			],
 		})}\n`,
 		"utf8",
 	);
-	const team = loadTeam(paths);
-	const recallDir = join(paths.members, "eng-worker-Ada-toString");
-	expect(team.recalls?.[0]?.member.sessionFile, "loadTeam normalizes the recall-only prototype-named member").toBe(
-		join(recallDir, "session.jsonl"),
-	);
-	expect(memberDir(paths, "toString", 1), "a recall-only prototype-named member must use its canonical directory, not a phantom prototype entry").toBe(
-		recallDir,
-	);
-	expect(memberDirOf(paths, team.recalls![0]!.member)).toBe(recallDir);
-	expect(reportFile(paths, "t-proto", "toString", 1)).toBe(join(recallDir, "deliverables", "t-proto.md"));
-	for (const ghost of ["constructor", "valueOf", "hasOwnProperty", "toLocaleString"]) {
+	loadTeam(paths);
+	for (const ghost of ["toString", "constructor", "valueOf", "hasOwnProperty", "toLocaleString"]) {
 		expect(memberDir(paths, ghost, 1), `ghost prototype key ${ghost} must fall back to members/${ghost}, not a worker- prefixed phantom directory`).toBe(
 			join(paths.members, ghost),
 		);

@@ -9,7 +9,6 @@ import { type OrdonLanguage, fill, pickLang, TXT } from "./text.js";
 import type {
 	DepartmentView,
 	MemberView,
-	RecallView,
 	ViewLink,
 	ViewSnapshot,
 	ViewTaskHistoryItem,
@@ -29,7 +28,6 @@ export interface SnapshotSource {
 	pendingApproval(): { members: readonly unknown[] } | undefined;
 	statuses(): Map<string, MemberStatus>;
 	handoverCounts(): Map<string, number>;
-	recalls(): RecallView[];
 	worktreeBranches(): Map<string, string>;
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
 	inFlightTasks?(worktreeBranches: ReadonlyMap<string, string>): ViewTaskItem[];
@@ -431,7 +429,6 @@ export function buildViewSnapshot(
 		alertCount,
 		boss: bossWithExtras,
 		departments,
-		recalls: source.recalls(),
 		messages: feed.allMessages(),
 		bubbles: feed.activeBubbles(now),
 		transitions: feed.activeTransitions(now),

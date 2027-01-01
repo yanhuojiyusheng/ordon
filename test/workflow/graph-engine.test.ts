@@ -541,7 +541,6 @@ describe("temporary member auto-release in unified wf-* pipelines", () => {
 
 		const disk = loadTeam(h.paths);
 		expect(disk.members.r1).toBeUndefined();
-		expect((disk.recalls ?? []).some((e) => e.member.name === "r1")).toBe(false);
 		expect(disk.archived?.r1).toBeGreaterThan(0);
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
 	});

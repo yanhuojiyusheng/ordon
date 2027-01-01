@@ -1543,7 +1543,6 @@ describe("k pane [5] Workflows tab", () => {
 				m2: { name: "m2", codename: "Kai", role: "worker", department: "", sessionFile: "", hiredAt: new Date(NOW - 100_000).toISOString(), generation: 1 },
 			},
 			departments: [],
-			recalls: [],
 			tombstones: {},
 			retired: {},
 		};

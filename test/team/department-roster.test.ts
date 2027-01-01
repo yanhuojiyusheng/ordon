@@ -142,7 +142,7 @@ it("departments: after creation/appointment is persisted by the runtime the role
 	expect((await runtime.createDepartment("core", "w2")).ok, "boss may transfer a manager across departments").toBeTruthy();
 	const oldDept = findDept(loadTeam(paths), "docs");
 	expect(!oldDept.manager && oldDept.members.join() === "w1", "the old department must stop indexing the transferred manager").toBeTruthy();
-	expect((await runtime.suspendDepartment("docs")).ok, "the old department can be dissolved").toBeTruthy();
+	expect((await runtime.dissolveDepartment("docs")).ok, "the old department can be dissolved").toBeTruthy();
 	expect(memberOf(loadTeam(paths), "w2")?.department, "members already transferred to another department must not be stopped").toBe("core");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
@@ -427,30 +427,25 @@ it("H3: rehiring the same name after a fire creates a newcomer — generation+1 
 	expect(second.sessionFile.endsWith(join("lin-g2", "session.jsonl")), `generation 2 should use members/lin-g2/session.jsonl, got ${second.sessionFile}`).toBeTruthy();
 });
 
-it("roster: after same-name rehire and repeated suspension only one live identity remains", async () => {
+it("roster: after same-name rehire and repeated firing only one live identity remains and stale snapshots do not resurrect", async () => {
 	const { dir, paths, team } = freshProject("roster-transitions");
 	hireMembers(team, paths, [{ name: "lin", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const runtime = new runtimeModule.OrdonRuntime({ cwd: dir, deliverToBoss: () => {} });
 	try {
-		expect((await runtime.fire(["lin"])).ok, "suspend the original member first").toBeTruthy();
+		expect((await runtime.fire(["lin"])).ok, "fire the original member first").toBeTruthy();
 		const rehire = await hireApproved(runtime, [{ name: "lin" }]);
 		let disk = loadTeam(paths);
 		expect(rehire.ok && memberOf(disk, "lin")?.generation === 2, "the rehire's generation 2 must actually join the roster").toBeTruthy();
-		expect(!disk.recalls?.some((entry) => entry.name === "lin"), "the rehire ends the old identity's recall record").toBeTruthy();
-		const session = memberOf(disk, "lin").sessionFile;
-		expect((await runtime.fire(["lin"])).ok && (await runtime.recall("lin")).ok, "the newcomer can be suspended and recalled").toBeTruthy();
 		const stale = loadTeam(paths);
-		expect(memberOf(stale, "lin")?.sessionFile, "a recall should keep the generation-2 session").toBe(session);
-		expect((await runtime.fire(["lin"])).ok, "the same person can be suspended again").toBeTruthy();
+		expect((await runtime.fire(["lin"])).ok, "the generation-2 member can be fired again").toBeTruthy();
 		saveTeam(paths, stale);
 		disk = loadTeam(paths);
-		expect(!disk.members.lin && disk.recalls?.length === 1, "an old snapshot write must not resurrect someone suspended again").toBeTruthy();
-		const recalls = must(disk.recalls, "the recall record is missing");
+		expect(!disk.members.lin && Boolean(disk.archived?.lin), "an old snapshot write must not resurrect someone fired again").toBeTruthy();
 		const retired = must(disk.retired, "the retirement counter is missing");
 		expect(
-			recalls[0]?.member.generation === 2 && must(retired.lin, "lin's retirement counter is missing") >= 2,
-			"keep the recall generation and the monotonic rehire counter",
+			must(retired.lin, "lin's retirement counter is missing") >= 2,
+			"keep the monotonic rehire counter",
 		).toBeTruthy();
 	} finally {
 		runtime.stop();

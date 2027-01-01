@@ -344,11 +344,6 @@ function admit(
 	const team = cloneTeam(host.team);
 	const beforeBindings = hooks.teamBindingMap(team);
 	const existingDepartmentNames = new Set(team.departments.map((dept) => dept.name.trim()));
-	const dissolvedDepartmentNames = new Set(
-		Object.keys(team.dissolvedDep ?? {})
-			.map((name) => name.trim())
-			.filter((name) => name.length > 0),
-	);
 	const warnings: string[] = [];
 	let added: Member[];
 	try {
@@ -372,14 +367,7 @@ function admit(
 		.map((dept) => dept.name.trim())
 		.filter((name) => name.length > 0 && !existingDepartmentNames.has(name));
 	if (rebuiltDepartments.length > 0) {
-		const recalledDepartments = new Set(
-			(team.recalls ?? [])
-				.map((entry) => (entry.member.department ?? "").trim())
-				.filter((name) => name.length > 0),
-		);
 		for (const department of rebuiltDepartments) {
-			// Clear when the name was dissolved, or when no live recall still points at it (an unreachable leftover inbox).
-			if (!dissolvedDepartmentNames.has(department) && recalledDepartments.has(department)) continue;
 			try {
 				clearDepartmentHandover(host.paths, department);
 			} catch (error) {

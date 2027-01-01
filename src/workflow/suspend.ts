@@ -1,24 +1,17 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type OrdonPaths } from "../project/paths.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
-import type { Member } from "../team/types.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 
 /**
- * Archive of suspensions (dismissal / department dissolution).
+ * Departure archive (individual dismissal / department dissolution).
  *
- * Product rule: dismissal is not "erasing" but **suspension**. The person leaves the roster and their work stops, but
- * within 30 minutes boss can recall them (same department, same codename, same session); only past the deadline is it
- * a real departure. Since it is "temporary", something must be handed over on the way out: how far the running work got,
- * what is still queued and unstarted, which reports have been produced. These are written per "member + message" into
- * one file, **and the dissolution operation returns the path to boss**, so a recalled member reads it first on takeover.
- *
- * Why one file per member instead of one big file per department: recall happens member by member / department by
- * department, so one file per member lets a "recall only three of them" hand over exactly those three; it also lets boss
- * `read` one person's scene directly instead of digging through hundreds of lines.
+ * When a member is fired or a department is dissolved, their in-flight work stops and they leave the roster
+ * permanently; a handover archive (`archive/<name>-<ts>.md`) records running/queued tasks and produced reports
+ * so boss or the next assignee can inspect what was left behind.
  */
 
 /** Shape of a single record in the archive file (written per task, read one by one). */
@@ -39,11 +32,10 @@ export interface ArchiveFile {
 	role: string;
 	department: string;
 	/** Why they left: individual dismissal / department dissolution. */
-	reason: "fire" | "suspend";
-	/** Suspension time and recall deadline (milliseconds). */
+	reason: "fire" | "dissolve";
+	/** Departure time (milliseconds). */
 	firedAt: number;
-	deadline: number;
-	/** Session file (recall must restore the same person, not a new namesake). */
+	/** Session file preserved on disk for audit/reference. */
 	sessionFile: string;
 	/** Tasks that were running / queued (already stopped). */
 	tasks: ArchiveTask[];
@@ -71,77 +63,8 @@ export function departmentArchiveFile(paths: OrdonPaths, department: string, fir
 	return join(paths.archive, `dept-${label ? `${label}-` : ""}${key}-${new Date(firedAt).toISOString().replace(/[:.]/g, "-")}.md`);
 }
 
-/** Temporary snapshot file for restoring a department board inside the recall window (lives in archive, never mixed into the active boards/). */
-export function departmentBoardSnapshotFile(paths: Pick<OrdonPaths, "archive">, department: string): string {
-	const key = createHash("sha256").update(department.trim(), "utf8").digest("hex").slice(0, 16);
-	return join(paths.archive, `dept-board-${key}.json`);
-}
-
-/** Save the board snapshot of a dissolved department (shares the same recall deadline with member suspensions). */
-export function saveDepartmentBoardSnapshot(
-	paths: Pick<OrdonPaths, "archive">,
-	department: string,
-	content: string,
-	deadline: number,
-): string {
-	mkdirSync(paths.archive, { recursive: true });
-	const file = departmentBoardSnapshotFile(paths, department);
-	const tmp = `${file}.${process.pid}.tmp`;
-	// Boards are persisted state: like writeDepartmentBoard/writeDepartmentArchive, the snapshot must go through M13 redaction
-	// so credentials from legacy or hand-edited boards never land unredacted in the archive JSON.
-	const redacted = redactCommandSecrets(content);
-	replaceFileAtomic(tmp, file, (tmpPath) => {
-		writeFileSync(tmpPath, JSON.stringify({ department: department.trim(), content: redacted, deadline }), "utf8");
-	});
-	return file;
-}
-
 /**
- * Take and consume the department board snapshot inside the recall window:
- * the snapshot file is deleted whether expired or not; the original board body is returned only when it is unexpired and
- * the department name matches.
- */
-export function takeDepartmentBoardSnapshot(
-	paths: Pick<OrdonPaths, "archive">,
-	department: string,
-	now = Date.now(),
-): string | undefined {
-	const name = department.trim();
-	if (!name) return undefined;
-	const file = departmentBoardSnapshotFile(paths, name);
-	const raw = readRegularFileSync(file);
-	if (raw === undefined) return undefined;
-	try {
-		rmSync(file, { force: true });
-	} catch {
-		// Ignore concurrent cleanup
-	}
-	try {
-		const parsed = JSON.parse(raw) as { department?: unknown; content?: unknown; deadline?: unknown };
-		if (parsed.department !== name || typeof parsed.content !== "string" || typeof parsed.deadline !== "number") {
-			return undefined;
-		}
-		// Redact on read too: a snapshot written by an older version may still carry an unredacted legacy board, and restoring it
-		// must not reintroduce the credential into the live board (or into member contexts).
-		return parsed.deadline >= now ? redactCommandSecrets(parsed.content) : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** Remove a suspended department board snapshot that is no longer needed (called when an empty department is dissolved or no board content exists). */
-export function removeDepartmentBoardSnapshot(paths: Pick<OrdonPaths, "archive">, department: string): void {
-	const name = department.trim();
-	if (!name) return;
-	try {
-		rmSync(departmentBoardSnapshotFile(paths, name), { force: true });
-	} catch {
-		// Ignore absent files or concurrently cleaned-up scenes.
-	}
-}
-
-/**
- * Extract a handover trace from an existing report file (how far the suspended person's work got).
+ * Extract a handover trace from an existing report file (how far the departed person's work got).
  *
  * Reads the file once (the handover trace is worth one read) but keeps only two derived fields: the `- status:` line and
  * at most the first 400 characters of the `## Result` section, so a large report never pours its body into the archive
@@ -181,28 +104,25 @@ function renderTask(task: ArchiveTask, index: number): string {
 /** Render an archive as markdown. */
 export function renderArchive(file: ArchiveFile): string {
 	const lines: string[] = [];
-	lines.push(`# Suspension archive: ${file.codename} (${file.name})`);
+	lines.push(`# Departure archive: ${file.codename} (${file.name})`);
 	lines.push("");
 	lines.push(
 		`- Role: ${file.role} | Department: ${file.department || "boss direct"}`,
-		`- Reason: ${file.reason === "suspend" ? "department dissolved" : "individual dismissal (suspended)"}`,
-		`- Suspended at: ${new Date(file.firedAt).toLocaleString()}`,
-		`- Recall deadline: ${new Date(file.deadline).toLocaleString()} (recallable within ${Math.round((file.deadline - file.firedAt) / 60000)} minutes; auto-departure after that)`,
-		`- Session file: ${file.sessionFile} (reused after recall)`,
+		`- Reason: ${file.reason === "dissolve" ? "department dissolved" : "individual dismissal"}`,
+		`- Departed at: ${new Date(file.firedAt).toLocaleString()}`,
+		`- Session file: ${file.sessionFile}`,
 	);
 	if (file.summary) {
 		lines.push("", "## Handover notes", "", redactCommandSecrets(file.summary));
 	}
 	if (file.tasks.length > 0) {
-		lines.push("", "## Work in hand at suspension", "");
+		lines.push("", "## Work in hand at departure", "");
 		file.tasks.forEach((task, index) => lines.push(renderTask(task, index), ""));
 	}
 	if (file.reports.length > 0) {
 		lines.push("## Reports produced", "");
 		for (const report of file.reports) lines.push(`- ${report}`);
 	}
-	lines.push("");
-	lines.push("> Recall: `/ordon recall " + file.name + "` (or whole department `/ordon recall --dept " + (file.department || "…") + "`).");
 	return lines.join("\n");
 }
 
@@ -239,15 +159,8 @@ export function writeDepartmentArchive(
 	if (board) {
 		lines.push("", "## Department board snapshot", "", redactCommandSecrets(board));
 	}
-	lines.push("");
-	lines.push(`> Recall whole department: \`/ordon recall --dept ${department}\``);
 	replaceFileAtomic(`${path}.${process.pid}.tmp`, path, (tmpPath) => {
 		writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
 	});
 	return path;
-}
-
-/** Whether a member can still be recalled into a department (if the department still exists the member must be in it; if dissolved, restore the original department). */
-export function recallTargetOf(member: Member): string {
-	return member.department ?? "";
 }

@@ -459,7 +459,7 @@ it("nested worktree: dissolving a department that still has a main branch keeps 
 			expect(child.ok, `the child department main branch should be lazily created together with the parent: ${child.message}`).toBeTruthy();
 			const parent = recordOf(rt.departmentWorktreeOf("e"), "department main branch");
 			expect(parent && child.record.parentTaskId === parent.taskId, "the child department main branch should hang under the parent department main branch").toBeTruthy();
-			const dissolved = await rt.suspendDepartment("e");
+			const dissolved = await rt.dissolveDepartment("e");
 			expect(dissolved.ok, `dissolving the empty parent department should succeed: ${dissolved.message}`).toBeTruthy();
 			expect(dissolved.message.includes("Department main-branch worktree") && dissolved.message.includes(parent.taskId) && dissolved.message.includes(child.record.taskId), `the dissolve notice should explain the kept department main branch and the dependent child: ${dissolved.message}`).toBeTruthy();
 			expect(existsSync(parent.path) && rt.worktreeOf(child.record.taskId), "dissolve must not delete the department main branch scene automatically").toBeTruthy();
