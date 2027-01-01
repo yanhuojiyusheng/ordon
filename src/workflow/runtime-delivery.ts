@@ -1684,6 +1684,12 @@ export class DeliveryController {
 		const incoming = this.filterLiveNotifications("boss", [rawItem]);
 		if (incoming.live.length === 0) return true;
 		const item = incoming.live[0]!;
+		if (this.host.isPaused) {
+			// While the team is paused, never wake Boss: park the message until resume.
+			this.cancelIdleCoalesce("boss");
+			this.host.followUpBatcher.enqueue("boss", item, { allowSteer: false });
+			return false;
+		}
 		const isOrdinaryDeferrable =
 			meta.deferrable === true &&
 			meta.eventType !== "blocker" &&
@@ -1705,7 +1711,7 @@ export class DeliveryController {
 				this.scheduleIdleCoalesce(
 					"boss",
 					() => {
-						if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+						if (this.host.bossState === "running" || this.host.closing || this.host.stopped || this.host.isPaused) return;
 						this.flushFollowUps("boss");
 					},
 					"boss",
@@ -1755,7 +1761,7 @@ export class DeliveryController {
 			this.scheduleIdleCoalesce(
 				"boss",
 				() => {
-					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+					if (this.host.bossState === "running" || this.host.closing || this.host.stopped || this.host.isPaused) return;
 					this.flushFollowUps("boss");
 				},
 				"boss",
@@ -1887,6 +1893,7 @@ export class DeliveryController {
 	flushSteers(owner: string): boolean {
 		if (owner !== "boss") return false;
 		this.cancelIdleCoalesce("boss");
+		if (this.host.isPaused) return false;
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
 		const { live } = this.filterLiveNotifications("boss", flushed.items);
@@ -1907,6 +1914,7 @@ export class DeliveryController {
 
 	flushFollowUps(owner: string): boolean {
 		this.cancelIdleCoalesce(owner);
+		if (this.host.isPaused) return false;
 		if (owner === "boss") {
 			// The boss side has three sources: the replay queue brought back by reload (first), steer buffered past turn_end (middle), and the regular follow-up buffer (last).
 			// All three must merge into **one** delivery: the merge contract of the regular queue (`\n\n---\n\n` joining, single delivery)

@@ -1581,6 +1581,7 @@ export class OrdonRuntime {
 		if (this.pause.isPaused) {
 			this.delivery.cancelTailAlertWake();
 			this.delivery.cancelMemberLongTaskNudge();
+			this.delivery.cancelIdleCoalesce();
 		}
 		return res;
 	}

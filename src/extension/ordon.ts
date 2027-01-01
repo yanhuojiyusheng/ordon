@@ -2136,13 +2136,15 @@ export default function (pi: ExtensionAPI) {
 			ui = createOrdonUi(nextRuntime);
 			ui.attach();
 		}
-		queueMicrotask(() => {
-			try {
-				nextRuntime.flushReplayedBoss();
-			} catch {
-				// A delivery failure after the switch stays in the replay queue awaiting the next chance.
-			}
-		});
+		if (!nextRuntime.isPaused) {
+			queueMicrotask(() => {
+				try {
+					if (!nextRuntime.isPaused) nextRuntime.flushReplayedBoss();
+				} catch {
+					// A delivery failure after the switch stays in the replay queue awaiting the next chance.
+				}
+			});
+		}
 		const resumeHint = nextRuntime.isPaused || nextRuntime.hasPausedTasks()
 			? t("; this team has paused work; run /ordon resume to continue", "；该团队有待恢复任务，可 /ordon resume 继续")
 			: "";
@@ -2294,16 +2296,6 @@ export default function (pi: ExtensionAPI) {
 			}
 			// The backfill must come after resumeTasks: restore tasks first to decide whether receipts need topping up, otherwise a receipt may reach the boss before the task really resumes.
 			active.restoreBossBuffer(handoff.bossBuffer ?? []);
-			// After reload no external event will come to trigger settlement, so the replay must be scheduled once by the extension itself:
-			// `queueMicrotask` schedules it after this turn's hooks (including resumeTasks' receipt writes), depending on no further external
-			// message and without `setTimeout`'s nondeterministic delay (the latter would also hold the unit-test process).
-			queueMicrotask(() => {
-				try {
-					active.flushReplayedBoss();
-				} catch {
-					// A delivery failure while the session is being torn down is normal; the entry stays in the replay queue for the next chance.
-				}
-			});
 			if (handoff.bossTiming) {
 				viewFeed.hydrateBossTiming(handoff.bossTiming);
 			}
@@ -2384,11 +2376,12 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.hasUI && hasPaused) {
 			notify(ctx, t("This session still has paused work. Say \"continue\" to boss to resume.", "本会话还有暂停的任务。对 boss 说「继续」即可恢复。"), "info");
 		}
-		if (runtime) {
+		const isLiveReload = Boolean(handoff && !handoffTeamStampStale);
+		if (runtime && !runtime.isPaused && (!hasPaused || isLiveReload)) {
 			const active = runtime;
 			queueMicrotask(() => {
 				try {
-					active.flushReplayedBoss();
+					if (!active.isPaused) active.flushReplayedBoss();
 				} catch {
 					// A delivery failure stays in the replay queue awaiting the next chance.
 				}

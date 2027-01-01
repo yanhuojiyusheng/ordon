@@ -449,17 +449,20 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 			},
 		};
 
-		// 1) Cold-restart session_start without a PlanEntry: initialise the runtime, warn about paused tasks and flush boss-buffer.json in a microtask
+		// 1) Cold-restart session_start without a PlanEntry while paused: initialise the runtime, warn about paused tasks, and hold boss-buffer.json until resume
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxCold);
 		await new Promise((r) => setTimeout(r, 20));
 		expect(notifies.some((n) => n.msg.includes("paused work")), `a PlanEntry-less cold restart should still announce the paused state: ${JSON.stringify(notifies)}`).toBeTruthy();
-		expect(sentUser.some((s) => s.includes("cold-restart pending receipt")), `a PlanEntry-less cold restart should still replay boss-buffer.json: ${JSON.stringify(sentUser)}`).toBeTruthy();
+		expect(sentUser.some((s) => s.includes("cold-restart pending receipt")), `a paused cold restart must NOT wake boss before resume: ${JSON.stringify(sentUser)}`).toBe(false);
 
-		// 2) A bare resume-trigger input must recognise the talk-only paused state and take the resume branch (returning a transform)
+		// 2) A bare resume-trigger input must recognise the talk-only paused state and take the resume branch (returning a transform);
+		//    once that turn settles (agent_end), the held boss-buffer.json receipt is delivered exactly once.
 		const resumed = (await hookOf(handlers, "input")({ source: "interactive", text: "继续" }, ctxCold)) as
 		| { action?: string }
 		| undefined;
 		expect(resumed?.action, `in a pure-talk paused state without PlanEntry/tasks.json, typing the resume trigger should resume: ${JSON.stringify(resumed)}`).toBe("transform");
+		await hookOf(handlers, "agent_settled")({}, ctxCold);
+		expect(sentUser.filter((s) => s.includes("cold-restart pending receipt")).length, `after resuming, boss-buffer.json should replay exactly once: ${JSON.stringify(sentUser)}`).toBe(1);
 
 		// 3) After switchTeam to alpha, alpha's PlanEntry must be restored automatically (verified through get_task)
 		const ctxBranch = {
@@ -1424,19 +1427,136 @@ it("P1 regression: pause barrier receipts persist per session owner, so a same-t
 		expect(!sentUser.some((s) => s.includes("pause barrier receipt")), `a same-team new session must not receive the original session's barrier receipt: ${JSON.stringify(sentUser)}`).toBeTruthy();
 		await hookOf(handlers, "session_shutdown")({ reason: "new" }, ctxNew);
 
-		// 3) The original session restarts with no PlanEntry on disk: it takes the cold-start branch and delivers exactly once, never twice
+		// 3) The original session restarts with no PlanEntry on disk while still paused:
+		//    session_start must NOT wake Boss before resume; once resumed, the owner buffer delivers exactly once and is removed.
 		const ctxOldNoPlan = makeCtx("sess-pause-old", []);
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctxOldNoPlan);
 		await new Promise((r) => setTimeout(r, 30));
+		expect(sentUser.filter((s) => s.includes("pause barrier receipt")).length, `while still paused, cold start must not deliver before resume: ${JSON.stringify(sentUser)}`).toBe(0);
+		expect(existsSync(ownerPath), "the owner buffer must remain on disk while still paused").toBe(true);
+
+		const rtResumed = must(captured.at(-1), "cold start should have created a runtime");
+		await rtResumed.resumeWork();
+		expect(rtResumed.flushReplayedBoss(), "resuming should flush the held owner buffer").toBe(true);
 		const hits = sentUser.filter((s) => s.includes("pause barrier receipt")).length;
-		expect(hits, `the original session's PlanEntry-less cold start should deliver exactly once, actual ${hits} times: ${JSON.stringify(sentUser)}`).toBe(1);
-		await new Promise((r) => setTimeout(r, 30));
+		expect(hits, `after resume the original session should deliver exactly once, actual ${hits} times: ${JSON.stringify(sentUser)}`).toBe(1);
+		expect(rtResumed.flushReplayedBoss(), "a second flush must not redeliver").toBe(false);
 		expect(sentUser.filter((s) => s.includes("pause barrier receipt")).length, "after an acknowledged delivery nothing may be redelivered").toBe(1);
 		expect(!existsSync(ownerPath), "after a successful delivery the original session's owner file should be removed").toBeTruthy();
 
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctxOldNoPlan);
 	} finally {
 		OrdonRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("regression: /reload while paused holds buffered member talk until /ordon resume (never wakes Boss before resume)", async () => {
+	const { default: install } = __load4;
+	const { OrdonRuntime } = runtimeModule;
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "ordon-reload-paused-talk-")));
+	const captured: Array<InstanceType<typeof OrdonRuntime>> = [];
+	const origStart = OrdonRuntime.prototype.start;
+	OrdonRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	try {
+		const paths = ordonPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const sentUser: string[] = [];
+		const sentCustom: Array<{ content?: string }> = [];
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentUser.push(text);
+			},
+			sendMessage: (msg: { content?: string }) => {
+				sentCustom.push(msg);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-reload-paused-talk",
+				getSessionFile: () => join(dir, "sess-reload-paused-talk.jsonl"),
+				getEntries: () => [{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "default", task: "audit" } }],
+				getBranch: () => [{ type: "custom", customType: "ordon-plan", data: { version: 2, teamName: "default", task: "audit" } }],
+			},
+		};
+
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt1 = must(captured.at(-1), "initial runtime");
+		rt1.pool.abort = async () => {};
+		rt1.tracker.begin("w1");
+		rt1.setBossState("running");
+		// Buffer a member talk for Boss right before pausing (as happens while Boss is running or inside idle coalesce).
+		rt1.announceToBoss("[talk from Alex]\nI found a blocker in auth.ts", false, {
+			eventType: "talk",
+			guard: { category: "talk", emittedAt: Date.now() },
+		});
+		const pauseRes = await rt1.pauseWork("provider fault");
+		expect(pauseRes.ok && rt1.isPaused, pauseRes.message).toBe(true);
+		expect(sentUser, "pausing must not deliver buffered talk to Boss").toEqual([]);
+
+		// Late delivery arriving while already paused must also stay buffered without waking Boss.
+		expect(rt1.announceToBoss("[talk from Alex]\nfollow-up while paused", false, { eventType: "talk" })).toBe(false);
+		expect(rt1.flushFollowUps("boss"), "flushFollowUps must stay blocked while paused").toBe(false);
+		expect(rt1.flushSteers("boss"), "flushSteers must stay blocked while paused").toBe(false);
+		expect(sentUser, "nothing may be delivered to Boss while paused").toEqual([]);
+
+		// Reload once, then reload a second time before resuming: neither reload may wake Boss.
+		for (let round = 1; round <= 2; round += 1) {
+			await hookOf(handlers, "session_shutdown")({ reason: "reload" }, ctx);
+			await hookOf(handlers, "session_start")({ reason: "reload" }, ctx);
+			await new Promise((r) => setTimeout(r, 30));
+			const reloaded = must(captured.at(-1), `runtime after reload #${round}`);
+			expect(reloaded.isPaused, `reload #${round} must stay paused`).toBe(true);
+			expect(sentUser, `reload #${round} must NOT deliver buffered member talk to Boss before resume`).toEqual([]);
+		}
+
+		// Now the user runs `/ordon resume`: the held member talk is delivered cleanly to Boss once.
+		const beforeResume = must(captured.at(-1), "runtime before resume");
+		beforeResume.pool.insert = async () => "";
+		await commands.get("ordon")?.handler("resume", ctx);
+		expect(beforeResume.isPaused, "/ordon resume must clear paused state").toBe(false);
+		expect(sentUser.length, `buffered talk should flush once on /ordon resume: ${JSON.stringify(sentUser)}`).toBe(1);
+		expect(sentUser[0]).toContain("[talk from Alex]\nI found a blocker in auth.ts");
+		expect(sentUser[0]).toContain("follow-up while paused");
+		expect(sentCustom, "onResume must not emit a duplicate generic wake when buffered talk already woke Boss").toEqual([]);
+
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		OrdonRuntime.prototype.start = origStart;
+		delete (globalThis as { __piOrdonReload?: unknown }).__piOrdonReload;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
