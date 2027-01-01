@@ -19,7 +19,16 @@ describe("readDiskTaskLedger stat-validated cache", () => {
 				tasksFile,
 				JSON.stringify({
 					version: 2,
-					tasks: [{ taskId: "t-1", target: "w1", state: "active", title: "initial" }],
+					tasks: [
+						{
+							taskId: "t-1",
+							target: "w1",
+							state: "active",
+							title: "initial",
+							dependsOn: [{ taskId: "t-0", gate: "delivered" }],
+							dependencyBlock: { pending: ["t-0"], reason: "waiting" },
+						},
+					],
 				}),
 				"utf8",
 			);
@@ -30,12 +39,16 @@ describe("readDiskTaskLedger stat-validated cache", () => {
 			expect(r1.tasks).toHaveLength(1);
 			expect(r1.tasks[0]?.title).toBe("initial");
 
-			// Mutating caller's returned object must not pollute the cached snapshot.
+			// Mutating both top-level and nested objects/arrays must not pollute the cached snapshot.
 			r1.tasks[0]!.title = "mutated-by-caller";
+			r1.tasks[0]!.dependsOn![0]!.taskId = "t-corrupted";
+			r1.tasks[0]!.dependencyBlock!.reason = "corrupted";
 			const r2 = readDiskTaskLedger(dir);
 			expect(r2.ok).toBe(true);
 			if (!r2.ok) return;
 			expect(r2.tasks[0]?.title).toBe("initial");
+			expect(r2.tasks[0]?.dependsOn?.[0]?.taskId).toBe("t-0");
+			expect(r2.tasks[0]?.dependencyBlock?.reason).toBe("waiting");
 
 			// Updating tasks.json must invalidate the cache immediately.
 			writeFileSync(
@@ -119,9 +132,10 @@ describe("adaptive stream_heartbeat & RackProcess/RackPool stream mode", () => {
 		}
 	});
 
-	it("deduplicates setStreamMode IPC dispatches on RackProcess and filters watched members per rack in RackPool", () => {
+	it("deduplicates confirmed setStreamMode IPC dispatches, retries after failure, and clears watched members on unassign", async () => {
 		const rack = new RackProcess("rack-test", process.cwd());
 		const sent: Array<Record<string, unknown>> = [];
+		let failNext = false;
 		const internal = rack as unknown as {
 			child?: unknown;
 			dispatch(cmd: Record<string, unknown>, timeoutMs: number, label?: string): Promise<Record<string, unknown>>;
@@ -129,6 +143,10 @@ describe("adaptive stream_heartbeat & RackProcess/RackPool stream mode", () => {
 		internal.child = { pid: 999, killed: false, exitCode: null, signalCode: null };
 		internal.dispatch = async (cmd) => {
 			sent.push(cmd);
+			if (failNext) {
+				failNext = false;
+				throw new Error("simulated rpc timeout");
+			}
 			return { ok: true };
 		};
 
@@ -136,20 +154,34 @@ describe("adaptive stream_heartbeat & RackProcess/RackPool stream mode", () => {
 		rack.setStreamMode("all", []);
 		expect(sent).toHaveLength(0);
 
-		// Switching to focused dispatches once, then identical call deduplicates.
+		// Failed dispatch must NOT mark the desired state as applied -> identical retry must fire again.
+		failNext = true;
 		rack.setStreamMode("focused", ["w1"]);
-		rack.setStreamMode("focused", ["w1"]);
+		await Promise.resolve();
+		await Promise.resolve();
 		expect(sent).toEqual([{ type: "set-stream-mode", mode: "focused", watched: ["w1"] }]);
 
-		// Changing watched set dispatches once.
-		rack.setStreamMode("focused", ["w2"]);
+		rack.setStreamMode("focused", ["w1"]);
+		await Promise.resolve();
+		await Promise.resolve();
 		expect(sent).toHaveLength(2);
-		expect(sent[1]).toEqual({ type: "set-stream-mode", mode: "focused", watched: ["w2"] });
+
+		// Once confirmed applied, identical call deduplicates.
+		rack.setStreamMode("focused", ["w1"]);
+		expect(sent).toHaveLength(2);
+
+		// Unassigning a watched member immediately updates the old rack's watched list.
+		rack.assign("w1");
+		rack.unassign("w1");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(sent[2]).toEqual({ type: "set-stream-mode", mode: "focused", watched: [] });
 
 		// Returning to "all" clears watched list.
 		rack.setStreamMode("all", ["w2"]);
-		expect(sent).toHaveLength(3);
-		expect(sent[2]).toEqual({ type: "set-stream-mode", mode: "all", watched: [] });
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(sent[3]).toEqual({ type: "set-stream-mode", mode: "all", watched: [] });
 
 		// Hysteresis constants stay strictly ordered (`exit < enter`).
 		expect(ADAPTIVE_STREAM_FOCUSED_EXIT).toBeLessThan(ADAPTIVE_STREAM_FOCUSED_ENTER);

@@ -776,7 +776,7 @@ export function readDiskTaskLedger(ordonRoot: string): DiskLedgerRead {
 		if (hit && hit.stamp === cacheableStamp) {
 			return {
 				ok: true,
-				tasks: hit.tasks.map((rec) => ({ ...rec })),
+				tasks: structuredClone(hit.tasks) as DiskTaskRecord[],
 				diagnostics: [...hit.diagnostics],
 			};
 		}
@@ -840,7 +840,7 @@ export function readDiskTaskLedger(ordonRoot: string): DiskLedgerRead {
 			diskTaskLedgerCache.delete(ordonRoot);
 			diskTaskLedgerCache.set(ordonRoot, {
 				stamp: cacheableStamp,
-				tasks: normalized.map((rec) => ({ ...rec })),
+				tasks: structuredClone(normalized),
 				diagnostics: [...diagnostics],
 			});
 			while (diskTaskLedgerCache.size > DISK_TASK_LEDGER_CACHE_LIMIT) {

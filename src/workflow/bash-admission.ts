@@ -105,7 +105,10 @@ const LIGHTWEIGHT_GIT_SUBCOMMANDS = new Set([
 const GIT_VALUE_FLAGS = new Set(["-C", "--git-dir", "--work-tree", "--namespace"]);
 const ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 const TRUSTED_SYSTEM_BIN_RE = /^(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/([^/\\]+)$/;
-const SAFE_GIT_PAGER_VALUES = new Set(["", "cat", "true", "false"]);
+const SAFE_PAGER_VALUES = new Set(["", "cat", "true", "false"]);
+const PAGER_ENV_VARS = new Set(["PAGER", "GIT_PAGER", "MANPAGER"]);
+const EXTRA_EXECUTABLE_ENV_VARS = new Set(["PAGER", "MANPAGER", "EDITOR", "VISUAL"]);
+const UNSAFE_GIT_SUBCOMMAND_FLAGS = new Set(["--ext-diff", "--textconv"]);
 const LOOP_KEYWORDS = new Set(["for", "while", "until"]);
 
 /**
@@ -123,15 +126,15 @@ function resolveTrustedCommandName(raw: string): string | undefined {
 	return name;
 }
 
-/** Check whether a `KEY=VALUE` assignment is safe (rejects executable git env overrides like `GIT_SSH_COMMAND=...`). */
+/** Check whether a `KEY=VALUE` assignment is safe (rejects executable git/pager/editor env overrides). */
 function isSafeEnvAssignment(word: ShellWord): boolean {
 	const match = ENV_ASSIGN_RE.exec(word.text);
 	if (!match) return false;
 	const key = match[1]!;
 	const value = match[2] ?? "";
-	if (!EXECUTABLE_GIT_ENV_VARS.has(key)) return true;
+	if (!EXECUTABLE_GIT_ENV_VARS.has(key) && !EXTRA_EXECUTABLE_ENV_VARS.has(key)) return true;
 	if (word.expanded) return false;
-	return key === "GIT_PAGER" && SAFE_GIT_PAGER_VALUES.has(value);
+	return PAGER_ENV_VARS.has(key) && SAFE_PAGER_VALUES.has(value);
 }
 
 /** Validate a `-c <key=value>` git config override: rejects executable/include config keys and dynamic expansions. */
@@ -145,11 +148,13 @@ function isSafeGitConfigOverride(value: string, expanded: boolean): boolean {
 }
 
 /**
- * Extract the git subcommand after skipping safe leading git global options (`-C <dir>`, safe `-c k=v`, etc.).
- * Fails closed (`undefined`) on executable/include `-c` overrides, `--exec-path`, `--config-env`,
- * `--paginate`/`-p`, or dynamically expanded options/subcommands.
+ * Extract the git subcommand and its trailing arguments after skipping safe leading git global options
+ * (`-C <dir>`, safe `-c k=v`, etc.). Fails closed (`undefined`) on executable/include `-c` overrides,
+ * `--exec-path`, `--config-env`, `--paginate`/`-p`, or dynamically expanded options/subcommands.
  */
-function gitSubcommandOf(argWords: readonly ShellWord[]): string | undefined {
+function gitSubcommandInfo(
+	argWords: readonly ShellWord[],
+): { subcommand: string; subArgs: readonly ShellWord[] } | undefined {
 	for (let i = 0; i < argWords.length; i += 1) {
 		const word = argWords[i]!;
 		const token = word.text;
@@ -181,9 +186,19 @@ function gitSubcommandOf(argWords: readonly ShellWord[]): string | undefined {
 			continue;
 		}
 		if (token.startsWith("-")) continue;
-		return token;
+		return { subcommand: token, subArgs: argWords.slice(i + 1) };
 	}
 	return undefined;
+}
+
+/** Reject subcommand flags that invoke external executables (e.g. `git diff --ext-diff`, `--textconv`). */
+function hasUnsafeGitSubcommandArgs(subArgs: readonly ShellWord[]): boolean {
+	for (const word of subArgs) {
+		const token = word.text;
+		if (token === "--") return false;
+		if (UNSAFE_GIT_SUBCOMMAND_FLAGS.has(token)) return true;
+	}
+	return false;
 }
 
 /** Return non-redirect words from `words` starting at `startIdx`, skipping both redirect operators and their target words. */
@@ -207,8 +222,10 @@ function isLightweightInvocation(cmdWord: ShellWord, argWords: readonly ShellWor
 	if (!base) return false;
 	if (LOOP_KEYWORDS.has(base)) return false;
 	if (base === "git") {
-		const sub = gitSubcommandOf(argWords);
-		return Boolean(sub && LIGHTWEIGHT_GIT_SUBCOMMANDS.has(sub));
+		const info = gitSubcommandInfo(argWords);
+		return Boolean(
+			info && LIGHTWEIGHT_GIT_SUBCOMMANDS.has(info.subcommand) && !hasUnsafeGitSubcommandArgs(info.subArgs),
+		);
 	}
 	if (base === "command") {
 		// `command -v foo` / `command -p ls`: stop scanning flags at `--` so `command -- -v` is never misread as `-v`.
@@ -333,7 +350,11 @@ function shellSingleQuote(value: string): string {
 	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Whether a single-segment command already runs exclusively under `nice` with a positive niceness (`>= 1`). */
+/**
+ * Whether a single-segment command already runs exclusively under `nice` with an effective positive niceness (`>= 1`).
+ * Parses every leading `nice` flag (last `-n`/`--adjustment` wins per POSIX semantics), so repeated overrides like
+ * `nice -n 10 -n 0 pnpm test` or `nice -n 10 --adjustment=0 pnpm test` are NOT skipped.
+ */
 function isAlreadyLoweredSingleNice(segment: ShellProgramSegment): boolean {
 	if (segment.pipedIn) return false;
 	const words = segment.wordVariants[0] ?? [];
@@ -341,25 +362,36 @@ function isAlreadyLoweredSingleNice(segment: ShellProgramSegment): boolean {
 	const head = words[0]!;
 	if (head.expanded || head.basenameExpanded) return false;
 	if (resolveTrustedCommandName(head.text) !== "nice") return false;
-	const arg1 = words[1]!;
-	if (arg1.expanded) return false;
-	let levelStr: string | undefined;
-	let nextIdx = 2;
-	if (arg1.text === "-n" || arg1.text === "--adjustment") {
-		const arg2 = words[2];
-		if (!arg2 || arg2.expanded) return false;
-		levelStr = arg2.text;
-		nextIdx = 3;
-	} else if (arg1.text.startsWith("-n") && arg1.text.length > 2) {
-		levelStr = arg1.text.slice(2);
-	} else if (arg1.text.startsWith("--adjustment=")) {
-		levelStr = arg1.text.slice("--adjustment=".length);
-	} else {
-		return false;
+	let idx = 1;
+	let effectiveLevel: number | undefined;
+	while (idx < words.length) {
+		const word = words[idx]!;
+		const token = word.text;
+		if (token === "--") {
+			idx += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		if (word.expanded) return false;
+		let levelStr: string | undefined;
+		if (token === "-n" || token === "--adjustment") {
+			const next = words[idx + 1];
+			if (!next || next.expanded) return false;
+			levelStr = next.text;
+			idx += 2;
+		} else if (token.startsWith("-n") && token.length > 2) {
+			levelStr = token.slice(2);
+			idx += 1;
+		} else if (token.startsWith("--adjustment=")) {
+			levelStr = token.slice("--adjustment=".length);
+			idx += 1;
+		} else {
+			return false;
+		}
+		if (!/^[+-]?\d+$/.test(levelStr)) return false;
+		effectiveLevel = Number.parseInt(levelStr, 10);
 	}
-	if (!/^\+?\d+$/.test(levelStr)) return false;
-	const level = Number.parseInt(levelStr, 10);
-	return level >= 1 && nextIdx < words.length;
+	return effectiveLevel !== undefined && effectiveLevel >= 1 && idx < words.length;
 }
 
 /** Whether a preamble segment is strictly a benign env/FD setup line (`export ...`, `exec </dev/null`, or `K=V`). */
@@ -397,21 +429,33 @@ function tryPrefixTrailingBwrap(
 	for (let i = 0; i < nonEmptySegments.length - 1; i += 1) {
 		if (!isBenignPreambleSegment(nonEmptySegments[i]!)) return undefined;
 	}
+	// Walk past any leading blank / benign preamble lines to locate the start of the final `bwrap ...` invocation,
+	// supporting multi-line quoted arguments inside `bwrap ... -- sh -c 'line1\nline2'`.
 	const lines = command.split("\n");
-	let lastLineIdx = lines.length - 1;
-	while (lastLineIdx >= 0 && lines[lastLineIdx]!.trim().length === 0) {
-		lastLineIdx -= 1;
+	let bwrapLineIdx = -1;
+	for (let i = 0; i < lines.length; i += 1) {
+		const lineTrimmed = lines[i]!.trim();
+		if (!lineTrimmed) continue;
+		const bwrapMatch = /^(\s*)(?:(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/)?bwrap(?=\s)/.exec(lines[i]!);
+		if (bwrapMatch) {
+			bwrapLineIdx = i;
+			break;
+		}
+		const lineProg = parseShellProgram(lineTrimmed);
+		if (!lineProg.balanced || lineProg.hasSubstitution) return undefined;
+		const lineSegs = lineProg.segments.filter((s) => s.trimmed.length > 0);
+		if (lineSegs.length === 0 || !lineSegs.every((s) => isBenignPreambleSegment(s))) return undefined;
 	}
-	if (lastLineIdx < 0) return undefined;
-	const lastLine = lines[lastLineIdx]!;
-	const bwrapPrefix = /^(\s*)(?:(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/)?bwrap(?=\s)/.exec(lastLine);
+	if (bwrapLineIdx < 0) return undefined;
+	const tail = lines.slice(bwrapLineIdx).join("\n");
+	const bwrapPrefix = /^(\s*)(?:(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/)?bwrap(?=\s)/.exec(tail);
 	if (!bwrapPrefix) return undefined;
-	// Confirm the final line itself parses as that exact single `bwrap` segment (never `bwrap ... && other`).
-	const lineProgram = parseShellProgram(lastLine.trim());
-	if (!lineProgram.balanced || lineProgram.hasSubstitution) return undefined;
-	const lineSegments = lineProgram.segments.filter((s) => s.trimmed.length > 0);
-	if (lineSegments.length !== 1) return undefined;
-	lines[lastLineIdx] = `${bwrapPrefix[1]!}nice -n ${niceness} ${lastLine.slice(bwrapPrefix[1]!.length)}`;
+	// Confirm the entire remaining tail parses as that exact single `bwrap` segment (never `bwrap ... && other`).
+	const tailProgram = parseShellProgram(tail.trim());
+	if (!tailProgram.balanced || tailProgram.hasSubstitution || tailProgram.substitutions.length > 0) return undefined;
+	const tailSegments = tailProgram.segments.filter((s) => s.trimmed.length > 0);
+	if (tailSegments.length !== 1) return undefined;
+	lines[bwrapLineIdx] = `${bwrapPrefix[1]!}nice -n ${niceness} ${lines[bwrapLineIdx]!.slice(bwrapPrefix[1]!.length)}`;
 	return lines.join("\n");
 }
 

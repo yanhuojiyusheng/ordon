@@ -808,25 +808,50 @@ export class RackProcess {
 	/** Adaptive stream mode (`"all"` for small teams, `"focused"` when many members run concurrently). */
 	private streamMode: "all" | "focused" = "all";
 	private streamWatched = new Set<string>();
+	/** Last stream state confirmed applied by the current child (`undefined` until synced after failure). */
+	private appliedStreamKey: string | undefined = "all|";
+	private inFlightStreamKey: string | undefined;
+	private streamSyncSeq = 0;
 
-	/** Update this rack's streaming mode; no-op when unchanged, and replayed automatically on child respawn. */
+	private desiredStreamKey(): string {
+		const watched = this.streamMode === "focused" ? [...this.streamWatched].sort() : [];
+		return `${this.streamMode}|${watched.join("\u0000")}`;
+	}
+
+	/** Push desired stream mode to the live child only when not yet applied or already in flight; retries cleanly after failure/respawn. */
+	private syncStreamMode(): void {
+		const desiredKey = this.desiredStreamKey();
+		if (this.appliedStreamKey === desiredKey || this.inFlightStreamKey === desiredKey) return;
+		if (!this.isUp) return;
+		const owner = this.child;
+		const seq = ++this.streamSyncSeq;
+		const mode = this.streamMode;
+		const watched = mode === "focused" ? [...this.streamWatched].sort() : [];
+		this.inFlightStreamKey = desiredKey;
+		void this.dispatch({ type: "set-stream-mode", mode, watched }, 10_000, "set-stream-mode")
+			.then(() => {
+				if (this.child !== owner) return;
+				if (this.streamSyncSeq === seq) {
+					this.appliedStreamKey = desiredKey;
+					this.inFlightStreamKey = undefined;
+				} else if (this.inFlightStreamKey === desiredKey) {
+					this.inFlightStreamKey = undefined;
+					this.syncStreamMode();
+				}
+			})
+			.catch(() => {
+				if (this.child === owner && this.inFlightStreamKey === desiredKey) {
+					this.inFlightStreamKey = undefined;
+				}
+			});
+	}
+
+	/** Update this rack's desired streaming mode; deduplicates against confirmed applied state and retries on failure/respawn. */
 	setStreamMode(mode: "all" | "focused", watched: readonly string[]): void {
 		const nextWatched = mode === "focused" ? [...new Set(watched)].sort() : [];
-		const prevWatched = [...this.streamWatched].sort();
-		const unchanged =
-			this.streamMode === mode &&
-			prevWatched.length === nextWatched.length &&
-			prevWatched.every((name, idx) => name === nextWatched[idx]);
-		if (unchanged) return;
 		this.streamMode = mode;
 		this.streamWatched = new Set(nextWatched);
-		if (this.isUp) {
-			void this.dispatch(
-				{ type: "set-stream-mode", mode: this.streamMode, watched: nextWatched },
-				10_000,
-				"set-stream-mode",
-			).catch(() => {});
-		}
+		this.syncStreamMode();
 	}
 
 	/** Hot-update runtime session-level config (delivered to the rack child process on the next spawn/rebind frame). */
@@ -997,6 +1022,9 @@ export class RackProcess {
 		this.writeScopes.delete(member);
 		// The person is no longer in this rack; do not reconnect their session after a respawn.
 		this.pendingRecover.delete(member);
+		if (this.streamWatched.delete(member) && this.streamMode === "focused") {
+			this.syncStreamMode();
+		}
 	}
 
 	/**
@@ -1059,13 +1087,10 @@ export class RackProcess {
 		// A new generation brings a new stdin pipe: the previous one's gate and the frames waiting on it belong to a dead process.
 		this.resetStdinBacklog();
 		this.resetRpcOwners();
-		if (this.streamMode === "focused") {
-			void this.dispatch(
-				{ type: "set-stream-mode", mode: this.streamMode, watched: [...this.streamWatched] },
-				10_000,
-				"set-stream-mode",
-			).catch(() => {});
-		}
+		// A freshly spawned rack always starts in `"all"` mode; mark applied as `"all|"` and converge if focused.
+		this.appliedStreamKey = "all|";
+		this.inFlightStreamKey = undefined;
+		this.syncStreamMode();
 		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => {
@@ -1378,6 +1403,7 @@ export class RackProcess {
 		const task = this.send(this.spawnFrame(name, "spawn", undefined, distill), timeoutMs, "spawnMember(spawn)")
 			.then(() => {
 				this.spawned.add(name);
+				this.syncStreamMode();
 				if (distill) this.pendingDistill.delete(name);
 				if (!this.pendingRecover.delete(name)) return;
 				for (const listener of this.recoverListeners) listener(name);

@@ -1064,15 +1064,26 @@ interface StreamTailBuffer {
 	generation: number;
 	thinking: string;
 	reply: string;
+	thinkingTruncated: boolean;
+	replyTruncated: boolean;
 	lastPhase?: "reasoning" | "working";
 	lastHeartbeatAt: number;
 }
 const streamTailBuffers = new Map<string, StreamTailBuffer>();
 
-function appendBoundedTail(existing: string, chunk: string): string {
+/**
+ * Append `chunk` to a bounded tail buffer without splitting a UTF-16 surrogate pair at the slice boundary.
+ */
+function appendBoundedTail(existing: string, chunk: string): { text: string; truncated: boolean } {
 	const combined = existing + chunk;
-	if (combined.length <= STREAM_TAIL_MAX_CHARS) return combined;
-	return combined.slice(combined.length - STREAM_TAIL_MAX_CHARS);
+	if (combined.length <= STREAM_TAIL_MAX_CHARS) return { text: combined, truncated: false };
+	let start = combined.length - STREAM_TAIL_MAX_CHARS;
+	// If `start` lands on a trailing UTF-16 low surrogate (0xDC00–0xDFFF), advance by 1 to keep valid UTF-16.
+	const code = combined.charCodeAt(start);
+	if (code >= 0xdc00 && code <= 0xdfff && start + 1 < combined.length) {
+		start += 1;
+	}
+	return { text: combined.slice(start), truncated: true };
 }
 
 function replayStreamTail(name: string): void {
@@ -1080,17 +1091,19 @@ function replayStreamTail(name: string): void {
 	if (!buf) return;
 	streamTailBuffers.delete(name);
 	if (buf.thinking) {
+		const text = buf.thinkingTruncated ? `\n…[truncated]\n${buf.thinking}` : buf.thinking;
 		send({
 			type: "event",
 			name,
-			event: { kind: "text_delta", text: buf.thinking, thinking: true, generation: buf.generation },
+			event: { kind: "text_delta", text, thinking: true, generation: buf.generation },
 		});
 	}
 	if (buf.reply) {
+		const text = buf.replyTruncated ? `\n…[truncated]\n${buf.reply}` : buf.reply;
 		send({
 			type: "event",
 			name,
-			event: { kind: "text_delta", text: buf.reply, generation: buf.generation },
+			event: { kind: "text_delta", text, generation: buf.generation },
 		});
 	}
 }
@@ -1127,11 +1140,25 @@ function enqueueTextDelta(name: string, generation: number, text: string, thinki
 	if (streamMode === "focused" && !watchedStreamMembers.has(name)) {
 		let tail = streamTailBuffers.get(name);
 		if (!tail || tail.generation !== generation) {
-			tail = { generation, thinking: "", reply: "", lastHeartbeatAt: 0 };
+			tail = {
+				generation,
+				thinking: "",
+				reply: "",
+				thinkingTruncated: false,
+				replyTruncated: false,
+				lastHeartbeatAt: 0,
+			};
 			streamTailBuffers.set(name, tail);
 		}
-		if (thinking) tail.thinking = appendBoundedTail(tail.thinking, text);
-		else tail.reply = appendBoundedTail(tail.reply, text);
+		if (thinking) {
+			const next = appendBoundedTail(tail.thinking, text);
+			tail.thinking = next.text;
+			if (next.truncated) tail.thinkingTruncated = true;
+		} else {
+			const next = appendBoundedTail(tail.reply, text);
+			tail.reply = next.text;
+			if (next.truncated) tail.replyTruncated = true;
+		}
 		const phase: "reasoning" | "working" = thinking ? "reasoning" : "working";
 		const now = Date.now();
 		if (tail.lastPhase !== phase || now - tail.lastHeartbeatAt >= STREAM_HEARTBEAT_MS) {
@@ -2715,6 +2742,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	cancelWait(entry);
 	cancelPendingHostRpcs((item) => item.name === entry.name, "The member session was aborted.");
 	releaseMemberBashLeasesInRack(entry.name);
+	streamTailBuffers.delete(entry.name);
 	entry.pendingSteers.clear();
 	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
@@ -3245,6 +3273,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						? Math.floor(cmd.timeoutMs)
 						: computeExplorerDistillTimeoutMs(maxChars);
 				const result = await resetExplorerContextInSession(entry, maxChars, timeoutMs);
+				streamTailBuffers.delete(name);
 				reply(id, true, result);
 				return;
 			}
@@ -3283,6 +3312,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					reason: typeof cmd.reason === "string" ? cmd.reason : undefined,
 					inlineTokenLimit: typeof cmd.inlineTokenLimit === "number" ? cmd.inlineTokenLimit : undefined,
 				});
+				streamTailBuffers.delete(name);
 				reply(id, true, result);
 				return;
 			}

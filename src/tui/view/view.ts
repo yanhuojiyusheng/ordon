@@ -333,7 +333,7 @@ export class OrdonViewComponent implements Component {
 
 	private syncWatchedStreamMembers(snapshot?: ViewSnapshot): void {
 		let watched: string[] = [];
-		if (!this.disposed && !this.showHelp) {
+		if (!this.disposed) {
 			if (this.detailId && this.detailMode === "log" && this.detailId !== "boss") {
 				watched = [this.detailId];
 			} else if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab === "workflows" && this.wfDetailMode === "output") {

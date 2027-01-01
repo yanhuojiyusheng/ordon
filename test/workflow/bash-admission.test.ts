@@ -82,6 +82,12 @@ describe("isLightweightBashCommand", () => {
 		expect(isLightweightBashCommand("git --config-env=core.pager=MY_PAGER log")).toBe(false);
 		expect(isLightweightBashCommand("git --paginate status")).toBe(false);
 		expect(isLightweightBashCommand('GIT_PAGER="pnpm test" git log')).toBe(false);
+		expect(isLightweightBashCommand('PAGER="pnpm test" git log')).toBe(false);
+		expect(isLightweightBashCommand('env PAGER="pnpm test" git log')).toBe(false);
+		expect(isLightweightBashCommand('EDITOR="pnpm test" git commit -m "x"')).toBe(false);
+		expect(isLightweightBashCommand("git diff --ext-diff")).toBe(false);
+		expect(isLightweightBashCommand("git show --textconv HEAD")).toBe(false);
+		expect(isLightweightBashCommand("PAGER=cat git log -n 3")).toBe(true);
 		expect(isLightweightBashCommand('env GIT_SSH_COMMAND="pnpm test" git status')).toBe(false);
 	});
 
@@ -132,6 +138,18 @@ describe("wrapLowPriorityBashCommand", () => {
 				"nice -n 10 bwrap --ro-bind / / -- sh -c 'pnpm test && echo $(node -v)'",
 			].join("\n"),
 		);
+		const withMultilineBwrap = [
+			"export PAGER=cat GIT_PAGER=cat",
+			"exec </dev/null",
+			"bwrap --ro-bind / / -- sh -c 'echo a\npnpm test'",
+		].join("\n");
+		expect(wrapLowPriorityBashCommand(withMultilineBwrap, { platform: "linux", hasNice: true })).toBe(
+			[
+				"export PAGER=cat GIT_PAGER=cat",
+				"exec </dev/null",
+				"nice -n 10 bwrap --ro-bind / / -- sh -c 'echo a\npnpm test'",
+			].join("\n"),
+		);
 	});
 
 	it("does not allow compound bwrap/nice chains or zero-niceness prefixes to bypass priority lowering", () => {
@@ -148,6 +166,20 @@ describe("wrapLowPriorityBashCommand", () => {
 		const zeroNice = "nice -n 0 pnpm test";
 		expect(wrapLowPriorityBashCommand(zeroNice, { platform: "linux", hasNice: true })).toBe(
 			"nice -n 10 bash -c 'nice -n 0 pnpm test'",
+		);
+
+		const repeatedZeroNice = "nice -n 10 -n 0 pnpm test";
+		expect(wrapLowPriorityBashCommand(repeatedZeroNice, { platform: "linux", hasNice: true })).toBe(
+			"nice -n 10 bash -c 'nice -n 10 -n 0 pnpm test'",
+		);
+
+		const repeatedAdjZeroNice = "nice -n 10 --adjustment=0 pnpm test";
+		expect(wrapLowPriorityBashCommand(repeatedAdjZeroNice, { platform: "linux", hasNice: true })).toBe(
+			"nice -n 10 bash -c 'nice -n 10 --adjustment=0 pnpm test'",
+		);
+
+		expect(wrapLowPriorityBashCommand("nice -n 0 -n 12 pnpm test", { platform: "linux", hasNice: true })).toBe(
+			"nice -n 0 -n 12 pnpm test",
 		);
 	});
 
