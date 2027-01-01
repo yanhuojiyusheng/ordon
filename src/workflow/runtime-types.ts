@@ -287,6 +287,8 @@ export interface OrdonRuntimeOptions {
 	 * and completed `wait` barriers strictly 0ms immediate.
 	 */
 	useConfigNotifyCoalesce?: boolean;
+	/** Optional debounce window (ms) for batching member `absorbUsage` writes to `team.json` (0 = immediate per-turn write; foreground extension uses 2000ms to prevent main-thread stalls under 10+ concurrent members). */
+	usageFlushMs?: number;
 	/** /** Hook fired when state or team changes, used to refresh the panel. */
 	onChange?: () => void;
 	/** Optional lightweight hook fired for high-frequency streaming events (`text_delta` / `tool_update` without state transition) so heavy overlays like `/ordon cost` are not dirtied on every token. */

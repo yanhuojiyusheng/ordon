@@ -40,6 +40,7 @@ export interface UsageAccountantHost {
 	readonly assignedTasks: Map<string, AssignedTaskRecord>;
 	readonly defaultModel: { model?: string; thinkingLevel?: ThinkingLevel } | undefined;
 	readonly closing: boolean;
+	readonly usageFlushMs?: number;
 
 	reload(): Team;
 	markRosterSaved(): void;
@@ -315,50 +316,146 @@ export class UsageAccountant {
 		this.host.onChange();
 	}
 
-	/** Absorb an incremental member usage event from the rack, persisting monotonic deltas under the state lock. */
+	private readonly pendingUsageFlushes = new Map<
+		string,
+		{ member: string; generation?: number; incoming: MemberUsage; incomingCost: number }
+	>();
+	private usageFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+	/** Flush any debounced member usage deltas to `team.json` in a single atomic locked batch. */
+	flushPendingMemberUsage(): void {
+		if (this.usageFlushTimer) {
+			clearTimeout(this.usageFlushTimer);
+			this.usageFlushTimer = undefined;
+		}
+		if (this.pendingUsageFlushes.size === 0) return;
+		const batch = [...this.pendingUsageFlushes.values()];
+		this.pendingUsageFlushes.clear();
+		try {
+			let updated = false;
+			const next = withStateLock(this.host.paths, () => {
+				const team = loadTeam(this.host.paths);
+				for (const item of batch) {
+					const entry = team.members[item.member];
+					if (!entry || (item.generation !== undefined && (entry.generation ?? 1) !== item.generation)) continue;
+					const prevTotal = normalizeUsage(entry.usage);
+					const prevCost = entry.cost ?? 0;
+					const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
+					const delta = usageDelta(watermark.usage, item.incoming);
+					const costDelta = Math.max(0, item.incomingCost - watermark.cost);
+					if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) continue;
+					entry.usage = sumUsage(prevTotal, delta);
+					entry.cost = prevCost + costDelta;
+					entry.usageWatermark = {
+						usage: maxUsage(watermark.usage, item.incoming),
+						cost: Math.max(watermark.cost, item.incomingCost),
+					};
+					updated = true;
+				}
+				if (!updated) return undefined;
+				saveTeamNow(this.host.paths, team);
+				return team;
+			});
+			if (updated && next) {
+				Object.assign(this.host.team, next);
+				this.host.markRosterSaved();
+			}
+		} catch {
+			// Best-effort batched persistence; in-memory usage remains intact and the next flush or shutdown will retry.
+		}
+	}
+
+	private scheduleMemberUsageFlush(delayMs: number): void {
+		if (this.usageFlushTimer) return;
+		this.usageFlushTimer = setTimeout(() => {
+			this.usageFlushTimer = undefined;
+			this.flushPendingMemberUsage();
+		}, delayMs);
+		this.usageFlushTimer.unref?.();
+	}
+
+	/** Absorb an incremental member usage event from the rack, persisting monotonic deltas under the state lock (batched when `usageFlushMs > 0`). */
 	absorbUsage(member: string, event: UsageEvent, generation?: number): void {
 		const incoming = normalizeUsage(event.usage);
 		const incomingCost = typeof event.cost === "number" && Number.isFinite(event.cost) && event.cost >= 0 ? event.cost : 0;
 		if (incoming.total <= 0 && incomingCost <= 0) return;
 		const isDistill = event.distill === true;
+		const flushMs = this.host.usageFlushMs ?? 0;
 
 		let updated = false;
 		let prevSnapshot: { usage: MemberUsage; cost: number } | undefined;
 		let absorbedDelta: { usage: MemberUsage; cost: number } | undefined;
-		const next = withStateLock(this.host.paths, () => {
-			const team = loadTeam(this.host.paths);
-			const entry = team.members[member];
-			if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return undefined;
+		let activeEntry: Member | undefined;
 
+		if (flushMs > 0 && !isDistill) {
+			const entry = this.host.team.members[member];
+			if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return;
 			const prevTotal = normalizeUsage(entry.usage);
 			const prevCost = entry.cost ?? 0;
 			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
 			const delta = usageDelta(watermark.usage, incoming);
 			const costDelta = Math.max(0, incomingCost - watermark.cost);
-			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
+			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return;
 
 			prevSnapshot = { usage: prevTotal, cost: prevCost };
 			absorbedDelta = { usage: delta, cost: costDelta };
-			// Distillation turns advance the session watermark so the next normal turn starts cleanly,
-			// but are billed strictly to standalone `kind: "distill"` metrics — never to any member or task.
-			if (!isDistill) {
-				entry.usage = sumUsage(prevTotal, delta);
-				entry.cost = prevCost + costDelta;
-			}
+			entry.usage = sumUsage(prevTotal, delta);
+			entry.cost = prevCost + costDelta;
 			entry.usageWatermark = {
 				usage: maxUsage(watermark.usage, incoming),
 				cost: Math.max(watermark.cost, incomingCost),
 			};
-			saveTeamNow(this.host.paths, team);
+			const flushKey = `${member}\0${generation ?? entry.generation ?? 1}`;
+			const existing = this.pendingUsageFlushes.get(flushKey);
+			this.pendingUsageFlushes.set(flushKey, {
+				member,
+				...(generation !== undefined ? { generation } : {}),
+				incoming: existing ? maxUsage(existing.incoming, incoming) : incoming,
+				incomingCost: existing ? Math.max(existing.incomingCost, incomingCost) : incomingCost,
+			});
+			this.scheduleMemberUsageFlush(flushMs);
 			updated = true;
-			return team;
-		});
+			activeEntry = entry;
+		} else {
+			if (this.pendingUsageFlushes.size > 0) this.flushPendingMemberUsage();
+			const next = withStateLock(this.host.paths, () => {
+				const team = loadTeam(this.host.paths);
+				const entry = team.members[member];
+				if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return undefined;
 
-		if (updated && next) {
-			Object.assign(this.host.team, next);
-			this.host.markRosterSaved();
-			const activeEntry = next.members[member];
-			if (activeEntry && isDistill) {
+				const prevTotal = normalizeUsage(entry.usage);
+				const prevCost = entry.cost ?? 0;
+				const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
+				const delta = usageDelta(watermark.usage, incoming);
+				const costDelta = Math.max(0, incomingCost - watermark.cost);
+				if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
+
+				prevSnapshot = { usage: prevTotal, cost: prevCost };
+				absorbedDelta = { usage: delta, cost: costDelta };
+				// Distillation turns advance the session watermark so the next normal turn starts cleanly,
+				// but are billed strictly to standalone `kind: "distill"` metrics — never to any member or task.
+				if (!isDistill) {
+					entry.usage = sumUsage(prevTotal, delta);
+					entry.cost = prevCost + costDelta;
+				}
+				entry.usageWatermark = {
+					usage: maxUsage(watermark.usage, incoming),
+					cost: Math.max(watermark.cost, incomingCost),
+				};
+				saveTeamNow(this.host.paths, team);
+				updated = true;
+				return team;
+			});
+
+			if (updated && next) {
+				Object.assign(this.host.team, next);
+				this.host.markRosterSaved();
+				activeEntry = next.members[member];
+			}
+		}
+
+		if (updated && activeEntry) {
+			if (isDistill) {
 				if (absorbedDelta && (absorbedDelta.usage.total > 0 || absorbedDelta.cost > 0)) {
 					const now = Date.now();
 					const actualModel = this.host.tracker.get(member)?.actualModel;

@@ -374,6 +374,8 @@ interface TraceLockOptions {
 	lockIntervalMs?: number;
 }
 
+const ensuredTraceDirs = new Set<string>();
+
 /** Append one turn-level trace record (side-channel tolerance: write or rotation failures never throw into the main flow). */
 export function appendTokenTrace(
 	paths: Pick<OrdonPaths, "tokenTrace">,
@@ -386,7 +388,11 @@ export function appendTokenTrace(
 	try {
 		// Keep serialization inside the try too: serialization failures such as cyclic structures are likewise only side-channel failures and must not reach the main flow.
 		const line = `${JSON.stringify(record)}\n`;
-		mkdirSync(dirname(file), { recursive: true });
+		const dir = dirname(file);
+		if (!ensuredTraceDirs.has(dir)) {
+			mkdirSync(dir, { recursive: true });
+			ensuredTraceDirs.add(dir);
+		}
 		// Size check, rotation and append must happen under the same short lock: otherwise two processes each rotate based on an
 		// old stat, and the later one overwrites the `.1` rotated by the earlier one with the just-written new file, silently
 		// dropping a whole stretch of history.
@@ -401,7 +407,18 @@ export function appendTokenTrace(
 				} catch {
 					// A rotation failure must not block this append.
 				}
-				appendFileSync(file, line, "utf8");
+				try {
+					appendFileSync(file, line, "utf8");
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+						ensuredTraceDirs.delete(dir);
+						mkdirSync(dir, { recursive: true });
+						ensuredTraceDirs.add(dir);
+						appendFileSync(file, line, "utf8");
+					} else {
+						throw err;
+					}
+				}
 				return true;
 			},
 			() => {

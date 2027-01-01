@@ -1913,6 +1913,7 @@ export default function (pi: ExtensionAPI) {
 				idleCoalesceMs: IDLE_COALESCE_MS,
 				idleCoalesceMaxMs: IDLE_COALESCE_MAX_MS,
 				useConfigNotifyCoalesce: true,
+				usageFlushMs: 2_000,
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// Pi's queued-message banner (`Follow-up:` / `Steering:`) uses `TruncatedText`, which shows only the first line
 					// before `\n`. Strip any leading blank lines so a queued message never renders as a blank `Follow-up:` row.
@@ -1937,7 +1938,7 @@ export default function (pi: ExtensionAPI) {
 					viewFeed.poke();
 				},
 				onStreamChange: (member) => {
-					ui?.refresh();
+					ui?.refreshStream(member);
 					viewFeed.pokeStream(member);
 				},
 				onViz: (event) => {
@@ -3223,11 +3224,10 @@ export default function (pi: ExtensionAPI) {
 		});
 		if (trace) emitBossTrace(ctx, trace);
 	});
-	// The "ghost" on the right of the panel must animate while a member types, and the boss live stream is fed to the visualisation view at the same time.
+	// Feed the boss live stream to the visualisation view (Pi itself renders the foreground boss stream, so avoid redundant panel redraws on every token).
 	pi.on("message_update", (event) => {
 		if (event.message.role === "assistant") {
 			bossTrace.onDelta();
-			ui?.refresh();
 			const delta = event.assistantMessageEvent as { type?: string; delta?: unknown } | undefined;
 			if ((delta?.type === "text_delta" || delta?.type === "thinking_delta") && typeof delta.delta === "string") {
 				viewFeed.onBossTextDelta(delta.delta, undefined, delta.type === "thinking_delta");

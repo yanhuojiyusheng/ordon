@@ -3,6 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, re
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
@@ -2924,6 +2925,22 @@ export class RackPool implements Host {
 			// A later broadcast (reanchor: false) must not wipe an unconsumed one-shot; the rack ignores the sequence once consumed.
 			next = { ...context, reanchor: true, ...(prev.reanchorSeq !== undefined ? { reanchorSeq: prev.reanchorSeq } : {}) };
 		}
+		// Skip redundant IPC pushes when the serialized context block is bit-for-bit identical and no new reanchor is requested.
+		const unchanged =
+			context?.reanchor !== true &&
+			prev !== undefined &&
+			((prev === null && next === null) ||
+				(prev !== null &&
+					next !== null &&
+					prev.state === next.state &&
+					prev.scope === next.scope &&
+					prev.lazyScope === next.lazyScope &&
+					prev.taskScopeBase === next.taskScopeBase &&
+					prev.notesSig === next.notesSig &&
+					prev.reanchor === next.reanchor &&
+					prev.reanchorSeq === next.reanchorSeq &&
+					isDeepStrictEqual(prev.taskScopeEntries, next.taskScopeEntries)));
+		if (unchanged) return;
 		this.memberContexts.set(member, next);
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;

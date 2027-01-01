@@ -580,6 +580,7 @@ export class OrdonRuntime {
 			get assignedTasks() { return rt.assignedTasks; },
 			get defaultModel() { return rt.defaultModel; },
 			get closing() { return rt.closing; },
+			get usageFlushMs() { return rt.options.usageFlushMs; },
 			reload: () => rt.reload(),
 			markRosterSaved: () => rt.markRosterSaved(),
 			worktreeOf: (taskId) => rt.worktreeOf(taskId),
@@ -1480,6 +1481,7 @@ export class OrdonRuntime {
 			if (leftoverBoss.length > 0) this.delivery.persistBossCopies(leftoverBoss);
 			this.delivery.persistLeftoverMemberBuffers();
 			this.tasks.flushPendingBossMetrics();
+			this.usage.flushPendingMemberUsage();
 			this.usage.flushAllUnboundTalkMetrics();
 			this.tracker.flushActiveDurations();
 		}
@@ -1575,6 +1577,7 @@ export class OrdonRuntime {
 
 	/** Pause every working member (and optionally boss) while keeping tasks, ledger and worktree state; idle members stay idle. */
 	async pauseWork(reason?: string, options?: PauseWorkOptions): Promise<PauseResult> {
+		this.usage.flushPendingMemberUsage();
 		const res = await this.pause.pauseWork(reason, options);
 		if (this.pause.isPaused) {
 			this.delivery.cancelTailAlertWake();
@@ -3289,13 +3292,22 @@ export class OrdonRuntime {
 		this.waitInspector.checkWaitStalls(justWoken);
 	}
 
-	memberContextOf(name: string, reanchor = false): MemberContextBlock | null {
+	memberContextOf(
+		name: string,
+		reanchor = false,
+		shared?: {
+			wfLedger?: ReturnType<typeof readWorkflowLedgerDegraded>["ledger"];
+			statuses?: MemberStatus[];
+			historyById?: { value?: ReadonlyMap<string, { title?: string; text: string }> };
+			skipReloadTasks?: boolean;
+		},
+	): MemberContextBlock | null {
 		const member = this.team.members[name];
 		if (!member) return null;
 		// // The ledger's unreadable state must be refreshed from disk every turn: the member block's task area must also say "unreadable" explicitly, and revert to the normal block as soon as it is repaired.
-		this.tasks.reloadAssignedTasks();
+		if (!shared?.skipReloadTasks) this.tasks.reloadAssignedTasks();
 		const notes = this.readNotes(name);
-		let historyById: ReadonlyMap<string, { title?: string; text: string }> | undefined;
+		const historyBox = shared?.historyById ?? {};
 		const resolveParentSummary = (parentTaskId: string | undefined): { parentTitle?: string; parentTaskFile?: string } => {
 			if (!parentTaskId) return {};
 			const live = this.assignedTasks.get(parentTaskId);
@@ -3307,21 +3319,22 @@ export class OrdonRuntime {
 					...(parentTaskFile ? { parentTaskFile } : {}),
 				};
 			}
-			if (!historyById) {
+			if (!historyBox.value) {
 				try {
 					// Full history: an old parent task must still resolve its title after the 200-row display window.
-					historyById = readTaskHistoryMap(this.paths, true);
+					historyBox.value = readTaskHistoryMap(this.paths, true);
 				} catch {
-					historyById = new Map();
+					historyBox.value = new Map();
 				}
 			}
-			const hist = historyById.get(parentTaskId);
+			const hist = historyBox.value.get(parentTaskId);
 			if (!hist) return {};
 			const parentTitle = deriveTaskTitle(hist.title, hist.text);
 			return parentTitle ? { parentTitle } : {};
 		};
-		const wfRead = readWorkflowLedgerDegraded(this.paths, { onFault: (msg) => this.options.onWarning?.(msg) });
-		const wfLedger = wfRead.ledger;
+		const wfLedger =
+			shared?.wfLedger ??
+			readWorkflowLedgerDegraded(this.paths, { onFault: (msg) => this.options.onWarning?.(msg) }).ledger;
 		const visibleRows = this.assignedTasksOf(name)
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
@@ -3356,7 +3369,7 @@ export class OrdonRuntime {
 			spanConfig: this.config,
 			member,
 			team: this.team,
-			statuses: this.tracker.all(),
+			statuses: shared?.statuses ?? this.tracker.all(),
 			bossState: this.bossLiveState,
 			paths: this.paths,
 			board,
@@ -3387,8 +3400,18 @@ export class OrdonRuntime {
 	}
 
 	broadcastMemberContexts(reanchor = false): void {
-		for (const name of Object.keys(this.team.members)) {
-			void this.syncMemberContext(name, reanchor).catch(() => {});
+		const memberNames = Object.keys(this.team.members);
+		if (memberNames.length === 0) return;
+		// Read shared ledgers ONCE per broadcast instead of O(M) repeated full-file JSON parses across 40+ members.
+		this.tasks.reloadAssignedTasks();
+		const wfLedger = readWorkflowLedgerDegraded(this.paths, {
+			onFault: (msg) => this.options.onWarning?.(msg),
+		}).ledger;
+		const statuses = this.tracker.all();
+		const shared = { wfLedger, statuses, historyById: {}, skipReloadTasks: true };
+		for (const name of memberNames) {
+			const ctx = this.memberContextOf(name, reanchor, shared);
+			void this.pool.setContext(name, ctx).catch(() => {});
 		}
 	}
 
@@ -5154,6 +5177,57 @@ export class OrdonRuntime {
 		}
 	}
 
+	/** Fast O(M) status counts for the Boss main-screen status bar (stat-checks team.json so corrupt-roster fallback stays live without building full PanelRow objects). */
+	panelStatusCounts(): { total: number; running: number; alerts: number } {
+		this.syncRosterFromDisk();
+		let total = 0;
+		let running = 0;
+		let alerts = 0;
+		for (const name of Object.keys(this.team.members)) {
+			total += 1;
+			const state = this.tracker.get(name)?.state ?? "idle";
+			if (state === "running") running += 1;
+			else if (state === "stuck" || state === "dead") alerts += 1;
+		}
+		return { total, running, alerts };
+	}
+
+	/**
+	 * Cheap in-memory fingerprint of everything rendered by `OrdonPanel` when focused on Boss (`focus === undefined`).
+	 * `OrdonUI.refresh()` compares this signature before calling `tui.requestRender()` so high-frequency background
+	 * member events (`tool_start`, `usage`, `turn_trace`, `text_delta`) never trigger redundant full-screen Pi redraws
+	 * while the Boss status bar and plan are unchanged.
+	 */
+	bossPanelSignature(): string {
+		let counts: { total: number; running: number; alerts: number };
+		try {
+			counts = this.panelStatusCounts();
+		} catch (error) {
+			return `err:${error instanceof Error ? error.message : String(error)}`;
+		}
+		const { total, running, alerts } = counts;
+		const bgRunning = this.bgTasks?.runningCountAll?.() ?? 0;
+		const bossPlan = this.bossActivePlan()?.plan;
+		const planSig = bossPlan
+			? `${bossPlan.note ?? ""}|${bossPlan.steps.map((s) => `${s.status}:${s.title}`).join("\x1f")}`
+			: "";
+		const fault = this.currentBossFault;
+		return [
+			total,
+			running,
+			alerts,
+			this.isPaused ? 1 : 0,
+			this.pauseReason ?? "",
+			fault ? `${fault.kind}:${fault.at}:${fault.en}` : "",
+			bgRunning,
+			this.currentTask ?? "",
+			this.bossLiveState,
+			this.config.language ?? "en",
+			this.paths.teamName,
+			planSig,
+		].join("\x1e");
+	}
+
 	lines(): Array<{
 		name: string;
 		codename: string;
@@ -5172,11 +5246,20 @@ export class OrdonRuntime {
 	}> {
 		this.reload();
 		this.tasks.reloadAssignedTasks();
+		// Pre-index member plans in one O(T) pass instead of scanning all assigned tasks twice per member (O(M * T)).
+		const activePlanByMember = new Map<string, TaskPlanSnapshot>();
+		const fallbackPlanByMember = new Map<string, TaskPlanSnapshot>();
+		for (const rec of this.assignedTasks.values()) {
+			if (!rec.plan?.steps.length) continue;
+			if (rec.state === "active" && !activePlanByMember.has(rec.target)) {
+				activePlanByMember.set(rec.target, rec.plan);
+			} else if (!fallbackPlanByMember.has(rec.target)) {
+				fallbackPlanByMember.set(rec.target, rec.plan);
+			}
+		}
 		return Object.values(this.team.members).map((member) => {
 			const status = this.tracker.get(member.name);
-			const activePlan =
-				this.assignedTasksOf(member.name).find((r) => r.state === "active" && r.plan?.steps.length)?.plan ??
-				this.assignedTasksOf(member.name).find((r) => Boolean(r.plan?.steps.length))?.plan;
+			const activePlan = activePlanByMember.get(member.name) ?? fallbackPlanByMember.get(member.name);
 			const counts = activePlan ? planCounts(activePlan) : undefined;
 			const planTotal = status?.planTotal ?? counts?.total;
 			const planDone = status?.planDone ?? counts?.done;

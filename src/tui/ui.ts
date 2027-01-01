@@ -152,6 +152,8 @@ export class OrdonUI {
 	private lastRenderAt = 0;
 	/** The queued redraw (only one is scheduled at a time). */
 	private renderTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Last Boss-page panel signature rendered (skips full-screen Pi-TUI redraws when nothing on the Boss panel changed). */
+	private lastBossPanelSig: string | undefined;
 
 	private readonly pi: ExtensionAPI;
 	private readonly runtime: OrdonRuntime;
@@ -251,6 +253,7 @@ export class OrdonUI {
 		this.onModeChange?.(false);
 		if (this.renderTimer) clearTimeout(this.renderTimer);
 		this.renderTimer = undefined;
+		this.lastBossPanelSig = undefined;
 		const ctx = this.getCtx();
 		const previousEditor = this.previousEditor;
 		const tui = this.tui;
@@ -283,17 +286,43 @@ export class OrdonUI {
 		if (!this.active) {
 			if (!this.apply()) return;
 			this.active = true;
+			this.lastBossPanelSig = undefined;
 			this.onModeChange?.(true);
 		}
 		this.refresh();
 	}
 
+	/**
+	 * Lightweight streaming refresh for high-frequency `text_delta` / `tool_update` events:
+	 * on the Boss page (`focus === undefined`) OrdonPanel displays zero member streaming text, so
+	 * streaming bursts from 10+ background members must never trigger full-screen Pi-TUI redraws.
+	 */
+	refreshStream(member: string): void {
+		if (!this.active) return;
+		if (this.isOverlayOpen?.()) return;
+		if (!member || this.runtime.focus !== member) return;
+		this.renderPanel();
+	}
+
 	refresh(): void {
 		if (!this.active) return;
-		this.editor?.setFocusTint(this.runtime.focus ? "success" : "accent");
+		const focus = this.runtime.focus;
+		this.editor?.setFocusTint(focus ? "success" : "accent");
 		// While a full/half-screen overlay (`/ordon view`, `/ordon cost`, `/ordon bg`) is open, that overlay owns
 		// its own throttled render loop; firing extra background panel redraws from here steals main-thread cycles.
-		if (this.isOverlayOpen?.()) return;
+		if (this.isOverlayOpen?.()) {
+			this.lastBossPanelSig = undefined;
+			return;
+		}
+		// On the Boss page (`focus === undefined`), `tui.requestRender()` re-renders Pi's entire conversation view.
+		// Skip requesting a redraw whenever every visible field of the Boss panel is unchanged since the last render.
+		if (!focus && typeof this.runtime.bossPanelSignature === "function") {
+			const sig = this.runtime.bossPanelSignature();
+			if (sig === this.lastBossPanelSig) return;
+			this.lastBossPanelSig = sig;
+		} else {
+			this.lastBossPanelSig = undefined;
+		}
 		this.renderPanel();
 	}
 
@@ -599,8 +628,23 @@ export class OrdonPanel implements Component {
 	}
 
 	private layout(width: number): string[] {
-		const rows = this.runtime.lines();
 		const focus = this.runtime.focus;
+		// Fast Boss-page path: avoid `runtime.lines()` (which reloads disk ledgers and builds full PanelRow objects
+		// for 40+ members) when we only need the single-line summary counts and Boss's own plan.
+		if (!focus && typeof this.runtime.panelStatusCounts === "function") {
+			const counts = this.runtime.panelStatusCounts();
+			const bossPlan = this.runtime.bossActivePlan?.();
+			const body =
+				width < NARROW_COLUMNS
+					? []
+					: bossPlan?.plan.steps.length
+						? this.planBlock(bossPlan.plan, width)
+						: [];
+			const banner = this.pauseOrFaultRow(width, body.length > 0);
+			const above = banner ? [...body, banner] : body;
+			return [...above, this.statusBar(counts, undefined, bossPlan?.plan, width, above.length > 0)];
+		}
+		const rows = this.runtime.lines();
 		const focused = focus ? rows.find((row) => row.name === focus) : undefined;
 		const bossPlan = !focused ? this.runtime.bossActivePlan?.() : undefined;
 		// Narrow terminals (< NARROW_COLUMNS) keep only the status row: both the focus block and the boss plan box collapse.
@@ -614,7 +658,12 @@ export class OrdonPanel implements Component {
 						: [];
 		const banner = this.pauseOrFaultRow(width, body.length > 0);
 		const above = banner ? [...body, banner] : body;
-		return [...above, this.statusBar(rows, focused, bossPlan?.plan, width, above.length > 0)];
+		const counts = {
+			total: rows.length,
+			running: rows.filter((row) => row.state === "running").length,
+			alerts: rows.filter((row) => row.state === "stuck" || row.state === "dead").length,
+		};
+		return [...above, this.statusBar(counts, focused, bossPlan?.plan, width, above.length > 0)];
 	}
 
 	/**
@@ -792,17 +841,16 @@ export class OrdonPanel implements Component {
 
 	/** The bottom row: ordon status row with target, plan progress, member count, running count, active bg count, task name, alert count and the esc hint. */
 	private statusBar(
-		rows: PanelRow[],
+		countsInput: { total: number; running: number; alerts: number },
 		focused: PanelRow | undefined,
 		bossPlan: TaskPlanSnapshot | undefined,
 		width: number,
 		boxed: boolean,
 	): string {
-		const running = rows.filter((row) => row.state === "running").length;
+		const { total, running, alerts } = countsInput;
 		const paused = this.runtime.isPaused === true;
 		const bgRunning = this.runtime.bgTasks?.runningCountAll?.() ?? 0;
 		const lang = this.lang();
-		const alerts = rows.filter((row) => row.state === "stuck" || row.state === "dead").length;
 		const counts = bossPlan ? planCounts(bossPlan) : undefined;
 		const who = focused
 			? focused.codename
@@ -828,7 +876,7 @@ export class OrdonPanel implements Component {
 			[focused ? "success" : "accent", who, true],
 			["dim", " · "],
 			// English never says "1 members": the 0/1/N forms differ; the Chinese copy keeps one invariant counter form (no plural change needed).
-			["text", pickLang(lang, { en: `${rows.length === 0 ? "no" : rows.length} ${rows.length === 1 ? "member" : "members"}`, zh: `${rows.length} 人` })],
+			["text", pickLang(lang, { en: `${total === 0 ? "no" : total} ${total === 1 ? "member" : "members"}`, zh: `${total} 人` })],
 			["dim", " · "],
 			[running > 0 ? "accent" : "muted", pickLang(lang, { en: `${running} running`, zh: `${running} 运行` })],
 		];

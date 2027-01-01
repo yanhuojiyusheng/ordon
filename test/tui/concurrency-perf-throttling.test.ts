@@ -5,9 +5,11 @@ import { ViewFeed } from "../../src/tui/view/feed.ts";
 import { createPalette } from "../../src/tui/view/palette.ts";
 import { buildDetailVisualRows } from "../../src/tui/view/render/transcript-rows.ts";
 import type { TranscriptEntry, ViewSnapshot } from "../../src/tui/view/types.ts";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import { DEFAULT_CONFIG } from "../../src/team/types.ts";
+import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { StatusTracker } from "../../src/workflow/status.ts";
 import { appendTokenTrace, readTokenTrace, readTokenTraceReadonly } from "../../src/workflow/token-trace.ts";
-import { DEFAULT_CONFIG } from "../../src/team/types.ts";
 import { freshProject } from "../helpers/fixture.ts";
 
 describe("high-concurrency TUI & host responsiveness optimizations", () => {
@@ -206,5 +208,96 @@ describe("high-concurrency TUI & host responsiveness optimizations", () => {
 		const cloned = readTokenTrace(paths);
 		expect(cloned[0]).not.toBe(ro1[0]);
 		expect(cloned[0]).toEqual(ro1[0]);
+	});
+
+	it("OrdonUI skips Boss-page full-screen redraws for background streaming and unchanged Boss panel signatures", () => {
+		let renderCalls = 0;
+		let sig = "42\x1e11\x1e0";
+		let focus: string | undefined;
+		const fakeTui = {
+			requestRender: () => {
+				renderCalls += 1;
+			},
+		};
+		const fakeTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+		const fakeUi = {
+			getEditorComponent: () => undefined,
+			notify: () => {},
+			setWidget: (_key: string, factory: unknown) => {
+				if (typeof factory === "function") {
+					(factory as (tui: unknown, theme: unknown) => unknown)(fakeTui, fakeTheme);
+				}
+			},
+			setEditorComponent: (factory: unknown) => {
+				if (typeof factory === "function") {
+					(factory as (tui: unknown, theme: unknown, kb: unknown) => unknown)(fakeTui, fakeTheme, { matches: () => false });
+				}
+			},
+		};
+		const ui = new OrdonUI(
+			{ sendUserMessage: () => {} } as never,
+			{
+				get focus() {
+					return focus;
+				},
+				config: DEFAULT_CONFIG,
+				bossPanelSignature: () => sig,
+			} as never,
+			() => ({ mode: "tui", hasUI: true, theme: fakeTheme, ui: fakeUi }) as never,
+		);
+		ui.attach();
+		expect(renderCalls).toBe(1);
+
+		// 100 background streaming events while on Boss page -> ZERO requestRender calls.
+		for (let i = 0; i < 100; i += 1) ui.refreshStream(`w${i % 12}`);
+		expect(renderCalls).toBe(1);
+
+		// 50 onChange events while Boss panel signature is unchanged -> ZERO extra requestRender calls.
+		for (let i = 0; i < 50; i += 1) ui.refresh();
+		expect(renderCalls).toBe(1);
+
+		// When running count actually changes, Boss panel updates (subject to throttle).
+		sig = "42\x1e12\x1e0";
+		ui.refresh();
+		// Advance past 100ms throttle or check timer scheduled; verify focusing w1 allows w1 stream refreshes.
+		focus = "w1";
+		ui.refreshStream("w2"); // unfocused member ignored
+		ui.exit();
+	});
+
+	it("usageFlushMs batches member absorbUsage writes in memory and flushes atomically on stop", () => {
+		const { dir, paths } = freshProject("ordon-usage-batch-flush");
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Bo", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new OrdonRuntime({ cwd: dir, usageFlushMs: 60_000, deliverToBoss: () => {} });
+		const usageAcct = (rt as unknown as { usage: { absorbUsage: (m: string, ev: unknown, gen?: number) => void } }).usage;
+		usageAcct.absorbUsage(
+			"w1",
+			{ kind: "usage", usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, total: 1200 }, cost: 0.01 },
+			1,
+		);
+		usageAcct.absorbUsage(
+			"w2",
+			{ kind: "usage", usage: { input: 2000, output: 300, cacheRead: 0, cacheWrite: 0, total: 2300 }, cost: 0.02 },
+			1,
+		);
+
+		// In-memory usage is immediately up to date while team.json has not been synchronously rewritten yet.
+		expect(rt.usageOf("w1").usage.total).toBe(1200);
+		expect(rt.usageOf("w2").usage.total).toBe(2300);
+		expect(loadTeam(paths).members.w1?.usage?.total ?? 0).toBe(0);
+
+		// Stopping flushes the batched deltas atomically to team.json.
+		rt.stop();
+		const diskTeam = loadTeam(paths);
+		expect(diskTeam.members.w1?.usage?.total).toBe(1200);
+		expect(diskTeam.members.w2?.usage?.total).toBe(2300);
+		expect(diskTeam.members.w1?.cost).toBeCloseTo(0.01, 6);
+		expect(diskTeam.members.w2?.cost).toBeCloseTo(0.02, 6);
 	});
 });
