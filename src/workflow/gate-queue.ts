@@ -284,12 +284,15 @@ export class GateQueue {
 		if (this.running.size >= this.config.maxConcurrency) {
 			return undefined;
 		}
-		const elapsed = this.now() - this.lastAdmitAt;
+		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
+		const elapsed = this.now() - lastAnyAdmit;
 		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
 			return undefined;
 		}
+		const now = this.now();
 		const sample = this.sampleLoad();
 		this.lastSample = sample;
+		this.lastSampleAt = now;
 		if (!this.hasHeadroom(sample)) {
 			this.throttled = true;
 			return undefined;
@@ -397,7 +400,8 @@ export class GateQueue {
 		this.running.set(permit, admittedAt);
 		this.lastAdmitAt = admittedAt;
 		this.throttled = false;
-		// Reset CPU tick baseline on admission so the post-warmup probe captures the new gate's real load.
+		// Reset CPU tick baseline and invalidate sample cache on admission so the post-warmup probe captures the new gate's real load.
+		this.lastSampleAt = 0;
 		this.resetLoadBaseline();
 		return permit;
 	}
@@ -417,6 +421,7 @@ export class GateQueue {
 		const admittedAt = this.now();
 		this.pressureRunning.set(permit, admittedAt);
 		this.lastPressureAdmitAt = admittedAt;
+		this.lastSampleAt = 0;
 		this.resetLoadBaseline();
 		return permit;
 	}
@@ -432,7 +437,7 @@ export class GateQueue {
 		waiter.resolve(this.createPressurePermit(waiter.key));
 	}
 
-	private evaluatePressure(): void {
+	private evaluatePressure(forceFresh = false): void {
 		while (this.pressureQueued.length > 0 && this.pressureQueued[0]!.signal?.aborted) {
 			const aborted = this.pressureQueued.shift()!;
 			this.detachAbort(aborted);
@@ -464,10 +469,15 @@ export class GateQueue {
 			return;
 		}
 
-		// Sample OS CPU + MemAvailable (reusing a fresh sample within 250ms to avoid redundant /proc/meminfo reads).
+		// Sample OS CPU + MemAvailable (reusing a recent post-admit sample within 250ms for same-burst arrivals,
+		// while poll-timer wakeups always sample fresh so pressure drops are observed immediately).
 		const now = this.now();
 		const sample =
-			this.lastSample && now - this.lastSampleAt < 250
+			!forceFresh &&
+			this.lastSample &&
+			this.lastSampleAt > 0 &&
+			this.lastSampleAt >= lastAnyAdmit &&
+			now - this.lastSampleAt < 250
 				? this.lastSample
 				: (() => {
 						const fresh = this.sampleLoad();
@@ -494,7 +504,7 @@ export class GateQueue {
 		const waitMs = Math.max(1, Math.floor(delayMs));
 		this.pressureTimer = setTimeout(() => {
 			this.pressureTimer = undefined;
-			this.evaluatePressure();
+			this.evaluatePressure(true);
 		}, waitMs);
 		this.pressureTimer.unref?.();
 	}
@@ -565,8 +575,9 @@ export class GateQueue {
 			return;
 		}
 
-		// Staggered slow-start window: never admit a second gate before `warmupMs` elapses.
-		const elapsed = this.now() - this.lastAdmitAt;
+		// Staggered slow-start window across both fixed-slot and pressure channels so neither channel disturbs the other's CPU measurement window.
+		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
+		const elapsed = this.now() - lastAnyAdmit;
 		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
 			this.throttled = false;
 			this.scheduleNext(this.config.warmupMs - elapsed);

@@ -489,8 +489,12 @@ function callHostRpc(
 	});
 }
 
-const activeBashLeases = new Map<string, { name: string; generation: number; leaseId: string }>();
+const activeBashLeases = new Map<string, { name: string; generation: number; leaseId: string; untracked?: boolean }>();
 let bashLeaseSeq = 0;
+
+function bashLeaseScopeKey(name: string, generation: number, toolCallId: string): string {
+	return `${name}#${generation}:${toolCallId}`;
+}
 
 function sendBashLeaseRelease(name: string, generation: number, leaseId: string): void {
 	if (inputClosed || closingSessions) return;
@@ -508,12 +512,30 @@ function sendBashLeaseRelease(name: string, generation: number, leaseId: string)
 	).catch(() => {});
 }
 
-function releaseBashLeaseByKey(key: string | undefined): void {
-	if (!key) return;
-	const lease = activeBashLeases.get(key);
-	if (!lease) return;
-	activeBashLeases.delete(key);
-	sendBashLeaseRelease(lease.name, lease.generation, lease.leaseId);
+function releaseBashLease(
+	name: string,
+	generation: number | undefined,
+	toolCallId: string | undefined,
+	toolName?: string,
+): void {
+	if (generation !== undefined && toolCallId) {
+		const key = bashLeaseScopeKey(name, generation, toolCallId);
+		const lease = activeBashLeases.get(key);
+		if (!lease) return;
+		activeBashLeases.delete(key);
+		sendBashLeaseRelease(lease.name, lease.generation, lease.leaseId);
+		return;
+	}
+	// Fallback when `toolCallId` was missing: release the oldest untracked lease for this member/generation on bash completion.
+	if (!toolCallId && (toolName === undefined || toolName === "bash")) {
+		for (const [key, lease] of activeBashLeases) {
+			if (lease.name !== name || !lease.untracked) continue;
+			if (generation !== undefined && lease.generation !== generation) continue;
+			activeBashLeases.delete(key);
+			sendBashLeaseRelease(lease.name, lease.generation, lease.leaseId);
+			return;
+		}
+	}
 }
 
 function releaseMemberBashLeasesInRack(name: string): void {
@@ -847,8 +869,11 @@ function createWorktreeGuardExtension(
 			if (verdict) return verdict;
 			if (rawCommand !== undefined && cmdKey && argBag && !isLightweightBashCommand(rawCommand)) {
 				const leaseId = `bl-${++bashLeaseSeq}`;
-				const leaseKey = typeof record.toolCallId === "string" && record.toolCallId ? record.toolCallId : leaseId;
-				activeBashLeases.set(leaseKey, { name, generation, leaseId });
+				const hasToolCallId = typeof record.toolCallId === "string" && record.toolCallId.length > 0;
+				const leaseKey = hasToolCallId
+					? bashLeaseScopeKey(name, generation, record.toolCallId!)
+					: `${name}#${generation}:untracked:${leaseId}`;
+				activeBashLeases.set(leaseKey, { name, generation, leaseId, ...(!hasToolCallId ? { untracked: true } : {}) });
 				const admitReply = await callHostRpc(
 					name,
 					generation,
@@ -862,16 +887,18 @@ function createWorktreeGuardExtension(
 					{ timeoutMs: BASH_ADMIT_RPC_TIMEOUT_MS },
 				);
 				if (!admitReply.ok) {
-					activeBashLeases.delete(leaseKey);
+					if (activeBashLeases.get(leaseKey)?.leaseId === leaseId) {
+						activeBashLeases.delete(leaseKey);
+					}
 					if (admitReply.details?.status === "unknown") {
 						sendBashLeaseRelease(name, generation, leaseId);
 					}
-					if (
-						admitReply.details?.cancelled === true ||
-						inputClosed ||
-						closingSessions ||
-						sessions.get(name)?.stopping
-					) {
+					const allowStandaloneDegrade =
+						admitReply.details?.noHandler === true &&
+						!inputClosed &&
+						!closingSessions &&
+						!sessions.get(name)?.stopping;
+					if (!allowStandaloneDegrade) {
 						return { block: true, reason: admitReply.text || "bash command cancelled before execution" };
 					}
 				} else if (activeBashLeases.get(leaseKey)?.leaseId !== leaseId) {
@@ -886,10 +913,12 @@ function createWorktreeGuardExtension(
 			return undefined;
 		});
 		pi.on("tool_execution_end", (event) => {
-			releaseBashLeaseByKey((event as { toolCallId?: string }).toolCallId);
+			const rec = event as { toolCallId?: string; toolName?: string };
+			releaseBashLease(name, generation, typeof rec.toolCallId === "string" ? rec.toolCallId : undefined, rec.toolName);
 		});
 		pi.on("tool_result", (event) => {
-			releaseBashLeaseByKey((event as { toolCallId?: string }).toolCallId);
+			const rec = event as { toolCallId?: string; toolName?: string };
+			releaseBashLease(name, generation, typeof rec.toolCallId === "string" ? rec.toolCallId : undefined, rec.toolName);
 		});
 	};
 }
@@ -1248,7 +1277,15 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 	if (kind === "tool_execution_end") {
 		lastToolUpdateHeartbeat.delete(name);
-		releaseBashLeaseByKey(typeof record.toolCallId === "string" ? record.toolCallId : undefined);
+		const liveEntry = sessions.get(name);
+		if (liveEntry) {
+			releaseBashLease(
+				name,
+				liveEntry.generation,
+				typeof record.toolCallId === "string" ? record.toolCallId : undefined,
+				typeof record.toolName === "string" ? record.toolName : undefined,
+			);
+		}
 		send({
 			type: "event",
 			name,

@@ -2677,7 +2677,17 @@ export class OrdonRuntime {
 		};
 		this.bashLeases.set(leaseKey, entry);
 		const permit = await this.gateQueue.acquirePressureGate(`bash:${leaseKey}`, abort.signal);
-		if (this.bashLeases.get(leaseKey) !== entry || this.stopped || this.closing || abort.signal.aborted) {
+		const liveMember = this.reload().members[actor.name];
+		const stillValid =
+			this.bashLeases.get(leaseKey) === entry &&
+			!this.stopped &&
+			!this.closing &&
+			!abort.signal.aborted &&
+			!this.stoppingMembers.has(actor.name) &&
+			!this.pausedTarget(actor.name) &&
+			Boolean(liveMember) &&
+			(liveMember!.generation ?? 1) === actor.generation;
+		if (!stillValid) {
 			permit?.release();
 			if (this.bashLeases.get(leaseKey) === entry) this.bashLeases.delete(leaseKey);
 			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
@@ -2697,11 +2707,19 @@ export class OrdonRuntime {
 			return { ok: true, text: "released" };
 		}
 		if (this.stopped || this.closing) {
-			return { ok: false, text: "ordon is shut down" };
+			return {
+				ok: false,
+				text: "ordon is shut down",
+				...(request.kind === "bash_admit" ? { details: { cancelled: true } } : {}),
+			};
 		}
 		const sender = this.reload().members[member];
 		if (!sender || (request.generation !== undefined && request.generation !== (sender.generation ?? 1))) {
-			return { ok: false, text: "Member session has expired or its generation is stale" };
+			return {
+				ok: false,
+				text: "Member session has expired or its generation is stale",
+				...(request.kind === "bash_admit" ? { details: { cancelled: true } } : {}),
+			};
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
 		if (request.kind === "bash_admit") {

@@ -1693,11 +1693,15 @@ export class RackProcess {
 			const rpcId = typeof frame.rpcId === "string" ? frame.rpcId : "";
 			const session = String(frame.name ?? "");
 			if (!rpcId || !session || !isRackEvent(frame.request)) return;
+			const request = frame.request as MemberRpcPayload;
 			// A member sending an RPC is executing a live tool call inside an active turn; mark busy and refresh
 			// idle waiters so deferred `setDir(cwd)` (e.g. from `worktree init`) waits for the turn to settle.
-			this.busyMembers.add(session);
-			this.refreshMemberIdleWaiters(session);
-			const request = frame.request as MemberRpcPayload;
+			// Skip marking busy for `bash_admit` release notifications, which may fire during `agent_settled`,
+			// `abortMember`, `release-dir`, or `dispose` cleanup when the member is already idle/detached.
+			if (!(request.kind === "bash_admit" && request.action === "release")) {
+				this.busyMembers.add(session);
+				this.refreshMemberIdleWaiters(session);
+			}
 			const handler = this.rpcHandler;
 			const owner = this.child;
 			// A request without a live generation cannot be answered: leave it to the generation teardown instead of recording an owner that
@@ -1705,7 +1709,15 @@ export class RackProcess {
 			if (!owner) return;
 			this.rpcOwners.set(rpcId, owner);
 			if (!handler) {
-				this.replyMemberRpc(rpcId, { ok: false, text: "the foreground has not registered a member RPC handler" }, owner);
+				this.replyMemberRpc(
+					rpcId,
+					{
+						ok: false,
+						text: "the foreground has not registered a member RPC handler",
+						details: { noHandler: true },
+					},
+					owner,
+				);
 				return;
 			}
 			void handler(session, request)
