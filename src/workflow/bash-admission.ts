@@ -57,6 +57,10 @@ const LIGHTWEIGHT_COMMANDS = new Set([
 	"tr",
 	"uniq",
 	"tee",
+	"diff",
+	"comm",
+	"nl",
+	"file",
 	"sleep",
 	"which",
 	"command",
@@ -230,6 +234,87 @@ function isLightweightInvocation(cmdWord: ShellWord, argWords: readonly ShellWor
 				LIGHTWEIGHT_GIT_SUBCOMMANDS.has(info.subcommand) &&
 				!hasUnsafeGitSubcommandArgs(info.subcommand, info.subArgs),
 		);
+	}
+	if (base === "grep" || base === "egrep" || base === "fgrep" || base === "rg") {
+		// Fast read-only text search; reject preprocessor/external-command flags (e.g. `rg --pre`).
+		for (const word of argWords) {
+			const token = word.text;
+			if (token === "--") break;
+			if (token === "--pre" || token.startsWith("--pre=") || token === "--pre-glob" || token.startsWith("--pre-glob=")) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (base === "sed") {
+		// Allow simple read-only line-slicing (`sed -n '25,75p' file`), rejecting in-place edits, script files, and GNU `e`/`w` execution/write commands.
+		let expectExpr = false;
+		let hasExpr = false;
+		for (const word of argWords) {
+			const token = word.text;
+			if (expectExpr) {
+				if (word.expanded || /[ew]/i.test(token.replace(/\\./g, ""))) return false;
+				expectExpr = false;
+				hasExpr = true;
+				continue;
+			}
+			if (token === "--") break;
+			if (token === "-e" || token === "--expression") {
+				expectExpr = true;
+				continue;
+			}
+			if (token.startsWith("--expression=")) {
+				const expr = token.slice("--expression=".length);
+				if (word.expanded || /[ew]/i.test(expr.replace(/\\./g, ""))) return false;
+				hasExpr = true;
+				continue;
+			}
+			if (
+				token === "-i" ||
+				token.startsWith("-i") ||
+				token === "--in-place" ||
+				token.startsWith("--in-place=") ||
+				token === "-f" ||
+				token.startsWith("-f") ||
+				token === "--file" ||
+				token.startsWith("--file=")
+			) {
+				return false;
+			}
+			if (token.startsWith("-")) continue;
+			if (!hasExpr) {
+				// First positional argument is the sed script when no `-e` was given; allow simple address/print expressions only.
+				if (word.expanded || !/^[0-9$,;!pPdq=\s]+$/.test(token)) return false;
+				hasExpr = true;
+			}
+		}
+		return !expectExpr;
+	}
+	if (base === "timeout") {
+		// Unwrap `timeout [options] <duration> <inner-cmd> ...` and classify `<inner-cmd>`.
+		let idx = 0;
+		while (idx < argWords.length) {
+			const token = argWords[idx]!.text;
+			if (token === "--") {
+				idx += 1;
+				break;
+			}
+			if (token === "-s" || token === "--signal" || token === "-k" || token === "--kill-after") {
+				idx += 2;
+				continue;
+			}
+			if (token.startsWith("-")) {
+				idx += 1;
+				continue;
+			}
+			break;
+		}
+		// Skip the `<duration>` positional argument.
+		const durationWord = argWords[idx];
+		if (!durationWord || durationWord.expanded) return false;
+		const inner = argWords[idx + 1];
+		if (!inner) return false;
+		return isLightweightInvocation(inner, argWords.slice(idx + 2));
 	}
 	if (base === "command") {
 		// `command -v foo` / `command -p ls`: stop scanning flags at `--` so `command -- -v` is never misread as `-v`.

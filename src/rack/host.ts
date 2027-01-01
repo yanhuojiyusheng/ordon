@@ -1396,6 +1396,7 @@ export class RackProcess {
 				? (this.memberCompaction ? { memberCompaction: this.memberCompaction } : {})
 				: { memberCompaction: { ...this.memberCompaction, bili: false } }),
 			...(this.memberExtensions ? { memberExtensions: this.memberExtensions } : {}),
+			supportsBashAdmit: true,
 			...(this.ordonRoot ? { ordonRoot: this.ordonRoot } : {}),
 			// The pool owns the sessions root (`options.sessionsDir` may be custom); the rack validates the session file against the real one instead of
 			// deriving `join(ordonRoot, "sessions")` and wrongly refusing a legal custom layout.
@@ -1765,7 +1766,23 @@ export class RackProcess {
 		if (frame.type === "member_rpc") {
 			const rpcId = typeof frame.rpcId === "string" ? frame.rpcId : "";
 			const session = String(frame.name ?? "");
-			if (!rpcId || !session || !isRackEvent(frame.request)) return;
+			if (!rpcId || !session) return;
+			const owner = this.child;
+			if (!owner) return;
+			if (!isRackEvent(frame.request)) {
+				// Never silently drop an unknown member_rpc frame (a newer rack would otherwise stall until its RPC timeout).
+				this.rpcOwners.set(rpcId, owner);
+				this.replyMemberRpc(
+					rpcId,
+					{
+						ok: false,
+						text: "unsupported member_rpc kind",
+						details: { unsupported: true },
+					},
+					owner,
+				);
+				return;
+			}
 			const request = frame.request as MemberRpcPayload;
 			// A member sending an RPC is executing a live tool call inside an active turn; mark busy and refresh
 			// idle waiters so deferred `setDir(cwd)` (e.g. from `worktree init`) waits for the turn to settle.
@@ -1776,10 +1793,6 @@ export class RackProcess {
 				this.refreshMemberIdleWaiters(session);
 			}
 			const handler = this.rpcHandler;
-			const owner = this.child;
-			// A request without a live generation cannot be answered: leave it to the generation teardown instead of recording an owner that
-			// can never match again.
-			if (!owner) return;
 			this.rpcOwners.set(rpcId, owner);
 			if (!handler) {
 				this.replyMemberRpc(

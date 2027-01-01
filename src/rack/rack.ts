@@ -498,6 +498,8 @@ function callHostRpc(
 
 const activeBashLeases = new Map<string, { name: string; generation: number; leaseId: string; untracked?: boolean }>();
 let bashLeaseSeq = 0;
+/** Only issue `bash_admit` RPCs once the host explicitly advertises `supportsBashAdmit: true` (prevents 10m hangs against an older un-reloaded foreground). */
+let hostSupportsBashAdmit = false;
 
 function bashLeaseScopeKey(name: string, generation: number, toolCallId: string): string {
 	return `${name}#${generation}:${toolCallId}`;
@@ -875,42 +877,44 @@ function createWorktreeGuardExtension(
 			const verdict = authorizeExecutionToolCall(policy, record);
 			if (verdict) return verdict;
 			if (rawCommand !== undefined && cmdKey && argBag && !isLightweightBashCommand(rawCommand)) {
-				const leaseId = `bl-${++bashLeaseSeq}`;
-				const hasToolCallId = typeof record.toolCallId === "string" && record.toolCallId.length > 0;
-				const leaseKey = hasToolCallId
-					? bashLeaseScopeKey(name, generation, record.toolCallId!)
-					: `${name}#${generation}:untracked:${leaseId}`;
-				activeBashLeases.set(leaseKey, { name, generation, leaseId, ...(!hasToolCallId ? { untracked: true } : {}) });
-				const admitReply = await callHostRpc(
-					name,
-					generation,
-					{
-						kind: "bash_admit",
-						requestId: leaseId,
+				if (hostSupportsBashAdmit) {
+					const leaseId = `bl-${++bashLeaseSeq}`;
+					const hasToolCallId = typeof record.toolCallId === "string" && record.toolCallId.length > 0;
+					const leaseKey = hasToolCallId
+						? bashLeaseScopeKey(name, generation, record.toolCallId!)
+						: `${name}#${generation}:untracked:${leaseId}`;
+					activeBashLeases.set(leaseKey, { name, generation, leaseId, ...(!hasToolCallId ? { untracked: true } : {}) });
+					const admitReply = await callHostRpc(
+						name,
 						generation,
-						action: "acquire",
-						leaseId,
-					},
-					{ timeoutMs: BASH_ADMIT_RPC_TIMEOUT_MS },
-				);
-				if (!admitReply.ok) {
-					if (activeBashLeases.get(leaseKey)?.leaseId === leaseId) {
-						activeBashLeases.delete(leaseKey);
-					}
-					if (admitReply.details?.status === "unknown") {
+						{
+							kind: "bash_admit",
+							requestId: leaseId,
+							generation,
+							action: "acquire",
+							leaseId,
+						},
+						{ timeoutMs: BASH_ADMIT_RPC_TIMEOUT_MS },
+					);
+					if (!admitReply.ok) {
+						if (activeBashLeases.get(leaseKey)?.leaseId === leaseId) {
+							activeBashLeases.delete(leaseKey);
+						}
+						if (admitReply.details?.status === "unknown") {
+							sendBashLeaseRelease(name, generation, leaseId);
+						}
+						const allowDegrade =
+							(admitReply.details?.noHandler === true || admitReply.details?.unsupported === true) &&
+							!inputClosed &&
+							!closingSessions &&
+							!sessions.get(name)?.stopping;
+						if (!allowDegrade) {
+							return { block: true, reason: admitReply.text || "bash command cancelled before execution" };
+						}
+					} else if (activeBashLeases.get(leaseKey)?.leaseId !== leaseId) {
 						sendBashLeaseRelease(name, generation, leaseId);
+						return { block: true, reason: "bash command cancelled before execution" };
 					}
-					const allowStandaloneDegrade =
-						admitReply.details?.noHandler === true &&
-						!inputClosed &&
-						!closingSessions &&
-						!sessions.get(name)?.stopping;
-					if (!allowStandaloneDegrade) {
-						return { block: true, reason: admitReply.text || "bash command cancelled before execution" };
-					}
-				} else if (activeBashLeases.get(leaseKey)?.leaseId !== leaseId) {
-					sendBashLeaseRelease(name, generation, leaseId);
-					return { block: true, reason: "bash command cancelled before execution" };
 				}
 				const currentCmd = argBag[cmdKey];
 				if (typeof currentCmd === "string") {
@@ -2219,6 +2223,7 @@ async function openMemberSession(
 
 	const enableCodemode = cmd.codemode !== false;
 	const enableReadonlySandbox = cmd.readonlySandbox !== false;
+	if (cmd.supportsBashAdmit === true) hostSupportsBashAdmit = true;
 	const memberCompaction = normalizeMemberCompaction(cmd.memberCompaction);
 	// Explorer explicitly disables bili (billion-context) and its compress tool so context stays pure per task and resets cleanly via in-cache distillation.
 	const allowBili = memberCompaction.bili && role !== "explorer";

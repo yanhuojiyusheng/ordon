@@ -765,6 +765,8 @@ export type RackCommand =
 			readonlySandbox?: boolean;
 			memberCompaction?: MemberCompactionSpec;
 			memberExtensions?: string[];
+			/** Explicit capability bit set by hosts that handle `bash_admit` member RPCs (prevents hanging when a newer rack talks to an older un-reloaded host). */
+			supportsBashAdmit?: boolean;
 			initialContext?: MemberContextBlock | null;
 			roleDistill?: RoleDistillSpec;
 			/** Whether the current task is a read-only analysis task (used to restore the task-level read-only guard when the rack relaunches). */

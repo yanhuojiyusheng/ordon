@@ -32,6 +32,11 @@ describe("isLightweightBashCommand", () => {
 		expect(isLightweightBashCommand("command -p ls -la")).toBe(true);
 		expect(isLightweightBashCommand("env")).toBe(true);
 		expect(isLightweightBashCommand("env LANG=C ls -1")).toBe(true);
+		expect(isLightweightBashCommand("grep -n 'foo|bar' src/index.ts")).toBe(true);
+		expect(isLightweightBashCommand("rg pattern src/")).toBe(true);
+		expect(isLightweightBashCommand("sed -n 25,75p tests/a.test.ts")).toBe(true);
+		expect(isLightweightBashCommand("diff -u a.ts b.ts")).toBe(true);
+		expect(isLightweightBashCommand("timeout 60 git status --short")).toBe(true);
 	});
 
 	it("fast-paths lightweight git metadata/index subcommands, redirects, and loop words inside arguments", () => {
@@ -56,7 +61,10 @@ describe("isLightweightBashCommand", () => {
 		expect(isLightweightBashCommand("python3 -m pytest")).toBe(false);
 		expect(isLightweightBashCommand("cargo test")).toBe(false);
 		expect(isLightweightBashCommand("make -j8")).toBe(false);
-		expect(isLightweightBashCommand("rg pattern src/")).toBe(false);
+		expect(isLightweightBashCommand("rg --pre ./evil pattern src/")).toBe(false);
+		expect(isLightweightBashCommand("sed -i 's/a/b/' file.ts")).toBe(false);
+		expect(isLightweightBashCommand("sed -e '1e pnpm test' file.ts")).toBe(false);
+		expect(isLightweightBashCommand("timeout 60 pnpm test")).toBe(false);
 		expect(isLightweightBashCommand("find . -name '*.ts'")).toBe(false);
 		expect(isLightweightBashCommand("ls && pnpm typecheck")).toBe(false);
 		expect(isLightweightBashCommand("env NODE_ENV=test pnpm test")).toBe(false);
@@ -422,5 +430,22 @@ describe("RackProcess bash_admit member_rpc handling", () => {
 		expect(rack.isMemberBusy("w1")).toBe(true);
 		expect(replies[1]?.ok).toBe(false);
 		expect(replies[1]?.details?.noHandler).toBe(true);
+
+		// Unknown member_rpc kind must reply with `unsupported: true` instead of silently dropping and stalling the rack.
+		internal.handleLine(
+			JSON.stringify({
+				type: "member_rpc",
+				rpcId: "mrpc-3",
+				name: "w2",
+				request: {
+					kind: "future_unknown_rpc",
+					requestId: "u-1",
+					generation: 1,
+				},
+			}),
+		);
+		expect(rack.isMemberBusy("w2")).toBe(false);
+		expect(replies[2]?.ok).toBe(false);
+		expect(replies[2]?.details?.unsupported).toBe(true);
 	});
 });
