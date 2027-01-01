@@ -4,7 +4,7 @@
 - **Roles** (permissions & context properties):
   - `worker`: writable; retains session and team context across tasks/rounds.
   - `reviewer`: read-only, **context-aware**; retains session, `[BOARD]`, and upstream context.
-  - `explorer`: read-only, **zero-bias**; resets session every task (like a new hire) and supports `independent: true` clean-room isolation (no `[BOARD]`/refs/pipe).
+  - `explorer`: read-only, **zero-bias**; auto-resets session each task (like a new hire) and supports `independent: true` clean-room isolation (no `[BOARD]`/refs/pipe).
   - `manager`: department lead; decomposes work, staffs (`hire`/`pool`/`dept`), dispatches workflows, and integrates its department branch.
 - **Team structure**:
   - **Direct member**: reports to you; you manage dispatch and settlement.
