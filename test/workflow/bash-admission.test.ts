@@ -87,6 +87,7 @@ describe("isLightweightBashCommand", () => {
 		expect(isLightweightBashCommand('EDITOR="pnpm test" git commit -m "x"')).toBe(false);
 		expect(isLightweightBashCommand("git diff --ext-diff")).toBe(false);
 		expect(isLightweightBashCommand("git show --textconv HEAD")).toBe(false);
+		expect(isLightweightBashCommand('git commit -m "--ext-diff"')).toBe(true);
 		expect(isLightweightBashCommand("PAGER=cat git log -n 3")).toBe(true);
 		expect(isLightweightBashCommand('env GIT_SSH_COMMAND="pnpm test" git status')).toBe(false);
 	});

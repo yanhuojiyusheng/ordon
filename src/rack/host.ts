@@ -812,6 +812,7 @@ export class RackProcess {
 	private appliedStreamKey: string | undefined = "all|";
 	private inFlightStreamKey: string | undefined;
 	private streamSyncSeq = 0;
+	private lastAppliedStreamSeq = 0;
 
 	private desiredStreamKey(): string {
 		const watched = this.streamMode === "focused" ? [...this.streamWatched].sort() : [];
@@ -821,7 +822,8 @@ export class RackProcess {
 	/** Push desired stream mode to the live child only when not yet applied or already in flight; retries cleanly after failure/respawn. */
 	private syncStreamMode(): void {
 		const desiredKey = this.desiredStreamKey();
-		if (this.appliedStreamKey === desiredKey || this.inFlightStreamKey === desiredKey) return;
+		if (this.inFlightStreamKey === desiredKey) return;
+		if (this.inFlightStreamKey === undefined && this.appliedStreamKey === desiredKey) return;
 		if (!this.isUp) return;
 		const owner = this.child;
 		const seq = ++this.streamSyncSeq;
@@ -831,16 +833,20 @@ export class RackProcess {
 		void this.dispatch({ type: "set-stream-mode", mode, watched }, 10_000, "set-stream-mode")
 			.then(() => {
 				if (this.child !== owner) return;
-				if (this.streamSyncSeq === seq) {
+				if (seq > this.lastAppliedStreamSeq) {
+					this.lastAppliedStreamSeq = seq;
 					this.appliedStreamKey = desiredKey;
+				}
+				if (this.streamSyncSeq === seq || this.inFlightStreamKey === desiredKey) {
 					this.inFlightStreamKey = undefined;
-				} else if (this.inFlightStreamKey === desiredKey) {
-					this.inFlightStreamKey = undefined;
+				}
+				if (this.desiredStreamKey() !== this.appliedStreamKey) {
 					this.syncStreamMode();
 				}
 			})
 			.catch(() => {
-				if (this.child === owner && this.inFlightStreamKey === desiredKey) {
+				if (this.child !== owner) return;
+				if (this.inFlightStreamKey === desiredKey) {
 					this.inFlightStreamKey = undefined;
 				}
 			});
@@ -1090,6 +1096,7 @@ export class RackProcess {
 		// A freshly spawned rack always starts in `"all"` mode; mark applied as `"all|"` and converge if focused.
 		this.appliedStreamKey = "all|";
 		this.inFlightStreamKey = undefined;
+		this.lastAppliedStreamSeq = this.streamSyncSeq;
 		this.syncStreamMode();
 		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");

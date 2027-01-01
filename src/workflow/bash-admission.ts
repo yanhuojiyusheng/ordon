@@ -109,6 +109,7 @@ const SAFE_PAGER_VALUES = new Set(["", "cat", "true", "false"]);
 const PAGER_ENV_VARS = new Set(["PAGER", "GIT_PAGER", "MANPAGER"]);
 const EXTRA_EXECUTABLE_ENV_VARS = new Set(["PAGER", "MANPAGER", "EDITOR", "VISUAL"]);
 const UNSAFE_GIT_SUBCOMMAND_FLAGS = new Set(["--ext-diff", "--textconv"]);
+const DIFF_LIKE_GIT_SUBCOMMANDS = new Set(["diff", "log", "show", "diff-tree", "diff-index"]);
 const LOOP_KEYWORDS = new Set(["for", "while", "until"]);
 
 /**
@@ -191,8 +192,9 @@ function gitSubcommandInfo(
 	return undefined;
 }
 
-/** Reject subcommand flags that invoke external executables (e.g. `git diff --ext-diff`, `--textconv`). */
-function hasUnsafeGitSubcommandArgs(subArgs: readonly ShellWord[]): boolean {
+/** Reject subcommand flags that invoke external executables on diff-like git subcommands (`--ext-diff`, `--textconv`). */
+function hasUnsafeGitSubcommandArgs(subcommand: string, subArgs: readonly ShellWord[]): boolean {
+	if (!DIFF_LIKE_GIT_SUBCOMMANDS.has(subcommand)) return false;
 	for (const word of subArgs) {
 		const token = word.text;
 		if (token === "--") return false;
@@ -224,7 +226,9 @@ function isLightweightInvocation(cmdWord: ShellWord, argWords: readonly ShellWor
 	if (base === "git") {
 		const info = gitSubcommandInfo(argWords);
 		return Boolean(
-			info && LIGHTWEIGHT_GIT_SUBCOMMANDS.has(info.subcommand) && !hasUnsafeGitSubcommandArgs(info.subArgs),
+			info &&
+				LIGHTWEIGHT_GIT_SUBCOMMANDS.has(info.subcommand) &&
+				!hasUnsafeGitSubcommandArgs(info.subcommand, info.subArgs),
 		);
 	}
 	if (base === "command") {

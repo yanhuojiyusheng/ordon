@@ -187,6 +187,54 @@ describe("adaptive stream_heartbeat & RackProcess/RackPool stream mode", () => {
 		expect(ADAPTIVE_STREAM_FOCUSED_EXIT).toBeLessThan(ADAPTIVE_STREAM_FOCUSED_ENTER);
 	});
 
+	it("handles rapid A -> B -> A stream mode flips while req1 is still in flight without leaving the child stuck in B", async () => {
+		const rack = new RackProcess("rack-race", process.cwd());
+		const dispatches: Array<{
+			cmd: Record<string, unknown>;
+			resolve: (v: Record<string, unknown>) => void;
+			reject: (err: Error) => void;
+		}> = [];
+		const internal = rack as unknown as {
+			child?: unknown;
+			dispatch(cmd: Record<string, unknown>, timeoutMs: number, label?: string): Promise<Record<string, unknown>>;
+		};
+		internal.child = { pid: 1000, killed: false, exitCode: null, signalCode: null };
+		internal.dispatch = (cmd) =>
+			new Promise<Record<string, unknown>>((resolve, reject) => {
+				dispatches.push({ cmd, resolve, reject });
+			});
+
+		// 1) Initial applied state is "all|". Flip to focused("w1") -> req1 is in flight.
+		rack.setStreamMode("focused", ["w1"]);
+		expect(dispatches).toHaveLength(1);
+		expect(dispatches[0]!.cmd).toEqual({ type: "set-stream-mode", mode: "focused", watched: ["w1"] });
+
+		// 2) Before req1 resolves, immediately flip back to "all" -> MUST dispatch req2 instead of early-returning.
+		rack.setStreamMode("all", []);
+		expect(dispatches).toHaveLength(2);
+		expect(dispatches[1]!.cmd).toEqual({ type: "set-stream-mode", mode: "all", watched: [] });
+
+		// 3) req1 resolves first while req2 fails -> appliedStreamKey reflects "focused|w1", so a retry of "all" dispatches req3.
+		dispatches[0]!.resolve({ ok: true });
+		await Promise.resolve();
+		await Promise.resolve();
+		dispatches[1]!.reject(new Error("transient timeout"));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		rack.setStreamMode("all", []);
+		expect(dispatches).toHaveLength(3);
+		expect(dispatches[2]!.cmd).toEqual({ type: "set-stream-mode", mode: "all", watched: [] });
+
+		dispatches[2]!.resolve({ ok: true });
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// 4) Once converged to "all", duplicate call deduplicates.
+		rack.setStreamMode("all", []);
+		expect(dispatches).toHaveLength(3);
+	});
+
 	it("routes per-rack watched subsets cleanly from RackPool.setStreamMode", () => {
 		const pool = new RackPool({ cwd: process.cwd(), rackSize: 2, sessionsDir: tmpdir() });
 		const calls: Array<{ rack: string; mode: string; watched: readonly string[] }> = [];
