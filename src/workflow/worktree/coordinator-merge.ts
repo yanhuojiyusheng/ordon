@@ -560,6 +560,7 @@ export function mergeWorktree(
 		commit?: string;
 		abortOnConflict?: boolean;
 		snapshotVerification?: SnapshotMergeVerification;
+		dropIgnored?: boolean;
 	} = {},
 ): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 	const record = state.worktreeOf(taskId);
@@ -655,6 +656,7 @@ export function mergeWorktree(
 					...(requestedCommit ? { commit: requestedCommit } : {}),
 					...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 					...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
+					...(options.dropIgnored ? { dropIgnored: true } : {}),
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
@@ -803,12 +805,12 @@ export function mergeWorktree(
 					const branchAhead = unmergedCommits !== undefined && unmergedCommits > 0;
 					const recovery: BilingualMessage = branchAhead
 						? {
-								en: `Move the files you need out, then retry merge — but a plain retry merge cannot clean up this kept worktree while the branch still has ${unmergedCommits} commit(s) not merged into ${record.base}: retry with strategy: "no-ff" to absorb that history, or pass force: true to drop the worktree and branch (this also deletes any remaining ignored files).`,
-								zh: `移走需保留的文件后重试 merge——但该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里，直接重试 merge 无法清理这个保留的工作树：请改用 strategy: "no-ff" 吸收该历史，或传 force: true 丢弃工作树与分支（会连同剩余被忽略文件一起删除）。`,
+								en: `Move the files you need out, then retry merge — but a plain retry merge cannot clean up this kept worktree while the branch still has ${unmergedCommits} commit(s) not merged into ${record.base}: retry with strategy: "no-ff" to absorb that history, pass dropIgnored: true on finish_wf if these are disposable build outputs (e.g. dist/), or pass force: true to drop the worktree and branch (this also deletes any remaining ignored files).`,
+								zh: `移走需保留的文件后重试 merge——但该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里，直接重试 merge 无法清理这个保留的工作树：请改用 strategy: "no-ff" 吸收该历史；若这些只是临时构建产物（如 dist/），可在 finish_wf 传 dropIgnored: true 直接清理结单，或传 force: true 丢弃工作树与分支（会连同剩余被忽略文件一起删除）。`,
 							}
 						: {
-								en: `Move the files you need out, then retry merge; it cleans up once the retry succeeds and nothing is left to retrieve (not guaranteed after the baseline or branch state changes). If the branch still carries unmerged commits (for example after a squash merge already landed), use strategy: "no-ff" to absorb that history, or pass force: true once these commits can be discarded.`,
-								zh: `移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若分支仍带未合入提交（例如 squash 已落地），要保留历史请改用 strategy: "no-ff" 吸收该历史，确认可废弃后再传 force: true。`,
+								en: `Move the files you need out, then retry merge; it cleans up once the retry succeeds and nothing is left to retrieve (not guaranteed after the baseline or branch state changes). If these are disposable build outputs (e.g. dist/), pass dropIgnored: true on finish_wf to discard them and complete settlement; if the branch still carries unmerged commits (for example after a squash merge already landed), use strategy: "no-ff" to absorb that history, or pass force: true once these commits can be discarded.`,
+								zh: `移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若这些只是临时构建产物（如 dist/），可在 finish_wf 传 dropIgnored: true 忽略清理并完成结单；若分支仍带未合入提交（例如 squash 已落地），要保留历史请改用 strategy: "no-ff" 吸收该历史，确认可废弃后再传 force: true。`,
 							};
 					return {
 						ok: true,

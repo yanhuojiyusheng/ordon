@@ -14,11 +14,13 @@ import {
 import {
 	countAheadCommits,
 	currentBranch,
+	headCommitOf,
 	headTreeOf,
 	ignoredArtifacts,
 	probeRef,
 	probeWorktreeBranch,
 	resolveWorktreeBranchIdentity,
+	shouldKeepWorktree,
 } from "./git-ops.js";
 import { resolveIntegrationMergeTarget, simulateGitMergeTree } from "../worktree-integration-preview.js";
 import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
@@ -139,6 +141,8 @@ export function mergeWorktree(
 		abortOnConflict?: boolean;
 		/** Compare-And-Swap verification contract when landing a verified department integration snapshot (`snap-*`). */
 		snapshotVerification?: SnapshotMergeVerification;
+		/** Explicitly discard gitignored build artifacts (e.g. `dist/` created by `npm run build` gates) when cleaning up the worktree after landing tracked commits. */
+		dropIgnored?: boolean;
 	} = {},
 ): {
 	ok: boolean;
@@ -370,7 +374,8 @@ export function mergeWorktree(
 			};
 		}
 		// Record ignored deliverables first: add/commit cannot see them, and once the worktree is deleted after merging they are gone forever.
-		ignored = ignoredArtifacts(record.path);
+		// When the operator explicitly passes `dropIgnored: true`, skip keeping the worktree for disposable ignored build outputs (e.g. `dist/`).
+		ignored = options.dropIgnored === true ? { ok: true, files: [], more: 0 } : ignoredArtifacts(record.path);
 		const status = git(record.path, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
 		if (!status.ok) {
 			return { ok: false, reason: status.stderr || "cannot read worktree status", reasonZh: status.stderr || "读不到 worktree 状态" };
@@ -842,4 +847,259 @@ export function mergeWorktree(
 		};
 	}
 	return { ok: false, reason: (merged.stderr || merged.stdout || "merge failed").trim(), conflicting: [] };
+}
+
+/** Validate a user/Boss-requested standalone branch name for `finish_wf({ exportBranch })` (fail-closed). */
+export function validateExportBranchName(
+	root: string,
+	rawBranch: string,
+): { ok: true; branch: string } | { ok: false; reason: string; reasonZh: string } {
+	const branch = rawBranch.trim();
+	if (!branch) {
+		return {
+			ok: false,
+			reason: "exportBranch must be a non-empty Git branch name.",
+			reasonZh: "exportBranch 必须是非空的 Git 分支名。",
+		};
+	}
+	if (branch.startsWith("-") || branch === "HEAD" || branch.startsWith("refs/")) {
+		return {
+			ok: false,
+			reason: `invalid exportBranch "${branch}": pass a plain branch name (e.g. "2026-12-31_fix-bug"), not HEAD, a flag, or a full refs/ path.`,
+			reasonZh: `无效的 exportBranch「${branch}」：请传普通分支名（如 "2026-12-31_fix-bug"），不要传 HEAD、以 - 开头或带 refs/ 前缀。`,
+		};
+	}
+	if (branch.startsWith("ordon-team/")) {
+		return {
+			ok: false,
+			reason: `invalid exportBranch "${branch}": "ordon-team/" is reserved for Ordon internal worktree branches.`,
+			reasonZh: `无效的 exportBranch「${branch}」："ordon-team/" 为 Ordon 内部工作树分支保留前缀。`,
+		};
+	}
+	const fmt = git(root, ["check-ref-format", "--branch", branch]);
+	if (!fmt.ok) {
+		return {
+			ok: false,
+			reason: `invalid Git branch name "${branch}": ${fmt.stderr || "failed git check-ref-format"}.`,
+			reasonZh: `无效的 Git 分支名「${branch}」：${fmt.stderr || "未通过 git check-ref-format 校验"}。`,
+		};
+	}
+	const existing = probeRef(root, `refs/heads/${branch}`);
+	if (existing === "present") {
+		return {
+			ok: false,
+			reason: `branch "${branch}" already exists; choose a fresh branch name (exportBranch never overwrites an existing branch).`,
+			reasonZh: `分支「${branch}」已存在；请换一个新分支名（exportBranch 不会覆盖已有分支）。`,
+		};
+	}
+	if (existing === "unknown") {
+		return {
+			ok: false,
+			reason: `cannot verify whether branch "${branch}" already exists; refusing to export conservatively.`,
+			reasonZh: `无法确认分支「${branch}」是否已存在，保守拒绝导出。`,
+		};
+	}
+	return { ok: true, branch };
+}
+
+/**
+ * Export an accepted isolated pipeline worktree (`wt/<wfId>`) onto a new standalone local branch
+ * based on its baseline commit **without modifying the root checkout's HEAD, index, or working tree**.
+ *
+ * - Default (`strategy: "squash"`): creates one clean commit via `git commit-tree` parented on `baseCommit`.
+ * - `strategy: "linear"` / `"no-ff"`: points the new branch directly at the worktree's HEAD commit chain.
+ * - Creates `refs/heads/<exportBranch>` atomically with `git update-ref ... ""` so an existing branch is never overwritten.
+ */
+export function exportWorktreeToBranch(
+	record: WorktreeRecord,
+	rawBranch: string,
+	options: {
+		strategy?: WorktreeMergeStrategy;
+		message?: string;
+		dropIgnored?: boolean;
+		snapshotVerification?: SnapshotMergeVerification;
+	} = {},
+):
+	| {
+			ok: true;
+			branch: string;
+			commit: string;
+			fullCommit: string;
+			baseCommit: string;
+			strategy: WorktreeMergeStrategy;
+	  }
+	| { ok: false; reason: string; reasonZh: string } {
+	if (isScratchWorktree(record) || isSnapshotWorktree(record) || isDepartmentWorktree(record)) {
+		return {
+			ok: false,
+			reason: `exportBranch only supports isolated pipeline worktrees (wt/<wfId>); ${record.taskId} is a ${record.kind ?? "non-pipeline"} worktree.`,
+			reasonZh: `exportBranch 仅支持隔离流水线工作树（wt/<wfId>）；${record.taskId} 是 ${record.kind ?? "非流水线"} 工作树。`,
+		};
+	}
+	const validated = validateExportBranchName(record.root, rawBranch);
+	if (!validated.ok) return validated;
+	const exportBranch = validated.branch;
+
+	if (!existsSync(record.path)) {
+		return { ok: false, reason: `worktree is gone: ${record.path}`, reasonZh: `worktree 不见了：${record.path}` };
+	}
+	const innerPending = pendingState(record.path);
+	if (innerPending) {
+		const reason = pendingReason(record.path, innerPending, false, undefined, undefined, {
+			en: "the isolation directory",
+			zh: "隔离目录",
+		});
+		return { ok: false, reason: reason.en, reasonZh: reason.zh };
+	}
+	const identity = resolveWorktreeBranchIdentity(record);
+	if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
+
+	const baseCandidate = record.baseCommit?.trim() || (record.base ? `refs/heads/${record.base}` : "");
+	const baseRes = baseCandidate ? git(record.root, ["rev-parse", "--verify", "--quiet", `${baseCandidate}^{commit}`]) : { ok: false, stdout: "", stderr: "" };
+	const baseOid = baseRes.ok ? baseRes.stdout.trim() : "";
+	if (!baseOid) {
+		return {
+			ok: false,
+			reason: `cannot resolve baseline commit for worktree ${record.taskId} (base=${record.base || "unknown"}).`,
+			reasonZh: `无法解析工作树 ${record.taskId} 的基线提交（base=${record.base || "未知"}）。`,
+		};
+	}
+
+	const history = git(record.path, ["log", "--full-history", "-m", "-1", "--format=%H", `${baseOid}..HEAD`, "--", ...STATE_PATHSPECS]);
+	if (!history.ok) {
+		return {
+			ok: false,
+			reason: history.stderr || "cannot read the worktree commit history",
+			reasonZh: history.stderr || "读不到 worktree 提交历史",
+		};
+	}
+	if (history.stdout) {
+		return {
+			ok: false,
+			reason: "the branch contains commits that touch Ordon state; refusing to export.",
+			reasonZh: "分支含有 Ordon 状态的提交，已拒绝导出。",
+		};
+	}
+
+	if (options.dropIgnored !== true) {
+		const ignored = ignoredArtifacts(record.path);
+		if (shouldKeepWorktree(ignored)) {
+			const shown = ignored.files.slice(0, 5);
+			const listedEn = ignored.ok
+				? shown.length > 0
+					? ` (${shown.join(", ")}${ignored.more > 0 ? ` +${ignored.more} more` : ""})`
+					: ""
+				: " (ignored deliverables could not be verified)";
+			const listedZh = ignored.ok
+				? shown.length > 0
+					? `（${shown.join("、")}${ignored.more > 0 ? ` 等 ${shown.length + ignored.more} 个` : ""}）`
+					: ""
+				: "（无法确认被忽略的交付文件）";
+			return {
+				ok: false,
+				reason: `worktree ${record.branch} has ignored deliverables that never entered a commit${listedEn}; refusing to export and clean up. Pass dropIgnored: true if these are disposable build outputs (e.g. dist/).`,
+				reasonZh: `工作树 ${record.branch} 中存在未纳入提交的被忽略文件${listedZh}，已拒绝导出并清理。若这些只是临时构建产物（如 dist/），请传 dropIgnored: true 忽略并导出结单。`,
+			};
+		}
+	}
+
+	const status = git(record.path, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
+	if (!status.ok) {
+		return {
+			ok: false,
+			reason: status.stderr || "cannot read worktree status",
+			reasonZh: status.stderr || "读不到 worktree 状态",
+		};
+	}
+	const customMsg = options.message?.trim() ?? "";
+	const commitMessage = redactCommandSecrets(customMsg || `ordon: ${record.taskId}`);
+	if (status.stdout) {
+		if (options.snapshotVerification) {
+			return {
+				ok: false,
+				reason: `Refused: snapshot ${options.snapshotVerification.snapshotId} is stale — ${record.taskId} has uncommitted changes that were not part of the verified snapshot.`,
+				reasonZh: `拒绝：快照 ${options.snapshotVerification.snapshotId} 已过期——${record.taskId} 存在未提交改动。`,
+			};
+		}
+		const added = git(record.path, ["add", "-A", "--", ...PROJECT_PATHS]);
+		if (!added.ok) {
+			return { ok: false, reason: `git add failed: ${added.stderr}`, reasonZh: `git add 失败：${added.stderr}` };
+		}
+		const committed = git(record.path, ["commit", "--only", "-m", commitMessage, "--", ...PROJECT_PATHS]);
+		if (!committed.ok) {
+			return {
+				ok: false,
+				reason: `commit failed: ${committed.stderr || committed.stdout}`,
+				reasonZh: `提交失败：${committed.stderr || committed.stdout}`,
+			};
+		}
+	}
+
+	const wtHead = headCommitOf(record.path);
+	const wtTree = headTreeOf(record.path);
+	const baseTreeRes = git(record.root, ["rev-parse", "--verify", "--quiet", `${baseOid}^{tree}`]);
+	const baseTree = baseTreeRes.ok ? baseTreeRes.stdout.trim() : "";
+	if (!wtHead || !wtTree || !baseTree) {
+		return {
+			ok: false,
+			reason: `cannot read commit/tree SHA for worktree ${record.taskId} or baseline ${baseOid.slice(0, 9)}.`,
+			reasonZh: `无法读取工作树 ${record.taskId} 或基线 ${baseOid.slice(0, 9)} 的提交/树对象。`,
+		};
+	}
+	if (options.snapshotVerification && wtTree !== options.snapshotVerification.expectedFinalTreeSha) {
+		return {
+			ok: false,
+			reason: `Refused: worktree ${record.taskId} tree ${wtTree.slice(0, 12)} does not match verified snapshot ${options.snapshotVerification.snapshotId} (${options.snapshotVerification.expectedFinalTreeSha.slice(0, 12)}).`,
+			reasonZh: `拒绝：工作树 ${record.taskId} 的内容树 ${wtTree.slice(0, 12)} 与已验证快照 ${options.snapshotVerification.snapshotId} 不一致。`,
+		};
+	}
+
+	const effectiveStrategy: WorktreeMergeStrategy = options.strategy ?? "squash";
+	let targetCommitSha = wtHead;
+	if (effectiveStrategy === "squash") {
+		if (wtTree === baseTree) {
+			return {
+				ok: false,
+				reason: `worktree ${record.taskId} has no file changes relative to baseline ${baseOid.slice(0, 9)}; nothing to export onto "${exportBranch}".`,
+				reasonZh: `工作树 ${record.taskId} 相对基线 ${baseOid.slice(0, 9)} 无文件改动，无需导出到分支「${exportBranch}」。`,
+			};
+		}
+		const created = git(record.root, ["commit-tree", wtTree, "-p", baseOid, "-m", commitMessage]);
+		if (!created.ok || !created.stdout.trim()) {
+			return {
+				ok: false,
+				reason: `git commit-tree failed while creating export commit for "${exportBranch}": ${created.stderr || created.stdout}`,
+				reasonZh: `为分支「${exportBranch}」创建导出提交失败（git commit-tree）：${created.stderr || created.stdout}`,
+			};
+		}
+		targetCommitSha = created.stdout.trim();
+	} else {
+		const ahead = git(record.root, ["rev-list", "--count", `${baseOid}..${wtHead}`]);
+		if (!ahead.ok || Number(ahead.stdout.trim()) <= 0) {
+			return {
+				ok: false,
+				reason: `worktree ${record.taskId} has no commits ahead of baseline ${baseOid.slice(0, 9)}; nothing to export onto "${exportBranch}".`,
+				reasonZh: `工作树 ${record.taskId} 相对基线 ${baseOid.slice(0, 9)} 无新增提交，无需导出到分支「${exportBranch}」。`,
+			};
+		}
+	}
+
+	// Empty old-oid "" guarantees atomic create-only (fails cleanly if another process raced to create the branch).
+	const refRes = git(record.root, ["update-ref", `refs/heads/${exportBranch}`, targetCommitSha, ""]);
+	if (!refRes.ok) {
+		return {
+			ok: false,
+			reason: `failed to create branch "${exportBranch}": ${refRes.stderr || refRes.stdout}`,
+			reasonZh: `创建分支「${exportBranch}」失败：${refRes.stderr || refRes.stdout}`,
+		};
+	}
+
+	return {
+		ok: true,
+		branch: exportBranch,
+		commit: targetCommitSha.slice(0, 9),
+		fullCommit: targetCommitSha,
+		baseCommit: baseOid.slice(0, 9),
+		strategy: effectiveStrategy,
+	};
 }

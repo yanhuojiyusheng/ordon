@@ -848,12 +848,31 @@ export function commitWorktreeChanges(
 }
 
 /** Generated cache files/directories that never count as ignored deliverables. */
-const GENERATED_CACHE_DIRS = new Set(["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"]);
+const GENERATED_CACHE_DIRS = new Set([
+	"__pycache__",
+	".pytest_cache",
+	".mypy_cache",
+	".ruff_cache",
+	".cache",
+	".turbo",
+	".vite",
+	".vite-temp",
+	".parcel-cache",
+]);
 
 function isGeneratedCacheArtifact(path: string): boolean {
 	const segments = path.split("/");
 	const name = segments.at(-1) ?? "";
-	if (name.endsWith(".pyc") || name.endsWith(".pyo")) return true;
+	if (
+		name.endsWith(".pyc") ||
+		name.endsWith(".pyo") ||
+		name.endsWith(".tsbuildinfo") ||
+		name === ".eslintcache" ||
+		name === ".stylelintcache" ||
+		name === ".DS_Store"
+	) {
+		return true;
+	}
 	return segments.some((segment) => GENERATED_CACHE_DIRS.has(segment));
 }
 

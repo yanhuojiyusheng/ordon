@@ -44,6 +44,7 @@ import {
 	checkMergeTargetBranch,
 	git,
 	pendingGitState,
+	validateExportBranchName,
 	type BilingualMessage,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
@@ -75,6 +76,8 @@ export interface FinishPreviewEntry {
 	wfId: string;
 	outcome: "done" | "cancelled";
 	merge?: boolean;
+	exportBranch?: string;
+	dropIgnored?: boolean;
 	strategy?: WorktreeMergeStrategy;
 	message?: string;
 	summary?: string;
@@ -538,6 +541,8 @@ function previewSingleWorkflow(
 	}
 
 	const wantMerge = entry.merge === true;
+	const wantExportBranch = entry.exportBranch?.trim() || undefined;
+	const dropIgnored = entry.dropIgnored === true;
 	const plan = resolveFinishMergePlan(host, wf, {
 		...(entry.strategy ? { strategy: entry.strategy } : {}),
 	});
@@ -554,7 +559,47 @@ function previewSingleWorkflow(
 		blockedEn.push(`Workflow "${wf.id}" is still running; wait for it to return before settling.`);
 		blockedZh.push(`工作流 "${wf.id}" 仍在运行中，需等待返回后再结算。`);
 	}
-	if (wantMerge) {
+	if (wantExportBranch) {
+		if (plan.kind !== "worktree" || !plan.worktree || !existsSync(plan.worktree.path)) {
+			blockedEn.push(`Workflow "${wf.id}" has no live isolated pipeline worktree (wt/<wfId>) to export onto branch "${wantExportBranch}".`);
+			blockedZh.push(`工作流 "${wf.id}" 没有可导出到分支「${wantExportBranch}」的隔离流水线工作树（wt/<wfId>）。`);
+		} else {
+			const branchCheck = validateExportBranchName(plan.worktree.root, wantExportBranch);
+			if (!branchCheck.ok) {
+				blockedEn.push(branchCheck.reason);
+				blockedZh.push(branchCheck.reasonZh);
+			}
+			const sourceBlocker = previewSourceWorktreeBlocker(plan.worktree, wf.id);
+			if (sourceBlocker) {
+				blockedEn.push(sourceBlocker.en);
+				blockedZh.push(sourceBlocker.zh);
+			}
+			if (!dropIgnored) {
+				const ignored = inspectWorktreeIgnoredDeliverables(plan.worktree);
+				if (ignored) {
+					blockedEn.push(
+						`workflow "${wf.id}" has ignored deliverables that never entered a commit${ignored.listedEn} in worktree ${plan.worktree.branch}; refusing to export and clean up. Pass dropIgnored: true if these are disposable build outputs (e.g. dist/).`,
+					);
+					blockedZh.push(
+						`工作流 "${wf.id}" 在工作树 ${plan.worktree.branch} 中有未纳入提交的被忽略文件${ignored.listedZh}；若这些只是临时构建产物（如 dist/），请传 dropIgnored: true 忽略并导出结单。`,
+					);
+				}
+			}
+			if (!sourceBlocker && (plan.worktree.baseCommit || plan.worktree.base)) {
+				const baseRef = plan.worktree.baseCommit || `refs/heads/${plan.worktree.base}`;
+				const stateBlocker = previewStateCommitBlocker(
+					plan.worktree.path,
+					`${baseRef}..HEAD`,
+					wf.id,
+					"worktree",
+				);
+				if (stateBlocker) {
+					blockedEn.push(stateBlocker.en);
+					blockedZh.push(stateBlocker.zh);
+				}
+			}
+		}
+	} else if (wantMerge) {
 		blockedEn.push(...plan.blockedReasons);
 		blockedZh.push(...plan.blockedReasonsZh);
 		if (plan.kind === "none") {
@@ -567,15 +612,16 @@ function previewSingleWorkflow(
 			}
 		}
 		// A pipeline merge can land yet keep the worktree when ignored deliverables never entered the commit;
-		// finish_wf then reports a kept scene and stays awaiting_settlement, so the preview must block too.
-		if (plan.kind === "worktree" && plan.worktree && existsSync(plan.worktree.path)) {
+		// finish_wf then reports a kept scene and stays awaiting_settlement, so the preview must block too
+		// (unless `dropIgnored: true` explicitly discards disposable build outputs).
+		if (!dropIgnored && plan.kind === "worktree" && plan.worktree && existsSync(plan.worktree.path)) {
 			const ignored = inspectWorktreeIgnoredDeliverables(plan.worktree);
 			if (ignored) {
 				blockedEn.push(
-					`workflow "${wf.id}" has ignored deliverables that never entered a commit${ignored.listedEn} in worktree ${plan.worktree.branch}; a merge landing the tracked changes will still keep the worktree (the workflow stays awaiting_settlement). Move the files out and retry, or settle with outcome: "cancelled" to discard.`,
+					`workflow "${wf.id}" has ignored deliverables that never entered a commit${ignored.listedEn} in worktree ${plan.worktree.branch}; a merge landing the tracked changes will still keep the worktree (the workflow stays awaiting_settlement). Pass dropIgnored: true if these are disposable build outputs (e.g. dist/), move the files out and retry, or settle with outcome: "cancelled" to discard.`,
 				);
 				blockedZh.push(
-					`工作流 "${wf.id}" 在工作树 ${plan.worktree.branch} 中有被忽略、从未进入提交的交付文件${ignored.listedZh}；合入已跟踪改动后仍会保留工作树（工作流保持 awaiting_settlement）。请先移走这些文件后重试，或传 outcome: "cancelled" 丢弃。`,
+					`工作流 "${wf.id}" 在工作树 ${plan.worktree.branch} 中有被忽略、从未进入提交的交付文件${ignored.listedZh}；合入已跟踪改动后仍会保留工作树（工作流保持 awaiting_settlement）。若这些只是临时构建产物（如 dist/），请传 dropIgnored: true 忽略并结单，或移走这些文件后重试，或传 outcome: "cancelled" 丢弃。`,
 				);
 			}
 		}
@@ -641,7 +687,9 @@ function previewSingleWorkflow(
 			blockedEn.push(...plan.blockedReasons);
 			blockedZh.push(...plan.blockedReasonsZh);
 		} else {
-			const blocker = inspectNonMergeWorktreeBlocker(wf.id, plan.worktree);
+			const blocker = inspectNonMergeWorktreeBlocker(wf.id, plan.worktree, {
+				...(dropIgnored ? { dropIgnored: true } : {}),
+			});
 			if (blocker) {
 				blockedEn.push(blocker.en);
 				blockedZh.push(blocker.zh);
@@ -927,19 +975,27 @@ function previewSingleWorkflow(
 		}
 	}
 
+	if (wantExportBranch) {
+		enLines.push(`${padEn("Export branch")}${wantExportBranch} (root branch untouched; strategy: ${entry.strategy ?? "squash"})`);
+		zhLines.push(`${padZh("导出独立分支")}${wantExportBranch}（不动主分支；策略：${entry.strategy ?? "squash"}）`);
+	}
 	enLines.push("");
 	zhLines.push("");
 	if (ready) {
 		const readyEn = missingRecordRecovery
 			? "archive only (worktree record gone; no merge will run)"
-			: wantMerge
-				? "accept and merge"
-				: "settle";
+			: wantExportBranch
+				? `export to branch "${wantExportBranch}" and settle`
+				: wantMerge
+					? "accept and merge"
+					: "settle";
 		const readyZh = missingRecordRecovery
 			? "归档（工作树记录已不存在，不会再次合入）"
-			: wantMerge
-				? "接受并合入"
-				: "直接结算";
+			: wantExportBranch
+				? `导出到独立分支「${wantExportBranch}」并结算`
+				: wantMerge
+					? "接受并合入"
+					: "直接结算";
 		enLines.push(`${padEn("Readiness")}READY — ${readyEn} (dry-run; no state modified)`);
 		zhLines.push(`${padZh("建议操作")}${readyZh}（预览模式，未修改任何状态）`);
 	} else {

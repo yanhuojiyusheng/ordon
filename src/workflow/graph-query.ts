@@ -1074,6 +1074,11 @@ function getWfJsonForHost(
 	} catch (error) {
 		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
 	}
+	const actorScopeWithAncestors = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role, {
+		hasActiveIndependentTask,
+		...(referencedWfIds ? { referencedWfIds } : {}),
+		liveWorkflows: Object.values(ledger.workflows),
+	});
 	const findArchived = buildHostArchivedLookup(host);
 
 	// 0) Ordered batch lookup (`wfIds` passed)
@@ -1082,7 +1087,7 @@ function getWfJsonForHost(
 		return executeBatchWfJsonQuery({
 			wfIds,
 			scope,
-			actorScope,
+			actorScope: actorScopeWithAncestors,
 			now,
 			projectRoot: host.paths.projectRoot,
 			membersRoot: host.paths.members,
@@ -1108,7 +1113,7 @@ function getWfJsonForHost(
 				wfId: parsedTarget.wfId,
 				nodeId: parsedTarget.nodeId,
 				scope,
-				actorScope,
+				actorScope: actorScopeWithAncestors,
 				now,
 				projectRoot: host.paths.projectRoot,
 				membersRoot: host.paths.members,
@@ -1124,7 +1129,7 @@ function getWfJsonForHost(
 		const single = executeSingleWfJsonQuery({
 			wfId,
 			scope,
-			actorScope,
+			actorScope: actorScopeWithAncestors,
 			now,
 			projectRoot: host.paths.projectRoot,
 			membersRoot: host.paths.members,
@@ -1387,6 +1392,11 @@ export function getWfTextForHost(
 	} catch (error) {
 		return formatWorkflowLedgerUnreadable(error, host.paths.workflows);
 	}
+	const actorScopeWithAncestors = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role, {
+		hasActiveIndependentTask,
+		...(referencedWfIds ? { referencedWfIds } : {}),
+		liveWorkflows: Object.values(ledger.workflows),
+	});
 	const findArchived = buildHostArchivedLookup(host);
 	const sampleHostLiveDigest = (wf: GraphWorkflowRecord): string | null | undefined => {
 		if (!wf.worktreeId && !wf.contentRevisions?.length) return undefined;
@@ -1407,7 +1417,7 @@ export function getWfTextForHost(
 	if (wfIds) {
 		return executeBatchWfTextQuery({
 			wfIds,
-			actorScope,
+			actorScope: actorScopeWithAncestors,
 			membersRoot: host.paths.members,
 			includeDeliverables,
 			includeIntegration,
@@ -1427,7 +1437,7 @@ export function getWfTextForHost(
 				renderSingleWfNodeText({
 					wfId: parsedTarget.wfId,
 					nodeId: parsedTarget.nodeId,
-					actorScope,
+					actorScope: actorScopeWithAncestors,
 					projectRoot: host.paths.projectRoot,
 					membersRoot: host.paths.members,
 					includeDeliverables,
@@ -1443,7 +1453,7 @@ export function getWfTextForHost(
 		}
 		const resolved = resolveVisibleWorkflow({
 			id: wfId,
-			actorScope,
+			actorScope: actorScopeWithAncestors,
 			findLive: (targetId) => ownWorkflow(ledger, targetId),
 			findArchived,
 		});

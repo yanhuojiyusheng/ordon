@@ -136,8 +136,10 @@ export {
 
 export {
 	checkMergeTargetBranch,
+	exportWorktreeToBranch,
 	mergeWorktree,
 	resolveMergeTarget,
+	validateExportBranchName,
 } from "./worktree/merge.js";
 
 export { abortWorktreeSync, syncWorktree } from "./worktree/sync.js";

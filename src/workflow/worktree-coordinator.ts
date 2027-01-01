@@ -461,6 +461,7 @@ export class WorktreeCoordinator {
 			commit?: string;
 			abortOnConflict?: boolean;
 			snapshotVerification?: SnapshotMergeVerification;
+			dropIgnored?: boolean;
 		} = {},
 	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 		return mergeWorktree(this.state, taskId, options);

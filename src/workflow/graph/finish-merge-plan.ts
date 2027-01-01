@@ -44,6 +44,7 @@ import {
 	dirtyProjectFiles,
 	ignoredArtifacts,
 	inspectSnapshotDrift,
+	inspectWorktreeDeliveryState,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
 	pendingGitState,
@@ -751,9 +752,17 @@ export interface NonMergeWorktreeBlocker {
 export function inspectNonMergeWorktreeBlocker(
 	wfId: string,
 	wt: WorktreeRecord,
+	options?: { dropIgnored?: boolean },
 ): NonMergeWorktreeBlocker | undefined {
 	const changeState = worktreeChangeState(wt);
 	if (changeState === "dirty") {
+		// If a previous squash merge already landed all commits on target and kept the worktree ONLY for
+		// ignored build outputs (`state === "landed"` + `blocker === "ignored_artifacts"`), `dropIgnored: true`
+		// safely resolves the kept scene without losing any uncommitted/unmerged changes.
+		if (options?.dropIgnored === true) {
+			const delivery = inspectWorktreeDeliveryState(wt);
+			if (delivery.state === "landed" && delivery.dirty === false) return undefined;
+		}
 		return {
 			kind: "dirty",
 			en: `workflow "${wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
@@ -767,6 +776,7 @@ export function inspectNonMergeWorktreeBlocker(
 			zh: `无法确认工作流 "${wfId}" 在工作树 ${wt.branch} 是否仍有未合入的改动（git status/HEAD 探测失败）；工作树与分支已保留。请传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
 		};
 	}
+	if (options?.dropIgnored === true) return undefined;
 	// Ignored deliverables are invisible to `git status --porcelain` and never enter a commit: dropping
 	// the worktree here would silently delete them. Keep the scene and direct the operator to merge/cancel.
 	return inspectMergeWorktreeIgnoreBlocker(wfId, wt);
@@ -808,8 +818,8 @@ export function inspectMergeWorktreeIgnoreBlocker(
 	if (!listing) return undefined;
 	return {
 		kind: "ignored-deliverables",
-		en: `workflow "${wfId}" has ignored deliverables that never entered a commit${listing.listedEn} in worktree ${wt.branch}; the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
-		zh: `工作流 "${wfId}" 在工作树 ${wt.branch} 中有被忽略、从未进入提交的交付文件${listing.listedZh}；工作树与分支已保留。请传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
+		en: `workflow "${wfId}" has ignored deliverables that never entered a commit${listing.listedEn} in worktree ${wt.branch}; the worktree and branch are kept. Pass dropIgnored: true if these are disposable build outputs (e.g. dist/), pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+		zh: `工作流 "${wfId}" 在工作树 ${wt.branch} 中有被忽略、从未进入提交的交付文件${listing.listedZh}；工作树与分支已保留。若这些只是临时构建产物（如 dist/），请传 dropIgnored: true 忽略并结单，或传 merge: true 合入并结算，或传 outcome: "cancelled" 丢弃。`,
 	};
 }
 

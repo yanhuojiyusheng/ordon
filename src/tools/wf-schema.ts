@@ -562,6 +562,16 @@ const finishItemBossSchema = Type.Object({
 	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
+	exportBranch: Type.Optional(
+		Type.String({
+			description: "Export accepted pipeline worktree onto a new standalone local branch without touching root HEAD (mutually exclusive with merge: true)",
+		}),
+	),
+	dropIgnored: Type.Optional(
+		Type.Boolean({
+			description: "Discard gitignored build artifacts (e.g. dist/) in the worktree during cleanup",
+		}),
+	),
 	strategy: Type.Optional(stringEnum(["squash", "no-ff", "linear"])),
 	message: Type.Optional(Type.String()),
 });
@@ -575,6 +585,11 @@ const finishItemMemberSchema = Type.Object({
 	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
+	dropIgnored: Type.Optional(
+		Type.Boolean({
+			description: "Discard gitignored build artifacts (e.g. dist/) in the worktree during cleanup",
+		}),
+	),
 });
 
 export const bossFinishWfParametersSchema = Type.Object({
@@ -582,12 +597,12 @@ export const bossFinishWfParametersSchema = Type.Object({
 	items: Type.Optional(
 		Type.Array(finishItemBossSchema, {
 			minItems: 1,
-			description: "Batch entries with per-item outcome/summary/merge/strategy/message (subordinates settle before Boss root)",
+			description: "Batch entries with per-item outcome/summary/merge/exportBranch/dropIgnored/strategy/message (subordinates settle before Boss root)",
 		}),
 	),
 	outcome: Type.Optional(
 		stringEnum(["done", "cancelled"], {
-			description: "done (default: accept/merge) or cancelled (abort and drop worktree)",
+			description: "done (default: accept/merge/export) or cancelled (abort and drop worktree)",
 		}),
 	),
 	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
@@ -596,15 +611,25 @@ export const bossFinishWfParametersSchema = Type.Object({
 			description: "done: merge pipeline worktree (wt/<wfId>) or exact department delivery units (dept-*, keeping dept worktree open)",
 		}),
 	),
-	strategy: Type.Optional(
-		stringEnum(["squash", "no-ff", "linear"], {
-			description: "merge: root defaults to squash (or linear to replay atomic commits linearly, or no-ff when no other dept units coexist); nested dept defaults to no-ff (or linear when other units coexist)",
+	exportBranch: Type.Optional(
+		Type.String({
+			description: "done: export accepted pipeline worktree commits onto a new standalone local branch (e.g. '2026-12-31_fix-bug') based on its baseline without modifying the current root branch, then clean up the worktree and settle as completed (mutually exclusive with merge: true; ideal for 1-bug-1-PR workflows)",
 		}),
 	),
-	message: Type.Optional(Type.String({ description: "merge: custom commit message on root branch" })),
+	dropIgnored: Type.Optional(
+		Type.Boolean({
+			description: "done: discard gitignored build artifacts (e.g. dist/ created by build gates) in the worktree during merge/export/settle cleanup instead of keeping the worktree for them",
+		}),
+	),
+	strategy: Type.Optional(
+		stringEnum(["squash", "no-ff", "linear"], {
+			description: "merge/exportBranch: root defaults to squash (or linear to keep commits linearly, or no-ff when no other dept units coexist); nested dept defaults to no-ff (or linear when other units coexist)",
+		}),
+	),
+	message: Type.Optional(Type.String({ description: "merge/exportBranch: custom commit message" })),
 	preview: Type.Optional(
 		Type.Boolean({
-			description: "Dry-run read-only settlement & merge preview (layered diff stats, verification/reviewer checks, base drift, conflict simulation, excluded dept deliveries) without mutating Git or workflow state",
+			description: "Dry-run read-only settlement, merge, or exportBranch preview (layered diff stats, verification/reviewer checks, base drift, conflict simulation, excluded dept deliveries) without mutating Git or workflow state",
 		}),
 	),
 });
@@ -614,7 +639,7 @@ export const memberFinishWfParametersSchema = Type.Object({
 	items: Type.Optional(
 		Type.Array(finishItemMemberSchema, {
 			minItems: 1,
-			description: "Batch entries with per-item outcome/summary/merge",
+			description: "Batch entries with per-item outcome/summary/merge/dropIgnored",
 		}),
 	),
 	outcome: Type.Optional(
@@ -626,6 +651,11 @@ export const memberFinishWfParametersSchema = Type.Object({
 	merge: Type.Optional(
 		Type.Boolean({
 			description: "done: merge each pipeline worktree or nested child-department delivery into your dept branch",
+		}),
+	),
+	dropIgnored: Type.Optional(
+		Type.Boolean({
+			description: "done: discard gitignored build artifacts (e.g. dist/ created by build gates) in the worktree during merge/settle cleanup instead of keeping the worktree for them",
 		}),
 	),
 	preview: Type.Optional(
@@ -1079,8 +1109,8 @@ export function finishWfToolDocs(scope: WfToolScope): { description: string; pro
 	return scope === "boss"
 		? {
 				description:
-					"[model-only] Settle/merge returned workflows (pipeline worktrees and standing department deliveries, auto-isolating only the target workflow's units), preview merges read-only (preview: true), cancel running/blocked workflows, or close Boss root.",
-				promptSnippet: "Settle/merge (or preview) workflows & dept deliveries, cancel workflows, or close Boss root.",
+					"[model-only] Settle/merge returned workflows (pipeline worktrees and standing department deliveries, auto-isolating only the target workflow's units), export a pipeline worktree to a standalone branch (exportBranch, ideal for 1-bug-1-PR), preview read-only (preview: true), cancel running/blocked workflows, or close Boss root.",
+				promptSnippet: "Settle/merge/exportBranch (or preview) workflows & dept deliveries, cancel workflows, or close Boss root.",
 			}
 		: {
 				description:

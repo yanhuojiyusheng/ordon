@@ -75,7 +75,30 @@ function saveWorkflowNote(
 						isSameOrDirectChildDepartment(host.team, wfDept, actorDept) ||
 						actingSuperiorOfDepartment(host.team, wfDept) === actor),
 			);
-			if (wf.owner !== actor && !inDeptScope) {
+			const targetMember = host.team.members[targetName];
+			const targetDept = (targetMember?.department ?? "").trim();
+			const targetInActorDept = Boolean(
+				actorDept &&
+					targetDept &&
+					(targetDept === actorDept ||
+						isSameOrDirectChildDepartment(host.team, targetDept, actorDept) ||
+						actingSuperiorOfDepartment(host.team, targetDept) === actor),
+			);
+			const assignedDeptManager = Boolean(
+				actorMember?.role === "manager" &&
+					actorDept &&
+					targetInActorDept &&
+					Object.values(wf.nodes).some((node) => {
+						if (!node) return false;
+						const nodeTarget = typeof node.target === "string" ? node.target.trim() : "";
+						return (
+							node.assignedMember === actor ||
+							nodeTarget === actor ||
+							nodeTarget === actorDept
+						);
+					}),
+			);
+			if (wf.owner !== actor && !inDeptScope && !assignedDeptManager) {
 				throw new Error(`Workflow ${cleanWfId} is outside your department's scope`);
 			}
 		}

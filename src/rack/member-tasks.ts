@@ -1156,9 +1156,15 @@ export function readMemberTasksFromDisk(
 				]),
 			)
 		: undefined;
+	const wfRead = readDiskWorkflowsDetailed(ordonRoot);
+	if (!wfRead.ok) {
+		return `${MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX} (${wfRead.reason}): ${wfRead.path}. The original file was left untouched; fix it and retry.`;
+	}
+	const allWorkflows = Object.values(wfRead.workflows);
 	const actorScope = computeActorReadScope(diskTeam, memberName, role, {
 		hasActiveIndependentTask,
 		...(referencedWfIds ? { referencedWfIds } : {}),
+		liveWorkflows: allWorkflows,
 	});
 	const actingVacantDepts = actorScope.actingVacantDepts;
 	const delegated =
@@ -1168,11 +1174,6 @@ export function readMemberTasksFromDisk(
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
 			.filter(Boolean),
 	);
-	const wfRead = readDiskWorkflowsDetailed(ordonRoot);
-	if (!wfRead.ok) {
-		return `${MEMBER_WORKFLOW_LEDGER_UNREADABLE_PREFIX} (${wfRead.reason}): ${wfRead.path}. The original file was left untouched; fix it and retry.`;
-	}
-	const allWorkflows = Object.values(wfRead.workflows);
 	const ownedWorkflows = allWorkflows.filter((wf) => actorScope.canOwnWorkflow(wf));
 	const visibleWorkflows = allWorkflows.filter((wf) => actorScope.canViewWorkflow(wf));
 

@@ -30,6 +30,8 @@ export interface WorkflowOwnerLike {
 }
 
 export interface WorkflowVisibilityLike extends WorkflowOwnerLike {
+	id?: string;
+	parentWfId?: string;
 	nodes: Record<string, { target?: string; assignedMember?: string } | undefined>;
 }
 
@@ -179,6 +181,39 @@ export function resolveWorkflowEffectiveActor(team: TeamLike, wf: WorkflowOwnerL
 }
 
 /**
+ * Collect lowercased ancestor workflow IDs (`parentWfId` chain) for live workflows in which `actor`
+ * directly participates, so a department worker/reviewer executing a child workflow (e.g. `wf-child`
+ * with `parentWfId: "wf-parent"`) can inspect the parent workflow contract via `get_wf({ wfId })`.
+ */
+export function collectParticipantAncestorWfIds(
+	workflows: Iterable<WorkflowVisibilityLike>,
+	actor: string,
+	memberPools: ReadonlySet<string>,
+): Set<string> {
+	const byId = new Map<string, WorkflowVisibilityLike>();
+	const participating: WorkflowVisibilityLike[] = [];
+	for (const wf of workflows) {
+		const id = typeof wf.id === "string" ? wf.id.trim().toLowerCase() : "";
+		if (id) byId.set(id, wf);
+		if (Object.values(wf.nodes).some((node) => nodeNamesActor(node, actor, memberPools))) {
+			participating.push(wf);
+		}
+	}
+	const ancestors = new Set<string>();
+	for (const wf of participating) {
+		let curParent = typeof wf.parentWfId === "string" ? wf.parentWfId.trim().toLowerCase() : "";
+		const visited = new Set<string>();
+		while (curParent && !visited.has(curParent)) {
+			visited.add(curParent);
+			ancestors.add(curParent);
+			const parentWf = byId.get(curParent);
+			curParent = typeof parentWf?.parentWfId === "string" ? parentWf.parentWfId.trim().toLowerCase() : "";
+		}
+	}
+	return ancestors;
+}
+
+/**
  * Compute an actor's canonical workflow ownership & visibility scope from any `TeamLike` roster.
  *
  * Option A vacancy semantics:
@@ -186,13 +221,18 @@ export function resolveWorkflowEffectiveActor(team: TeamLike, wf: WorkflowOwnerL
  * - A sitting `manager` owns workflows where `wf.owner === actor`, where `wf.ownerDepartment` matches
  *   their own department (post-replacement inheritance), or where `wf.ownerDepartment` is a vacant
  *   descendant department they currently backstop (`actingVacantDepts`).
- * - Any participant (direct target, `assignedMember`, or member of a targeted pool) may view a workflow.
+ * - Any participant (direct target, `assignedMember`, or member of a targeted pool) may view a workflow
+ *   and (unless running an `independent: true` clean-room task) its ancestor `parentWfId` workflow(s).
  */
 export function computeActorReadScope(
 	team: TeamLike,
 	actor: string,
 	explicitRole?: string,
-	options?: { hasActiveIndependentTask?: boolean; referencedWfIds?: ReadonlySet<string> },
+	options?: {
+		hasActiveIndependentTask?: boolean;
+		referencedWfIds?: ReadonlySet<string>;
+		liveWorkflows?: Iterable<WorkflowVisibilityLike>;
+	},
 ): ActorReadScope {
 	const isBoss = actor === "boss";
 	const selfMeta = isBoss ? undefined : team.members?.[actor];
@@ -210,6 +250,10 @@ export function computeActorReadScope(
 			? childDepartmentsLike(team, ownerDept)
 			: [];
 	const memberPools = isBoss ? new Set<string>() : poolsOfMemberLike(team, actor);
+	const ancestorWfIds =
+		!isBoss && options?.hasActiveIndependentTask !== true && options?.liveWorkflows
+			? collectParticipantAncestorWfIds(options.liveWorkflows, actor, memberPools)
+			: undefined;
 
 	const knownDeptNames = new Set(normalizeDepts(team).map((d) => d.name));
 
@@ -232,7 +276,9 @@ export function computeActorReadScope(
 
 	const canViewWorkflow = (wf: WorkflowVisibilityLike): boolean => {
 		if (canOwnWorkflow(wf)) return true;
-		return Object.values(wf.nodes).some((node) => nodeNamesActor(node, actor, memberPools));
+		if (Object.values(wf.nodes).some((node) => nodeNamesActor(node, actor, memberPools))) return true;
+		const wfId = typeof wf.id === "string" ? wf.id.trim().toLowerCase() : "";
+		return Boolean(wfId && ancestorWfIds?.has(wfId));
 	};
 
 	const canViewArchivedWorkflow = (wf: ArchivedWorkflowVisibilityLike): boolean => {

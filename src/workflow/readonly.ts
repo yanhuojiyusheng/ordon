@@ -1152,7 +1152,6 @@ export function ephemeralNodeModulesMounts(
 	options: { tmpfsCoversTmp: boolean; useTmpOverlay: boolean; writableRoots?: readonly string[] },
 ): string[] {
 	const args: string[] = [];
-	const mounted = new Set<string>();
 	const writableCanonRoots = (options.writableRoots ?? [])
 		.filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0)
 		.map((dir) => canonicalPath(resolve(dir)));
@@ -1161,15 +1160,17 @@ export function ephemeralNodeModulesMounts(
 		const canon = canonicalPath(absPath);
 		return writableCanonRoots.some((root) => canon === root || canon.startsWith(`${root}${sep}`));
 	};
+	const candidateMounts: string[] = [];
+	const seen = new Set<string>();
 	for (const dir of collectCandidateProjectDirs(target, command)) {
-		if (mounted.size >= MAX_NODE_MODULES_MOUNTS) break;
 		const nm = join(dir, "node_modules");
 		let mountPath: string | undefined;
 		try {
 			const st = lstatSync(nm);
-			if (st.isDirectory()) {
-				mountPath = resolve(nm);
-			} else if (st.isSymbolicLink()) {
+			if (st.isDirectory() || st.isSymbolicLink()) {
+				// Always canonicalize `nm` (even when `lstatSync(nm).isDirectory()`): a parent segment of `dir`
+				// may itself be a symlink (e.g. `worktree/node_modules/acp-kernel -> ../kernel`), and passing
+				// a non-canonical symlinked path to `bwrap --tmp-overlay` crashes with `bwrap: Can't mkdir ... ENOENT`.
 				const real = canonicalPath(nm);
 				if (statSync(real).isDirectory()) mountPath = real;
 			}
@@ -1183,9 +1184,19 @@ export function ephemeralNodeModulesMounts(
 		// inside the same bash command to fail with EBUSY. Symlinks pointing to read-only repo `node_modules`
 		// canonicalize outside `writableRoots` and continue to receive their ephemeral overlay.
 		if (isInsideWritableRoot(mountPath)) continue;
-		const key = canonicalPath(mountPath);
-		if (mounted.has(key)) continue;
-		mounted.add(key);
+		if (seen.has(mountPath)) continue;
+		seen.add(mountPath);
+		candidateMounts.push(mountPath);
+	}
+	// Sort shallowest-first so nested `node_modules` inside an already-overlaid parent `node_modules` are skipped
+	// instead of stacking `--tmp-overlay` inside another `--tmp-overlay`.
+	candidateMounts.sort((a, b) => a.length - b.length);
+
+	const mounted: string[] = [];
+	for (const mountPath of candidateMounts) {
+		if (mounted.length >= MAX_NODE_MODULES_MOUNTS) break;
+		if (options.useTmpOverlay && mounted.some((parent) => mountPath.startsWith(`${parent}${sep}`))) continue;
+		mounted.push(mountPath);
 
 		if (options.useTmpOverlay) {
 			args.push("--overlay-src", mountPath, "--tmp-overlay", mountPath);
@@ -1198,7 +1209,7 @@ export function ephemeralNodeModulesMounts(
 					args.push("--tmpfs", subPath);
 				}
 			} catch {
-    // Skip subdirectories that do not exist or are symlinks, avoiding mkdir failures under ro-bind.
+				// Skip subdirectories that do not exist or are symlinks, avoiding mkdir failures under ro-bind.
 			}
 		}
 	}

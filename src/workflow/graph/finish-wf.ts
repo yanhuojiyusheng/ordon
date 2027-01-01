@@ -18,8 +18,10 @@ import { readAllTaskVerifications } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import {
 	canonicalDir,
+	exportWorktreeToBranch,
 	headTreeOf,
 	inspectWorkingTreeDirtiness,
+	inspectWorktreeDeliveryState,
 	isDepartmentWorktree,
 	isSnapshotWorktree,
 	type WorktreeMergeStrategy,
@@ -98,14 +100,27 @@ export async function finishWfForHost(
 		outcome?: "done" | "cancelled";
 		summary?: string;
 		merge?: boolean;
+		exportBranch?: string;
+		dropIgnored?: boolean;
 		strategy?: WorktreeMergeStrategy;
 		message?: string;
 	};
 	const bossParams = params as BossFinishWfParams;
 	const entries: Entry[] = [];
 	const seen = new Set<string>();
+	const seenExportBranches = new Set<string>();
 
 	if (params.items !== undefined) {
+		if (bossParams.exportBranch?.trim() && params.items.length > 1) {
+			return {
+				ok: false,
+				outcome,
+				results: [],
+				succeeded: 0,
+				failed: 1,
+				message: "Refused: top-level exportBranch cannot be shared across multiple finish_wf items; specify a distinct exportBranch on each item.",
+			};
+		}
 		for (const item of params.items) {
 			const clean = String(item.wfId ?? "").trim();
 			if (!clean) {
@@ -116,22 +131,57 @@ export async function finishWfForHost(
 			}
 			seen.add(clean);
 			const bossItem = item as NonNullable<BossFinishWfParams["items"]>[number];
+			const exportBranch = bossItem.exportBranch?.trim() || bossParams.exportBranch?.trim() || undefined;
+			const dropIgnored = item.dropIgnored !== undefined ? item.dropIgnored : params.dropIgnored;
+			const effectiveOutcome = item.outcome ?? outcome;
+			const effectiveMerge = item.merge !== undefined ? item.merge : params.merge;
+			if (exportBranch) {
+				if (actor !== "boss") {
+					return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "Refused: exportBranch is only available to Boss." };
+				}
+				if (effectiveOutcome === "cancelled") {
+					return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: `Refused: exportBranch ("${exportBranch}") cannot be combined with outcome: "cancelled" on ${clean}.` };
+				}
+				if (effectiveMerge === true) {
+					return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: `Refused: finish_wf cannot combine merge: true and exportBranch ("${exportBranch}") on ${clean}; pick one.` };
+				}
+				if (seenExportBranches.has(exportBranch)) {
+					return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: `Refused: duplicate exportBranch "${exportBranch}" in finish_wf items.` };
+				}
+				seenExportBranches.add(exportBranch);
+			}
 			entries.push({
 				wfId: clean,
 				...(item.outcome !== undefined ? { outcome: item.outcome } : {}),
 				summary: item.summary?.trim() || params.summary?.trim() || undefined,
-				merge: item.merge !== undefined ? item.merge : params.merge,
+				merge: effectiveMerge,
+				...(exportBranch ? { exportBranch } : {}),
+				...(dropIgnored !== undefined ? { dropIgnored } : {}),
 				strategy: bossItem.strategy ?? bossParams.strategy,
 				message: bossItem.message?.trim() || bossParams.message?.trim() || undefined,
 			});
 		}
 	} else {
 		const clean = String(params.wfId ?? "").trim();
+		const exportBranch = bossParams.exportBranch?.trim() || undefined;
+		if (exportBranch) {
+			if (actor !== "boss") {
+				return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "Refused: exportBranch is only available to Boss." };
+			}
+			if (outcome === "cancelled") {
+				return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: `Refused: exportBranch ("${exportBranch}") cannot be combined with outcome: "cancelled".` };
+			}
+			if (params.merge === true) {
+				return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: `Refused: finish_wf cannot combine merge: true and exportBranch ("${exportBranch}"); pick one.` };
+			}
+		}
 		if (clean) {
 			entries.push({
 				wfId: clean,
 				summary: params.summary?.trim() || undefined,
 				merge: params.merge,
+				...(exportBranch ? { exportBranch } : {}),
+				...(params.dropIgnored !== undefined ? { dropIgnored: params.dropIgnored } : {}),
 				strategy: bossParams.strategy,
 				message: bossParams.message?.trim() || undefined,
 			});
@@ -151,6 +201,8 @@ export async function finishWfForHost(
 				wfId: entry.wfId,
 				outcome: entry.outcome ?? outcome,
 				...(entry.merge !== undefined ? { merge: entry.merge } : {}),
+				...(entry.exportBranch ? { exportBranch: entry.exportBranch } : {}),
+				...(entry.dropIgnored !== undefined ? { dropIgnored: entry.dropIgnored } : {}),
 				...(entry.strategy ? { strategy: entry.strategy } : {}),
 				...(entry.message ? { message: entry.message } : {}),
 				...(entry.summary ? { summary: entry.summary } : {}),
@@ -536,55 +588,46 @@ export async function finishWfForHost(
 				}
 			}
 
+			if (entry.exportBranch && (!hasLiveWt || !wt)) {
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entryOutcome,
+					message: `Refused: workflow "${entry.wfId}" has no live isolated pipeline worktree (wt/<wfId>) to export onto branch "${entry.exportBranch}".`,
+				});
+				continue;
+			}
+
 			if (hasLiveWt && wt) {
-				if (entry.merge === true) {
+				if (entry.exportBranch) {
 					staleAuditNote = buildStaleSettlementAuditNote(host, wf);
 					const wtPlan = resolveFinishMergePlan(host, wf, {
 						...(entry.strategy ? { strategy: entry.strategy } : {}),
 					});
 					const commitMsg = buildFinishMergeCommitMessage(wf, wtPlan, entry.message);
-					const mergeRes = await host.settleWorktree(wf.worktreeId!, "merge", {
-						// A resident department manager merging its own department pipeline is in flight inside its own turn, so it must be exempted as the verified requester (boss carries no member identity and stays unset).
-						...(actor !== "boss" ? { requester: actor } : {}),
+					const exportRes = exportWorktreeToBranch(wt, entry.exportBranch, {
 						...(entry.strategy ? { strategy: entry.strategy } : {}),
 						message: commitMsg,
+						...(entry.dropIgnored ? { dropIgnored: true } : {}),
 						...(wtPlan.matchedSnapshot ? { snapshotVerification: wtPlan.matchedSnapshot.verification } : {}),
-						abortOnConflict: isBatch,
 					});
-					if (!mergeRes.ok) {
+					if (!exportRes.ok) {
 						results.push({
 							wfId: entry.wfId,
 							ok: false,
 							outcome: entryOutcome,
-							message: `Merge failed for ${entry.wfId}: ${mergeRes.message}`,
-							...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
+							message: `Export failed for ${entry.wfId}: ${exportRes.reason}`,
+							messageZh: `导出 ${entry.wfId} 失败：${exportRes.reasonZh}`,
 						});
 						continue;
 					}
-					// A kept-scene merge (unmerged branch history, ignored deliverables, or an unconfirmed list) reports ok:true
-					// while leaving the worktree/branch in place. Do not archive it as completed/mergedAt: keep the workflow
-					// awaiting_settlement so the operator can retry with strategy "no-ff" or drop with force: true.
-					const remainingWt = host.worktreeOf(wf.worktreeId!);
-					const keptScene =
-						mergeRes.cleanupIncomplete !== true && Boolean(remainingWt && existsSync(remainingWt.path));
-					if (keptScene) {
-						results.push({
-							wfId: entry.wfId,
-							ok: false,
-							outcome: "done",
-							message: `Merge kept the worktree for ${entry.wfId} (workflow stays awaiting_settlement): ${mergeRes.message}`,
-							...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
-						});
-						continue;
-					}
-					merged = true;
+					const dropped = await host.settleWorktree(wf.worktreeId!, "drop", { force: true });
 					let snapSuffix = "";
 					if (wtPlan.matchedSnapshot) {
 						try {
 							const dropSnap = await host.settleWorktree(wtPlan.matchedSnapshot.snapshotId, "drop", {
 								force: true,
 								skipTempSweep: true,
-								...(actor !== "boss" ? { requester: actor } : {}),
 							});
 							snapSuffix = dropSnap.ok
 								? ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched and cleaned up.`
@@ -593,14 +636,106 @@ export async function finishWfForHost(
 							snapSuffix = ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched.`;
 						}
 					}
-					mergeNote = ` · ${mergeRes.message}${snapSuffix}`;
-					const landedTarget = canonicalDir(wt.parentPath ?? wt.root);
-					const list = landedByTarget.get(landedTarget) ?? [];
-					list.push(entry.wfId);
-					landedByTarget.set(landedTarget, list);
+					const cleanupNote = dropped.ok
+						? "worktree and temporary branch cleaned up"
+						: `worktree cleanup warning: ${dropped.message}`;
+					mergeNote = ` · exported to standalone branch "${exportRes.branch}" (${exportRes.commit}, base ${exportRes.baseCommit}, strategy ${exportRes.strategy}; root branch untouched; ${cleanupNote})${snapSuffix}`;
+				} else if (entry.merge === true) {
+					staleAuditNote = buildStaleSettlementAuditNote(host, wf);
+					const wtPlan = resolveFinishMergePlan(host, wf, {
+						...(entry.strategy ? { strategy: entry.strategy } : {}),
+					});
+					// If an earlier squash/no-ff merge already landed all commits on target and kept the worktree
+					// solely because of ignored build outputs (`dist/`), retrying with `dropIgnored: true` cleans up
+					// the worktree directly instead of triggering a no-op merge refusal.
+					const alreadyLandedIgnoredOnly =
+						entry.dropIgnored === true &&
+						existsSync(wt.path) &&
+						(() => {
+							const delivery = inspectWorktreeDeliveryState(wt);
+							return delivery.state === "landed" && delivery.dirty === false && delivery.blocker === "ignored_artifacts";
+						})();
+					if (alreadyLandedIgnoredOnly) {
+						const dropped = await host.settleWorktree(wf.worktreeId!, "drop", {
+							force: true,
+							...(actor !== "boss" ? { requester: actor } : {}),
+						});
+						if (!dropped.ok) {
+							results.push({
+								wfId: entry.wfId,
+								ok: false,
+								outcome: entryOutcome,
+								message: `Merge already landed for ${entry.wfId}, but cleaning up the kept worktree failed: ${dropped.message}`,
+								...(dropped.messageZh ? { messageZh: dropped.messageZh } : {}),
+							});
+							continue;
+						}
+						merged = true;
+						mergeNote = ` · commits already landed on ${wt.base}; discarded ignored build artifacts and cleaned up worktree ${wt.branch}`;
+					} else {
+						const commitMsg = buildFinishMergeCommitMessage(wf, wtPlan, entry.message);
+						const mergeRes = await host.settleWorktree(wf.worktreeId!, "merge", {
+							// A resident department manager merging its own department pipeline is in flight inside its own turn, so it must be exempted as the verified requester (boss carries no member identity and stays unset).
+							...(actor !== "boss" ? { requester: actor } : {}),
+							...(entry.strategy ? { strategy: entry.strategy } : {}),
+							message: commitMsg,
+							...(wtPlan.matchedSnapshot ? { snapshotVerification: wtPlan.matchedSnapshot.verification } : {}),
+							abortOnConflict: isBatch,
+							...(entry.dropIgnored ? { dropIgnored: true } : {}),
+						});
+						if (!mergeRes.ok) {
+							results.push({
+								wfId: entry.wfId,
+								ok: false,
+								outcome: entryOutcome,
+								message: `Merge failed for ${entry.wfId}: ${mergeRes.message}`,
+								...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
+							});
+							continue;
+						}
+						// A kept-scene merge (unmerged branch history, ignored deliverables, or an unconfirmed list) reports ok:true
+						// while leaving the worktree/branch in place. Do not archive it as completed/mergedAt: keep the workflow
+						// awaiting_settlement so the operator can retry with strategy "no-ff" or drop with force: true.
+						const remainingWt = host.worktreeOf(wf.worktreeId!);
+						const keptScene =
+							mergeRes.cleanupIncomplete !== true && Boolean(remainingWt && existsSync(remainingWt.path));
+						if (keptScene) {
+							results.push({
+								wfId: entry.wfId,
+								ok: false,
+								outcome: "done",
+								message: `Merge kept the worktree for ${entry.wfId} (workflow stays awaiting_settlement): ${mergeRes.message}`,
+								...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
+							});
+							continue;
+						}
+						merged = true;
+						let snapSuffix = "";
+						if (wtPlan.matchedSnapshot) {
+							try {
+								const dropSnap = await host.settleWorktree(wtPlan.matchedSnapshot.snapshotId, "drop", {
+									force: true,
+									skipTempSweep: true,
+									...(actor !== "boss" ? { requester: actor } : {}),
+								});
+								snapSuffix = dropSnap.ok
+									? ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched and cleaned up.`
+									: ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched.`;
+							} catch {
+								snapSuffix = ` Verified snapshot ${wtPlan.matchedSnapshot.snapshotId} matched.`;
+							}
+						}
+						mergeNote = ` · ${mergeRes.message}${snapSuffix}`;
+						const landedTarget = canonicalDir(wt.parentPath ?? wt.root);
+						const list = landedByTarget.get(landedTarget) ?? [];
+						list.push(entry.wfId);
+						landedByTarget.set(landedTarget, list);
+					}
 				} else {
 					// Shared with the read-only preview so it never reports READY for a scene this settlement must refuse.
-					const blocker = inspectNonMergeWorktreeBlocker(entry.wfId, wt);
+					const blocker = inspectNonMergeWorktreeBlocker(entry.wfId, wt, {
+						...(entry.dropIgnored ? { dropIgnored: true } : {}),
+					});
 					if (blocker) {
 						results.push({
 							wfId: entry.wfId,
@@ -611,7 +746,10 @@ export async function finishWfForHost(
 						});
 						continue;
 					}
-					const dropped = await host.settleWorktree(wf.worktreeId!, "drop", { force: true });
+					const dropped = await host.settleWorktree(wf.worktreeId!, "drop", {
+						force: true,
+						...(actor !== "boss" ? { requester: actor } : {}),
+					});
 					if (!dropped.ok) {
 						results.push({
 							wfId: entry.wfId,

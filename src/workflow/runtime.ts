@@ -3730,6 +3730,7 @@ export class OrdonRuntime {
 			deferMergedRecord?: boolean;
 			abortOnConflict?: boolean;
 			snapshotVerification?: SnapshotMergeVerification;
+			dropIgnored?: boolean;
 		} = {},
 	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string }> {
 		const waitPromises: Promise<unknown>[] = [];
@@ -3799,6 +3800,7 @@ export class OrdonRuntime {
 							...(options.deferMergedRecord ? { deferMergedRecord: true } : {}),
 							...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 							...(options.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
+							...(options.dropIgnored ? { dropIgnored: true } : {}),
 						})
 					: this.discardWorktree(taskId, { force }),
 			{
@@ -4292,6 +4294,7 @@ export class OrdonRuntime {
 			deferMergedRecord?: boolean;
 			abortOnConflict?: boolean;
 			snapshotVerification?: SnapshotMergeVerification;
+			dropIgnored?: boolean;
 		},
 	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
@@ -4316,6 +4319,7 @@ export class OrdonRuntime {
 			...(options?.commit?.trim() ? { commit: options.commit.trim() } : {}),
 			...(options?.abortOnConflict ? { abortOnConflict: true } : {}),
 			...(options?.snapshotVerification ? { snapshotVerification: options.snapshotVerification } : {}),
+			...(options?.dropIgnored ? { dropIgnored: true } : {}),
 		});
 		if (result.ok) {
 			const tainted = this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);
