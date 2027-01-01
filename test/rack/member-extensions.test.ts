@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,25 +20,59 @@ describe("member-extensions filtering and Provider auto-detection", () => {
 		expect(normalizeMemberExtensionAllowlist(["magpie", "*", "other"])).toEqual(["*"]);
 	});
 
-	it("auto-detects direct and thin re-export Provider extensions and invalidates cache on file edit", () => {
+	it("auto-detects direct, bundled (>64KB), re-exported, and locally imported Provider extensions and invalidates on edits", () => {
 		const dir = mkdtempSync(join(tmpdir(), "ordon-prov-ext-"));
 		try {
 			clearProviderExtensionCache();
 			const directProvider = join(dir, "magpie.ts");
 			const realProvider = join(dir, "real-provider.ts");
 			const reexportProvider = join(dir, "wrapper-provider.ts");
+			const largeBundle = join(dir, "bundle.js");
+			const modularEntry = join(dir, "modular.ts");
+			const subDir = join(dir, "providers");
+			mkdirSync(subDir, { recursive: true });
+			const subProvider = join(subDir, "index.ts");
+			const cycleA = join(dir, "cycle-a.ts");
+			const cycleB = join(dir, "cycle-b.ts");
 			const tuiPlugin = join(dir, "ask-dialog.ts");
 
 			writeFileSync(directProvider, `export default function (pi) { pi.registerProvider("magpie-x", {}); }\n`, "utf8");
 			writeFileSync(realProvider, `export default function (pi) { pi.registerNativeProvider("native-x", {}); }\n`, "utf8");
 			writeFileSync(reexportProvider, `export { default } from "${pathToFileURL(realProvider).href}";\n`, "utf8");
+			// Bundled extension with >100 KB of code before registerProvider at the tail.
+			writeFileSync(
+				largeBundle,
+				`${"// ".padEnd(100_000, "x")}\nexport default function (pi) { pi.registerProvider("tail-bundle", {}); }\n`,
+				"utf8",
+			);
+			// Modular entry importing a local helper directory (`./providers` -> `./providers/index.ts`).
+			writeFileSync(
+				modularEntry,
+				`import { setupProviders } from "./providers";\nexport default function (pi) { setupProviders(pi); }\n`,
+				"utf8",
+			);
+			writeFileSync(
+				subProvider,
+				`export function setupProviders(pi) { pi.registerProvider("modular-prov", {}); }\n`,
+				"utf8",
+			);
+			// Circular local imports must terminate cleanly as false.
+			writeFileSync(cycleA, `import "./cycle-b";\nexport default function () {}\n`, "utf8");
+			writeFileSync(cycleB, `import "./cycle-a";\nexport const x = 1;\n`, "utf8");
 			writeFileSync(tuiPlugin, `export default function (pi) { pi.registerTool({ name: "ask_user" }); }\n`, "utf8");
 
 			expect(detectProviderExtensionFile(directProvider)).toBe(true);
 			expect(detectProviderExtensionFile(reexportProvider)).toBe(true);
+			expect(detectProviderExtensionFile(largeBundle)).toBe(true);
+			expect(detectProviderExtensionFile(modularEntry)).toBe(true);
+			expect(detectProviderExtensionFile(cycleA)).toBe(false);
 			expect(detectProviderExtensionFile(tuiPlugin)).toBe(false);
 
-			// Editing tuiPlugin on disk to register a provider must invalidate the stat cache immediately.
+			// Editing an imported helper file must invalidate the root entry's cached detection immediately.
+			writeFileSync(subProvider, `export function setupProviders() {}\n`, "utf8");
+			expect(detectProviderExtensionFile(modularEntry)).toBe(false);
+
+			// Editing tuiPlugin on disk to register a provider must invalidate the nanosecond stat cache immediately.
 			writeFileSync(
 				tuiPlugin,
 				`export default function (pi) { pi.registerProvider("live-added", {}); }\n`,

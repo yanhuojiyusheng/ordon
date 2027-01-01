@@ -935,22 +935,63 @@ let cachedModelRuntime: { key: string; promise: Promise<ModelRuntimeType> } | un
 
 function fileStamp(path: string): string {
 	try {
-		const stat = statSync(path);
-		return `${stat.mtimeMs}:${stat.size}`;
+		const stat = statSync(path, { bigint: true });
+		return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.size}`;
 	} catch {
 		return "missing";
 	}
 }
 
-function dirEntriesStamp(dirPath: string): string {
+function extensionsDirStamp(dirPath: string): string {
 	try {
-		const dirStat = statSync(dirPath);
+		const dirStat = statSync(dirPath, { bigint: true });
 		if (!dirStat.isDirectory()) return "not-dir";
 		const names = readdirSync(dirPath).sort();
-		return `${dirStat.mtimeMs}:${names.join(",")}`;
+		const parts: string[] = [`${dirStat.mtimeNs}`];
+		for (const entryName of names) {
+			const full = join(dirPath, entryName);
+			try {
+				const st = statSync(full, { bigint: true });
+				if (st.isDirectory()) {
+					// Include child manifest and default index files so adding/editing an entry inside `extensions/<pkg>/` invalidates immediately.
+					parts.push(
+						`${entryName}/:${st.mtimeNs}:${fileStamp(join(full, "package.json"))}:${fileStamp(join(full, "index.ts"))}:${fileStamp(join(full, "index.js"))}`,
+					);
+				} else {
+					parts.push(`${entryName}:${st.mtimeNs}:${st.size}`);
+				}
+			} catch {
+				parts.push(`${entryName}:err`);
+			}
+		}
+		return parts.join(",");
 	} catch {
 		return "missing";
 	}
+}
+
+function packagesManifestStamp(
+	loaderCwd: string,
+	agentDir: string,
+	settingsManager: SettingsManagerType,
+): string {
+	const parts: string[] = [
+		fileStamp(join(agentDir, "npm", "package.json")),
+		fileStamp(join(loaderCwd, ".pi", "npm", "package.json")),
+	];
+	try {
+		for (const pkg of settingsManager.getPackages()) {
+			const rawSource = typeof pkg === "string" ? pkg : pkg?.source;
+			if (!rawSource || rawSource.startsWith("npm:") || rawSource.startsWith("git:") || rawSource.startsWith("https://")) {
+				continue;
+			}
+			const resolvedBase = isAbsolute(rawSource) ? rawSource : resolve(agentDir, rawSource);
+			parts.push(`${rawSource}:${fileStamp(resolvedBase)}:${fileStamp(join(resolvedBase, "package.json"))}`);
+		}
+	} catch {
+		// Ignore settings read errors; settings.json stamp still guards changes.
+	}
+	return parts.join(";");
 }
 
 let cachedResolvedExtensions:
@@ -958,12 +999,13 @@ let cachedResolvedExtensions:
 	| undefined;
 
 /**
- * Resolve installed Pi extension candidate paths once per `(loaderCwd, settingsStamp, extDirStamp, allowBili)`.
- * Performs pure path resolution with zero `jiti` compilation, staying real-time whenever `settings.json` or
- * `extensions/` changes on disk.
+ * Resolve installed Pi extension candidate paths once per `(loaderCwd, worktreeSettings, globalSettings, extensionsDirs, packagesManifests, allowBili)`.
+ * Performs pure path resolution with zero `jiti` compilation, staying real-time whenever `settings.json`,
+ * `extensions/` (including child `package.json`), or local/npm package manifests change on disk.
  */
 function resolveCachedExtensionCandidates(
 	loaderCwd: string,
+	worktreeCwd: string,
 	agentDir: string,
 	settingsManager: SettingsManagerType,
 	allowBili: boolean,
@@ -977,8 +1019,10 @@ function resolveCachedExtensionCandidates(
 		allowBili ? "bili" : "nobili",
 		fileStamp(join(agentDir, "settings.json")),
 		fileStamp(join(loaderCwd, ".pi", "settings.json")),
-		dirEntriesStamp(join(agentDir, "extensions")),
-		dirEntriesStamp(join(loaderCwd, ".pi", "extensions")),
+		...(worktreeCwd !== loaderCwd ? [fileStamp(join(worktreeCwd, ".pi", "settings.json"))] : []),
+		extensionsDirStamp(join(agentDir, "extensions")),
+		extensionsDirStamp(join(loaderCwd, ".pi", "extensions")),
+		packagesManifestStamp(loaderCwd, agentDir, settingsManager),
 	].join("|");
 	if (cachedResolvedExtensions?.key === key) return cachedResolvedExtensions.promise;
 	const pkgManager = new DefaultPackageManager({
@@ -2262,7 +2306,7 @@ async function openMemberSession(
 		extSelection = { loadAll: true, paths: [] };
 	} else {
 		try {
-			const candidates = await resolveCachedExtensionCandidates(loaderCwd, agentDir, settingsManager, allowBili);
+			const candidates = await resolveCachedExtensionCandidates(loaderCwd, cwd, agentDir, settingsManager, allowBili);
 			extSelection = selectAllowedMemberExtensionPaths(candidates, {
 				allowlist: memberExtensionAllowlist,
 				allowBili,
@@ -2273,6 +2317,15 @@ async function openMemberSession(
 			extSelection = { loadAll: true, paths: [] };
 		}
 	}
+	const worktreeSkillsDir = loaderCwd !== cwd ? join(cwd, ".pi", "skills") : undefined;
+	const hasWorktreeSkillsDir = Boolean(allowedSkills.length > 0 && worktreeSkillsDir && existsSync(worktreeSkillsDir));
+	const worktreeSystemMd = loaderCwd !== cwd ? join(cwd, ".pi", "SYSTEM.md") : undefined;
+	const hasWorktreeSystemMd = Boolean(worktreeSystemMd && existsSync(worktreeSystemMd));
+	const worktreeAppendSystemMd = loaderCwd !== cwd ? join(cwd, ".pi", "APPEND_SYSTEM.md") : undefined;
+	const hasWorktreeAppendSystemMd = Boolean(worktreeAppendSystemMd && existsSync(worktreeAppendSystemMd));
+	const appendSystemPromptEntries: string[] = [];
+	if (hasWorktreeAppendSystemMd) appendSystemPromptEntries.push(worktreeAppendSystemMd!);
+	if (typeof cmd.systemPrompt === "string" && cmd.systemPrompt) appendSystemPromptEntries.push(cmd.systemPrompt);
 	const loader = new DefaultResourceLoader({
 		cwd: loaderCwd,
 		agentDir,
@@ -2307,10 +2360,26 @@ async function openMemberSession(
 		// Member skill isolation: default `[]` disables all skills (both initial scan via `noSkills` and post-bind `resources_discover` via `skillsOverride`),
 		// while explicit allowlists (`roleSkills` / `managerSkills`) expose only the selected skills (or `["*"]` for all loaded skills). Foreground Boss is unaffected.
 		...(allowedSkills.length === 0 ? { noSkills: true } : {}),
-		skillsOverride: (result) => ({
-			skills: filterMemberSkills(result.skills, allowedSkills),
-			diagnostics: allowedSkills.length === 0 ? [] : result.diagnostics,
-		}),
+		...(hasWorktreeSkillsDir ? { additionalSkillPaths: [worktreeSkillsDir!] } : {}),
+		skillsOverride: (result) => {
+			let skills = filterMemberSkills(result.skills, allowedSkills);
+			if (hasWorktreeSkillsDir && worktreeSkillsDir) {
+				// If a skill exists in both `projectRoot/.pi/skills` and the isolated worktree's `.pi/skills`, prefer the worktree version.
+				const wtPrefix = `${resolve(worktreeSkillsDir)}${sep}`;
+				const byName = new Map<string, (typeof skills)[number]>();
+				for (const sk of skills) {
+					const prev = byName.get(sk.name);
+					if (!prev || resolve(sk.filePath).startsWith(wtPrefix)) {
+						byName.set(sk.name, sk);
+					}
+				}
+				skills = [...byName.values()];
+			}
+			return {
+				skills,
+				diagnostics: allowedSkills.length === 0 ? [] : result.diagnostics,
+			};
+		},
 		// Preserve live per-worktree `AGENTS.md` context files when `loaderCwd` is pinned to `projectRoot`.
 		...(loaderCwd !== cwd && typeof loadProjectContextFiles === "function"
 			? {
@@ -2319,11 +2388,11 @@ async function openMemberSession(
 					}),
 				}
 			: {}),
+		// Preserve per-worktree `.pi/SYSTEM.md` when `loaderCwd` is pinned to `projectRoot`.
+		...(hasWorktreeSystemMd ? { systemPrompt: worktreeSystemMd } : {}),
 		// Role rules go through an appended system prompt (not an override): the host's tool manual stays,
-		// and our role constraints are appended after it.
-		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt
-			? { appendSystemPrompt: [cmd.systemPrompt] }
-			: {}),
+		// and our role constraints (plus any worktree `.pi/APPEND_SYSTEM.md`) are appended after it.
+		...(appendSystemPromptEntries.length > 0 ? { appendSystemPrompt: appendSystemPromptEntries } : {}),
 	});
 	await loader.reload();
 	const tools = toolsForRole(role, cmd.tools, loader, enableCodemode, allowBili);
@@ -2345,6 +2414,10 @@ async function openMemberSession(
 		resolvedModel = resolved.model;
 		resolvedThinking = resolved.thinkingLevel;
 		pendingModelWarning = resolved.warning;
+		if (pendingModelWarning && !resolvedModel && !extSelection.loadAll) {
+			pendingModelWarning +=
+				' (if this model comes from a custom Pi provider extension not auto-detected, add it to config.memberExtensions or ["*"])';
+		}
 	}
 
 	const department = typeof cmd.department === "string" ? cmd.department : "";

@@ -4,21 +4,31 @@
  * Keeps background members lean by stripping foreground-only TUI/personal plugins (e.g. interactive prompt dialogs,
  * goal loops, session sync) BEFORE `jiti` compiles them, while automatically preserving:
  * - `billion-context` (`bili`) when `allowBili` is true;
- * - any extension that registers custom LLM providers (`pi.registerProvider` / `pi.registerNativeProvider`) so
- *   background members can use 100% of the models available to the foreground Boss;
+ * - any extension that registers custom LLM providers (`pi.registerProvider` / `pi.registerNativeProvider`) —
+ *   including large single-file bundles (up to 2 MiB) and multi-file local import graphs — so background members
+ *   can use 100% of the models available to the foreground Boss;
  * - any extension explicitly named in `config.memberExtensions` (or `"*"` to opt back into all global extensions).
  */
 
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
-import { basename, dirname, extname, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROVIDER_REGISTER_RE = /\bregister(?:Native)?Provider\s*\(/;
-const THIN_REEXPORT_RE = /^\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*export\s+(?:\*|\{[^}]*\})\s+from\s+["']([^"']+)["']/;
-const PROVIDER_SCAN_MAX_BYTES = 65_536;
+const LOCAL_SPECIFIER_RE =
+	/(?:\b(?:import|export)\s+(?:[^"'`]*?\s+from\s+)?|\b(?:import|require)\s*\(\s*)["']([^"']+)["']/g;
+const PROVIDER_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+const PROVIDER_MAX_DEPTH = 3;
+const PROVIDER_MAX_VISITED_FILES = 24;
 const PROVIDER_CACHE_LIMIT = 128;
 
-const providerDetectCache = new Map<string, { stamp: string; isProvider: boolean }>();
+interface CachedProviderDetection {
+	/** Every inspected file path + exact nanosecond stat stamp so editing any local dependency invalidates the entry. */
+	fileStamps: ReadonlyArray<{ path: string; stamp: string }>;
+	isProvider: boolean;
+}
+
+const providerDetectCache = new Map<string, CachedProviderDetection>();
 
 export function clearProviderExtensionCache(): void {
 	providerDetectCache.clear();
@@ -45,13 +55,24 @@ export function normalizeMemberExtensionAllowlist(raw: unknown): string[] {
 	return out;
 }
 
+function statFileStampNs(filePath: string): string | undefined {
+	try {
+		const st = statSync(filePath, { bigint: true });
+		if (!st.isFile()) return undefined;
+		return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+	} catch {
+		return undefined;
+	}
+}
+
 function readRegularSnippet(filePath: string, maxBytes: number): { stamp: string; text: string } | undefined {
 	let fd: number | undefined;
 	try {
 		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-		const st = fstatSync(fd);
+		const st = fstatSync(fd, { bigint: true });
 		if (!st.isFile()) return undefined;
-		const toRead = Math.min(st.size, maxBytes);
+		const fileSize = Number(st.size);
+		const toRead = Math.min(Number.isFinite(fileSize) && fileSize >= 0 ? fileSize : maxBytes, maxBytes);
 		const buf = Buffer.allocUnsafe(toRead);
 		let offset = 0;
 		while (offset < toRead) {
@@ -60,7 +81,7 @@ function readRegularSnippet(filePath: string, maxBytes: number): { stamp: string
 			offset += n;
 		}
 		return {
-			stamp: `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`,
+			stamp: `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`,
 			text: buf.subarray(0, offset).toString("utf8"),
 		};
 	} catch {
@@ -76,7 +97,7 @@ function readRegularSnippet(filePath: string, maxBytes: number): { stamp: string
 	}
 }
 
-function resolveReexportTarget(fromFile: string, specifier: string): string | undefined {
+function resolveLocalModuleTarget(fromFile: string, specifier: string): string | undefined {
 	let candidate: string;
 	if (specifier.startsWith("file://")) {
 		try {
@@ -89,59 +110,108 @@ function resolveReexportTarget(fromFile: string, specifier: string): string | un
 	} else {
 		return undefined;
 	}
-	if (existsSync(candidate)) {
-		try {
-			if (statSync(candidate).isFile()) return candidate;
-		} catch {
-			return undefined;
-		}
+	// Never traverse into third-party node_modules trees during static extension inspection.
+	if (candidate.replace(/\\/g, "/").includes("/node_modules/")) return undefined;
+
+	const candidatesToTry: string[] = [candidate];
+	// Handle TypeScript NodeNext `.js` specifiers pointing to `.ts` sibling sources.
+	if (candidate.endsWith(".js") || candidate.endsWith(".mjs") || candidate.endsWith(".cjs")) {
+		const stem = candidate.slice(0, -extname(candidate).length);
+		candidatesToTry.push(`${stem}.ts`, `${stem}.mts`, `${stem}.cts`);
 	}
 	for (const suffix of [".ts", ".js", ".mjs", ".cjs"]) {
-		const withExt = `${candidate}${suffix}`;
-		if (existsSync(withExt)) return withExt;
+		candidatesToTry.push(`${candidate}${suffix}`);
+	}
+	for (const idxFile of ["index.ts", "index.js", "index.mjs", "index.cjs"]) {
+		candidatesToTry.push(join(candidate, idxFile));
+	}
+	for (const target of candidatesToTry) {
+		if (!existsSync(target)) continue;
+		try {
+			if (statSync(target).isFile()) return target;
+		} catch {
+			// Ignore unreadable candidate.
+		}
 	}
 	return undefined;
 }
 
-/**
- * Inspect an extension entry file (following thin `export { default } from "..."` wrappers up to 2 hops)
- * to determine whether it registers custom LLM providers via `pi.registerProvider(...)`.
- *
- * Results are cached per file keyed by `(dev, ino, mtimeMs, size)` so edits on disk take effect immediately.
- */
-export function detectProviderExtensionFile(filePath: string, depth = 0): boolean {
-	if (!filePath || depth > 2) return false;
-	const resolved = resolve(filePath);
-	let currentStamp: string | undefined;
-	try {
-		const st = statSync(resolved);
-		if (!st.isFile()) return false;
-		currentStamp = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
-	} catch {
-		return false;
+function extractLocalImportTargets(fromFile: string, source: string): string[] {
+	const targets: string[] = [];
+	const seen = new Set<string>();
+	LOCAL_SPECIFIER_RE.lastIndex = 0;
+	let match = LOCAL_SPECIFIER_RE.exec(source);
+	while (match !== null) {
+		const spec = match[1];
+		if (spec) {
+			const resolved = resolveLocalModuleTarget(fromFile, spec);
+			if (resolved && resolved !== fromFile && !seen.has(resolved)) {
+				seen.add(resolved);
+				targets.push(resolved);
+			}
+		}
+		match = LOCAL_SPECIFIER_RE.exec(source);
 	}
-	const cached = providerDetectCache.get(resolved);
-	if (cached && cached.stamp === currentStamp) {
+	return targets;
+}
+
+function isCacheEntryFresh(entry: CachedProviderDetection): boolean {
+	for (const item of entry.fileStamps) {
+		if (statFileStampNs(item.path) !== item.stamp) return false;
+	}
+	return entry.fileStamps.length > 0;
+}
+
+/**
+ * Inspect an extension entry file (scanning up to 2 MiB and traversing bounded local relative/`file://`
+ * imports up to depth 3 / 24 files) to determine whether it registers custom LLM providers via
+ * `pi.registerProvider(...)` or `pi.registerNativeProvider(...)`.
+ *
+ * Results are cached per root file against nanosecond `(dev, ino, mtimeNs, size)` stamps of every
+ * inspected file, so editing either the entry or any imported helper invalidates the cache immediately.
+ */
+export function detectProviderExtensionFile(filePath: string): boolean {
+	if (!filePath) return false;
+	const rootFile = resolve(filePath);
+	const cached = providerDetectCache.get(rootFile);
+	if (cached && isCacheEntryFresh(cached)) {
 		return cached.isProvider;
 	}
-	const snippet = readRegularSnippet(resolved, PROVIDER_SCAN_MAX_BYTES);
-	if (!snippet) return false;
-	let isProvider = PROVIDER_REGISTER_RE.test(snippet.text);
-	if (!isProvider && depth < 2 && snippet.text.length <= 2048) {
-		const reexport = THIN_REEXPORT_RE.exec(snippet.text);
-		if (reexport?.[1]) {
-			const target = resolveReexportTarget(resolved, reexport[1]);
-			if (target && target !== resolved) {
-				isProvider = detectProviderExtensionFile(target, depth + 1);
+	const visited = new Set<string>();
+	const fileStamps: Array<{ path: string; stamp: string }> = [];
+	const queue: Array<{ path: string; depth: number }> = [{ path: rootFile, depth: 0 }];
+	let isProvider = false;
+
+	while (queue.length > 0 && visited.size < PROVIDER_MAX_VISITED_FILES) {
+		const current = queue.shift()!;
+		if (visited.has(current.path)) continue;
+		visited.add(current.path);
+		const snippet = readRegularSnippet(current.path, PROVIDER_SCAN_MAX_BYTES);
+		if (!snippet) continue;
+		fileStamps.push({ path: current.path, stamp: snippet.stamp });
+		if (PROVIDER_REGISTER_RE.test(snippet.text)) {
+			isProvider = true;
+			break;
+		}
+		if (current.depth < PROVIDER_MAX_DEPTH) {
+			for (const nextPath of extractLocalImportTargets(current.path, snippet.text)) {
+				if (!visited.has(nextPath)) {
+					queue.push({ path: nextPath, depth: current.depth + 1 });
+				}
 			}
 		}
 	}
-	providerDetectCache.delete(resolved);
-	providerDetectCache.set(resolved, { stamp: snippet.stamp, isProvider });
-	while (providerDetectCache.size > PROVIDER_CACHE_LIMIT) {
-		const oldest = providerDetectCache.keys().next().value;
-		if (oldest === undefined) break;
-		providerDetectCache.delete(oldest);
+
+	if (fileStamps.length > 0) {
+		providerDetectCache.delete(rootFile);
+		providerDetectCache.set(rootFile, { fileStamps, isProvider });
+		while (providerDetectCache.size > PROVIDER_CACHE_LIMIT) {
+			const oldest = providerDetectCache.keys().next().value;
+			if (oldest === undefined) break;
+			providerDetectCache.delete(oldest);
+		}
+	} else {
+		providerDetectCache.delete(rootFile);
 	}
 	return isProvider;
 }
