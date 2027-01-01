@@ -3088,6 +3088,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.checkout?.db.close();
 					sessions.delete(name);
 					memberContexts.delete(name);
+					consumedReanchorSeq.delete(name);
+					lastToolUpdateHeartbeat.delete(name);
 					memberReadOnlyTasks.delete(name);
 					memberWriteScopes.delete(name);
 					memberDeliveredFrozenTasks.delete(name);

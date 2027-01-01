@@ -101,6 +101,10 @@ export interface HostOptions {
 	memberCompaction?: MemberCompactionSpec;
 	/** User-configured environment overrides injected into newly spawned rack child processes (`null` unsets). */
 	rackEnv?: Record<string, string | null>;
+	/** Grace delay (ms) before shutting down an empty rack child process (`0` disables; default 15s). */
+	emptyRackReapMs?: number;
+	/** Inactivity delay (ms) before disposing an idle standing member's in-memory session to reclaim RAM (`0` disables; default 10m). */
+	idleSessionEvictMs?: number;
 	/** Non-fatal state warnings (e.g. a member's old isolation directory became invalid and was fallen back from), forwarded by the host to the foreground. */
 	onWarning?: (message: string) => void;
 	/**
@@ -951,6 +955,10 @@ export class RackProcess {
 
 	get memberCount(): number {
 		return this.assigned.size;
+	}
+
+	isMemberBusy(member: string): boolean {
+		return this.busyMembers.has(member);
 	}
 
 	assign(member: string): void {
@@ -2133,6 +2141,10 @@ export class RackPool implements Host {
 	/** Members with a deferred reconcile already queued, so settle events do not stack duplicate idle checks. */
 	private deferredReconciles = new Set<string>();
 	private pendingRoleDistill = new Map<string, RoleDistillSpec>();
+	/** Idle grace timers shutting down empty rack child processes so their OS RSS returns to the host. */
+	private readonly emptyRackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	/** Per-member idle timers evicting long-inactive in-memory sessions (history stays intact in session.jsonl). */
+	private readonly idleSessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
 	/**
@@ -2328,6 +2340,7 @@ export class RackPool implements Host {
 		const roleTier = this.memberRoleTier(member);
 		for (const rack of this.racks.values()) {
 			if (rack.allowBili === allowBili && rack.roleTier === roleTier && rack.memberCount < this.options.rackSize) {
+				this.cancelEmptyRackReap(rack.name);
 				rack.assign(member);
 				this.memberRack.set(member, rack.name);
 				return rack;
@@ -2361,8 +2374,12 @@ export class RackPool implements Host {
 		});
 		rack.onEvent((session, event) => {
 			if (event.kind === "agent_start") {
+				this.cancelIdleSessionEvict(session);
 				this.memberToolState.delete(session);
+			} else if (event.kind === "request_start") {
+				this.cancelIdleSessionEvict(session);
 			} else if (event.kind === "tool_start") {
+				this.cancelIdleSessionEvict(session);
 				const { toolName, toolSummary } = describeToolForTimeout(String(event.tool ?? "?"), event.args);
 				this.memberToolState.set(session, { toolName, toolSummary, startedAt: Date.now(), active: true });
 			} else if (event.kind === "tool_end") {
@@ -2372,7 +2389,9 @@ export class RackPool implements Host {
 			if (event.kind === "settled") {
 				this.memberToolState.delete(session);
 				this.releasePrompt(event.id, event.text, event.error, false, event.delivered === true);
+				this.scheduleIdleSessionEvict(session);
 			} else if (event.kind === "waiting") {
+				this.cancelIdleSessionEvict(session);
 				const current = this.memberToolState.get(session);
 				if (current) current.active = false;
 				for (const waiter of this.promptWaiters.values()) {
@@ -2487,9 +2506,11 @@ export class RackPool implements Host {
 					}
 				}
 				rack.forgetDir?.(member);
+				const previousRack = rack;
 				rack.unassign(member);
 				this.memberRack.delete(member);
 				this.rolesToRefresh.delete(member);
+				if (previousRack.memberCount === 0) this.scheduleEmptyRackReap(previousRack);
 				rack = this.place(member);
 				readiness = undefined;
 			} else {
@@ -2498,6 +2519,7 @@ export class RackPool implements Host {
 		}
 		// Every ensure replays the "latest" registration: `forget()`/`unassign()` wipe the rack side's
 		// old registration, yet the pool is the truth (both session file and generation change after a rehire).
+		this.cancelIdleSessionEvict(member);
 		const sessionFile = this.memberSession.get(member);
 		if (sessionFile) rack.rememberSession(member, sessionFile);
 		const unavailable = this.memberSessionUnavailable.get(member);
@@ -2860,6 +2882,128 @@ export class RackPool implements Host {
 	}
 
 	/**
+	 * Fail-closed session dispose helper shared by `bindGeneration`, `forget`, and idle-session eviction:
+	 * registers the in-flight drop synchronously in `pendingDrops` / `unverifiedDrops` so any racing `ensureMember`
+	 * waits for it (and refuses to spawn a second writer on timeout), then schedules empty-rack reaping if the rack
+	 * now hosts zero assigned members.
+	 */
+	private scheduleMemberDrop(member: string, rack: RackProcess): void {
+		if (!rack.isUp) {
+			if (rack.memberCount === 0) this.scheduleEmptyRackReap(rack);
+			return;
+		}
+		this.unverifiedDrops.set(member, rack.name);
+		const entry: { rack: string; promise: Promise<boolean> } = { rack: rack.name, promise: Promise.resolve(false) };
+		const guarded = rack.dropSession(member).then(
+			(disposed) => {
+				if (this.pendingDrops.get(member) === entry) {
+					this.pendingDrops.delete(member);
+					if (disposed) {
+						if (this.unverifiedDrops.get(member) === rack.name) this.unverifiedDrops.delete(member);
+					} else {
+						this.unverifiedDrops.set(member, rack.name);
+					}
+				}
+				if (rack.memberCount === 0) this.scheduleEmptyRackReap(rack);
+				return disposed;
+			},
+			() => {
+				if (this.pendingDrops.get(member) === entry) {
+					this.pendingDrops.delete(member);
+					this.unverifiedDrops.set(member, rack.name);
+				}
+				return false;
+			},
+		);
+		entry.promise = guarded;
+		this.pendingDrops.set(member, entry);
+		rack.waitDropping(member, guarded);
+	}
+
+	private cancelEmptyRackReap(rackName: string): void {
+		const timer = this.emptyRackTimers.get(rackName);
+		if (!timer) return;
+		clearTimeout(timer);
+		this.emptyRackTimers.delete(rackName);
+	}
+
+	private hasRackPendingWork(rackName: string): boolean {
+		for (const waiter of this.promptWaiters.values()) {
+			if (waiter.rack === rackName) return true;
+		}
+		for (const pending of this.pendingDrops.values()) {
+			if (pending.rack === rackName) return true;
+		}
+		for (const stuck of this.unverifiedDrops.values()) {
+			if (stuck === rackName) return true;
+		}
+		return false;
+	}
+
+	private scheduleEmptyRackReap(rack: RackProcess): void {
+		const delayMs = this.options.emptyRackReapMs ?? 15_000;
+		if (delayMs <= 0 || this.closed || !rack.isUp || rack.memberCount > 0) return;
+		if (this.emptyRackTimers.has(rack.name)) return;
+		const timer = setTimeout(() => {
+			this.emptyRackTimers.delete(rack.name);
+			if (this.closed) return;
+			if (this.racks.get(rack.name) !== rack) return;
+			if (rack.memberCount > 0 || this.hasRackPendingWork(rack.name)) return;
+			this.racks.delete(rack.name);
+			void rack.shutdown().catch(() => {});
+		}, delayMs);
+		timer.unref?.();
+		this.emptyRackTimers.set(rack.name, timer);
+	}
+
+	private cancelIdleSessionEvict(member: string): void {
+		const timer = this.idleSessionTimers.get(member);
+		if (!timer) return;
+		clearTimeout(timer);
+		this.idleSessionTimers.delete(member);
+	}
+
+	private hasPromptWaiterFor(member: string): boolean {
+		for (const waiter of this.promptWaiters.values()) {
+			if (waiter.member === member) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Reclaim RAM from standing members that have been completely idle longer than the upstream prompt-cache TTL
+	 * (default 10m > 5m cache TTL). Keeps all host-side registrations (`memberSession`, `memberRole`, `memberContexts`,
+	 * `generations`) intact so the next prompt seamlessly reopens `session.jsonl` on demand.
+	 */
+	private scheduleIdleSessionEvict(member: string): void {
+		this.cancelIdleSessionEvict(member);
+		const delayMs = this.options.idleSessionEvictMs ?? 10 * 60_000;
+		if (delayMs <= 0 || this.closed) return;
+		const timer = setTimeout(() => {
+			this.idleSessionTimers.delete(member);
+			if (this.closed) return;
+			const rackName = this.memberRack.get(member);
+			const rack = rackName ? this.racks.get(rackName) : undefined;
+			if (!rack || !rack.isUp) return;
+			if (
+				rack.isMemberBusy(member) ||
+				this.hasPromptWaiterFor(member) ||
+				this.pendingDrops.has(member) ||
+				this.unverifiedDrops.has(member) ||
+				this.bindingChanges.has(member) ||
+				this.memberDirs.has(member)
+			) {
+				return;
+			}
+			rack.unassign(member);
+			this.memberRack.delete(member);
+			this.scheduleMemberDrop(member, rack);
+		}, delayMs);
+		timer.unref?.();
+		this.idleSessionTimers.set(member, timer);
+	}
+
+	/**
 	 * Record a member's generation (report H3).
 	 *
 	 * A different generation means "a new person under the same name": the rack must dispose the old session first,
@@ -2874,33 +3018,7 @@ export class RackPool implements Host {
 			const rack = rackName ? this.racks.get(rackName) : undefined;
 			rack?.rememberGeneration(member, generation);
 			if (rack) {
-				// Synchronous fail-closed guard: from the instant the generation changes until `dispose` provably lands, an `ensureMember`
-				// racing this drop must wait for it and refuse to spawn instead of binding the newcomer onto the old session.
-				this.unverifiedDrops.set(member, rack.name);
-				const entry: { rack: string; promise: Promise<boolean> } = { rack: rack.name, promise: Promise.resolve(false) };
-				const guarded = rack.dropSession(member).then(
-					(disposed) => {
-						if (this.pendingDrops.get(member) === entry) {
-							this.pendingDrops.delete(member);
-							if (disposed) {
-								if (this.unverifiedDrops.get(member) === rack.name) this.unverifiedDrops.delete(member);
-							} else {
-								this.unverifiedDrops.set(member, rack.name);
-							}
-						}
-						return disposed;
-					},
-					() => {
-						if (this.pendingDrops.get(member) === entry) {
-							this.pendingDrops.delete(member);
-							this.unverifiedDrops.set(member, rack.name);
-						}
-						return false;
-					},
-				);
-				entry.promise = guarded;
-				this.pendingDrops.set(member, entry);
-				rack.waitDropping(member, guarded);
+				this.scheduleMemberDrop(member, rack);
 			}
 		}
 	}
@@ -3473,16 +3591,20 @@ export class RackPool implements Host {
 		return rack?.isUp ?? false;
 	}
 
-	/** Clear the member's assignment (used when firing) without touching its session file. */
+	/** Clear the member's assignment and dispose its in-rack session (used when firing / auto-releasing) without touching its session file. */
 	forget(member: string): void {
+		this.cancelIdleSessionEvict(member);
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
+		rack?.forgetDir(member);
 		rack?.setPendingRoleDistill(member, undefined);
 		this.rolesToRefresh.delete(member);
+		this.deferredReconciles.delete(member);
 		this.pendingRoleDistill.delete(member);
 		this.promptPermits.delete(member);
 		this.memberSession.delete(member);
+		this.memberSessionUnavailable.delete(member);
 		this.memberRole.delete(member);
 		this.memberDirs.delete(member);
 		this.memberContexts.delete(member);
@@ -3490,11 +3612,13 @@ export class RackPool implements Host {
 		this.memberWriteScopes.delete(member);
 		this.memberToolState.delete(member);
 		this.memberRack.delete(member);
-		// **The generation must not be deleted here**: only when `bindGeneration()` decides "the generation changed" does it send the rack
-		// `dropSession` (really disposing the old session). Once deleted, the pool believes "this person never existed",
-		// sends no dispose, and the rack-side `spawnSession` sees the same-named old session still running with a mismatched generation
-		// and just … keeps reusing the old session — the newcomer knows no code phrase but inherits the predecessor's memory (probe-observed).
-		// Only clear "this person's related registrations"; leave the generation for `bindGeneration()` to compare.
+		// Actively dispose the departed member's in-memory AgentSession inside the rack subprocess (fail-closed via
+		// `pendingDrops`/`unverifiedDrops` so a racing same-name rehire waits for disposal), and schedule empty-rack
+		// reaping when no assigned members remain so OS RSS is returned immediately instead of leaking forever.
+		if (rack) {
+			this.scheduleMemberDrop(member, rack);
+		}
+		// Keep `this.generations` intact so `bindGeneration()` can still detect a same-name rehire generation bump.
 	}
 
 	shutdown(): void {
@@ -3505,6 +3629,10 @@ export class RackPool implements Host {
 	shutdownAndWait(): Promise<void> {
 		if (this.shutdownPromise) return this.shutdownPromise;
 		this.closed = true;
+		for (const timer of this.emptyRackTimers.values()) clearTimeout(timer);
+		this.emptyRackTimers.clear();
+		for (const timer of this.idleSessionTimers.values()) clearTimeout(timer);
+		this.idleSessionTimers.clear();
 		for (const permit of this.promptPermits.values()) permit.abort(new Error("rack pool is closed"));
 		this.promptPermits.clear();
 		for (const rack of this.racks.values()) this.failWaiters("rack pool is closed", rack.name);

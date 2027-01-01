@@ -1508,6 +1508,7 @@ export class StatusTracker {
 		this.streaming.delete(name);
 		this.stuckWarned.delete(name);
 		this.waitDeadlines.delete(name);
+		this.lastPersistAt.delete(name);
 		this.onChange();
 	}
 
@@ -1752,7 +1753,7 @@ export class StatusTracker {
 				kind === "request_start" ||
 				kind === "agent_start" ||
 				kind === "agent_end") &&
-			now - last < 500
+			now - last < 2_000
 		) {
 			return false;
 		}

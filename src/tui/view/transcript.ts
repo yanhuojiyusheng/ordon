@@ -639,6 +639,9 @@ export class DetailTranscriptCache {
 			cached.maxBytes === maxBytes &&
 			cached.maxEntries === maxEntries
 		) {
+			// Refresh LRU recency.
+			this.fileCache.delete(sessionPath);
+			this.fileCache.set(sessionPath, cached);
 			return cached.result;
 		}
 
@@ -654,13 +657,19 @@ export class DetailTranscriptCache {
 		) {
 			const incremental = this.tryIncrementalAppend(sessionPath, cached, sig);
 			if (incremental) {
+				this.fileCache.delete(sessionPath);
 				this.fileCache.set(sessionPath, incremental);
 				return incremental.result;
 			}
 		}
 
 		const full = this.readMemberFull(sessionPath, sig, maxBytes, maxEntries);
-		if (this.fileCache.size >= 32) this.fileCache.clear();
+		this.fileCache.delete(sessionPath);
+		while (this.fileCache.size >= 6) {
+			const oldest = this.fileCache.keys().next().value;
+			if (oldest === undefined) break;
+			this.fileCache.delete(oldest);
+		}
 		this.fileCache.set(sessionPath, full);
 		return full.result;
 	}
@@ -1052,11 +1061,18 @@ export class DeliverableContentCache {
 		const sig: FileSig = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
 		const cached = this.cache.get(cacheKey);
 		if (cached && cached.sig.ino === sig.ino && cached.sig.size === sig.size && cached.sig.mtimeMs === sig.mtimeMs) {
+			this.cache.delete(cacheKey);
+			this.cache.set(cacheKey, cached);
 			return cached.view;
 		}
 		const view = readTaskDeliverableFile(task, projectRoot, teamRoot);
 		if (!view) return undefined;
-		if (this.cache.size >= 32) this.cache.clear();
+		this.cache.delete(cacheKey);
+		while (this.cache.size >= 16) {
+			const oldest = this.cache.keys().next().value;
+			if (oldest === undefined) break;
+			this.cache.delete(oldest);
+		}
 		this.cache.set(cacheKey, { sig, view });
 		return view;
 	}
@@ -1132,10 +1148,17 @@ export class GateLogCache {
 		const sig: FileSig = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
 		const hit = this.fileCache.get(absPath);
 		if (hit && hit.sig.ino === sig.ino && hit.sig.size === sig.size && hit.sig.mtimeMs === sig.mtimeMs) {
+			this.fileCache.delete(absPath);
+			this.fileCache.set(absPath, hit);
 			return hit.lines;
 		}
 		const lines = readGateLogTailLines(absPath);
-		if (this.fileCache.size >= 48) this.fileCache.clear();
+		this.fileCache.delete(absPath);
+		while (this.fileCache.size >= 16) {
+			const oldest = this.fileCache.keys().next().value;
+			if (oldest === undefined) break;
+			this.fileCache.delete(oldest);
+		}
 		this.fileCache.set(absPath, { sig, lines });
 		return lines;
 	}
