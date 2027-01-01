@@ -18,6 +18,7 @@ import {
 	symlinkSync,
 	writeSync,
 } from "node:fs";
+import { constants as osConstants, setPriority } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import type { OrdonPaths } from "../project/paths.js";
@@ -1036,6 +1037,13 @@ export class AcceptanceRunner {
 					...(rewroteWorktree ? { pnpm_config_verify_deps_before_run: "false" } : {}),
 				}),
 			});
+			if (child.pid !== undefined) {
+				try {
+					setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+				} catch {
+					// Best-effort CPU priority lowering (ignore EPERM/ESRCH).
+				}
+			}
 			run.activePid = child.pid;
 
 			const appendChunk = (chunk: Buffer | string, isStderr = false): void => {

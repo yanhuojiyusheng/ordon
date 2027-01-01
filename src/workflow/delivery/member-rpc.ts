@@ -1855,7 +1855,7 @@ export async function handleMemberRpcForHost(
 	host: RuntimeHost,
 	hooks: MemberRpcHooks,
 	actor: MemberIdentity,
-	request: Exclude<MemberRpcPayload, { kind: "note" }>,
+	request: Exclude<MemberRpcPayload, { kind: "note" | "bash_admit" }>,
 ): Promise<MemberRpcReply> {
 	try {
 		switch (request.kind) {

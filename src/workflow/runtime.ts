@@ -93,7 +93,7 @@ import {
 	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
 } from "./acceptance-runner.js";
-import { GateQueue } from "./gate-queue.js";
+import { GateQueue, type GatePermit } from "./gate-queue.js";
 import {
 	DEFAULT_PROVIDER_RETRY_DELAYS_MS,
 	formatMemberFaultPauseReason,
@@ -158,6 +158,7 @@ import {
 	replyRoute,
 	unregisterRuntimeInstance,
 	type AssignedTaskRecord,
+	type BashAdmitEvent,
 	type BgTaskRequestParams,
 	type DelegateEvent,
 	type BatchFinishTaskResult,
@@ -272,6 +273,7 @@ export function isShapeReplayableMemberRpc(request: MemberRpcPayload): boolean {
 		case "note":
 		case "deliver":
 		case "bg_task":
+		case "bash_admit":
 			return false;
 	}
 }
@@ -304,6 +306,7 @@ function isMutatingMemberRpc(request: MemberRpcPayload): boolean {
 		case "bg_task":
 			return request.action === "start" || request.action === "cancel" || request.action === undefined;
 		case "talk":
+		case "bash_admit":
 			return false;
 	}
 }
@@ -393,6 +396,11 @@ export class OrdonRuntime {
 	private readonly memberRpcReplies = new Map<string, { shape: string; reply: MemberRpcReply }>();
 	/** Short-TTL completed `ok: true` replies keyed by canonical shape for idempotent mutating RPCs retried under a fresh `requestId`. */
 	private readonly memberRpcShapeReplies = new Map<string, { reply: MemberRpcReply; completedAt: number }>();
+	/** Active and waiting non-slot OS-pressure leases for member non-lightweight `bash` commands (`member#gen:leaseId`). */
+	private readonly bashLeases = new Map<
+		string,
+		{ member: string; generation: number; abort: AbortController; permit?: GatePermit }
+	>();
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly followUpBatcher = new FollowUpBatcher();
@@ -1506,6 +1514,7 @@ export class OrdonRuntime {
 		this.cancelTasks();
 		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("runtime stopped", { persist });
+		this.releaseMemberBashLeases();
 		this.gateQueue.clear();
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -1579,6 +1588,7 @@ export class OrdonRuntime {
 		this.usage.flushPendingMemberUsage();
 		const res = await this.pause.pauseWork(reason, options);
 		if (this.pause.isPaused) {
+			this.releaseMemberBashLeases();
 			this.delivery.cancelTailAlertWake();
 			this.delivery.cancelMemberLongTaskNudge();
 			this.delivery.cancelIdleCoalesce();
@@ -2631,7 +2641,61 @@ export class OrdonRuntime {
 		return this.boards.executeMemberNote(actor, event);
 	}
 
+	/** Abort waiting and release held member `bash` pressure-gate leases (all members if `member` is omitted). */
+	releaseMemberBashLeases(member?: string): void {
+		for (const [key, entry] of [...this.bashLeases.entries()]) {
+			if (member !== undefined && entry.member !== member) continue;
+			this.bashLeases.delete(key);
+			entry.abort.abort();
+			entry.permit?.release();
+		}
+	}
+
+	private releaseBashLeaseByKey(leaseKey: string): void {
+		const entry = this.bashLeases.get(leaseKey);
+		if (!entry) return;
+		this.bashLeases.delete(leaseKey);
+		entry.abort.abort();
+		entry.permit?.release();
+	}
+
+	private async handleMemberBashAdmit(actor: MemberIdentity, request: BashAdmitEvent): Promise<MemberRpcReply> {
+		const leaseKey = `${actor.name}#${actor.generation}:${request.leaseId}`;
+		if (request.action === "release") {
+			this.releaseBashLeaseByKey(leaseKey);
+			return { ok: true, text: "released" };
+		}
+		if (this.stopped || this.closing || this.stoppingMembers.has(actor.name) || this.pausedTarget(actor.name)) {
+			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
+		}
+		this.releaseBashLeaseByKey(leaseKey);
+		const abort = new AbortController();
+		const entry: { member: string; generation: number; abort: AbortController; permit?: GatePermit } = {
+			member: actor.name,
+			generation: actor.generation,
+			abort,
+		};
+		this.bashLeases.set(leaseKey, entry);
+		const permit = await this.gateQueue.acquirePressureGate(`bash:${leaseKey}`, abort.signal);
+		if (this.bashLeases.get(leaseKey) !== entry || this.stopped || this.closing || abort.signal.aborted) {
+			permit?.release();
+			if (this.bashLeases.get(leaseKey) === entry) this.bashLeases.delete(leaseKey);
+			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
+		}
+		if (!permit) {
+			this.bashLeases.delete(leaseKey);
+			return { ok: false, text: "bash admission cancelled", details: { cancelled: true } };
+		}
+		entry.permit = permit;
+		return { ok: true, text: "admitted" };
+	}
+
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
+		if (request.kind === "bash_admit" && request.action === "release") {
+			const gen = request.generation ?? 1;
+			this.releaseBashLeaseByKey(`${member}#${gen}:${request.leaseId}`);
+			return { ok: true, text: "released" };
+		}
 		if (this.stopped || this.closing) {
 			return { ok: false, text: "ordon is shut down" };
 		}
@@ -2640,6 +2704,9 @@ export class OrdonRuntime {
 			return { ok: false, text: "Member session has expired or its generation is stale" };
 		}
 		const actor: MemberIdentity = { name: sender.name, generation: sender.generation ?? 1 };
+		if (request.kind === "bash_admit") {
+			return this.handleMemberBashAdmit(actor, request);
+		}
 		// // Redelivery dedup does exactly two things: replay a completed reply for the same requestId; merge a retry with a new id but the same shape into the still-running first call.
 		// // A late reply frame is still handed back to the caller normally: nothing is swallowed here, and the generation/permission check order is unchanged.
 		const requestId = typeof request.requestId === "string" ? request.requestId : "";
@@ -2756,6 +2823,9 @@ export class OrdonRuntime {
 	private async executeMemberRpc(actor: MemberIdentity, request: MemberRpcPayload): Promise<MemberRpcReply> {
 		if (request.kind === "note") {
 			return this.executeMemberNote(actor, request);
+		}
+		if (request.kind === "bash_admit") {
+			return this.handleMemberBashAdmit(actor, request);
 		}
 		return this.delivery.handleMemberRpc(actor, request);
 	}
@@ -3408,6 +3478,7 @@ export class OrdonRuntime {
 	}
 
 	private handleRackCrash(members: string[]): void {
+		for (const member of members) this.releaseMemberBashLeases(member);
 		const affected: string[] = [];
 		const bareWaitsToRestore: Array<{ member: string; generation: number; seconds: number; notifyHost: boolean }> = [];
 		const now = Date.now();

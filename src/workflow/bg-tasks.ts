@@ -9,6 +9,7 @@
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { constants as osConstants, setPriority } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
@@ -1682,6 +1683,13 @@ export class BgTaskManager {
 						GIT_TERMINAL_PROMPT: "0",
 					}),
 				});
+				if (child.pid !== undefined) {
+					try {
+						setPriority(child.pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+					} catch {
+						// Best-effort CPU priority lowering (ignore EPERM/ESRCH).
+					}
+				}
 			} catch (error) {
 				if (task.logFd !== undefined) {
 					try {

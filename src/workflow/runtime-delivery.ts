@@ -2395,7 +2395,7 @@ export class DeliveryController {
 
 	handleMemberRpc(
 		actor: MemberIdentity,
-		request: Exclude<MemberRpcPayload, { kind: "note" }>,
+		request: Exclude<MemberRpcPayload, { kind: "note" | "bash_admit" }>,
 	): Promise<MemberRpcReply> {
 		return handleMemberRpcForHost(this.host, this.memberRpcHooks(), actor, request);
 	}

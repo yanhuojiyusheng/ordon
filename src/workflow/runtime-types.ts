@@ -56,6 +56,7 @@ export type PoolEvent = Extract<RackEvent, { kind: "pool" }>;
 export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type BgTaskEvent = Extract<RackEvent, { kind: "bg_task" }>;
+export type BashAdmitEvent = Extract<RackEvent, { kind: "bash_admit" }>;
 
 export interface BgTaskRequestParams {
 	action?: "start" | "list" | "status" | "cancel";

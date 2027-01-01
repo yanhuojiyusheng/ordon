@@ -212,10 +212,16 @@ export class GateQueue {
 
 	private readonly running = new Map<GatePermit, number>();
 	private readonly queued: QueuedWaiter[] = [];
+	/** Non-slot OS-pressure admission channel (used by non-lightweight member `bash` commands so idle waits like `sleep` never consume `maxConcurrency` slots). */
+	private readonly pressureRunning = new Map<GatePermit, number>();
+	private readonly pressureQueued: QueuedWaiter[] = [];
 	private lastAdmitAt = 0;
+	private lastPressureAdmitAt = 0;
 	private lastSample?: SystemLoadSnapshot;
+	private lastSampleAt = 0;
 	private throttled = false;
 	private timer?: ReturnType<typeof setTimeout>;
+	private pressureTimer?: ReturnType<typeof setTimeout>;
 
 	constructor(options: GateQueueOptions = {}) {
 		this.cpuCountOverride = options.cpuCount;
@@ -229,6 +235,7 @@ export class GateQueue {
 	updateConfig(raw?: GateQueueConfig): void {
 		this.config = resolveGateQueueConfig(raw, this.cpuCountOverride);
 		this.evaluate();
+		this.evaluatePressure();
 	}
 
 	isQueued(key: string): boolean {
@@ -311,12 +318,55 @@ export class GateQueue {
 		});
 	}
 
+	/**
+	 * Enqueue a non-lightweight command on the **non-slot OS-pressure admission channel**.
+	 *
+	 * Unlike `acquire()` (which enforces the fixed `maxConcurrency` ceiling for `{ run }` gates and `bg_task`),
+	 * this channel does NOT consume `maxConcurrency` slots:
+	 * - When nothing else is running (non-starving floor), admits immediately (0ms delay).
+	 * - When other commands are active, staggers concurrent launches by `warmupMs` and checks live OS CPU &
+	 *   `MemAvailable` headroom — so zero-load waits (`sleep`, slow network) never starve builds, while
+	 *   concurrent heavy `bash` bursts (`pnpm test`, `vitest`, `tsc`) stagger and brake on real pressure.
+	 */
+	acquirePressureGate(key: string, signal?: AbortSignal): Promise<GatePermit | null> {
+		if (signal?.aborted) return Promise.resolve(null);
+		return new Promise<GatePermit | null>((resolve) => {
+			const waiter: QueuedWaiter = { key, enqueuedAt: this.now(), signal, resolve };
+			if (signal) {
+				const onAbort = (): void => {
+					this.removePressureWaiter(waiter, null);
+					this.evaluatePressure();
+				};
+				waiter.onAbort = onAbort;
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			this.pressureQueued.push(waiter);
+			this.evaluatePressure();
+		});
+	}
+
+	/** Number of currently active non-slot pressure permits (observability / tests). */
+	get pressureRunningCount(): number {
+		return this.pressureRunning.size;
+	}
+
+	/** Number of currently queued non-slot pressure waiters (observability / tests). */
+	get pressureQueuedCount(): number {
+		return this.pressureQueued.length;
+	}
+
 	/** Remove all queued waiters (resolving them to `null`) and clear any pending probe timer. */
 	clear(): void {
 		this.clearTimer();
+		this.clearPressureTimer();
 		this.throttled = false;
 		while (this.queued.length > 0) {
 			const waiter = this.queued.shift()!;
+			this.detachAbort(waiter);
+			waiter.resolve(null);
+		}
+		while (this.pressureQueued.length > 0) {
+			const waiter = this.pressureQueued.shift()!;
 			this.detachAbort(waiter);
 			waiter.resolve(null);
 		}
@@ -340,6 +390,7 @@ export class GateQueue {
 				released = true;
 				this.running.delete(permit);
 				this.evaluate();
+				this.evaluatePressure();
 			},
 		};
 		const admittedAt = this.now();
@@ -349,6 +400,118 @@ export class GateQueue {
 		// Reset CPU tick baseline on admission so the post-warmup probe captures the new gate's real load.
 		this.resetLoadBaseline();
 		return permit;
+	}
+
+	private createPressurePermit(key: string): GatePermit {
+		let released = false;
+		const permit: GatePermit = {
+			key,
+			release: () => {
+				if (released) return;
+				released = true;
+				this.pressureRunning.delete(permit);
+				this.evaluatePressure();
+				this.evaluate();
+			},
+		};
+		const admittedAt = this.now();
+		this.pressureRunning.set(permit, admittedAt);
+		this.lastPressureAdmitAt = admittedAt;
+		this.resetLoadBaseline();
+		return permit;
+	}
+
+	private admitPressureHead(): void {
+		const waiter = this.pressureQueued.shift();
+		if (!waiter) return;
+		this.detachAbort(waiter);
+		if (waiter.signal?.aborted) {
+			waiter.resolve(null);
+			return;
+		}
+		waiter.resolve(this.createPressurePermit(waiter.key));
+	}
+
+	private evaluatePressure(): void {
+		while (this.pressureQueued.length > 0 && this.pressureQueued[0]!.signal?.aborted) {
+			const aborted = this.pressureQueued.shift()!;
+			this.detachAbort(aborted);
+			aborted.resolve(null);
+		}
+
+		if (this.pressureQueued.length === 0) {
+			this.clearPressureTimer();
+			return;
+		}
+
+		const totalActive = this.running.size + this.pressureRunning.size;
+		// Hard non-starving floor: when zero gated/pressure commands are running, admit head immediately (0ms delay).
+		if (totalActive === 0) {
+			this.admitPressureHead();
+			if (this.pressureQueued.length > 0) {
+				this.scheduleNextPressure(Math.max(1, this.config.warmupMs));
+			} else {
+				this.clearPressureTimer();
+			}
+			return;
+		}
+
+		// Staggered slow-start window across both fixed-slot and pressure channels so simultaneous heavy bursts never stampede.
+		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
+		const elapsed = this.now() - lastAnyAdmit;
+		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
+			this.scheduleNextPressure(this.config.warmupMs - elapsed);
+			return;
+		}
+
+		// Sample OS CPU + MemAvailable (reusing a fresh sample within 250ms to avoid redundant /proc/meminfo reads).
+		const now = this.now();
+		const sample =
+			this.lastSample && now - this.lastSampleAt < 250
+				? this.lastSample
+				: (() => {
+						const fresh = this.sampleLoad();
+						this.lastSample = fresh;
+						this.lastSampleAt = now;
+						return fresh;
+					})();
+		if (this.hasHeadroom(sample)) {
+			this.admitPressureHead();
+			if (this.pressureQueued.length > 0) {
+				this.scheduleNextPressure(Math.max(1, this.config.warmupMs));
+			} else {
+				this.clearPressureTimer();
+			}
+			return;
+		}
+
+		// Under real CPU/memory pressure: hold in FIFO queue and re-probe periodically (and immediately on any release).
+		this.scheduleNextPressure(this.config.pollMs);
+	}
+
+	private scheduleNextPressure(delayMs: number): void {
+		this.clearPressureTimer();
+		const waitMs = Math.max(1, Math.floor(delayMs));
+		this.pressureTimer = setTimeout(() => {
+			this.pressureTimer = undefined;
+			this.evaluatePressure();
+		}, waitMs);
+		this.pressureTimer.unref?.();
+	}
+
+	private clearPressureTimer(): void {
+		if (this.pressureTimer !== undefined) {
+			clearTimeout(this.pressureTimer);
+			this.pressureTimer = undefined;
+		}
+	}
+
+	private removePressureWaiter(waiter: QueuedWaiter, result: GatePermit | null): void {
+		const idx = this.pressureQueued.indexOf(waiter);
+		if (idx < 0) return;
+		this.pressureQueued.splice(idx, 1);
+		this.detachAbort(waiter);
+		waiter.resolve(result);
 	}
 
 	private admitHead(): void {
@@ -413,6 +576,7 @@ export class GateQueue {
 		// Fresh load evaluation before admitting ONE more gate.
 		const sample = this.sampleLoad();
 		this.lastSample = sample;
+		this.lastSampleAt = this.now();
 		if (this.hasHeadroom(sample)) {
 			this.admitHead();
 			if (this.queued.length > 0 && this.running.size < this.config.maxConcurrency) {

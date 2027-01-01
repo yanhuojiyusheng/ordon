@@ -1062,6 +1062,14 @@ export type RackEvent =
 			snapshotId?: string;
 			timeoutSeconds?: number;
 			tailLines?: number;
+	  }
+	/** Member non-lightweight `bash` pressure-gate lease acquire/release (non-slot OS-pressure admission). */
+	| {
+			kind: "bash_admit";
+			requestId: string;
+			generation: number;
+			action: "acquire" | "release";
+			leaseId: string;
 	  };
 
 const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
@@ -1100,6 +1108,7 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	pool: true,
 	plan: true,
 	bg_task: true,
+	bash_admit: true,
 };
 
 export const ALL_RACK_EVENT_KINDS = Object.keys(RACK_EVENT_KIND_MAP) as ReadonlyArray<RackEvent["kind"]>;
@@ -1116,7 +1125,23 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "create_wf" | "update_wf" | "finish_wf" | "talk" | "worktree" | "dept" | "pool" | "deliver" | "plan" | "bg_task" }
+	{
+		kind:
+			| "board"
+			| "note"
+			| "delegate"
+			| "create_wf"
+			| "update_wf"
+			| "finish_wf"
+			| "talk"
+			| "worktree"
+			| "dept"
+			| "pool"
+			| "deliver"
+			| "plan"
+			| "bg_task"
+			| "bash_admit";
+	}
 >;
 
 /** Failure semantics of a member RPC that never produced a reply.
@@ -1138,6 +1163,8 @@ export interface MemberRpcReply {
 
 /** Default member→host RPC timeout (120s): exceeds clone-hire distillation (105s) and batch `finish_wf({ merge: true })` so valid slow RPCs do not spuriously time out and trigger retries. */
 export const MEMBER_RPC_TIMEOUT_MS = 120_000;
+/** Timeout for member `bash_admit` acquire RPCs waiting on host OS pressure headroom (10 minutes; cancelled immediately on abort/pause/dispose). */
+export const BASH_ADMIT_RPC_TIMEOUT_MS = 10 * 60_000;
 
 const PERSISTED_REDACTION_SKIP_KEYS = new Set([
 	"type",

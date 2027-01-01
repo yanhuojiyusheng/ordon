@@ -185,6 +185,7 @@ import {
 } from "./member-tasks.ts";
 import { disposeMemberTasksWorker, readMemberTasksAsync } from "./member-tasks-async.ts";
 import {
+	BASH_ADMIT_RPC_TIMEOUT_MS,
 	BILI_TOOL_NAMES,
 	boundToolStartArgs,
 	buildWaitBarrierEvent,
@@ -234,6 +235,7 @@ import {
 	worktreeTaskIdFromCwd,
 	type ExecutionTaskSnapshot,
 } from "./worktree-guard.ts";
+import { isLightweightBashCommand, wrapLowPriorityBashCommand } from "../workflow/bash-admission.ts";
 
 /** An explicit tool set wins (minus bili tools when bili is disabled); other sessions allow tools by the codemode switch and the Bili extension. */
 function toolsForRole(
@@ -451,16 +453,22 @@ function cancelPendingHostRpcs(filter?: (item: PendingHostRpc) => boolean, reaso
 	}
 }
 
-function callHostRpc(name: string, generation: number, request: MemberRpcPayload): Promise<MemberRpcReply> {
+function callHostRpc(
+	name: string,
+	generation: number,
+	request: MemberRpcPayload,
+	options?: { timeoutMs?: number },
+): Promise<MemberRpcReply> {
 	if (inputClosed || closingSessions) {
 		return Promise.resolve(memberRpcNotSentReply("The foreground connection is closed or the rack is shutting down.", request.requestId));
 	}
+	const timeoutMs = options?.timeoutMs ?? MEMBER_RPC_TIMEOUT_MS;
 	const rpcId = `mrpc-${++hostRpcSeq}`;
 	return new Promise<MemberRpcReply>((resolve) => {
 		const timer = setTimeout(() => {
 			pendingHostRpcs.delete(rpcId);
-			resolve(memberRpcTimeoutReply(MEMBER_RPC_TIMEOUT_MS, request.requestId));
-		}, MEMBER_RPC_TIMEOUT_MS);
+			resolve(memberRpcTimeoutReply(timeoutMs, request.requestId));
+		}, timeoutMs);
 		pendingHostRpcs.set(rpcId, { name, generation, ...(request.requestId ? { requestId: request.requestId } : {}), resolve, timer });
 		if (!send({ type: "member_rpc", rpcId, name, request })) {
 			clearTimeout(timer);
@@ -479,6 +487,41 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 		}
 		return reply;
 	});
+}
+
+const activeBashLeases = new Map<string, { name: string; generation: number; leaseId: string }>();
+let bashLeaseSeq = 0;
+
+function sendBashLeaseRelease(name: string, generation: number, leaseId: string): void {
+	if (inputClosed || closingSessions) return;
+	void callHostRpc(
+		name,
+		generation,
+		{
+			kind: "bash_admit",
+			requestId: `rel-${leaseId}`,
+			generation,
+			action: "release",
+			leaseId,
+		},
+		{ timeoutMs: 10_000 },
+	).catch(() => {});
+}
+
+function releaseBashLeaseByKey(key: string | undefined): void {
+	if (!key) return;
+	const lease = activeBashLeases.get(key);
+	if (!lease) return;
+	activeBashLeases.delete(key);
+	sendBashLeaseRelease(lease.name, lease.generation, lease.leaseId);
+}
+
+function releaseMemberBashLeasesInRack(name: string): void {
+	for (const [key, lease] of [...activeBashLeases.entries()]) {
+		if (lease.name !== name) continue;
+		activeBashLeases.delete(key);
+		sendBashLeaseRelease(lease.name, lease.generation, lease.leaseId);
+	}
 }
 
 function normalizeContextBlock(raw: unknown): StoredContext | null {
@@ -758,8 +801,21 @@ function createWorktreeGuardExtension(
 	ownWorktreesDir?: string,
 ) {
 	return (pi: ExtensionAPI): void => {
-		pi.on("tool_call", (event) => {
-			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
+		pi.on("tool_call", async (event) => {
+			const record = event as {
+				toolName?: string;
+				toolCallId?: string;
+				input?: Record<string, unknown>;
+				args?: Record<string, unknown>;
+			};
+			const argBag = record.input ?? record.args;
+			const cmdKey =
+				argBag && typeof argBag.command === "string"
+					? "command"
+					: argBag && typeof argBag.cmd === "string"
+						? "cmd"
+						: undefined;
+			const rawCommand = record.toolName === "bash" && cmdKey ? (argBag![cmdKey] as string) : undefined;
 			let openTasks: ExecutionTaskSnapshot[] = [];
 			let ledgerUnreadable = false;
 			try {
@@ -787,7 +843,53 @@ function createWorktreeGuardExtension(
 			if (!ledgerUnreadable && !policy.deliveredFrozen && policy.taskWorktreeId && memberDeliveredFrozenTasks.get(name) === policy.taskWorktreeId) {
 				memberDeliveredFrozenTasks.delete(name);
 			}
-			return authorizeExecutionToolCall(policy, record);
+			const verdict = authorizeExecutionToolCall(policy, record);
+			if (verdict) return verdict;
+			if (rawCommand !== undefined && cmdKey && argBag && !isLightweightBashCommand(rawCommand)) {
+				const leaseId = `bl-${++bashLeaseSeq}`;
+				const leaseKey = typeof record.toolCallId === "string" && record.toolCallId ? record.toolCallId : leaseId;
+				activeBashLeases.set(leaseKey, { name, generation, leaseId });
+				const admitReply = await callHostRpc(
+					name,
+					generation,
+					{
+						kind: "bash_admit",
+						requestId: leaseId,
+						generation,
+						action: "acquire",
+						leaseId,
+					},
+					{ timeoutMs: BASH_ADMIT_RPC_TIMEOUT_MS },
+				);
+				if (!admitReply.ok) {
+					activeBashLeases.delete(leaseKey);
+					if (admitReply.details?.status === "unknown") {
+						sendBashLeaseRelease(name, generation, leaseId);
+					}
+					if (
+						admitReply.details?.cancelled === true ||
+						inputClosed ||
+						closingSessions ||
+						sessions.get(name)?.stopping
+					) {
+						return { block: true, reason: admitReply.text || "bash command cancelled before execution" };
+					}
+				} else if (activeBashLeases.get(leaseKey)?.leaseId !== leaseId) {
+					sendBashLeaseRelease(name, generation, leaseId);
+					return { block: true, reason: "bash command cancelled before execution" };
+				}
+				const currentCmd = argBag[cmdKey];
+				if (typeof currentCmd === "string") {
+					argBag[cmdKey] = wrapLowPriorityBashCommand(currentCmd);
+				}
+			}
+			return undefined;
+		});
+		pi.on("tool_execution_end", (event) => {
+			releaseBashLeaseByKey((event as { toolCallId?: string }).toolCallId);
+		});
+		pi.on("tool_result", (event) => {
+			releaseBashLeaseByKey((event as { toolCallId?: string }).toolCallId);
 		});
 	};
 }
@@ -1146,6 +1248,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 	if (kind === "tool_execution_end") {
 		lastToolUpdateHeartbeat.delete(name);
+		releaseBashLeaseByKey(typeof record.toolCallId === "string" ? record.toolCallId : undefined);
 		send({
 			type: "event",
 			name,
@@ -1155,6 +1258,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 	}
 	if (kind === "agent_end" || kind === "agent_settled") {
 		lastToolUpdateHeartbeat.delete(name);
+		if (kind === "agent_settled") releaseMemberBashLeasesInRack(name);
 		// An exceptional/interrupted ending may come without turn_end, so a member must never be stuck as "online" forever.
 		send({ type: "event", name, event: stamp({ kind: "request_end" }) });
 		const entry = sessions.get(name);
@@ -2509,6 +2613,7 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 	const wasWaiting = Boolean(entry.wait);
 	cancelWait(entry);
 	cancelPendingHostRpcs((item) => item.name === entry.name, "The member session was aborted.");
+	releaseMemberBashLeasesInRack(entry.name);
 	entry.pendingSteers.clear();
 	entry.drainingSteer = false;
 	const cancelledIds = [...entry.inflight.keys()];
@@ -2856,6 +2961,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.session.dispose();
 					entry.checkout?.db.close();
 					sessions.delete(name);
+					releaseMemberBashLeasesInRack(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
 					memberWriteScopes.delete(name);
@@ -3087,6 +3193,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					entry.session.dispose();
 					entry.checkout?.db.close();
 					sessions.delete(name);
+					releaseMemberBashLeasesInRack(name);
 					memberContexts.delete(name);
 					consumedReanchorSeq.delete(name);
 					lastToolUpdateHeartbeat.delete(name);
