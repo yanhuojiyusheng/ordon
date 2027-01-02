@@ -634,4 +634,81 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 		queue.clear();
 		await Promise.all([h1, h2, h3]);
 	});
+
+	it("brakes multi-second slow-ramping compiler bursts across 120ms micro-staggers and preserves full warmupMs after active fixed-slot launches", async () => {
+		vi.useFakeTimers();
+		let now = 20_000;
+		const initialAvail = 6.0 * GIB;
+		const totalMem = 16 * GIB; // 20% floor = 3.2 GiB
+		const activeSlowStarts: number[] = [];
+
+		// Realistic slow-ramp simulator: each admitted heavy process ramps linearly at 700 MiB/sec up to 1.4 GiB over 2.0s
+		// (only ~84 MiB at t+120ms, which previously slipped under the 192 MiB single-step floor!).
+		const computeLoad = (): SystemLoadSnapshot => {
+			let consumed = 0;
+			for (const startedAt of activeSlowStarts) {
+				const ageSec = Math.max(0, (now - startedAt) / 1_000);
+				consumed += Math.min(1.4 * GIB, ageSec * 0.7 * GIB);
+			}
+			const avail = Math.max(0.5 * GIB, initialAvail - consumed);
+			return {
+				cpuRatio: Math.min(0.7, 0.15 + activeSlowStarts.length * 0.05),
+				availableMemBytes: avail,
+				availableMemRatio: avail / totalMem,
+				totalMemBytes: totalMem,
+				cpuCount: 16,
+				swapBytesPerSec: 0,
+			};
+		};
+
+		const queue = new GateQueue({
+			sampleLoad: computeLoad,
+			now: () => now,
+		});
+
+		const admitted: GatePermit[] = [];
+		const burst = Array.from({ length: 10 }, (_, idx) =>
+			queue.acquirePressureGate(`tsc-${idx + 1}`).then((p) => {
+				if (p) {
+					activeSlowStarts.push(now);
+					admitted.push(p);
+				}
+				return p;
+			}),
+		);
+		await Promise.resolve();
+		expect(admitted.length).toBe(1);
+
+		// Advance 2.5 seconds in 50ms ticks: cumulative wave drop MUST stretch stagger and brake before admitting all 10 compilers into OOM!
+		for (let step = 0; step < 50; step += 1) {
+			now += 50;
+			await vi.advanceTimersByTimeAsync(50);
+		}
+		expect(admitted.length).toBeLessThanOrEqual(4);
+		expect(computeLoad().availableMemBytes).toBeGreaterThan(0.5 * GIB);
+
+		queue.clear();
+		await Promise.all(burst);
+
+		// Verify an active fixed-slot (`acquire`) task holds subsequent `acquirePressureGate` calls for full `warmupMs` (3000ms),
+		// and releases immediately if the fixed-slot task finishes early.
+		activeSlowStarts.length = 0;
+		const fixedPermit = await queue.acquire("bg:typecheck");
+		expect(fixedPermit).not.toBeNull();
+		let pressureAdmitted = false;
+		const pWait = queue.acquirePressureGate("member:bash").then((p) => {
+			if (p) pressureAdmitted = true;
+			return p;
+		});
+		await Promise.resolve();
+		now += 500;
+		await vi.advanceTimersByTimeAsync(500);
+		expect(pressureAdmitted, "active fixed-slot launch must protect its 3s warmup window against 120ms pressure admission").toBe(false);
+
+		fixedPermit!.release();
+		await Promise.resolve();
+		expect(pressureAdmitted, "releasing the fixed-slot permit must admit the waiting pressure gate immediately").toBe(true);
+		const pResolved = await pWait;
+		pResolved?.release();
+	});
 });

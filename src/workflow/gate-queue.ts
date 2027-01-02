@@ -349,6 +349,8 @@ export class GateQueue {
 	/** Non-slot OS-pressure admission channel (used by non-lightweight member `bash` commands so idle waits like `sleep` never consume `maxConcurrency` slots). */
 	private readonly pressureRunning = new Map<GatePermit, number>();
 	private readonly pressureQueued: QueuedWaiter[] = [];
+	/** `MemAvailable` captured when each active permit was admitted (tracks cumulative multi-second slow ramps across micro-staggers). */
+	private readonly permitPreAvailBytes = new Map<GatePermit, number>();
 	private lastAdmitAt = 0;
 	private lastPressureAdmitAt = 0;
 	private lastSample?: SystemLoadSnapshot;
@@ -520,6 +522,10 @@ export class GateQueue {
 	clear(): void {
 		this.clearTimer();
 		this.clearPressureTimer();
+		this.running.clear();
+		this.pressureRunning.clear();
+		this.permitPreAvailBytes.clear();
+		this.preAdmitAvailableBytes = undefined;
 		this.throttled = false;
 		while (this.queued.length > 0) {
 			const waiter = this.queued.shift()!;
@@ -542,13 +548,39 @@ export class GateQueue {
 	 * raises the reservation envelope to protect against OOM/swap thrashing.
 	 */
 	private recordSample(sample: SystemLoadSnapshot, atMs: number): SystemLoadSnapshot {
+		let observedDrop: number | undefined;
 		if (this.preAdmitAvailableBytes !== undefined) {
-			const drop = Math.max(0, this.preAdmitAvailableBytes - sample.availableMemBytes);
+			observedDrop = Math.max(0, this.preAdmitAvailableBytes - sample.availableMemBytes);
 			this.preAdmitAvailableBytes = undefined;
-			if (drop > this.observedMemDropBytes) {
-				this.observedMemDropBytes = Math.min(this.startupMemReserveBytes, drop);
+		}
+		// Fold cumulative `MemAvailable` drop across all active permits still inside their startup ramp-up window,
+		// normalized by elapsed ~2s ramp equivalents so 120ms micro-staggers never slice a multi-second 1.5 GiB
+		// compiler/test ramp into small <192 MiB deltas.
+		let waveBaseline = 0;
+		let rampEquivalents = 0;
+		const scanActive = (map: ReadonlyMap<GatePermit, number>): void => {
+			for (const [permit, startedAt] of map) {
+				const age = atMs - startedAt;
+				if (age < 0 || age >= STARTUP_MEM_RESERVE_WINDOW_MS) continue;
+				const pre = this.permitPreAvailBytes.get(permit);
+				if (pre !== undefined && pre > waveBaseline) waveBaseline = pre;
+				rampEquivalents += Math.min(1, Math.max(0.1, age / 2_000));
+			}
+		};
+		scanActive(this.running);
+		scanActive(this.pressureRunning);
+		if (waveBaseline > sample.availableMemBytes && rampEquivalents > 0) {
+			const waveDrop = waveBaseline - sample.availableMemBytes;
+			// Floor denominator at 0.25 ramp-equivalents (~500ms) so early 120ms-450ms steep slopes project accurately
+			// toward their 2s peak without amplifying small <48 MiB OS page-cache jitter above the 192 MiB baseline.
+			const perRampDrop = Math.floor(waveDrop / Math.max(0.25, rampEquivalents));
+			observedDrop = observedDrop !== undefined ? Math.max(observedDrop, perRampDrop) : perRampDrop;
+		}
+		if (observedDrop !== undefined) {
+			if (observedDrop > this.observedMemDropBytes) {
+				this.observedMemDropBytes = Math.min(this.startupMemReserveBytes, observedDrop);
 			} else {
-				const blended = Math.floor(this.observedMemDropBytes * 0.7 + drop * 0.3);
+				const blended = Math.floor(this.observedMemDropBytes * 0.7 + observedDrop * 0.3);
 				this.observedMemDropBytes = Math.max(DEFAULT_PRESSURE_BASE_MEM_RESERVE_BYTES, blended);
 			}
 		}
@@ -684,12 +716,18 @@ export class GateQueue {
 				if (released) return;
 				released = true;
 				this.running.delete(permit);
+				this.permitPreAvailBytes.delete(permit);
 				this.evaluate();
 				this.evaluatePressure();
 			},
 		};
 		const admittedAt = this.now();
-		this.preAdmitAvailableBytes = this.lastSample?.availableMemBytes;
+		if (this.lastSample !== undefined) {
+			this.preAdmitAvailableBytes = this.lastSample.availableMemBytes;
+			this.permitPreAvailBytes.set(permit, this.lastSample.availableMemBytes);
+		} else {
+			this.preAdmitAvailableBytes = undefined;
+		}
 		this.running.set(permit, admittedAt);
 		this.lastAdmitAt = admittedAt;
 		this.throttled = false;
@@ -707,12 +745,18 @@ export class GateQueue {
 				if (released) return;
 				released = true;
 				this.pressureRunning.delete(permit);
+				this.permitPreAvailBytes.delete(permit);
 				this.evaluatePressure();
 				this.evaluate();
 			},
 		};
 		const admittedAt = this.now();
-		this.preAdmitAvailableBytes = this.lastSample?.availableMemBytes;
+		if (this.lastSample !== undefined) {
+			this.preAdmitAvailableBytes = this.lastSample.availableMemBytes;
+			this.permitPreAvailBytes.set(permit, this.lastSample.availableMemBytes);
+		} else {
+			this.preAdmitAvailableBytes = undefined;
+		}
 		this.pressureRunning.set(permit, admittedAt);
 		this.lastPressureAdmitAt = admittedAt;
 		this.lastSampleAt = 0;
@@ -758,11 +802,13 @@ export class GateQueue {
 			return;
 		}
 
-		// Staggered slow-start window: honors explicit warmupMs when configured, or adapts dynamically to observed OS headroom.
+		// Staggered slow-start window: honors explicit warmupMs (and always preserves full `warmupMs` while a fixed-slot
+		// `{ run }` / `bg_task` gate is actively ramping), otherwise adapts dynamically to observed OS headroom.
 		const now = this.now();
 		const pressureWarmupMs = this.effectivePressureWarmupMs();
-		const waitAfterFixed =
-			this.lastAdmitAt > 0 ? (this.explicitWarmup ? this.config.warmupMs : pressureWarmupMs) - (now - this.lastAdmitAt) : 0;
+		const fixedWarmupTarget =
+			this.explicitWarmup || this.running.size > 0 ? this.config.warmupMs : pressureWarmupMs;
+		const waitAfterFixed = this.lastAdmitAt > 0 ? fixedWarmupTarget - (now - this.lastAdmitAt) : 0;
 		const waitAfterPressure =
 			this.lastPressureAdmitAt > 0 ? pressureWarmupMs - (now - this.lastPressureAdmitAt) : 0;
 		const remainingWarmup = Math.max(waitAfterFixed, waitAfterPressure);
