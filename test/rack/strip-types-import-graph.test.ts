@@ -114,3 +114,19 @@ it("strip-types: a bare side-effect import without the .ts suffix surfaces as a 
 		"./missing-suffix",
 	]);
 });
+
+it("strip-types: dept-unit-inspect-worker.ts and dept-unit-inspect-async.ts keep a clean .ts-only value-import closure", () => {
+	for (const workerEntry of [
+		"src/workflow/dept-unit-inspect-worker.ts",
+		"src/workflow/dept-unit-inspect-async.ts",
+	]) {
+		const discovered = discoverStripTypesModules(root, workerEntry) as {
+			modules: string[];
+			suffixViolations: string[];
+			missingFiles: string[];
+		};
+		expect(discovered.suffixViolations, `${workerEntry} must keep .ts suffixes`).toEqual([]);
+		expect(discovered.missingFiles, `${workerEntry} must resolve all imports`).toEqual([]);
+		expect(discovered.modules.length).toBeGreaterThan(1);
+	}
+});

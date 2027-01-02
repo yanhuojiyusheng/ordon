@@ -658,7 +658,16 @@ export interface RuntimeHost {
 			errors?: ReadonlyMap<string, string>;
 		},
 	): ReturnType<WorktreeCoordinator["createIntegrationSnapshot"]>;
-	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
+	listDepartmentDeliveryReports(
+		options?: { ownerDepartment?: string; skipDependencyProbe?: boolean },
+	): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
+	prewarmDepartmentDeliveryReportsAsync?(
+		options?: { ownerDepartment?: string; skipDependencyProbe?: boolean; primeDirtyMemo?: boolean },
+	): Promise<number>;
+	prewarmDepartmentWorktreesAsync?(
+		ids?: readonly string[],
+		options?: { skipDependencyProbe?: boolean; primeDirtyMemo?: boolean },
+	): Promise<number>;
 	linearMergeDepartmentWorktree(
 		taskId: string,
 		options?: {

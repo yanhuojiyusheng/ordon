@@ -41,7 +41,10 @@ export function createGetWfTool(
 				...params,
 				...(mergedInclude?.length ? { include: mergedInclude } : {}),
 			};
-			const text = runtime.getWfText("boss", effectiveParams);
+			const text =
+				typeof runtime.getWfTextAsync === "function"
+					? await runtime.getWfTextAsync("boss", effectiveParams)
+					: runtime.getWfText("boss", effectiveParams);
 			const missing =
 				((Boolean(wfId) || Boolean(wfIds?.length)) &&
 					(text.startsWith(WF_NOT_FOUND_PREFIX) || text.startsWith(TASK_NOT_FOUND_PREFIX))) ||

@@ -281,6 +281,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonR
 						isError: true,
 					};
 				}
+				await runtime.prewarmDepartmentWorktreesAsync?.(ids, { primeDirtyMemo: false });
 				const snap = runtime.createIntegrationSnapshot(ids, {
 					owner: "boss",
 					...(params.strategy ? { strategy: params.strategy } : {}),
@@ -368,6 +369,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonR
 							isError: true,
 						};
 					}
+					await runtime.prewarmDepartmentWorktreesAsync?.(ids, { primeDirtyMemo: false });
 					const preview = runtime.previewWorktreeIntegration(ids, {
 						...(params.strategy ? { strategy: params.strategy } : {}),
 						...(params.units !== undefined ? { units: params.units } : {}),
@@ -412,6 +414,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonR
 							isError: true,
 						};
 					}
+					await runtime.prewarmDepartmentWorktreesAsync?.(ids, { primeDirtyMemo: true });
 					const detail = params.detail ?? "summary";
 					const results: Array<{ taskId: string; ok: boolean; text: string }> = [];
 					for (const id of ids) {
@@ -443,6 +446,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => OrdonR
 						isError: true,
 					};
 				}
+				await runtime.prewarmDepartmentWorktreesAsync?.([taskId], { primeDirtyMemo: true });
 				const detail = params.detail ?? "full";
 				const result = runtime.inspectWorktree(taskId, {
 					detail,

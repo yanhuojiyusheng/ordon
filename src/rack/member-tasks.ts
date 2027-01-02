@@ -482,7 +482,10 @@ function buildDiskOverviewJsonSnapshot(input: {
 				mgrName && mgrMeta && !mgrPaused
 					? allocatedTaskByMember.has(mgrName) || activeWfOwners.owners.has(mgrName) || activeWfOwners.departments.has(dName)
 					: undefined;
-			const rep = inspectDiskSubDeptDeliveryReport(ordonRoot, myDept, dName, wfHistory);
+			const rep = inspectDiskSubDeptDeliveryReport(ordonRoot, myDept, dName, wfHistory, {
+				skipDependencyProbe:
+					detail === "compact" || (!includeSettlementDetails && section !== "ready" && section !== "decisions"),
+			});
 			const readyUnits = rep?.ok ? rep.readyUnits : [];
 			const serializedUnits = rep?.ok && detail !== "compact" ? serializeDepartmentUnitsForJson(rep) : [];
 			return {

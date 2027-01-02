@@ -13,6 +13,10 @@ import {
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
 import { parseDiffSections, resolveDepartmentInspectRefs } from "../../src/workflow/dept-unit-inspect.js";
+import {
+	disposeDeptInspectWorker,
+	prewarmDepartmentInspectJobsAsync,
+} from "../../src/workflow/dept-unit-inspect-async.js";
 import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.js";
 import { readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
@@ -3757,5 +3761,68 @@ describe("selective department squash merge & manager commit Ordon-Unit auto-tra
 		});
 		expect(withHist.readyUnits.find((u) => u.unitId === "wf-a1111111")?.title).toBe("Custom History Title For Unit A");
 		expect(withHist.readyUnits.find((u) => u.unitId === "wf-a1111111")?.contributors).toEqual(["w1", "w2"]);
+
+		// `skipDependencyProbe: true` returns exact readyUnits count/IDs without corrupting subsequent full dependency queries.
+		const summaryOnly = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+			skipDependencyProbe: true,
+		});
+		expect(summaryOnly.readyUnits.map((u) => u.unitId)).toEqual(first.readyUnits.map((u) => u.unitId));
+		const fullAfterSummary = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(fullAfterSummary.dependencies).toEqual(second.dependencies);
+	});
+
+	it("pre-warms department delivery caches off-thread in worker_threads and consumes dirtyWorkingTree memo once", async () => {
+		const { dir, rt, deptWt } = setupRuntimeDepartment();
+		writeFileSync(join(deptWt.path, "worker-a.ts"), "export const a = 1;\nexport const shared = 1;\n", "utf8");
+		git(deptWt.path, ["add", "worker-a.ts"]);
+		git(deptWt.path, ["commit", "-m", "feat: worker unit A\n\nOrdon-Unit: wf-aa11bb22"]);
+		writeFileSync(join(deptWt.path, "worker-a.ts"), "export const a = 1;\nexport const shared = 2;\n", "utf8");
+		git(deptWt.path, ["add", "worker-a.ts"]);
+		git(deptWt.path, ["commit", "-m", "feat: worker unit B\n\nOrdon-Unit: wf-cc33dd44"]);
+
+		try {
+			const primed = await prewarmDepartmentInspectJobsAsync({
+				workflowHistoryPath: rt.paths.workflowHistory,
+				getWfHistory: () => new Map(),
+				jobs: [
+					{
+						targetDir: dir,
+						deptRecord: deptWt,
+						departmentName: "runtime",
+						skipDependencyProbe: false,
+					},
+				],
+				primeDirtyMemo: true,
+			});
+			expect(primed).toBe(1);
+
+			// Async Boss `get_wf` path returns identical ready/dependency facts using the primed cache.
+			const asyncCompact = await rt.getWfTextAsync("boss", { detail: "compact" });
+			expect(asyncCompact).toContain("dept-runtime");
+			expect(asyncCompact).toContain("2 ready units");
+			const asyncReady = await rt.getWfTextAsync("boss", { section: "ready" });
+			expect(asyncReady).toContain("wf-aa11bb22");
+			expect(asyncReady).toContain("wf-cc33dd44");
+
+			// Single-use dirty memo was consumed by `getWfTextAsync`, so a subsequent dirty edit is detected immediately.
+			const dirtyFile = join(deptWt.path, "after-prewarm.ts");
+			writeFileSync(dirtyFile, "export const dirty = true;\n", "utf8");
+			const afterEdit = inspectDepartmentDeliveryUnits({
+				targetDir: dir,
+				deptRecord: deptWt,
+				departmentName: "runtime",
+			});
+			expect(afterEdit.dirtyWorkingTree?.files).toContain("after-prewarm.ts");
+			unlinkSync(dirtyFile);
+		} finally {
+			await disposeDeptInspectWorker();
+		}
 	});
 });

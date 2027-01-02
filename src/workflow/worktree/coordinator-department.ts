@@ -4,6 +4,7 @@ import { reportFile, reportFileIfInside } from "../../project/paths.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Team } from "../../team/types.js";
 import { computeWorktreeContentDigest, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
+import { prewarmDepartmentInspectJobsAsync } from "../dept-unit-inspect-async.js";
 import { inspectDepartmentDeliveryUnits, type DepartmentDeliveryReport } from "../dept-delivery-units.js";
 import { readWorkflowHistoryMap } from "../graph-store.js";
 import { readRegularFileSync } from "../safe-read-file.js";
@@ -542,13 +543,12 @@ export function resolveWorktreeDepartment(
 	return undefined;
 }
 
-export function listDepartmentDeliveryReports(
+function collectScopedDepartmentInspectTargets(
 	state: CoordinatorState,
 	options: { ownerDepartment?: string } = {},
-): DepartmentDeliveryReport[] {
-	const wfHistory = readWorkflowHistoryMap(state.paths);
+): Array<{ targetDir: string; deptRecord: WorktreeRecord; departmentName: string }> {
 	const deptRecords = state.worktreeList().filter((r) => isDepartmentWorktree(r) && Boolean(r.department));
-	const reports: DepartmentDeliveryReport[] = [];
+	const targets: Array<{ targetDir: string; deptRecord: WorktreeRecord; departmentName: string }> = [];
 	const ownerDept = options.ownerDepartment?.trim() || "";
 	for (const rec of deptRecords) {
 		const deptName = rec.department!;
@@ -562,12 +562,27 @@ export function listDepartmentDeliveryReports(
 			const ownDeptWt = state.departmentWorktreeOf(ownerDept);
 			if (!ownDeptWt || targetDir !== ownDeptWt.path || deptName === ownerDept) continue;
 		}
+		targets.push({ targetDir, deptRecord: rec, departmentName: deptName });
+	}
+	return targets;
+}
+
+export function listDepartmentDeliveryReports(
+	state: CoordinatorState,
+	options: { ownerDepartment?: string; skipDependencyProbe?: boolean } = {},
+): DepartmentDeliveryReport[] {
+	const targets = collectScopedDepartmentInspectTargets(state, options);
+	if (targets.length === 0) return [];
+	const wfHistory = readWorkflowHistoryMap(state.paths);
+	const reports: DepartmentDeliveryReport[] = [];
+	for (const target of targets) {
 		try {
 			const report = inspectDepartmentDeliveryUnits({
-				targetDir,
-				deptRecord: rec,
-				departmentName: deptName,
+				targetDir: target.targetDir,
+				deptRecord: target.deptRecord,
+				departmentName: target.departmentName,
 				wfHistory,
+				...(options.skipDependencyProbe ? { skipDependencyProbe: true } : {}),
 			});
 			if (report.ok && report.readyUnits.length > 0) {
 				reports.push(report);
@@ -577,6 +592,61 @@ export function listDepartmentDeliveryReports(
 		}
 	}
 	return reports;
+}
+
+/** Off-main-thread pre-warm for `listDepartmentDeliveryReports` (keeps foreground TUI responsive during `get_wf`). */
+export async function prewarmDepartmentDeliveryReportsAsync(
+	state: CoordinatorState,
+	options: { ownerDepartment?: string; skipDependencyProbe?: boolean; primeDirtyMemo?: boolean } = {},
+): Promise<number> {
+	const targets = collectScopedDepartmentInspectTargets(state, options);
+	if (targets.length === 0) return 0;
+	return prewarmDepartmentInspectJobsAsync({
+		workflowHistoryPath: state.paths.workflowHistory,
+		getWfHistory: () => readWorkflowHistoryMap(state.paths),
+		jobs: targets.map((t) => ({
+			targetDir: t.targetDir,
+			deptRecord: t.deptRecord,
+			departmentName: t.departmentName,
+			...(options.skipDependencyProbe ? { skipDependencyProbe: true } : {}),
+		})),
+		primeDirtyMemo: options.primeDirtyMemo,
+	});
+}
+
+/** Off-main-thread pre-warm for specific `dept-*` worktree IDs (or all standing `dept-*` worktrees when `ids` is omitted). */
+export async function prewarmDepartmentWorktreesAsync(
+	state: CoordinatorState,
+	ids?: readonly string[],
+	options: { skipDependencyProbe?: boolean; primeDirtyMemo?: boolean } = {},
+): Promise<number> {
+	const requested = ids ? new Set(ids.map((id) => id.trim()).filter(Boolean)) : undefined;
+	if (requested && requested.size === 0) return 0;
+	const deptRecords = state
+		.worktreeList()
+		.filter(
+			(r) =>
+				isDepartmentWorktree(r) &&
+				Boolean(r.department) &&
+				(!requested || requested.has(r.taskId)),
+		);
+	if (deptRecords.length === 0) return 0;
+	const jobs = deptRecords.map((rec) => {
+		const resolved = resolveMergeTarget(rec);
+		const targetDir = resolved.ok ? resolved.plan.targetDir : state.cwd;
+		return {
+			targetDir,
+			deptRecord: rec,
+			departmentName: rec.department!,
+			...(options.skipDependencyProbe ? { skipDependencyProbe: true } : {}),
+		};
+	});
+	return prewarmDepartmentInspectJobsAsync({
+		workflowHistoryPath: state.paths.workflowHistory,
+		getWfHistory: () => readWorkflowHistoryMap(state.paths),
+		jobs,
+		primeDirtyMemo: options.primeDirtyMemo,
+	});
 }
 
 /**

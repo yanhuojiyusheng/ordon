@@ -1257,6 +1257,10 @@ export async function executeMemberWorktree(
 		// No forced targetDir/strategy: the coordinator resolves each input record's real merge target
 		// (parentPath → nested parent department/pipeline worktree with --no-ff, otherwise root with squash),
 		// exactly as the real merge does; mixed targets fail closed and nested explicit squash is refused.
+		const authorizedSnapIds = ids.filter((id) => !errors.has(id));
+		if (authorizedSnapIds.length > 0) {
+			await host.prewarmDepartmentWorktreesAsync?.(authorizedSnapIds, { primeDirtyMemo: false });
+		}
 		const snap = host.createIntegrationSnapshot(ids, {
 			owner: actor.name,
 			department: dept,
@@ -1350,6 +1354,10 @@ export async function executeMemberWorktree(
 			}
 			// Same source of truth as snapshot/real merge: no forced sender-department targetDir or derived strategy;
 			// the coordinator resolves each record's parentPath/root target and nested no-ff rule.
+			const authorizedPreviewIds = ids.filter((id) => !errors.has(id));
+			if (authorizedPreviewIds.length > 0) {
+				await host.prewarmDepartmentWorktreesAsync?.(authorizedPreviewIds, { primeDirtyMemo: false });
+			}
 			const preview = host.previewWorktreeIntegration(ids, {
 				...(event.strategy ? { strategy: event.strategy } : {}),
 				...(event.units !== undefined ? { units: event.units } : {}),
@@ -1380,6 +1388,16 @@ export async function executeMemberWorktree(
 			if (ids.length === 0) {
 				return { ok: false, text: "worktree show taskIds must contain at least one non-empty taskId." };
 			}
+			const canPrewarmDeptId = (id: string): boolean => {
+				const rec = host.worktreeList().find((r) => r.taskId === id);
+				if (!rec || !isDepartmentWorktree(rec)) return false;
+				const wtDept = host.resolveWorktreeDepartment(rec);
+				return authorize(team, { from: actor.name, action: "worktree", department: wtDept }).ok;
+			};
+			const prewarmIds = ids.filter(canPrewarmDeptId);
+			if (prewarmIds.length > 0) {
+				await host.prewarmDepartmentWorktreesAsync?.(prewarmIds, { primeDirtyMemo: true });
+			}
 			const detail = event.detail ?? "summary";
 			const results = ids.map((id) => ({
 				taskId: id,
@@ -1400,6 +1418,18 @@ export async function executeMemberWorktree(
 		}
 		const taskId = event.taskId?.trim();
 		if (!taskId) return { ok: false, text: "worktree show requires a taskId or taskIds" };
+		const singleRec = host.worktreeList().find((r) => r.taskId === taskId);
+		if (
+			singleRec &&
+			isDepartmentWorktree(singleRec) &&
+			authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: host.resolveWorktreeDepartment(singleRec),
+			}).ok
+		) {
+			await host.prewarmDepartmentWorktreesAsync?.([taskId], { primeDirtyMemo: true });
+		}
 		return inspectSingleManagerWorktree(taskId, event.detail ?? "full", {
 			...(event.files !== undefined ? { files: event.files } : {}),
 			...(event.include !== undefined ? { include: event.include } : {}),

@@ -57,6 +57,8 @@ import {
 	type WorkflowDeliveryOutcome,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
+import { clearDepartmentInspectShortMemos } from "./dept-unit-inspect.js";
+import { disposeIdleDeptInspectWorker } from "./dept-unit-inspect-async.js";
 import { getWfTextForHost } from "./graph-query.js";
 import {
 	inspectEnvironmentReadiness,
@@ -903,6 +905,8 @@ export class OrdonRuntime {
 			previewWorktreeIntegration: (ids, options) => rt.previewWorktreeIntegration(ids, options),
 			createIntegrationSnapshot: (ids, options) => rt.createIntegrationSnapshot(ids, options),
 			listDepartmentDeliveryReports: (options) => rt.listDepartmentDeliveryReports(options),
+			prewarmDepartmentDeliveryReportsAsync: (options) => rt.prewarmDepartmentDeliveryReportsAsync(options),
+			prewarmDepartmentWorktreesAsync: (ids, options) => rt.prewarmDepartmentWorktreesAsync(ids, options),
 			linearMergeDepartmentWorktree: (taskId, options) => rt.linearMergeDepartmentWorktree(taskId, options),
 			mergeDepartmentSnapshot: (snapshotId, options) => rt.mergeDepartmentSnapshot(snapshotId, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
@@ -1584,6 +1588,8 @@ export class OrdonRuntime {
 		this.releaseCheckoutLocks();
 		this.releaseTaskSession?.();
 		this.releaseTaskSession = undefined;
+		clearDepartmentInspectShortMemos();
+		void disposeIdleDeptInspectWorker();
 	}
 
 	/** /** Close the gate, cancel tasks and wait until every rack process has really exited (used by `/ordon clear`, report M2). */
@@ -1595,6 +1601,8 @@ export class OrdonRuntime {
 			this.releaseCheckoutLocks();
 			this.releaseTaskSession?.();
 			this.releaseTaskSession = undefined;
+			clearDepartmentInspectShortMemos();
+			await disposeIdleDeptInspectWorker();
 		}
 	}
 
@@ -3291,6 +3299,49 @@ export class OrdonRuntime {
 		return getWfTextForHost(this.host, this.workflowEngineHooks(), actor, params);
 	}
 
+	/**
+	 * Async `get_wf` entry point for foreground Boss TUI tools: pre-warms department delivery-unit
+	 * Git caches off the main event loop in a `worker_threads` Worker before running `getWfText`.
+	 */
+	async getWfTextAsync(actor = "boss", params: BossGetWfParams | MemberGetWfParams = {}): Promise<string> {
+		const wfId = params.wfId?.trim();
+		const hasWfIds = Boolean(params.wfIds?.some((id) => id.trim()));
+		const format = params.format ?? "text";
+		const section = params.section;
+		const isProfileLookup =
+			section === "profiles" ||
+			(!section && Boolean((params as BossGetWfParams).member?.trim() || (params as BossGetWfParams).module?.trim()));
+		if (
+			!wfId &&
+			!hasWfIds &&
+			format !== "definition" &&
+			!isProfileLookup &&
+			section !== "capabilities" &&
+			section !== "templates"
+		) {
+			const detail = params.detail ?? "standard";
+			const skipDependencyProbe =
+				section === "changes" ||
+				(format === "text" && (detail === "compact" || (section !== "ready" && section !== "decisions")));
+			let ownerDepartment: string | undefined;
+			if (actor !== "boss") {
+				const team = this.reload();
+				const member = team.members[actor];
+				if (member?.role === "manager" && member.department) {
+					ownerDepartment = member.department;
+				}
+			}
+			if (actor === "boss" || ownerDepartment) {
+				await this.prewarmDepartmentDeliveryReportsAsync({
+					...(ownerDepartment ? { ownerDepartment } : {}),
+					skipDependencyProbe,
+					primeDirtyMemo: true,
+				});
+			}
+		}
+		return this.getWfText(actor, params);
+	}
+
 	/** Read-only local environment readiness check (Node, TS runtime, Git/worktree, config, runtime drift, role models, sandbox). */
 	inspectEnvironment(probes?: EnvDoctorProbes): EnvDoctorReport {
 		return inspectEnvironmentReadiness(this.paths, probes);
@@ -4369,8 +4420,23 @@ export class OrdonRuntime {
 		return res;
 	}
 
-	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]> {
+	listDepartmentDeliveryReports(
+		options?: { ownerDepartment?: string; skipDependencyProbe?: boolean },
+	): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]> {
 		return this.worktrees.listDepartmentDeliveryReports(options);
+	}
+
+	prewarmDepartmentDeliveryReportsAsync(
+		options?: { ownerDepartment?: string; skipDependencyProbe?: boolean; primeDirtyMemo?: boolean },
+	): Promise<number> {
+		return this.worktrees.prewarmDepartmentDeliveryReportsAsync(options);
+	}
+
+	prewarmDepartmentWorktreesAsync(
+		ids?: readonly string[],
+		options?: { skipDependencyProbe?: boolean; primeDirtyMemo?: boolean },
+	): Promise<number> {
+		return this.worktrees.prewarmDepartmentWorktreesAsync(ids, options);
 	}
 
 	async linearMergeDepartmentWorktree(
@@ -4394,6 +4460,8 @@ export class OrdonRuntime {
 		message: string;
 		messageZh?: string;
 	}> {
+		clearDepartmentInspectShortMemos();
+		await this.prewarmDepartmentWorktreesAsync([taskId], { primeDirtyMemo: false });
 		const res = await this.worktrees.linearMergeDepartmentWorktree(taskId, {
 			...options,
 			...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),

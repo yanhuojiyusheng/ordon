@@ -44,6 +44,8 @@ import {
 	ensureDepartmentWorktree,
 	homeWorktreeOf,
 	listDepartmentDeliveryReports,
+	prewarmDepartmentDeliveryReportsAsync,
+	prewarmDepartmentWorktreesAsync,
 	realignDepartmentWorktree,
 	requiresDepartmentIsolation,
 	resolveWorktreeDepartment,
@@ -402,8 +404,23 @@ export class WorktreeCoordinator {
 		return createIntegrationSnapshot(this.state, ids, options);
 	}
 
-	listDepartmentDeliveryReports(options: { ownerDepartment?: string } = {}): DepartmentDeliveryReport[] {
+	listDepartmentDeliveryReports(
+		options: { ownerDepartment?: string; skipDependencyProbe?: boolean } = {},
+	): DepartmentDeliveryReport[] {
 		return listDepartmentDeliveryReports(this.state, options);
+	}
+
+	prewarmDepartmentDeliveryReportsAsync(
+		options: { ownerDepartment?: string; skipDependencyProbe?: boolean; primeDirtyMemo?: boolean } = {},
+	): Promise<number> {
+		return prewarmDepartmentDeliveryReportsAsync(this.state, options);
+	}
+
+	prewarmDepartmentWorktreesAsync(
+		ids?: readonly string[],
+		options: { skipDependencyProbe?: boolean; primeDirtyMemo?: boolean } = {},
+	): Promise<number> {
+		return prewarmDepartmentWorktreesAsync(this.state, ids, options);
 	}
 
 	resolveDepartmentSnapshotMergePlan(

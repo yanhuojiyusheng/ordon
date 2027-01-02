@@ -537,6 +537,7 @@ export function inspectDiskSubDeptDeliveryReport(
 	myDept: string,
 	subDeptName: string,
 	wfHistory: ReadonlyMap<string, GraphWorkflowHistoryRecord>,
+	options?: { skipDependencyProbe?: boolean },
 ): DepartmentDeliveryReport | undefined {
 	const indexDir = join(ordonRoot, WORKTREE_INDEX_DIR_NAME);
 	let entries: string[];
@@ -589,6 +590,7 @@ export function inspectDiskSubDeptDeliveryReport(
 		deptRecord: subRec,
 		departmentName: subDeptName,
 		wfHistory,
+		...(options?.skipDependencyProbe ? { skipDependencyProbe: true } : {}),
 	});
 }
 

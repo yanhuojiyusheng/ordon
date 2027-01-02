@@ -527,11 +527,13 @@ function listScopedDepartmentDeliveryReports(
 	host: RuntimeHost,
 	team: ReturnType<RuntimeHost["reload"]>,
 	actor: string,
+	options?: { skipDependencyProbe?: boolean },
 ): ReturnType<RuntimeHost["listDepartmentDeliveryReports"]> {
-	if (actor === "boss") return host.listDepartmentDeliveryReports();
+	const extra = options?.skipDependencyProbe ? { skipDependencyProbe: true } : {};
+	if (actor === "boss") return host.listDepartmentDeliveryReports(extra);
 	const actorMember = team.members[actor];
 	if (actorMember?.role === "manager" && actorMember.department) {
-		return host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department });
+		return host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department, ...extra });
 	}
 	return [];
 }
@@ -696,7 +698,11 @@ function buildHostOverviewJsonSnapshot(
 	});
 
 	// 4) Direct child departments (hierarchically folded)
-	const deptReports = options.deptReports ?? listScopedDepartmentDeliveryReports(host, team, actor);
+	const deptReports =
+		options.deptReports ??
+		listScopedDepartmentDeliveryReports(host, team, actor, {
+			skipDependencyProbe: !includeSettlementDetails && section !== "ready" && section !== "decisions",
+		});
 	const reportByDept = new Map(deptReports.map((r) => [r.department, r] as const));
 	const directDepts = isBoss
 		? team.departments.filter((d) => !(d.parent ?? "").trim())
@@ -1850,7 +1856,7 @@ export function getWfTextForHost(
 
 	if (detail === "compact" && host.taskStore.readFault === undefined) {
 		const now = Date.now();
-		const deptReports = listScopedDepartmentDeliveryReports(host, team, actor);
+		const deptReports = listScopedDepartmentDeliveryReports(host, team, actor, { skipDependencyProbe: true });
 		if (section !== "changes" && host.wfChangesTracker) {
 			const lightSnap = withHostVerificationsForTracker(
 				host,
@@ -1901,7 +1907,7 @@ export function getWfTextForHost(
 	if (host.taskStore.readFault !== undefined || baseView.startsWith("Task ledger ")) {
 		return baseView;
 	}
-	const deptReports = listScopedDepartmentDeliveryReports(host, team, actor);
+	const deptReports = listScopedDepartmentDeliveryReports(host, team, actor, { skipDependencyProbe: true });
 	if (section !== "changes" && host.wfChangesTracker) {
 		const now = Date.now();
 		const lightSnap = withHostVerificationsForTracker(

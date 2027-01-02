@@ -193,6 +193,13 @@ export async function finishWfForHost(
 		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "finish_wf requires wfId or items." };
 	}
 
+	if (outcome === "done") {
+		await host.prewarmDepartmentWorktreesAsync?.(undefined, {
+			skipDependencyProbe: false,
+			primeDirtyMemo: params.preview === true,
+		});
+	}
+
 	if (params.preview === true) {
 		return previewFinishWfForHost(
 			host,
