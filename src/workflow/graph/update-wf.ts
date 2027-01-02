@@ -357,7 +357,7 @@ async function updateSingleWfForHost(
 	// waiting, running, done, failed, and blocked nodes (including member-failure recovery and atomic
 	// combined `target` + `extendCycles` unlocks).
 	if (hasTargetRebind) {
-		return rebindWorkflowNodeForHost(host, hooks, {
+		const out = await rebindWorkflowNodeForHost(host, hooks, {
 			actor,
 			team,
 			wf,
@@ -368,6 +368,13 @@ async function updateSingleWfForHost(
 			parsedWriteScope,
 			options,
 		});
+		if (out.ok && !host.stopped && !host.closing && !host.isPaused) {
+			const sweepNotes = await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[]);
+			if (sweepNotes.length > 0) {
+				out.message = `${out.message}\n${sweepNotes.join("\n")}`;
+			}
+		}
+		return out;
 	}
 
 	const loopBlockedByNode = new Map<string, GraphEdge[]>();

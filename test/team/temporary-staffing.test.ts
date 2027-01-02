@@ -1489,4 +1489,70 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(noFalseState?.scope).not.toContain("span:high");
 		expect(noFalseState?.state).not.toContain("Before dispatch");
 	});
+
+	it("auto-releases a Round-1 temporary reviewer immediately when Round-2 rework replaces them with a different reviewer", async () => {
+		const dir = freshGitRepo("temp-rework-replaced-reviewer");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "w_perm", codename: "Ada", role: "worker", department: "" },
+			{ name: "rev_r1", codename: "Quinta", role: "reviewer", department: "", temporary: true },
+			{ name: "rev_r2", codename: "Tycho", role: "reviewer", department: "", temporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		let blockRound2 = false;
+		rt.pool.runTask = async (member: string, _prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
+			if (member === "w_perm" && !blockRound2) {
+				writeFileSync(join(rt.worktrees.boundDirOf("w_perm") ?? dir, "app.ts"), "export const v = 2;\n", "utf8");
+			}
+			const open = rt.assignedTasksOf(member).find((t) => !t.reportedDone);
+			if (open && !(blockRound2 && member === "rev_r2")) {
+				await rt.handleMemberRpc(member, {
+					kind: "deliver",
+					requestId: `del-${member}-${open.taskId}`,
+					generation: 1,
+					taskId: open.taskId,
+					fields: { summary: `${member} done` },
+					...(member.startsWith("rev_") ? { verdict: "pass" } : {}),
+				});
+			}
+			if (blockRound2 && member === "rev_r2") {
+				return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+					if (signal?.aborted) resolve({ status: "failed", text: "aborted" });
+					else signal?.addEventListener("abort", () => resolve({ status: "failed", text: "aborted" }), { once: true });
+				});
+			}
+			return { status: "done" as const, text: "done" };
+		};
+
+		const created = await rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w_perm", goal: "Edit app.ts", writeScope: ["app.ts"] },
+				review: { target: "rev_r1", goal: "Review Round 1", readOnly: true },
+			},
+			edges: ["fix -> review"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await rt.settlePending(5_000);
+
+		// While wfId sits in `awaiting_settlement` at end of Round 1, `rev_r1` is still targeted on `review` and holds `autoReleasePending: true`.
+		expect(loadTeam(rt.paths).members.rev_r1?.autoReleasePending).toBe(true);
+
+		// Start Round 2 on the same `wfId`, replacing `rev_r1` with `rev_r2` (while Round 2 stays running on `rev_r2`).
+		blockRound2 = true;
+		const reworked = await rt.createWf("boss", {
+			wfId,
+			nodes: {
+				fix: { target: "w_perm", goal: "Refine app.ts", writeScope: ["app.ts"] },
+				review: { target: "rev_r2", goal: "Review Round 2", readOnly: true },
+			},
+			edges: ["fix -> review"],
+		});
+		expect(reworked.ok, reworked.message).toBe(true);
+
+		// `rev_r1` is no longer targeted by any live node in Round 2 and must auto-release immediately instead of leaking!
+		expect(loadTeam(rt.paths).members.rev_r1).toBeUndefined();
+		expect(loadTeam(rt.paths).members.rev_r2).toBeDefined();
+	});
 });

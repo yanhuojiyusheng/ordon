@@ -464,7 +464,7 @@ function workflowBlocksSingleMemberRelease(
 	memberName: string,
 ): boolean {
 	if (wf.owner === memberName) return true;
-	if (wf.contributors.includes(memberName)) return true;
+	if (wf.drainingTasks?.some((d) => d.member === memberName)) return true;
 	const memberPoolName = team.members[memberName]?.pool;
 	const memberPool = memberPoolName ? poolBy(team, memberPoolName) : undefined;
 	const hasOtherLivePoolMember = Boolean(
@@ -559,7 +559,12 @@ export async function autoReleaseTemporaryMemberForHost(
 				note: `[temp hold] Temporary member ${formatMemberRef(member.codename, name)} auto-release deferred because workflows.json is unreadable (${openWorkflowsRes.reason}).`,
 			};
 		}
-		if (openWorkflowsRes.workflows.length > 0) return { released: false };
+		if (openWorkflowsRes.workflows.length > 0) {
+			// Persist a durable hold so that once the open workflow settles, cancels, or re-targets away from this
+			// temporary member in a rework/update_wf round, `sweepDeferredTemporaryReleases` releases them deterministically.
+			setMemberAutoReleasePending(host, hooks, name, true);
+			return { released: false, deferred: true };
+		}
 
 		if (host.isPaused) {
 			// Pause freezes releases: persist the durable hold and let resume's `retryDeferredTemporaryReleases` release it.

@@ -25,6 +25,7 @@ import {
 	compileWorkflowComponents,
 	isWriteNode,
 	nodeRequiresExplicitVerdict,
+	recordNodeAttemptStart,
 	validateNodeId,
 	type CompiledComponent,
 	type GraphNodeInput,
@@ -37,7 +38,7 @@ import {
 	ownWorkflow,
 	readWorkflowLedgerStrict,
 } from "../graph-store.js";
-import { clipText, redactCommandSecrets } from "../report.js";
+import { clipText, makeTaskId, redactCommandSecrets } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "../tasks/dispatch.js";
 import { computeActorReadScope } from "../wf-read-model.js";
@@ -74,7 +75,7 @@ import {
 	workflowHasMutatingRun,
 	workflowNeedsPipelineWorktree,
 } from "./context.js";
-import { executeEffects } from "./effects.js";
+import { executeEffects, flushDeferredPostBinds, type DeferredPostBindEntry } from "./effects.js";
 import {
 	advanceInLock,
 	applyReworkRoundInLock,
@@ -1136,6 +1137,10 @@ export async function createWfForHost(
 			actor,
 			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 		});
+		const tempSweepNotes =
+			!host.stopped && !host.closing && !host.isPaused
+				? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
+				: [];
 		const snap = ownWorkflow(readWorkflowLedgerStrict(host.paths), req.wfId);
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
 		const body = snap ? renderGraph(host, snap, compIsSingle) : `Workflow ${req.wfId} completed immediately.`;
@@ -1146,7 +1151,7 @@ export async function createWfForHost(
 			round: nextRoundResult.round,
 			...(fxOut.warnings.length ? { warnings: fxOut.warnings } : {}),
 			...(fxOut.parallelNotes.length ? { parallelNotes: fxOut.parallelNotes } : {}),
-			message: [header, body, ...fxOut.notes].filter(Boolean).join("\n"),
+			message: [header, body, ...fxOut.notes, ...tempSweepNotes].filter(Boolean).join("\n"),
 		};
 	}
 
@@ -1294,12 +1299,31 @@ export async function createWfForHost(
 		preparedComponents.push({ wfId, wf, fx: newEffects(), compIsSingle });
 	}
 
-	// Commit all independent workflow components in a single atomic `workflows.json` transaction instead of K separate writes.
+	// Commit all independent workflow components (plus pre-bound initial dispatch task IDs when unpaused)
+	// in a single atomic `workflows.json` transaction instead of K separate writes.
+	const prebindActive = !host.isPaused;
 	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
 		for (const item of preparedComponents) {
 			ledger.workflows[item.wfId] = item.wf;
 			advanceInLock(ctx, item.wf, item.fx, true);
+			if (prebindActive) {
+				for (const d of item.fx.dispatch) {
+					const cur = ownNode(item.wf, d.nodeId);
+					if (cur && cur.state === "running" && cur.kind === "agent" && !cur.taskId) {
+						const preId = makeTaskId();
+						cur.taskId = preId;
+						delete cur.pausedDispatch;
+						recordNodeAttemptStart(cur, {
+							taskId: preId,
+							boundTarget: cur.target ?? "",
+							startedAt: now,
+						});
+						cur.updatedAt = now;
+						d.preallocatedTaskId = preId;
+					}
+				}
+			}
 		}
 		if (preparedComponents.length > 0) markDirty();
 	});
@@ -1307,6 +1331,7 @@ export async function createWfForHost(
 		clearAutoReleasePendingForWorkflow(host, item.wf);
 	}
 
+	const sharedHistory = { wfHistoryMap, taskHistoryMap };
 	const fxOutputs: Array<Awaited<ReturnType<typeof executeEffects>>> = new Array(preparedComponents.length);
 	if (preparedComponents.length <= 1) {
 		for (let i = 0; i < preparedComponents.length; i += 1) {
@@ -1314,11 +1339,13 @@ export async function createWfForHost(
 			fxOutputs[i] = await executeEffects(host, hooks, item.wfId, item.fx, {
 				inline: true,
 				actor,
+				sharedHistory,
 				...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 			});
 		}
 	} else {
 		const COMPONENT_DISPATCH_CONCURRENCY = 8;
+		const batchPostBinds: DeferredPostBindEntry[] = [];
 		let nextCompIdx = 0;
 		const workerCount = Math.min(COMPONENT_DISPATCH_CONCURRENCY, preparedComponents.length);
 		await Promise.all(
@@ -1330,11 +1357,18 @@ export async function createWfForHost(
 					fxOutputs[idx] = await executeEffects(host, hooks, item.wfId, item.fx, {
 						inline: true,
 						actor,
+						sharedHistory,
+						deferredPostBinds: batchPostBinds,
+						deferOnChange: true,
 						...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 					});
 				}
 			}),
 		);
+		if (batchPostBinds.length > 0) {
+			await flushDeferredPostBinds(host, batchPostBinds);
+		}
+		hooks.onChange();
 	}
 
 	const finalLedger = readWorkflowLedgerStrict(host.paths);

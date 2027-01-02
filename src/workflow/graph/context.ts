@@ -2178,6 +2178,28 @@ export function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowR
 		add(n.assignedMember);
 		if (n.kind === "agent") add(n.target);
 	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			add(ns.assignedMember);
+			add(ns.target);
+		}
+	}
+	return [...names];
+}
+
+/** Active members currently bound or targeted in `wf.nodes` / `wf.drainingTasks` (excludes replaced prior-round `contributors`). */
+export function workflowActiveTargetMembers(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
+	const team = host.reload();
+	const names = new Set<string>();
+	const add = (candidate: string | undefined): void => {
+		if (!candidate || candidate === "boss") return;
+		if (team.members[candidate]) names.add(candidate);
+	};
+	for (const d of wf.drainingTasks ?? []) add(d.member);
+	for (const n of Object.values(wf.nodes)) {
+		add(n.assignedMember);
+		if (n.kind === "agent") add(n.target);
+	}
 	return [...names];
 }
 
@@ -2196,7 +2218,7 @@ export function workflowParticipantPools(host: RuntimeHost, wf: GraphWorkflowRec
 }
 
 export function clearAutoReleasePendingForWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord): void {
-	for (const memberName of workflowParticipantMembers(host, wf)) {
+	for (const memberName of workflowActiveTargetMembers(host, wf)) {
 		host.clearAutoReleasePending(memberName);
 	}
 }
