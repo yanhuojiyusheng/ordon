@@ -76,7 +76,7 @@ export interface LateDrainFeedbackEffect {
 
 /** Side effects collected under the ledger lock and executed after it is released. */
 export interface Effects {
-	dispatch: Array<{ nodeId: string; feedback?: string }>;
+	dispatch: Array<{ nodeId: string; feedback?: string; preallocatedTaskId?: string }>;
 	runs: Array<{ nodeId: string; triggerSender?: string }>;
 	abortRuns: string[];
 	cancelTasks: Array<{ nodeId: string; taskId: string }>;

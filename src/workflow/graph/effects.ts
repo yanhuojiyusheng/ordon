@@ -19,6 +19,7 @@ import {
 	finalizeNodeAttempt,
 	formatContentRev,
 	isTerminalNodeState,
+	isWorkflowQuiescent,
 	nodeRequiresExplicitVerdict,
 	recordNodeAttemptStart,
 	recordWorkflowContentRevision,
@@ -50,6 +51,7 @@ import {
 	isDepartmentWorktree,
 	isScratchWorktree,
 	isSnapshotWorktree,
+	listIndexedWorktrees,
 	worktreePath,
 	type WorktreeRecord,
 } from "../worktree.js";
@@ -246,7 +248,7 @@ async function cleanupWorkflowDrainSnapshots(
 		}
 		return;
 	}
-	for (const rec of host.worktrees.worktreeList()) {
+	for (const rec of listIndexedWorktrees(host.cwd, host.paths.teamName)) {
 		if (isSnapshotWorktree(rec) && !rec.snapshotMeta && rec.ownerTaskId === wfId) {
 			await host.settleWorktree(rec.taskId, "drop", { force: true }).catch(() => {});
 		}
@@ -453,6 +455,33 @@ function deferAgentDispatchForPause(
 	}
 }
 
+export interface DeferredPostBindEntry {
+	applyInLock: (ledger: ReturnType<typeof readWorkflowLedgerStrict>) => boolean;
+	onUnbound: () => Promise<void>;
+}
+
+export function flushDeferredPostBinds(
+	host: RuntimeHost,
+	entries: readonly DeferredPostBindEntry[],
+): Promise<void> {
+	if (entries.length === 0) return Promise.resolve();
+	const unbound: DeferredPostBindEntry[] = [];
+	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		let anyBound = false;
+		for (const entry of entries) {
+			if (entry.applyInLock(ledger)) anyBound = true;
+			else unbound.push(entry);
+		}
+		if (anyBound) markDirty();
+	});
+	if (unbound.length === 0) return Promise.resolve();
+	return (async () => {
+		for (const entry of unbound) {
+			await entry.onUnbound();
+		}
+	})();
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -462,6 +491,11 @@ async function dispatchAgent(
 		actor?: string;
 		actorGeneration?: number;
 		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+		sharedHistory?: {
+			wfHistoryMap: ReturnType<typeof buildWfHistoryMap>;
+			taskHistoryMap: ReturnType<typeof buildTaskHistoryMap>;
+		};
+		deferredPostBinds?: DeferredPostBindEntry[];
 	},
 ): Promise<{
 	failure?: { nodeId: string; reason: string };
@@ -488,33 +522,38 @@ async function dispatchAgent(
 		} else {
 			// Real worktree allocation failure (dirty/unreachable dept branch, etc.) -> fail-closed!
 			const reason = `failed to allocate pipeline worktree for "${node.id}": ${ensured.message}`;
-			return markNodeBlocked(host, wfId, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
+			return markNodeBlocked(host, wfId, node.id, reason, item.preallocatedTaskId)
+				? { failure: { nodeId: node.id, reason } }
+				: {};
 		}
 	}
 
-	const wfHistoryMap = buildWfHistoryMap(host);
-	const taskHistoryMap = buildTaskHistoryMap(host);
+	const wfHistoryMap = options?.sharedHistory?.wfHistoryMap ?? buildWfHistoryMap(host);
+	const taskHistoryMap = options?.sharedHistory?.taskHistoryMap ?? buildTaskHistoryMap(host);
 	const pipe = buildUpstreamPipeBlock(host, wf, node, wfHistoryMap, taskHistoryMap);
 
-	const preallocatedTaskId = makeTaskId();
-	const preBound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const liveWf = ownWorkflow(ledger, wfId);
-		const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
-		if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
-		if (cur.taskId && cur.taskId !== preallocatedTaskId) return false;
-		const now = Date.now();
-		cur.taskId = preallocatedTaskId;
-		delete cur.pausedDispatch;
-		recordNodeAttemptStart(cur, {
-			taskId: preallocatedTaskId,
-			boundTarget: cur.target ?? "",
-			startedAt: now,
+	const alreadyPreBound = Boolean(item.preallocatedTaskId && node.taskId === item.preallocatedTaskId);
+	const preallocatedTaskId = item.preallocatedTaskId ?? makeTaskId();
+	if (!alreadyPreBound) {
+		const preBound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, wfId);
+			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+			if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+			if (cur.taskId && cur.taskId !== preallocatedTaskId) return false;
+			const now = Date.now();
+			cur.taskId = preallocatedTaskId;
+			delete cur.pausedDispatch;
+			recordNodeAttemptStart(cur, {
+				taskId: preallocatedTaskId,
+				boundTarget: cur.target ?? "",
+				startedAt: now,
+			});
+			cur.updatedAt = now;
+			markDirty();
+			return true;
 		});
-		cur.updatedAt = now;
-		markDirty();
-		return true;
-	});
-	if (!preBound) return {};
+		if (!preBound) return {};
+	}
 
 	try {
 		const files = [...(node.files ?? [])];
@@ -630,7 +669,7 @@ async function dispatchAgent(
 			(node.readOnly === true && workflowHasMutableContent(refreshedWf)
 				? sampleWorkflowLiveDigest(host, refreshedWf)
 				: undefined);
-		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const applyPostBindInLock = (ledger: ReturnType<typeof readWorkflowLedgerStrict>): boolean => {
 			const liveWf = ownWorkflow(ledger, wfId);
 			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
 			if (
@@ -670,13 +709,27 @@ async function dispatchAgent(
 				}
 			}
 			cur.updatedAt = Date.now();
-			markDirty();
 			return true;
-		});
-		if (!bound) {
+		};
+		const cleanupUnbound = async (): Promise<void> => {
 			await cancelStrandedDispatchTask(host, hooks, wf, node.id, res.taskId);
 			if (pinnedSnapshot) {
 				await cleanupWorkflowDrainSnapshots(host, wfId, [pinnedSnapshot.record.taskId]);
+			}
+		};
+		if (options?.deferredPostBinds) {
+			options.deferredPostBinds.push({
+				applyInLock: applyPostBindInLock,
+				onUnbound: cleanupUnbound,
+			});
+		} else {
+			const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const ok = applyPostBindInLock(ledger);
+				if (ok) markDirty();
+				return ok;
+			});
+			if (!bound) {
+				await cleanupUnbound();
 			}
 		}
 		return {
@@ -1231,6 +1284,12 @@ export async function executeEffects(
 		actor?: string;
 		actorGeneration?: number;
 		vizSource?: { from: string; fromLabel: string; summaryPrefix?: string };
+		sharedHistory?: {
+			wfHistoryMap: ReturnType<typeof buildWfHistoryMap>;
+			taskHistoryMap: ReturnType<typeof buildTaskHistoryMap>;
+		};
+		deferredPostBinds?: DeferredPostBindEntry[];
+		deferOnChange?: boolean;
 	} = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[]; dispatchedCount: number }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
@@ -1324,6 +1383,10 @@ export async function executeEffects(
 		} else {
 			const DISPATCH_BATCH_CONCURRENCY = 8;
 			const dispatchedResults: Array<Awaited<ReturnType<typeof dispatchAgent>>> = new Array(fx.dispatch.length);
+			const localPostBinds = options.deferredPostBinds ? undefined : ([] as DeferredPostBindEntry[]);
+			const batchDispatchOptions = localPostBinds
+				? { ...options, deferredPostBinds: localPostBinds }
+				: options;
 			let nextIdx = 0;
 			const workerCount = Math.min(DISPATCH_BATCH_CONCURRENCY, fx.dispatch.length);
 			await Promise.all(
@@ -1331,10 +1394,13 @@ export async function executeEffects(
 					while (nextIdx < fx.dispatch.length) {
 						const idx = nextIdx;
 						nextIdx += 1;
-						dispatchedResults[idx] = await dispatchAgent(host, hooks, wfId, fx.dispatch[idx]!, options);
+						dispatchedResults[idx] = await dispatchAgent(host, hooks, wfId, fx.dispatch[idx]!, batchDispatchOptions);
 					}
 				}),
 			);
+			if (localPostBinds && localPostBinds.length > 0) {
+				await flushDeferredPostBinds(host, localPostBinds);
+			}
 			for (const dispatched of dispatchedResults) {
 				if (!dispatched) continue;
 				if (dispatched.failure) blocked.push(dispatched.failure);
@@ -1507,7 +1573,7 @@ export async function executeEffects(
 			});
 		}
 	}
-	hooks.onChange();
+	if (!options.deferOnChange) hooks.onChange();
 	return { notes: inlineNotes, warnings, parallelNotes, dispatchedCount };
 }
 
@@ -1535,6 +1601,7 @@ export function settleQuiescence(
 	const preLedger = readWorkflowLedgerStrict(host.paths);
 	const preWf = ownWorkflow(preLedger, wfId);
 	if (!preWf || preWf.status !== "running") return {};
+	if (freshBlocked.length === 0 && !isWorkflowQuiescent(preWf)) return {};
 	const hasUnresolvedExternal = preWf.edges.some(
 		(e) => !ownNode(preWf, e.from) && (ownEdgeStateOf(preWf, e.id)?.token ?? "none") === "none",
 	);

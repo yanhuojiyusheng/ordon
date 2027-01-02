@@ -1418,11 +1418,14 @@ export class PauseController {
 	pausedTarget(name: string, tasks?: readonly StoredTask[]): boolean {
 		if (this.hasPausedTask(name, tasks)) return true;
 		const member = this.host.team.members[name];
-		if (!member || this.host.tracker.get(name)?.state !== "interrupted") return false;
+		if (!member) return false;
 		const generation = member.generation ?? 1;
-		if (this.pausedTalkMembers.includes(name)) return true;
-		if (this.retryMembers.get(name) === generation) return true;
-		return this.pausedTasks.some((task) => task.target === name && (task.generation ?? 1) === generation);
+		const hasInMemoryPause =
+			this.pausedTalkMembers.includes(name) ||
+			this.retryMembers.get(name) === generation ||
+			this.pausedTasks.some((task) => task.target === name && (task.generation ?? 1) === generation);
+		if (!hasInMemoryPause) return false;
+		return this.host.tracker.get(name)?.state === "interrupted";
 	}
 
 	lockPausedSessions(tasks: readonly StoredTask[]): () => void {

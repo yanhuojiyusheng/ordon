@@ -37,6 +37,7 @@ import {
 	type TaskDependency,
 	type TaskDispatchSpec,
 } from "../task-deps.js";
+import { readTasks, type StoredTask } from "../task-journal.js";
 import { bumpTaskStateRevision, readTaskLedger } from "../task-store.js";
 import {
 	buildPoolSnapshot,
@@ -240,23 +241,31 @@ export function resolveDefaultWorkerPoolContextMode(
 export function isPoolMemberIdle(
 	host: RuntimeHost,
 	memberName: string,
-	options: { excludeTargets?: readonly string[] } = {},
+	options: {
+		excludeTargets?: readonly string[];
+		busyTargets?: ReadonlySet<string>;
+		journalTasks?: readonly StoredTask[];
+	} = {},
 ): boolean {
 	if (options.excludeTargets?.includes(memberName)) return false;
 	if (host.stoppingMembers.has(memberName)) return false;
 	const member = host.team.members[memberName];
 	if (!member || member.sessionFileUnavailable) return false;
-	if (host.pausedTarget(memberName)) return false;
+	if (options.busyTargets) {
+		if (options.busyTargets.has(memberName)) return false;
+	} else {
+		for (const job of host.pending.values()) {
+			if (job.target === memberName) return false;
+		}
+		for (const rec of host.assignedTasks.values()) {
+			if (rec.target !== memberName) continue;
+			if (rec.waitingDependency || rec.waitingPool) continue;
+			if ((rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true) return false;
+		}
+	}
+	if (host.pausedTarget(memberName, options.journalTasks)) return false;
 	const trackerState = host.tracker.get(memberName)?.state;
 	if (trackerState === "running" || trackerState === "waiting" || trackerState === "stuck") return false;
-	for (const job of host.pending.values()) {
-		if (job.target === memberName) return false;
-	}
-	for (const rec of host.assignedTasks.values()) {
-		if (rec.target !== memberName) continue;
-		if (rec.waitingDependency || rec.waitingPool) continue;
-		if ((rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true) return false;
-	}
 	// Note: do NOT reject solely on `host.taskQueues.has(memberName)` once `pending`, `assignedTasks`, and `tracker`
 	// are all clear — the just-settled task's post-settlement tail still holds `taskQueues` while emitting its
 	// completion notification, and `queueTaskForHost` safely chains the newly claimed task behind that tail so pool
@@ -295,9 +304,48 @@ export function pickBestIdlePoolMember(
 		excludeTargets?: readonly string[];
 	} = {},
 ): string | undefined {
-	const candidates = pool.members.filter((m) => isPoolMemberIdle(host, m, { excludeTargets: options.excludeTargets }));
-	if (candidates.length === 0) return undefined;
-	if (candidates.length === 1) return candidates[0];
+	if (pool.members.length === 0) return undefined;
+	const excludeSet = options.excludeTargets?.length ? new Set(options.excludeTargets) : undefined;
+	const busyTargets = new Set<string>();
+	for (const job of host.pending.values()) {
+		busyTargets.add(job.target);
+	}
+	for (const rec of host.assignedTasks.values()) {
+		if (rec.waitingDependency || rec.waitingPool) continue;
+		if ((rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true) {
+			busyTargets.add(rec.target);
+		}
+	}
+	let journalTasks: readonly StoredTask[] | undefined;
+	const getJournalTasks = (): readonly StoredTask[] => {
+		if (journalTasks === undefined) {
+			try {
+				journalTasks = readTasks(host.paths);
+			} catch (error) {
+				host.options.onWarning?.(
+					`Task ledger unreadable; treating it as no formal tasks: ${(error as Error).message}`,
+				);
+				journalTasks = [];
+			}
+		}
+		return journalTasks;
+	};
+
+	const idleCandidates: Array<{ name: string; lastEventAt: number }> = [];
+	for (const memberName of pool.members) {
+		if (excludeSet?.has(memberName)) continue;
+		if (busyTargets.has(memberName)) continue;
+		if (host.stoppingMembers.has(memberName)) continue;
+		const member = host.team.members[memberName];
+		if (!member || member.sessionFileUnavailable) continue;
+		if (host.pausedTarget(memberName, getJournalTasks())) continue;
+		const status = host.tracker.get(memberName);
+		const trackerState = status?.state;
+		if (trackerState === "running" || trackerState === "waiting" || trackerState === "stuck") continue;
+		idleCandidates.push({ name: memberName, lastEventAt: status?.lastEventAt ?? 0 });
+	}
+	if (idleCandidates.length === 0) return undefined;
+	if (idleCandidates.length === 1) return idleCandidates[0]!.name;
 
 	let modules = extractModulesFromPaths(scopePathsOf(options.files, options.writeScope));
 	if (modules.length === 0 && options.goal) {
@@ -319,15 +367,31 @@ export function pickBestIdlePoolMember(
 		return scoreModuleFamiliarity(p?.modules, modules);
 	};
 
-	candidates.sort((a, b) => {
-		const famDiff = familiarityOf(b) - familiarityOf(a);
-		if (famDiff !== 0) return famDiff;
-		const lastA = host.tracker.get(a)?.lastEventAt ?? 0;
-		const lastB = host.tracker.get(b)?.lastEventAt ?? 0;
-		if (lastA !== lastB) return lastA - lastB;
-		return a.localeCompare(b);
-	});
-	return candidates[0];
+	let best = idleCandidates[0]!;
+	let bestFam = familiarityOf(best.name);
+	for (let i = 1; i < idleCandidates.length; i += 1) {
+		const cur = idleCandidates[i]!;
+		const curFam = familiarityOf(cur.name);
+		if (curFam !== bestFam) {
+			if (curFam > bestFam) {
+				best = cur;
+				bestFam = curFam;
+			}
+			continue;
+		}
+		if (cur.lastEventAt !== best.lastEventAt) {
+			if (cur.lastEventAt < best.lastEventAt) {
+				best = cur;
+				bestFam = curFam;
+			}
+			continue;
+		}
+		if (cur.name.localeCompare(best.name) < 0) {
+			best = cur;
+			bestFam = curFam;
+		}
+	}
+	return best.name;
 }
 
 /** Resolve caller's owning scope department (`""` for boss, manager's department for a sitting manager). */

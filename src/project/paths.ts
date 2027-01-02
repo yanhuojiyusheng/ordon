@@ -1037,6 +1037,136 @@ function tryFastMemberDir(
 	return resolved.dir;
 }
 
+interface ConflictFreeRosterCacheEntry {
+	stamp: string;
+	conflictFree: boolean;
+	owners: SessionOwners;
+	orderedParts: Array<{
+		name: string;
+		generation: number;
+		safeName: string;
+		safeDept: string;
+		safeRole: string;
+		safeCodename: string;
+	}>;
+	verifiedByMemberGen: Map<string, { targetPrimary: string; targetSessionFile: string } | null>;
+}
+
+const MAX_CONFLICT_FREE_ROSTER_CACHE = 16;
+const conflictFreeRosterCache = new Map<string, ConflictFreeRosterCacheEntry>();
+
+function regularTeamFileStamp(teamFile: string): string | undefined {
+	try {
+		const st = lstatSync(teamFile, { bigint: true });
+		if (!st.isFile() || st.size <= 0n) return undefined;
+		return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+	} catch {
+		return undefined;
+	}
+}
+
+function lookupCachedConflictFreePrimary(
+	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
+	baseRoot: string,
+	name: string,
+	generation: number,
+):
+	| { hit: true; verified: { targetPrimary: string; targetSessionFile: string } }
+	| { hit: false; rawRoster: RawRoster | undefined; rawRosterLoaded: boolean } {
+	const teamFile = join(baseRoot, "team.json");
+	const beforeStamp = regularTeamFileStamp(teamFile);
+	if (beforeStamp === undefined) {
+		conflictFreeRosterCache.delete(teamFile);
+		return { hit: false, rawRoster: undefined, rawRosterLoaded: false };
+	}
+	let entry = conflictFreeRosterCache.get(teamFile);
+	let loadedRawRoster: RawRoster | undefined;
+	let hasLoadedRawRoster = false;
+	if (!entry || entry.stamp !== beforeStamp) {
+		loadedRawRoster = readRecordedRoster(paths);
+		hasLoadedRawRoster = true;
+		const afterStamp = regularTeamFileStamp(teamFile);
+		if (!loadedRawRoster || afterStamp !== beforeStamp) {
+			conflictFreeRosterCache.delete(teamFile);
+			return { hit: false, rawRoster: loadedRawRoster, rawRosterLoaded: true };
+		}
+		const primaries = new Set<string>();
+		const orderedParts: ConflictFreeRosterCacheEntry["orderedParts"] = [];
+		let conflictFree = true;
+		for (const member of loadedRawRoster.ordered) {
+			const meta = member.department || member.role ? { department: member.department, role: member.role } : undefined;
+			const memberGen = member.generation ?? 1;
+			const primary = memberDirName(member.name, memberGen, member.codename, meta);
+			if (recordedMemberDirName(member.sessionFile || undefined) !== primary || primaries.has(primary)) {
+				conflictFree = false;
+				break;
+			}
+			primaries.add(primary);
+			const { safeName, safeDept, safeRole, safeCodename } = memberDirParts(member.name, member.codename, meta);
+			orderedParts.push({
+				name: member.name,
+				generation: memberGen,
+				safeName,
+				safeDept,
+				safeRole,
+				safeCodename,
+			});
+		}
+		entry = {
+			stamp: beforeStamp,
+			conflictFree,
+			owners: loadedRawRoster.owners,
+			orderedParts,
+			verifiedByMemberGen: new Map(),
+		};
+		conflictFreeRosterCache.delete(teamFile);
+		conflictFreeRosterCache.set(teamFile, entry);
+		while (conflictFreeRosterCache.size > MAX_CONFLICT_FREE_ROSTER_CACHE) {
+			const oldest = conflictFreeRosterCache.keys().next().value;
+			if (oldest === undefined) break;
+			conflictFreeRosterCache.delete(oldest);
+		}
+	}
+	if (!entry.conflictFree) {
+		return { hit: false, rawRoster: loadedRawRoster, rawRosterLoaded: hasLoadedRawRoster };
+	}
+	const cacheKey = `${name}\0${generation}`;
+	if (!entry.verifiedByMemberGen.has(cacheKey)) {
+		const target = findRecordedTarget(entry.owners, name, generation);
+		let verified: { targetPrimary: string; targetSessionFile: string } | null = null;
+		if (target) {
+			const targetMeta =
+				target.department || target.role ? { department: target.department, role: target.role } : undefined;
+			const targetGen = target.generation ?? 1;
+			const targetPrimary = memberDirName(target.name, targetGen, target.codename, targetMeta);
+			if (
+				recordedMemberDirName(target.sessionFile || undefined) === targetPrimary &&
+				!retiredDirOwnedBeforeHire(entry.owners, name, targetPrimary, generation, target.codename, targetMeta)
+			) {
+				let claimedByOther = false;
+				for (const other of entry.orderedParts) {
+					if (other.name === name) continue;
+					const build = (suffix: string) =>
+						buildMemberDirName(other.safeName, other.safeDept, other.safeRole, other.safeCodename, suffix);
+					if (matchesGeneratedMemberDir(build, other.generation, targetPrimary)) {
+						claimedByOther = true;
+						break;
+					}
+				}
+				if (!claimedByOther && target.sessionFile) {
+					verified = { targetPrimary, targetSessionFile: target.sessionFile };
+				}
+			}
+		}
+		entry.verifiedByMemberGen.set(cacheKey, verified);
+	}
+	const verified = entry.verifiedByMemberGen.get(cacheKey);
+	if (!verified) {
+		return { hit: false, rawRoster: loadedRawRoster, rawRosterLoaded: hasLoadedRawRoster };
+	}
+	return { hit: true, verified };
+}
+
 /** Per-member directory path (`members/<dir>`), honoring a recorded `sessionFile` directory (including `<codename>-<name>` and collision-disambiguated dirs) when supplied or persisted in `team.json`. */
 export function memberDir(
 	paths: Pick<OrdonPaths, "members"> & Partial<Pick<OrdonPaths, "root">>,
@@ -1049,7 +1179,22 @@ export function memberDir(
 	const containment = createMembershipContainment({ root: baseRoot, members: membersRoot });
 	const resolveInside = (candidate: string | undefined): string | undefined =>
 		resolveRecordedDirInside(baseRoot, membersRoot, name, generation, candidate)?.dir;
-	const rawRoster = readRecordedRoster(paths);
+	const cachedFast = lookupCachedConflictFreePrimary(paths, baseRoot, name, generation);
+	if (cachedFast.hit) {
+		const candidate = recordedSessionFile || cachedFast.verified.targetSessionFile;
+		const resolved = candidate ? resolveRecordedDirInside(baseRoot, membersRoot, name, generation, candidate) : undefined;
+		if (
+			resolved &&
+			resolved.dirName === cachedFast.verified.targetPrimary &&
+			pathWithinMembersWith({ root: baseRoot, members: membersRoot }, candidate, containment)
+		) {
+			if (!pathWithinMembersWith({ root: baseRoot, members: membersRoot }, resolved.dir, containment)) {
+				throw new MemberPathEscapeError(name, resolved.dir, membersRoot, "member directory");
+			}
+			return resolved.dir;
+		}
+	}
+	const rawRoster = !cachedFast.hit && cachedFast.rawRosterLoaded ? cachedFast.rawRoster : readRecordedRoster(paths);
 	if (rawRoster) {
 		const fastDir = tryFastMemberDir(paths, rawRoster, name, generation, recordedSessionFile, containment);
 		if (fastDir !== undefined) {
