@@ -266,7 +266,14 @@ function gitQuick(dir: string, args: string[]): { ok: boolean; stdout: string } 
 export function captureBgGitSnapshot(dir: string): BgGitSnapshot {
 	if (!dir || !existsSync(dir)) return { isGit: false };
 	const res = gitQuick(dir, ["status", "--porcelain=v2", "--branch", "-uall", "--", ...PROJECT_PATHS]);
-	if (!res.ok) return { isGit: false };
+	if (!res.ok) {
+		const full = gitQuick(dir, ["rev-parse", "HEAD"]);
+		if (!full.ok || !full.stdout.trim()) return { isGit: false };
+		const fullCommit = full.stdout.trim();
+		const branchRes = gitQuick(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+		const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : "HEAD";
+		return { isGit: true, branch, commit: fullCommit.slice(0, 8), fullCommit };
+	}
 	let fullCommit = "";
 	let branch = "HEAD";
 	let dirty = false;
