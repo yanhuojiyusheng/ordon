@@ -928,8 +928,43 @@ function isCookieFlag(flag: string): boolean {
 	return flag.replace(/^--?/, "").toLowerCase() === "cookie";
 }
 
+const MAX_REDACT_CACHE_ENTRIES = 2_048;
+const MAX_REDACT_CACHE_CHARS = 16_384;
+const redactSecretsCache = new Map<string, string>();
+
+function rememberRedactedSecret(key: string, value: string): void {
+	if (!key || key.length > MAX_REDACT_CACHE_CHARS) return;
+	redactSecretsCache.delete(key);
+	redactSecretsCache.set(key, value);
+	while (redactSecretsCache.size > MAX_REDACT_CACHE_ENTRIES) {
+		const oldest = redactSecretsCache.keys().next().value;
+		if (oldest === undefined) break;
+		redactSecretsCache.delete(oldest);
+	}
+}
+
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
+	if (!text) return text;
+	if (text.length <= MAX_REDACT_CACHE_CHARS) {
+		const cached = redactSecretsCache.get(text);
+		if (cached !== undefined) {
+			redactSecretsCache.delete(text);
+			redactSecretsCache.set(text, cached);
+			return cached;
+		}
+	}
+	const redacted = redactCommandSecretsUncached(text);
+	if (text.length <= MAX_REDACT_CACHE_CHARS) {
+		rememberRedactedSecret(text, redacted);
+		if (redacted !== text && redacted.length <= MAX_REDACT_CACHE_CHARS) {
+			rememberRedactedSecret(redacted, redacted);
+		}
+	}
+	return redacted;
+}
+
+function redactCommandSecretsUncached(text: string): string {
 	const withHeaders = redactPemPrivateKeys(text)
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";

@@ -1,7 +1,14 @@
 import { writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { readDiskWorkflows } from "../../src/rack/member-tasks.ts";
-import { readWorkflowLedger, WorkflowLedgerCorruptError } from "../../src/workflow/graph-store.ts";
+import {
+	mutateWorkflowLedger,
+	readWorkflowLedger,
+	readWorkflowLedgerStrict,
+	WorkflowLedgerCorruptError,
+} from "../../src/workflow/graph-store.ts";
+import { redactCommandSecrets } from "../../src/workflow/report.ts";
+import { redactTaskText } from "../../src/workflow/task-store.ts";
 import { OrdonRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 
@@ -157,4 +164,64 @@ it("workflow ledger still rejects structurally corrupt workflows with WorkflowLe
 	});
 	writeFileSync(fixture.paths.workflows, JSON.stringify({ version: 3, workflows: { "wf-sanitize": wf } }), "utf8");
 	expect(() => readWorkflowLedger(fixture.paths, { strict: true })).toThrow(WorkflowLedgerCorruptError);
+});
+
+it("stat-validated workflow ledger caches preserve null-prototype maps, isolate caller mutations, invalidate on external edits, and memoize M13 redaction safely", () => {
+	const fixture = freshProject("wf-ledger-cache-");
+	const ctorKey: string = "constructor";
+	const protoKey: string = "prototype";
+	const notes = Object.create(null) as Record<string, string[]>;
+	notes[ctorKey] = ["keep constructor member note; token=ghp_1234567890abcdef1234567890abcdef1234"];
+	const routes = Object.create(null) as Record<string, string>;
+	routes[protoKey] = "worker-a";
+
+	mutateWorkflowLedger(fixture.paths, (ledger, markDirty) => {
+		ledger.workflows["wf-cache"] = workflowRecord({
+			id: "wf-cache",
+			notes,
+			poolRoutes: routes,
+		}) as unknown as (typeof ledger.workflows)[string];
+		markDirty();
+	});
+
+	// 1) Cache hit preserves null-prototype maps & M13 redaction across both Host and Rack readers.
+	const firstRead = readWorkflowLedgerStrict(fixture.paths);
+	expect(Object.getPrototypeOf(firstRead.workflows)).toBeNull();
+	expect(Object.getPrototypeOf(firstRead.workflows["wf-cache"]?.notes)).toBeNull();
+	expect(Object.getPrototypeOf(firstRead.workflows["wf-cache"]?.poolRoutes)).toBeNull();
+	expect(firstRead.workflows["wf-cache"]?.notes?.[ctorKey]?.[0]).toContain("[REDACTED]");
+	expect(firstRead.workflows["wf-cache"]?.poolRoutes?.[protoKey]).toBe("worker-a");
+
+	// Mutating the returned object in memory MUST NOT poison subsequent cached reads.
+	firstRead.workflows["wf-cache"]!.name = "mutated-in-caller-memory";
+	firstRead.workflows["wf-cache"]!.notes![ctorKey]![0] = "poisoned";
+	const secondRead = readWorkflowLedgerStrict(fixture.paths);
+	expect(secondRead.workflows["wf-cache"]?.name).not.toBe("mutated-in-caller-memory");
+	expect(secondRead.workflows["wf-cache"]?.notes?.[ctorKey]?.[0]).not.toBe("poisoned");
+
+	const rackFirst = readDiskWorkflows(fixture.paths.root);
+	expect(Object.getPrototypeOf(rackFirst["wf-cache"]?.notes)).toBeNull();
+	rackFirst["wf-cache"]!.name = "mutated-in-rack-caller";
+	const rackSecond = readDiskWorkflows(fixture.paths.root);
+	expect(rackSecond["wf-cache"]?.name).not.toBe("mutated-in-rack-caller");
+
+	// 2) Truncating to 0 bytes externally must invalidate both caches immediately and fail closed.
+	writeFileSync(fixture.paths.workflows, "", "utf8");
+	expect(() => readWorkflowLedgerStrict(fixture.paths)).toThrow(WorkflowLedgerCorruptError);
+	expect(readDiskWorkflows(fixture.paths.root)).toEqual({});
+
+	// 3) Memoized M13 redaction returns identical output on misses and hits.
+	const secretLine = "curl -H 'Authorization: Bearer sk-secret-9999999999' https://user:hunter2@api.example.com/v1";
+	const taskBody = `${secretLine}\n- files: src/workflow/graph-store.ts\n- writeScope: src/workflow/token=root/a.ts`;
+	const expectedCmd = redactCommandSecrets(secretLine);
+	expect(expectedCmd).not.toContain("sk-secret");
+	expect(expectedCmd).not.toContain("hunter2");
+	expect(redactCommandSecrets(secretLine)).toBe(expectedCmd);
+	expect(redactCommandSecrets(expectedCmd)).toBe(expectedCmd);
+
+	const expectedBody = redactTaskText(taskBody);
+	expect(expectedBody).not.toContain("hunter2");
+	expect(expectedBody).toContain("- writeScope: src/workflow/token=root/a.ts");
+	expect(redactTaskText(taskBody)).toBe(expectedBody);
+	expect(redactTaskText(expectedBody)).toBe(expectedBody);
 });

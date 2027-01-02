@@ -7,7 +7,7 @@
  * predate the unified `wf-*` pipeline model and are dropped cleanly on load.
  */
 
-import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { pickLang, type OrdonLanguage } from "../i18n/index.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
@@ -328,6 +328,46 @@ function sanitizeLoadedLedger(raw: unknown, filePath: string): GraphWorkflowLedg
 
 const readFaults = new Map<string, WorkflowLedgerCorruptError>();
 const reportedFaultKeys = new Map<string, string>();
+const WORKFLOW_LEDGER_CACHE_LIMIT = 16;
+const workflowLedgerReadCache = new Map<string, { stamp: string; ledger: GraphWorkflowLedger }>();
+
+/** Deep-clone a JSON/ledger value while preserving `Object.create(null)` prototype-less dictionaries (`workflows`, `nodes`, `notes`, `poolRoutes`, etc.). */
+function cloneNullProtoDeep<T>(value: T): T {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map((item) => cloneNullProtoDeep(item)) as unknown as T;
+	const proto = Object.getPrototypeOf(value);
+	const out = (proto === null ? Object.create(null) : {}) as Record<string, unknown>;
+	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+		out[k] = cloneNullProtoDeep(v);
+	}
+	return out as T;
+}
+
+function regularLedgerStamp(filePath: string): string | "missing" | undefined {
+	try {
+		const st = lstatSync(filePath, { bigint: true });
+		if (!st.isFile() || st.size <= 0n) return undefined;
+		return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
+		return undefined;
+	}
+}
+
+function rememberWorkflowLedgerCache(filePath: string, stamp: string, ledger: GraphWorkflowLedger): void {
+	workflowLedgerReadCache.delete(filePath);
+	workflowLedgerReadCache.set(filePath, { stamp, ledger: cloneNullProtoDeep(ledger) });
+	while (workflowLedgerReadCache.size > WORKFLOW_LEDGER_CACHE_LIMIT) {
+		const oldest = workflowLedgerReadCache.keys().next().value;
+		if (oldest === undefined) break;
+		workflowLedgerReadCache.delete(oldest);
+	}
+}
+
+/** Clear the process-local stat-validated `workflows.json` read cache (for testing/diagnostics). */
+export function clearWorkflowLedgerCache(): void {
+	workflowLedgerReadCache.clear();
+}
 
 function ledgerStatKey(filePath: string): string {
 	try {
@@ -356,8 +396,20 @@ function reportReadFault(filePath: string, error: WorkflowLedgerCorruptError, on
 }
 
 function readLedgerUnlocked(filePath: string): GraphWorkflowLedger {
+	const beforeStamp = regularLedgerStamp(filePath);
+	if (beforeStamp === "missing") {
+		workflowLedgerReadCache.delete(filePath);
+		return emptyLedger();
+	}
+	if (beforeStamp !== undefined) {
+		const cached = workflowLedgerReadCache.get(filePath);
+		if (cached && cached.stamp === beforeStamp) {
+			return cloneNullProtoDeep(cached.ledger);
+		}
+	}
 	const read = readRegularFileDetailedSync(filePath);
 	if (!read.ok) {
+		workflowLedgerReadCache.delete(filePath);
 		// Missing files and FIFO placeholders both degrade to an empty ledger without blocking.
 		if (read.reason === "missing" || read.reason === "fifo") return emptyLedger();
 		if (read.reason === "error") {
@@ -367,15 +419,28 @@ function readLedgerUnlocked(filePath: string): GraphWorkflowLedger {
 	}
 	const text = read.text;
 	if (text.trim().length === 0) {
+		workflowLedgerReadCache.delete(filePath);
 		throw new WorkflowLedgerCorruptError(filePath, "file exists but is 0 bytes; nothing to parse");
 	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
 	} catch (error) {
+		workflowLedgerReadCache.delete(filePath);
 		throw new WorkflowLedgerCorruptError(filePath, `JSON parse failed: ${(error as Error).message}`);
 	}
-	return sanitizeLoadedLedger(parsed, filePath);
+	const sanitized = sanitizeLoadedLedger(parsed, filePath);
+	if (beforeStamp !== undefined) {
+		const afterStamp = regularLedgerStamp(filePath);
+		if (afterStamp === beforeStamp) {
+			rememberWorkflowLedgerCache(filePath, beforeStamp, sanitized);
+		} else {
+			workflowLedgerReadCache.delete(filePath);
+		}
+	} else {
+		workflowLedgerReadCache.delete(filePath);
+	}
+	return sanitized;
 }
 
 export interface ReadWorkflowLedgerOptions {
@@ -513,6 +578,12 @@ export function mutateWorkflowLedger<T>(
 				clean.workflows[id] = redactWorkflow(wf);
 			}
 			writeJsonAtomic(paths.workflows, clean);
+			const postWriteStamp = regularLedgerStamp(paths.workflows);
+			if (postWriteStamp && postWriteStamp !== "missing") {
+				rememberWorkflowLedgerCache(paths.workflows, postWriteStamp, clean);
+			} else {
+				workflowLedgerReadCache.delete(paths.workflows);
+			}
 		}
 	});
 	return result;

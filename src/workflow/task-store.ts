@@ -1669,8 +1669,32 @@ function isSafePathCredentialAssignment(token: string): boolean {
 	return true;
 }
 
+const MAX_REDACT_TASK_TEXT_CACHE_ENTRIES = 1_024;
+const MAX_REDACT_TASK_TEXT_CHARS = 32_768;
+const redactTaskTextCache = new Map<string, string>();
+
+function rememberRedactedTaskText(key: string, value: string): void {
+	if (!key || key.length > MAX_REDACT_TASK_TEXT_CHARS) return;
+	redactTaskTextCache.delete(key);
+	redactTaskTextCache.set(key, value);
+	while (redactTaskTextCache.size > MAX_REDACT_TASK_TEXT_CACHE_ENTRIES) {
+		const oldest = redactTaskTextCache.keys().next().value;
+		if (oldest === undefined) break;
+		redactTaskTextCache.delete(oldest);
+	}
+}
+
 /** Redact free-text task body lines while preserving only validated `files`/`writeScope` lines in the trailing contract block. */
 export function redactTaskText(text: string): string {
+	if (!text) return text;
+	if (text.length <= MAX_REDACT_TASK_TEXT_CHARS) {
+		const cached = redactTaskTextCache.get(text);
+		if (cached !== undefined) {
+			redactTaskTextCache.delete(text);
+			redactTaskTextCache.set(text, cached);
+			return cached;
+		}
+	}
 	const lines = text.split("\n");
 	const tailStart = trailingContractBlockStart(lines);
 	let changed = false;
@@ -1680,7 +1704,14 @@ export function redactTaskText(text: string): string {
 		if (redacted !== line) changed = true;
 		return redacted;
 	});
-	return changed ? out.join("\n") : text;
+	const result = changed ? out.join("\n") : text;
+	if (text.length <= MAX_REDACT_TASK_TEXT_CHARS) {
+		rememberRedactedTaskText(text, result);
+		if (result !== text && result.length <= MAX_REDACT_TASK_TEXT_CHARS) {
+			rememberRedactedTaskText(result, result);
+		}
+	}
+	return result;
 }
 
 function redactTaskRecordForDisk(rec: UnifiedTaskRecord): UnifiedTaskRecord {

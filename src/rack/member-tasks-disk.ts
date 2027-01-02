@@ -4,7 +4,7 @@
  * Strictly strip-types safe (relative value imports keep the `.ts` suffix; zero heavy dependencies).
  */
 
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
 import { memberDirName, memberPathInside } from "../project/paths.ts";
@@ -1105,33 +1105,75 @@ export type DiskWorkflowLedgerReadResult =
 	| { ok: true; workflows: Record<string, GraphWorkflowRecord> }
 	| { ok: false; path: string; reason: string };
 
-/** Read v3 `workflows.json` directly from disk with explicit corruption/abnormality reporting for member-side `get_wf`. */
+const DISK_WORKFLOWS_CACHE_LIMIT = 16;
+const diskWorkflowsCache = new Map<string, { stamp: string; workflows: Record<string, GraphWorkflowRecord> }>();
+
+function cloneNullProtoWorkflows<T>(value: T): T {
+	if (value === null || typeof value !== "object") return value;
+	if (Array.isArray(value)) return value.map((item) => cloneNullProtoWorkflows(item)) as unknown as T;
+	const proto = Object.getPrototypeOf(value);
+	const out = (proto === null ? Object.create(null) : {}) as Record<string, unknown>;
+	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+		out[k] = cloneNullProtoWorkflows(v);
+	}
+	return out as T;
+}
+
+function regularWorkflowFileStamp(file: string): string | "missing" | undefined {
+	try {
+		const st = lstatSync(file, { bigint: true });
+		if (!st.isFile() || st.size <= 0n) return undefined;
+		return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
+		return undefined;
+	}
+}
+
+/** Read v3 `workflows.json` directly from disk with stat-validated caching and explicit corruption reporting for member-side `get_wf`. */
 export function readDiskWorkflowsDetailed(ordonRoot: string): DiskWorkflowLedgerReadResult {
 	const file = join(ordonRoot, "workflows.json");
+	const beforeStamp = regularWorkflowFileStamp(file);
+	if (beforeStamp === "missing") {
+		diskWorkflowsCache.delete(ordonRoot);
+		return { ok: true, workflows: Object.create(null) as Record<string, GraphWorkflowRecord> };
+	}
+	if (beforeStamp !== undefined) {
+		const hit = diskWorkflowsCache.get(ordonRoot);
+		if (hit && hit.stamp === beforeStamp) {
+			return { ok: true, workflows: cloneNullProtoWorkflows(hit.workflows) };
+		}
+	}
 	const read = readRegularFileDetailedSync(file);
 	if (!read.ok) {
+		diskWorkflowsCache.delete(ordonRoot);
 		if (read.reason === "missing") {
 			return { ok: true, workflows: Object.create(null) as Record<string, GraphWorkflowRecord> };
 		}
 		return { ok: false, path: file, reason: `File read failed: ${describeReadFailure(read)}` };
 	}
 	if (read.text.trim().length === 0) {
+		diskWorkflowsCache.delete(ordonRoot);
 		return { ok: false, path: file, reason: "File exists but is 0 bytes, leaving nothing to parse" };
 	}
 	let raw: unknown;
 	try {
 		raw = JSON.parse(read.text) as unknown;
 	} catch (error) {
+		diskWorkflowsCache.delete(ordonRoot);
 		return { ok: false, path: file, reason: `invalid JSON (${(error as Error).message})` };
 	}
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+		diskWorkflowsCache.delete(ordonRoot);
 		return { ok: false, path: file, reason: "root value is not an object" };
 	}
 	const obj = raw as { version?: unknown; workflows?: unknown };
 	if (obj.version !== 3) {
+		diskWorkflowsCache.delete(ordonRoot);
 		return { ok: false, path: file, reason: `unsupported version (${String(obj.version)})` };
 	}
 	if (!obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) {
+		diskWorkflowsCache.delete(ordonRoot);
 		return { ok: false, path: file, reason: "workflows field is not an object" };
 	}
 	const workflows = obj.workflows as Record<string, unknown>;
@@ -1140,6 +1182,22 @@ export function readDiskWorkflowsDetailed(ordonRoot: string): DiskWorkflowLedger
 		if (!Object.hasOwn(workflows, id) || id === "__proto__" || id === "constructor" || id === "prototype") continue;
 		const sanitized = sanitizeStoredWorkflow(item, id);
 		if (sanitized.ok) out[id] = sanitized.workflow;
+	}
+	if (beforeStamp !== undefined) {
+		const afterStamp = regularWorkflowFileStamp(file);
+		if (afterStamp === beforeStamp) {
+			diskWorkflowsCache.delete(ordonRoot);
+			diskWorkflowsCache.set(ordonRoot, { stamp: beforeStamp, workflows: cloneNullProtoWorkflows(out) });
+			while (diskWorkflowsCache.size > DISK_WORKFLOWS_CACHE_LIMIT) {
+				const oldest = diskWorkflowsCache.keys().next().value;
+				if (oldest === undefined) break;
+				diskWorkflowsCache.delete(oldest);
+			}
+		} else {
+			diskWorkflowsCache.delete(ordonRoot);
+		}
+	} else {
+		diskWorkflowsCache.delete(ordonRoot);
 	}
 	return { ok: true, workflows: out };
 }
