@@ -523,6 +523,19 @@ function attachHostIntegrationPreview(
 	});
 }
 
+function listScopedDepartmentDeliveryReports(
+	host: RuntimeHost,
+	team: ReturnType<RuntimeHost["reload"]>,
+	actor: string,
+): ReturnType<RuntimeHost["listDepartmentDeliveryReports"]> {
+	if (actor === "boss") return host.listDepartmentDeliveryReports();
+	const actorMember = team.members[actor];
+	if (actorMember?.role === "manager" && actorMember.department) {
+		return host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department });
+	}
+	return [];
+}
+
 function buildHostOverviewJsonSnapshot(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "getTaskText"> & Partial<Pick<WorkflowEngineHooks, "acceptanceRunner">>,
@@ -540,6 +553,7 @@ function buildHostOverviewJsonSnapshot(
 		includeDeliverableBodies?: boolean;
 		detail?: GetWfDetailLevel;
 		includeCapacity?: boolean;
+		deptReports?: ReturnType<RuntimeHost["listDepartmentDeliveryReports"]>;
 	},
 ): GetWfJsonSnapshot {
 	const {
@@ -682,11 +696,7 @@ function buildHostOverviewJsonSnapshot(
 	});
 
 	// 4) Direct child departments (hierarchically folded)
-	const deptReports = isBoss
-		? host.listDepartmentDeliveryReports()
-		: actorMember?.role === "manager" && ownerDept
-			? host.listDepartmentDeliveryReports({ ownerDepartment: ownerDept })
-			: [];
+	const deptReports = options.deptReports ?? listScopedDepartmentDeliveryReports(host, team, actor);
 	const reportByDept = new Map(deptReports.map((r) => [r.department, r] as const));
 	const directDepts = isBoss
 		? team.departments.filter((d) => !(d.parent ?? "").trim())
@@ -1717,13 +1727,7 @@ export function getWfTextForHost(
 		}
 		const baseReady = hooks.getTaskText({ section });
 		if (baseReady.startsWith("Task ledger unreadable")) return baseReady;
-		const actorMember = actor === "boss" ? undefined : team.members[actor];
-		const deptReports =
-			actor === "boss"
-				? host.listDepartmentDeliveryReports()
-				: actorMember?.role === "manager" && actorMember.department
-					? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
-					: [];
+		const deptReports = listScopedDepartmentDeliveryReports(host, team, actor);
 		const deptOutputsBlock = formatDepartmentOutputsForReady(deptReports);
 		let supplementalBlocks: string[] = [];
 		if (section === "decisions") {
@@ -1734,6 +1738,7 @@ export function getWfTextForHost(
 				actorScope,
 				now,
 				includeSettlementDetails: false,
+				deptReports,
 			});
 			const changesSummary = computeHostDecisionChanges(
 				host,
@@ -1845,6 +1850,7 @@ export function getWfTextForHost(
 
 	if (detail === "compact" && host.taskStore.readFault === undefined) {
 		const now = Date.now();
+		const deptReports = listScopedDepartmentDeliveryReports(host, team, actor);
 		if (section !== "changes" && host.wfChangesTracker) {
 			const lightSnap = withHostVerificationsForTracker(
 				host,
@@ -1856,6 +1862,7 @@ export function getWfTextForHost(
 					actorScope,
 					now,
 					includeSettlementDetails: false,
+					deptReports,
 				}),
 			);
 			host.wfChangesTracker.set(actor, buildWfChangeSnapshot(lightSnap));
@@ -1869,6 +1876,7 @@ export function getWfTextForHost(
 			includeOutput: true,
 			detail: "standard",
 			includeCapacity: true,
+			deptReports,
 		});
 		const renderedBase = renderCompactOverviewText({
 			workflows: compactSnap.workflows ?? [],
@@ -1893,6 +1901,7 @@ export function getWfTextForHost(
 	if (host.taskStore.readFault !== undefined || baseView.startsWith("Task ledger ")) {
 		return baseView;
 	}
+	const deptReports = listScopedDepartmentDeliveryReports(host, team, actor);
 	if (section !== "changes" && host.wfChangesTracker) {
 		const now = Date.now();
 		const lightSnap = withHostVerificationsForTracker(
@@ -1905,17 +1914,12 @@ export function getWfTextForHost(
 				actorScope,
 				now,
 				includeSettlementDetails: false,
+				deptReports,
 			}),
 		);
 		host.wfChangesTracker.set(actor, buildWfChangeSnapshot(lightSnap));
 	}
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
-	const deptReports =
-		actor === "boss"
-			? host.listDepartmentDeliveryReports()
-			: actorMember?.role === "manager" && actorMember.department
-				? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
-				: [];
 	const readyOutputsByDept = new Map(deptReports.map((r) => [r.department, r.readyUnits.length] as const));
 	const directlyOwnedWfs = visibleWfs.filter((wf) => actorScope.isDirectlyOwnedWorkflow(wf));
 	const wfLoad = computeOwnedWorkflowLoad(directlyOwnedWfs);

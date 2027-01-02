@@ -290,6 +290,7 @@ function buildDiskOverviewJsonSnapshot(input: {
 	includeDeliverableBodies?: boolean;
 	detail?: GetWfDetailLevel;
 	includeCapacity?: boolean;
+	precomputedDepartments?: GetWfJsonDepartment[];
 }): GetWfJsonSnapshot {
 	const {
 		ordonRoot,
@@ -449,11 +450,16 @@ function buildDiskOverviewJsonSnapshot(input: {
 					})
 			: [];
 
-	const wfHistory = directChildDepts.length > 0 ? readDiskWorkflowHistoryMap(ordonRoot) : new Map<string, GraphWorkflowHistoryRecord>();
+	const wfHistory =
+		!input.precomputedDepartments && directChildDepts.length > 0
+			? readDiskWorkflowHistoryMap(ordonRoot)
+			: new Map<string, GraphWorkflowHistoryRecord>();
 	const wfLoad = computeOwnedWorkflowLoad(ownedWorkflows);
 	const activeWfOwners = collectActiveWorkflowOwners(allWorkflows);
-	const departments: GetWfJsonDepartment[] = directChildDepts
-		.filter((d) => typeof d.name === "string" && d.name.trim())
+	const departments: GetWfJsonDepartment[] =
+		input.precomputedDepartments ??
+		directChildDepts
+			.filter((d) => typeof d.name === "string" && d.name.trim())
 		.map((d) => {
 			const dName = d.name!.trim();
 			const staff = Object.entries(rawMembers).filter(([mName, m]) => {
@@ -1743,6 +1749,7 @@ export function readMemberTasksFromDisk(
 			includeOutput: true,
 			detail: "standard",
 			includeCapacity: true,
+			...(lightSnap.departments ? { precomputedDepartments: lightSnap.departments } : {}),
 		});
 		const renderedBase = renderCompactOverviewText({
 			workflows: compactSnap.workflows ?? [],

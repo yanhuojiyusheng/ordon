@@ -462,27 +462,30 @@ export function ignoredLocalOverwritePaths(
 	return { ok: true, files: [...found].sort() };
 }
 
-/**
- * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree.
- */
-export function fastWorktreeConflictMarker(root: string): string | undefined {
+function resolveWorktreeGitDirFast(root: string): string | undefined {
 	if (!root) return undefined;
 	const dotGit = join(root, ".git");
-	let gitDir: string | undefined;
 	try {
 		const st = statSync(dotGit);
-		if (st.isDirectory()) {
-			gitDir = dotGit;
-		} else if (st.isFile()) {
+		if (st.isDirectory()) return dotGit;
+		if (st.isFile()) {
 			const content = readRegularFileSync(dotGit);
 			if (content === undefined) return undefined;
 			const match = /^gitdir:\s*(.+)$/im.exec(content);
 			const raw = match?.[1]?.trim();
-			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(root, raw);
+			if (raw) return isAbsolute(raw) ? raw : resolve(root, raw);
 		}
 	} catch {
 		return undefined;
 	}
+	return undefined;
+}
+
+/**
+ * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree.
+ */
+export function fastWorktreeConflictMarker(root: string): string | undefined {
+	const gitDir = resolveWorktreeGitDirFast(root);
 	if (!gitDir) return undefined;
 	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
 	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
@@ -529,6 +532,53 @@ function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
 
 /** Whether the directory sits on an unfinished Git operation, and which kind. */
 export function pendingState(root: string): PendingState | undefined {
+	const gitDir = resolveWorktreeGitDirFast(root);
+	if (gitDir) {
+		const hasMerge = existsSync(join(gitDir, "MERGE_HEAD"));
+		const hasSquash = !hasMerge && existsSync(join(gitDir, "SQUASH_MSG"));
+		const hasRebaseMerge = !hasMerge && existsSync(join(gitDir, "rebase-merge"));
+		const hasRebaseApply = !hasMerge && !hasRebaseMerge && existsSync(join(gitDir, "rebase-apply"));
+		const hasCherryPick = !hasMerge && !hasRebaseMerge && !hasRebaseApply && existsSync(join(gitDir, "CHERRY_PICK_HEAD"));
+		const hasRevert =
+			!hasMerge && !hasRebaseMerge && !hasRebaseApply && !hasCherryPick && existsSync(join(gitDir, "REVERT_HEAD"));
+		const todoPath = join(gitDir, "sequencer", "todo");
+		const hasSequencer =
+			!hasMerge &&
+			!hasRebaseMerge &&
+			!hasRebaseApply &&
+			!hasCherryPick &&
+			!hasRevert &&
+			existsSync(todoPath);
+		const conflicting = unmergedFiles(root);
+		if (hasMerge) return { kind: "merge", conflicting };
+		if (hasSquash && conflicting.length > 0) return { kind: "squash", conflicting };
+		if (hasRebaseMerge) return { kind: "rebase", conflicting };
+		if (hasRebaseApply) {
+			if (existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))) {
+				return { kind: "am", conflicting };
+			}
+			return { kind: "rebase", conflicting };
+		}
+		if (hasCherryPick) return { kind: "cherry-pick", conflicting };
+		if (hasRevert) return { kind: "revert", conflicting };
+		if (hasSequencer) {
+			let todo: string | undefined;
+			try {
+				todo = readRegularFileSync(todoPath);
+			} catch {
+				todo = undefined;
+			}
+			if (todo !== undefined) {
+				for (const line of todo.split("\n")) {
+					const verb = line.trim().split(/\s+/)[0];
+					if (verb === "pick") return { kind: "cherry-pick", conflicting };
+					if (verb === "revert") return { kind: "revert", conflicting };
+				}
+			}
+		}
+		if (conflicting.length) return { kind: "unmerged", conflicting };
+		return undefined;
+	}
 	const conflicting = unmergedFiles(root);
 	if (markerExists(root, "MERGE_HEAD")) return { kind: "merge", conflicting };
 	if (markerExists(root, "SQUASH_MSG") && conflicting.length > 0) return { kind: "squash", conflicting };

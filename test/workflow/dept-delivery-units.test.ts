@@ -3682,4 +3682,69 @@ describe("selective department squash merge & manager commit Ordon-Unit auto-tra
 		expect(msgBody).toContain("fix(editor): add toolbar button");
 		expect(msgBody).toContain("Ordon-Unit: wf-112233");
 	});
+
+	it("memoizes commit-graph delivery unit reports safely while keeping dirtyWorkingTree and wfHistory updates live", () => {
+		const { dir, deptWt } = setupDepartmentWithThreeUnits();
+		const first = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(first.ok).toBe(true);
+		expect(first.readyUnits).toHaveLength(3);
+		expect(first.dirtyWorkingTree).toBeUndefined();
+
+		// Mutating returned arrays on a caller snapshot must never corrupt subsequent memoized lookups.
+		first.readyUnits[0]!.requires.push("corrupted-dep");
+		first.readyUnits[0]!.touchedFiles.push("corrupted-file.ts");
+		const second = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(second.readyUnits[0]!.requires).not.toContain("corrupted-dep");
+		expect(second.readyUnits[0]!.touchedFiles).not.toContain("corrupted-file.ts");
+
+		// Uncommitted working-tree edits inside `deptWt.path` are still observed immediately on commit-graph cache hit.
+		const wipFile = join(deptWt.path, "wip-live.ts");
+		writeFileSync(wipFile, "export const wip = 1;\n", "utf8");
+		const withDirty = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(withDirty.dirtyWorkingTree?.files).toContain("wip-live.ts");
+		unlinkSync(wipFile);
+
+		// Enriching `wfHistory` for a referenced `wf-*` unit invalidates the cached title/contributors immediately.
+		const wfHistory = new Map<string, GraphWorkflowHistoryRecord>([
+			[
+				"wf-a1111111",
+				{
+					version: 3,
+					id: "wf-a1111111",
+					name: "Custom History Title For Unit A",
+					owner: "m_rt",
+					ownerDepartment: "runtime",
+					round: 1,
+					reworkCount: 0,
+					contributors: ["w1", "w2"],
+					status: "completed",
+					nodeCount: 1,
+					edgeCount: 0,
+					createdAt: 1,
+					finishedAt: 2,
+					nodeSummary: [],
+				},
+			],
+		]);
+		const withHist = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+			wfHistory,
+		});
+		expect(withHist.readyUnits.find((u) => u.unitId === "wf-a1111111")?.title).toBe("Custom History Title For Unit A");
+		expect(withHist.readyUnits.find((u) => u.unitId === "wf-a1111111")?.contributors).toEqual(["w1", "w2"]);
+	});
 });

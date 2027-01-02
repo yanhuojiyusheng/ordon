@@ -22,6 +22,27 @@ const BASE_LANDED_SCAN_LIMIT = 200;
 export const ORDON_UNIT_TRAILER = "Ordon-Unit";
 const ORDON_UNIT_LINE_RE = /^Ordon-Unit:\s*(\S+)\s*$/gim;
 const WF_ID_RE = /\b(wf-[0-9a-f]{6,})\b/i;
+const HEX_COMMIT_OID_RE = /^[0-9a-f]{40,64}$/;
+const MAX_COMMIT_FACT_CACHE_ENTRIES = 4_096;
+const MAX_DEPT_COMMIT_GRAPH_CACHE_ENTRIES = 128;
+
+function getLruEntry<K, V>(map: Map<K, V>, key: K): V | undefined {
+	const val = map.get(key);
+	if (val === undefined) return undefined;
+	map.delete(key);
+	map.set(key, val);
+	return val;
+}
+
+function setLruEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+	if (map.has(key)) map.delete(key);
+	map.set(key, value);
+	while (map.size > maxEntries) {
+		const oldest = map.keys().next();
+		if (oldest.done) break;
+		map.delete(oldest.value);
+	}
+}
 
 export interface UnitGitResult {
 	status: number | null;
@@ -99,7 +120,17 @@ interface UnitRawDiffInfo {
 	paths: string[];
 }
 
+const UNIT_RAW_DIFF_CACHE = new Map<string, { hit: UnitRawDiffInfo | undefined }>();
+
 function unitRawDiffInfo(cwd: string, parent1: string, sha: string): UnitRawDiffInfo | undefined {
+	const cacheable = HEX_COMMIT_OID_RE.test(parent1) && HEX_COMMIT_OID_RE.test(sha);
+	const cacheKey = cacheable ? `${cwd}\0${parent1}\0${sha}` : "";
+	if (cacheable) {
+		const cached = getLruEntry(UNIT_RAW_DIFF_CACHE, cacheKey);
+		if (cached !== undefined) {
+			return cached.hit ? { key: cached.hit.key, paths: [...cached.hit.paths] } : undefined;
+		}
+	}
 	const res = runGit(cwd, [
 		"diff-tree",
 		"-r",
@@ -116,8 +147,16 @@ function unitRawDiffInfo(cwd: string, parent1: string, sha: string): UnitRawDiff
 	if (res.status !== 0) return undefined;
 	const key = canonicalRawDiffZ(res.stdout);
 	const entries = parseRawDiffZ(res.stdout);
-	if (!key || !entries) return undefined;
-	return { key, paths: [...new Set(entries.map((entry) => entry.path))] };
+	const result = !key || !entries ? undefined : { key, paths: [...new Set(entries.map((entry) => entry.path))] };
+	if (cacheable) {
+		setLruEntry(
+			UNIT_RAW_DIFF_CACHE,
+			cacheKey,
+			{ hit: result ? { key: result.key, paths: [...result.paths] } : undefined },
+			MAX_COMMIT_FACT_CACHE_ENTRIES,
+		);
+	}
+	return result;
 }
 
 type Multiset = Map<string, number>;
@@ -645,6 +684,123 @@ export interface DepartmentDeliveryReport {
  * returns `false` so the commit is kept. Shared by department unit inspection and worktree delivery-state coverage
  * (`src/workflow/worktree/inspect.ts`) so both judge sync merges identically.
  */
+const UNIT_NUMSTAT_CACHE = new Map<string, { files: number; added: number; deleted: number; touchedFiles: string[] }>();
+const MERGE_TREE_SIM_CACHE = new Map<string, ReturnType<typeof simulateGitMergeTree>>();
+
+function cachedUnitNumstat(
+	targetDir: string,
+	parent1: string,
+	sha: string,
+): { files: number; added: number; deleted: number; touchedFiles: string[] } {
+	const cacheable = HEX_COMMIT_OID_RE.test(parent1) && HEX_COMMIT_OID_RE.test(sha);
+	const cacheKey = cacheable ? `${targetDir}\0${parent1}\0${sha}` : "";
+	if (cacheable) {
+		const cached = getLruEntry(UNIT_NUMSTAT_CACHE, cacheKey);
+		if (cached) return { ...cached, touchedFiles: [...cached.touchedFiles] };
+	}
+	const numstatRes = runGit(targetDir, ["diff", "--numstat", "-z", parent1, sha, "--", ...PROJECT_PATHS]);
+	if (numstatRes.status !== 0) {
+		return { files: 0, added: 0, deleted: 0, touchedFiles: [] };
+	}
+	const parsed = parseNumstatZ(numstatRes.stdout);
+	if (cacheable) {
+		setLruEntry(
+			UNIT_NUMSTAT_CACHE,
+			cacheKey,
+			{ ...parsed, touchedFiles: [...parsed.touchedFiles] },
+			MAX_COMMIT_FACT_CACHE_ENTRIES,
+		);
+	}
+	return parsed;
+}
+
+function cachedSimulateGitMergeTree(
+	targetDir: string,
+	baseCommit: string,
+	branchCommit: string,
+	mergeBase?: string,
+): ReturnType<typeof simulateGitMergeTree> {
+	const cacheable =
+		HEX_COMMIT_OID_RE.test(baseCommit) &&
+		HEX_COMMIT_OID_RE.test(branchCommit) &&
+		(mergeBase === undefined || HEX_COMMIT_OID_RE.test(mergeBase));
+	const cacheKey = cacheable ? `${targetDir}\0${baseCommit}\0${branchCommit}\0${mergeBase ?? ""}` : "";
+	if (cacheable) {
+		const cached = getLruEntry(MERGE_TREE_SIM_CACHE, cacheKey);
+		if (cached) {
+			return cached.verdict === "conflict"
+				? { ...cached, conflictingFiles: [...cached.conflictingFiles] }
+				: { ...cached };
+		}
+	}
+	const sim = simulateGitMergeTree(targetDir, baseCommit, branchCommit, mergeBase);
+	if (cacheable && sim.verdict !== "unknown") {
+		setLruEntry(
+			MERGE_TREE_SIM_CACHE,
+			cacheKey,
+			sim.verdict === "conflict"
+				? { ...sim, conflictingFiles: [...sim.conflictingFiles] }
+				: { ...sim },
+			MAX_COMMIT_FACT_CACHE_ENTRIES,
+		);
+	}
+	return sim;
+}
+
+interface CachedDeptCommitGraphEntry {
+	wfSnapshots: Array<[string, string]>;
+	readyUnits: DepartmentDeliveryUnit[];
+	landedUnits: DepartmentDeliveryUnit[];
+	dependencies: DepartmentDependencyEdge[];
+	independentUnits: string[];
+	unknownUnits?: string[];
+}
+
+const DEPT_COMMIT_GRAPH_CACHE = new Map<string, CachedDeptCommitGraphEntry>();
+
+function cloneDeliveryUnit(u: DepartmentDeliveryUnit): DepartmentDeliveryUnit {
+	return {
+		...u,
+		contributors: [...u.contributors],
+		touchedFiles: [...u.touchedFiles],
+		...(u.evidence ? { evidence: { ...u.evidence } } : {}),
+		requires: [...u.requires],
+		conflictsWithBase: [...u.conflictsWithBase],
+	};
+}
+
+function fingerprintDepartmentLandings(landings: WorktreeRecord["landings"]): string {
+	if (!Array.isArray(landings) || landings.length === 0) return "";
+	return landings
+		.map((l) =>
+			l
+				? `${l.unitId ?? ""}\x1f${l.sourceCommit ?? ""}\x1f${l.targetCommit ?? ""}\x1f${l.scope ?? ""}`
+				: "",
+		)
+		.join("\x1e");
+}
+
+function snapshotWfHistoryRecord(hist: GraphWorkflowHistoryRecord | undefined): string {
+	if (!hist) return "none";
+	const edges = hist.topology?.edges ? hist.topology.edges.map((e) => `${e.from}->${e.to}`) : [];
+	return JSON.stringify([hist.name ?? "", hist.contributors ?? [], edges]);
+}
+
+function inspectDepartmentDirtyWorkingTree(
+	deptPath: string,
+): DepartmentDeliveryReport["dirtyWorkingTree"] | undefined {
+	if (!existsSync(deptPath)) return undefined;
+	const deptPending = pendingGitState(deptPath);
+	const deptDirty = dirtyProjectFiles(deptPath);
+	if (!deptPending && deptDirty.ok && deptDirty.files.length === 0) return undefined;
+	return {
+		...(deptPending ? { pendingGitKind: deptPending.kind } : {}),
+		files: deptDirty.ok ? deptDirty.files : [],
+		more: deptDirty.ok ? deptDirty.more : 0,
+		...(!deptDirty.ok ? { unreadable: true } : {}),
+	};
+}
+
 export function isCleanSyncMergeCommit(
 	targetDir: string,
 	sha: string,
@@ -662,7 +818,7 @@ export function isCleanSyncMergeCommit(
 	for (const baseParent of baseSideParents) {
 		const baseParentTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseParent}^{tree}`]);
 		if (baseParentTree && syncTree === baseParentTree) return true;
-		const autoMerge = simulateGitMergeTree(targetDir, parent1, baseParent);
+		const autoMerge = cachedSimulateGitMergeTree(targetDir, parent1, baseParent);
 		if (autoMerge.verdict === "clean" && autoMerge.treeSha === syncTree) return true;
 	}
 	return false;
@@ -675,12 +831,32 @@ export function inspectDepartmentDeliveryUnits(options: {
 	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
 }): DepartmentDeliveryReport {
 	const { targetDir, deptRecord, departmentName, wfHistory } = options;
-	const baseBranch = gitTrim(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "HEAD";
-	const baseHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
 	const deptRef = deptRecord.branch ? `refs/heads/${deptRecord.branch}` : undefined;
-	const deptHead =
-		(deptRef ? gitTrim(targetDir, ["rev-parse", "--verify", `${deptRef}^{commit}`]) : undefined) ??
-		(existsSync(deptRecord.path) ? gitTrim(deptRecord.path, ["rev-parse", "--verify", "HEAD^{commit}"]) : undefined);
+	let baseBranch: string | undefined;
+	let baseHead: string | undefined;
+	let deptHead: string | undefined;
+	if (deptRef) {
+		const combined = runGit(targetDir, ["rev-parse", "--abbrev-ref", "HEAD", "HEAD^{commit}", `${deptRef}^{commit}`]);
+		if (combined.status === 0) {
+			const lines = combined.stdout.trim().split(/\r?\n/).map((line) => line.trim());
+			if (lines.length === 3 && lines[0] && HEX_COMMIT_OID_RE.test(lines[1] ?? "") && HEX_COMMIT_OID_RE.test(lines[2] ?? "")) {
+				baseBranch = lines[0];
+				baseHead = lines[1];
+				deptHead = lines[2];
+			}
+		}
+	}
+	if (!baseBranch) {
+		baseBranch = gitTrim(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "HEAD";
+	}
+	if (!baseHead) {
+		baseHead = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+	}
+	if (!deptHead) {
+		deptHead =
+			(deptRef ? gitTrim(targetDir, ["rev-parse", "--verify", `${deptRef}^{commit}`]) : undefined) ??
+			(existsSync(deptRecord.path) ? gitTrim(deptRecord.path, ["rev-parse", "--verify", "HEAD^{commit}"]) : undefined);
+	}
 
 	if (!baseHead || !deptHead) {
 		return {
@@ -696,6 +872,41 @@ export function inspectDepartmentDeliveryUnits(options: {
 			error: !baseHead
 				? `cannot resolve HEAD in ${targetDir}`
 				: `cannot resolve department branch ${deptRecord.branch}`,
+		};
+	}
+
+	const commitGraphKey = [
+		targetDir,
+		departmentName,
+		deptRecord.taskId,
+		deptRecord.branch ?? "",
+		baseBranch,
+		baseHead,
+		deptHead,
+		fingerprintDepartmentLandings(deptRecord.landings),
+	].join("\0");
+	const cachedGraph = getLruEntry(DEPT_COMMIT_GRAPH_CACHE, commitGraphKey);
+	if (
+		cachedGraph &&
+		cachedGraph.wfSnapshots.every(([wfId, snap]) => snapshotWfHistoryRecord(wfHistory?.get(wfId)) === snap)
+	) {
+		const dirtyWorkingTree = inspectDepartmentDirtyWorkingTree(deptRecord.path);
+		return {
+			ok: true,
+			department: departmentName,
+			deptWorktreeId: deptRecord.taskId,
+			deptBranch: deptRecord.branch,
+			baseBranch,
+			baseHead,
+			deptHead,
+			readyUnits: cachedGraph.readyUnits.map(cloneDeliveryUnit),
+			landedUnits: cachedGraph.landedUnits.map(cloneDeliveryUnit),
+			dependencies: cachedGraph.dependencies.map((d) => ({ ...d })),
+			independentUnits: [...cachedGraph.independentUnits],
+			...(cachedGraph.unknownUnits && cachedGraph.unknownUnits.length > 0
+				? { unknownUnits: [...cachedGraph.unknownUnits] }
+				: {}),
+			...(dirtyWorkingTree ? { dirtyWorkingTree } : {}),
 		};
 	}
 
@@ -822,6 +1033,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 
 	const allUnits: DepartmentDeliveryUnit[] = [];
 	const usedUnitIds = new Set<string>();
+	const referencedWfIds = new Set<string>();
 	const records = logRes.stdout.split("\x1e");
 	for (const raw of records) {
 		const trimmed = raw.trim();
@@ -846,12 +1058,12 @@ export function inspectDepartmentDeliveryUnits(options: {
 		usedUnitIds.add(unitId);
 
 		const wfId = rawUnitId.startsWith("wf-") ? rawUnitId : undefined;
+		if (wfId) referencedWfIds.add(wfId);
 		const hist = wfId ? wfHistory?.get(wfId) : undefined;
 		const title = redactCommandSecrets(hist?.name?.trim() || stripDefaultOrdonSubject(subject));
 		const contributors = hist?.contributors ? [...hist.contributors] : [];
 
-		const numstatRes = runGit(targetDir, ["diff", "--numstat", "-z", parent1, sha, "--", ...PROJECT_PATHS]);
-		const stat = numstatRes.status === 0 ? parseNumstatZ(numstatRes.stdout) : { files: 0, added: 0, deleted: 0, touchedFiles: [] };
+		const stat = cachedUnitNumstat(targetDir, parent1, sha);
 		if (stat.files === 0 && !trailers.length && !wfId) continue;
 
 		let moveUnknownReason: string | undefined;
@@ -870,7 +1082,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 				coverageCache.set(candidateCommit, false);
 				return false;
 			}
-			const sim = simulateGitMergeTree(targetDir, candidateCommit, sha, parent1);
+			const sim = cachedSimulateGitMergeTree(targetDir, candidateCommit, sha, parent1);
 			const covered = sim.verdict === "clean" && sim.treeSha === commitTree;
 			coverageCache.set(candidateCommit, covered);
 			return covered;
@@ -1004,7 +1216,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 				//   all reverted/missing stays ready (normal auto-merge), uncertainty blocks auto-replay as unknown;
 				// - conflict/unknown replay -> NOT landed: the landing copy was later modified (or cannot be verified), so the
 				//   unit stays ready/unknown and automatic replay is blocked instead of silently dropping its content.
-				const replay = simulateGitMergeTree(targetDir, baseHead, sha, parent1);
+				const replay = cachedSimulateGitMergeTree(targetDir, baseHead, sha, parent1);
 				if (replay.verdict === "clean") {
 					if (!baseHeadTree) {
 						moveUnknownReason = "cannot resolve base tree for replay comparison";
@@ -1147,7 +1359,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		// only the base verification below is skipped so their unknown status is never downgraded to clean/conflict.
 		if (u.baseCheckStatus === "unknown" && u.baseCheckError) continue;
 
-		const solo = simulateGitMergeTree(targetDir, baseHead, u.sha, u.parent1);
+		const solo = cachedSimulateGitMergeTree(targetDir, baseHead, u.sha, u.parent1);
 		if (solo.verdict === "unknown") {
 			u.baseCheckStatus = "unknown";
 			u.baseCheckError = solo.error;
@@ -1220,7 +1432,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 			let simAcc = baseHead;
 			const applied: DepartmentDeliveryUnit[] = [];
 			for (const prev of candidates) {
-				const step = simulateGitMergeTree(targetDir, simAcc, prev.sha, prev.parent1);
+				const step = cachedSimulateGitMergeTree(targetDir, simAcc, prev.sha, prev.parent1);
 				if (step.verdict !== "clean") continue;
 				const nextCommit = gitTrim(targetDir, ["commit-tree", step.treeSha, "-p", simAcc, "-m", `dep-probe:${prev.unitId}`]);
 				if (!nextCommit) break;
@@ -1228,7 +1440,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 				applied.push(prev);
 			}
 			if (applied.length === 0) return { status: "none" };
-			const afterDeps = simulateGitMergeTree(targetDir, simAcc, u.sha, u.parent1);
+			const afterDeps = cachedSimulateGitMergeTree(targetDir, simAcc, u.sha, u.parent1);
 			if (afterDeps.verdict === "clean") {
 				for (const dep of minimalDirectDeps(applied)) {
 					addDep(dep.unitId, u.unitId, "patch");
@@ -1282,18 +1494,22 @@ export function inspectDepartmentDeliveryUnits(options: {
 		.filter((u) => u.baseCheckStatus !== "unknown" && !connected.has(u.unitId))
 		.map((u) => u.unitId);
 
-	const dirtyWorkingTree = (() => {
-		if (!existsSync(deptRecord.path)) return undefined;
-		const deptPending = pendingGitState(deptRecord.path);
-		const deptDirty = dirtyProjectFiles(deptRecord.path);
-		if (!deptPending && deptDirty.ok && deptDirty.files.length === 0) return undefined;
-		return {
-			...(deptPending ? { pendingGitKind: deptPending.kind } : {}),
-			files: deptDirty.ok ? deptDirty.files : [],
-			more: deptDirty.ok ? deptDirty.more : 0,
-			...(!deptDirty.ok ? { unreadable: true } : {}),
-		};
-	})();
+	if (unknownUnits.length === 0) {
+		setLruEntry(
+			DEPT_COMMIT_GRAPH_CACHE,
+			commitGraphKey,
+			{
+				wfSnapshots: [...referencedWfIds].map((id) => [id, snapshotWfHistoryRecord(wfHistory?.get(id))] as [string, string]),
+				readyUnits: readyUnits.map(cloneDeliveryUnit),
+				landedUnits: landedUnits.map(cloneDeliveryUnit),
+				dependencies: dependencies.map((d) => ({ ...d })),
+				independentUnits: [...independentUnits],
+			},
+			MAX_DEPT_COMMIT_GRAPH_CACHE_ENTRIES,
+		);
+	}
+
+	const dirtyWorkingTree = inspectDepartmentDirtyWorkingTree(deptRecord.path);
 
 	return {
 		ok: true,
