@@ -198,7 +198,7 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 	const legacyToolNames = /\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/;
 	const cappedFooter = buildCapacityFooter({ owner: "boss", team, tasks: manyTasks, now });
 	expect(cappedFooter).toContain("t-blk-1");
-	expect(cappedFooter).toContain(`… +${11 - READY_FOOTER_MAX_ROWS} more (call get_wf({ section: "ready" }))`);
+	expect(cappedFooter).toContain(`… +${11 - READY_FOOTER_MAX_ROWS} more (call get_wf({ section: "decisions" }))`);
 	expect(cappedFooter).not.toMatch(legacyToolNames);
 	expect(cappedFooter).not.toContain("t-acc-10");
 
@@ -213,7 +213,7 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 		createdAt: now - (20 - idx) * 1_000,
 	}));
 	const waitingFooter = buildCapacityFooter({ owner: "boss", team, tasks: waitingTasks, now });
-	expect(waitingFooter).toContain('… +1 more (call get_wf({ section: "ready" }))');
+	expect(waitingFooter).toContain('… +1 more (call get_wf({ section: "decisions" }))');
 	expect(waitingFooter).not.toMatch(legacyToolNames);
 
 	// Capped [READY Δ] changes point to get_wf as well.
@@ -231,7 +231,7 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 	}));
 	const deltaFooter = buildCapacityFooter({ owner: "boss", team, tasks: deltaTasks, now: now + 1, deltaTracker });
 	expect(deltaFooter).toContain("[READY Δ]");
-	expect(deltaFooter).toContain('… +1 more (call get_wf({ section: "ready" }))');
+	expect(deltaFooter).toContain('… +1 more (call get_wf({ section: "decisions" }))');
 	expect(deltaFooter).not.toMatch(legacyToolNames);
 
 	const uncapped = formatReadyQueue({ owner: "boss", team, tasks: manyTasks, now });

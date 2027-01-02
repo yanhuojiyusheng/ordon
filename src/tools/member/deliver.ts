@@ -105,17 +105,26 @@ const DELIVER_SNIPPET = `Call alone to submit versioned deliverable (<= ${DELIVE
 
 type DeliverParams = Static<typeof parameters>;
 
-/** Pre-validation shim for `deliver`: coerces `changes: string[]` into a newline-joined string. */
+/** Pre-validation shim for `deliver`: coerces `changes: string[] -> string` and `risks: string -> string[]`. */
 export function prepareDeliverArguments(args: unknown): DeliverParams {
 	if (!args || typeof args !== "object" || Array.isArray(args)) {
 		return (args ?? {}) as DeliverParams;
 	}
 	const raw = args as Record<string, unknown>;
-	if (!Array.isArray(raw.changes)) return raw as DeliverParams;
-	const lines = raw.changes
-		.map((item) => (typeof item === "string" ? item.trim() : item === null || item === undefined ? "" : String(item).trim()))
-		.filter(Boolean);
-	return { ...raw, changes: lines.join("\n") } as DeliverParams;
+	let out: Record<string, unknown> | undefined;
+	if (Array.isArray(raw.changes)) {
+		const lines = raw.changes
+			.map((item) => (typeof item === "string" ? item.trim() : item === null || item === undefined ? "" : String(item).trim()))
+			.filter(Boolean);
+		out = { ...raw, changes: lines.join("\n") };
+	}
+	if (typeof raw.risks === "string") {
+		const trimmed = raw.risks.trim();
+		out = out ?? { ...raw };
+		if (trimmed) out.risks = [trimmed];
+		else delete out.risks;
+	}
+	return (out ?? raw) as DeliverParams;
 }
 
 export function createDeliverTool(

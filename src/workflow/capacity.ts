@@ -1351,7 +1351,7 @@ function renderWaitingDependencyBlock(
 	const omitted = waitingDeps.length - shown.length;
 	const lines = ["[WAITING DEPENDENCY]", ...shown.map((row) => row.line)];
 	if (omitted > 0) {
-		lines.push(`  … +${omitted} more (call get_wf({ section: "ready" }))`);
+		lines.push(`  … +${omitted} more (call get_wf({ section: "decisions" }))`);
 	}
 	return lines.join("\n");
 }
@@ -1420,7 +1420,7 @@ function renderReadyDeltaBlock(
 	const omitted = deltaLines.length - shown.length;
 	const out: string[] = [`[READY Δ] B:${rows.blocked.length} · A:${rows.accept.length} · R:${rows.reviewing.length}`, ...shown];
 	if (omitted > 0) {
-		out.push(`  … +${omitted} more (call get_wf({ section: "ready" }))`);
+		out.push(`  … +${omitted} more (call get_wf({ section: "decisions" }))`);
 	}
 	return out.join("\n");
 }
@@ -1462,7 +1462,7 @@ function renderReadyBlock(
 		if (shownAccept.length === 0 && rows.accept.length > 0) hiddenParts.push(`${rows.accept.length} awaiting acceptance`);
 		if (shownReviewing.length === 0 && rows.reviewing.length > 0) hiddenParts.push(`${rows.reviewing.length} under review`);
 		const hiddenNote = hiddenParts.length > 0 ? ` (${hiddenParts.join(", ")})` : "";
-		lines.push(`  … +${omitted} more${hiddenNote} (call get_wf({ section: "ready" }))`);
+		lines.push(`  … +${omitted} more${hiddenNote} (call get_wf({ section: "decisions" }))`);
 	}
 	return lines.join("\n");
 }

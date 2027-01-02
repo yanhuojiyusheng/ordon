@@ -55,6 +55,28 @@ function makeWaitParameters(role: "boss" | "member") {
 
 type WaitParameters = ReturnType<typeof makeWaitParameters>;
 
+/** Pre-validation shim for `wait`: coerces scalar string `targets` / `events` into single-element arrays before TypeBox validation. */
+export function prepareWaitArguments(args: unknown): Record<string, unknown> {
+	if (!args || typeof args !== "object" || Array.isArray(args)) {
+		return (args ?? {}) as Record<string, unknown>;
+	}
+	const raw = args as Record<string, unknown>;
+	let out: Record<string, unknown> | undefined;
+	if (typeof raw.targets === "string") {
+		const trimmed = raw.targets.trim();
+		out = { ...raw };
+		if (trimmed) out.targets = [trimmed];
+		else delete out.targets;
+	}
+	if (typeof raw.events === "string") {
+		const trimmed = raw.events.trim();
+		out = out ?? { ...raw };
+		if (trimmed) out.events = [trimmed];
+		else delete out.events;
+	}
+	return out ?? raw;
+}
+
 export function createWaitTool(
 	role: "boss" | "member",
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
@@ -72,6 +94,7 @@ export function createWaitTool(
 				: "[model-only] Call alone. Suspend turn and keep current task until an in-flight task, bg_task, reply, matching event, or fallback timeout wakes you.",
 		promptSnippet: "Suspend turn until tasks, bg_tasks, approvals, or matching events wake you.",
 		parameters,
+		prepareArguments: prepareWaitArguments,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort returns the shared cancelled result instead of throwing a bare `AbortError`, matching the other tools.
 			if (signal?.aborted) {

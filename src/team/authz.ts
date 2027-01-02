@@ -453,7 +453,10 @@ export function checkBossDirectCommandGate(
 			: action === "talk"
 				? `contact the manager ${leadLabel} of "${blocker.department}" directly (check progress with get_wf(); no need to wake subordinates)`
 				: `coordinate with the manager ${leadLabel} of "${blocker.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
-	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${deptName}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
+	const overrideTail = isAssign
+		? "."
+		: "; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.";
+	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${deptName}", which has a serving manager. ${actionHint}${overrideTail}`;
 }
 
 /**
@@ -479,7 +482,10 @@ export function checkBossDirectPoolGate(
 	const actionHint = isAssign
 		? `assign the workflow to the manager ${leadLabel} of "${blocker.department}" and let them coordinate the breakdown`
 		: `coordinate with the manager ${leadLabel} of "${blocker.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
-	return `Refused to skip levels (${actionLabel}): pool "${pool.name}" belongs to "${deptName}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
+	const overrideTail = isAssign
+		? "."
+		: "; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.";
+	return `Refused to skip levels (${actionLabel}): pool "${pool.name}" belongs to "${deptName}", which has a serving manager. ${actionHint}${overrideTail}`;
 }
 
 /** Fix the department of a hire request (default = the initiator's department). */

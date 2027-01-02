@@ -105,7 +105,7 @@ export class MemberTasksWorkerTimeoutError extends Error {
 
 	constructor(timeoutMs: number) {
 		super(
-			`get_wf off-thread query timed out after ${timeoutMs}ms (worker recycled); retry or narrow the query (e.g. omit include: ["integration"]).`,
+			`get_wf off-thread query timed out after ${timeoutMs}ms (worker recycled); retry or narrow the query (e.g. pass a specific wfId or detail: "compact").`,
 		);
 		this.name = "MemberTasksWorkerTimeoutError";
 		this.timeoutMs = timeoutMs;

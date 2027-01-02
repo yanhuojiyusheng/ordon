@@ -805,6 +805,9 @@ export function prepareGetWfArguments(
 		const sec = out.section.trim().toLowerCase();
 		if (sec === "assigned" || sec === "all") {
 			delete out.section;
+		} else if (sec === "plan") {
+			delete out.section;
+			if (!options.leaf && out.detail === undefined) out.detail = "full";
 		} else if (sec === "ready" || sec === "changes") {
 			if (options.leaf) delete out.section;
 			else out.section = "decisions";

@@ -1804,7 +1804,7 @@ export function evaluateDispatchContextHint(input: {
 		statsParts.push(`context ${formatProfileTokens(sc.contextTokens)} tok`);
 	}
 	if (sc.compactions > 0) statsParts.push(`${sc.compactions} compaction${sc.compactions === 1 ? "" : "s"}`);
-	return `${input.target} has ${statsParts.join(", ")} (recent: ${recent.slice(0, 2).join(", ")}; incoming: ${incoming.slice(0, 2).join(", ")}). Consider contextMode: "fresh" or "distilled" if this task is unrelated.`;
+	return `${input.target} has ${statsParts.join(", ")} (recent: ${recent.slice(0, 2).join(", ")}; incoming: ${incoming.slice(0, 2).join(", ")}). Consider assigning an idle teammate or launching a separate workflow if this task is unrelated.`;
 }
 
 export interface ProfileSubject {

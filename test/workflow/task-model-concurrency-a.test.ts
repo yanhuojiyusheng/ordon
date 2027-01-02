@@ -344,8 +344,8 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 		// 4) get_task() defaults to assigned (everyone's live state + goal-only task summaries); section="plan"/"all" pulls the full plan, and a taskId fetches full details
 		const defaultAssigned = rt.getTaskText();
 		expect(defaultAssigned.includes("[TEAM STATUS]") && defaultAssigned.includes(`pending_review: ${t1.taskId}`), `get_task() by default should return every member's live status and the pending_review tasks: \n${defaultAssigned}`).toBeTruthy();
-		expect(!defaultAssigned.includes("[ACTIVE PLANS") && defaultAssigned.includes('get_wf({ section: "plan" })')
-				&& defaultAssigned.includes("check the boundary condition") && !defaultAssigned.includes("- files:") && !defaultAssigned.includes("- verify:"), `get_task() by default should not dump the whole plan tree, and the list excerpt should keep only the pure goal: \n${defaultAssigned}`).toBeTruthy();
+		expect(!defaultAssigned.includes("[ACTIVE PLANS") && !defaultAssigned.includes('section: "plan"') && defaultAssigned.includes('get_wf({ wfId: "<id>" })')
+				&& defaultAssigned.includes("check the boundary condition") && !defaultAssigned.includes("- files:") && !defaultAssigned.includes("- verify:"), `get_task() by default should not dump the whole plan tree or emit invalid section="plan", and the list excerpt should keep only the pure goal: \n${defaultAssigned}`).toBeTruthy();
 		expect(defaultAssigned).not.toMatch(/\b(?:create_task|update_task|finish_task|get_task)\(/);
 		const fullAll = rt.getTaskText({ section: "all" });
 		expect(fullAll.includes("✓ implement cursor") && fullAll.includes("○ full unit tests") && fullAll.includes(t1.taskId), `get_task({ section: "all" }) should return the full step tree and member tasks: \n${fullAll}`).toBeTruthy();
