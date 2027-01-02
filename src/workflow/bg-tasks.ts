@@ -11,7 +11,7 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { constants as osConstants, setPriority } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
-import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv, sanitizedSubprocessEnv } from "../project/git-env.ts";
 import { withStateLock } from "../project/lock.js";
 import type { OrdonPaths } from "../project/paths.js";
 import {
@@ -1712,7 +1712,7 @@ export class BgTaskManager {
 					cwd: input.dir,
 					detached: process.platform !== "win32",
 					stdio: ["ignore", "pipe", "pipe"],
-					env: sanitizedGitEnv(process.env, {
+					env: sanitizedSubprocessEnv(process.env, {
 						GIT_EDITOR: "true",
 						GIT_SEQUENCE_EDITOR: "true",
 						GIT_TERMINAL_PROMPT: "0",

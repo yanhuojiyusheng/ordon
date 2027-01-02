@@ -20,7 +20,7 @@ import {
 } from "node:fs";
 import { constants as osConstants, setPriority } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { safeHostGitEnv, sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv, sanitizedSubprocessEnv } from "../project/git-env.ts";
 import type { OrdonPaths } from "../project/paths.js";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { resolveWorktreeBinDirs, rewriteWorktreeBashEnv } from "../rack/guard/path-policy.js";
@@ -1033,7 +1033,7 @@ export class AcceptanceRunner {
 				cwd,
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
-				env: sanitizedGitEnv(process.env, {
+				env: sanitizedSubprocessEnv(process.env, {
 					GIT_EDITOR: "true",
 					GIT_SEQUENCE_EDITOR: "true",
 					GIT_TERMINAL_PROMPT: "0",

@@ -50,3 +50,27 @@ export function sanitizedGitEnv(base: NodeJS.ProcessEnv = process.env, extra?: N
 	if (extra) Object.assign(env, extra);
 	return env;
 }
+
+/**
+ * Host session-level LLM compression/proxy variables (`billion-context` / `bili`) that must never
+ * leak into external `{ run }` acceptance gates or `bg_task` test/build subprocesses, where they can
+ * intercept child `fetch`/`WebSocket` calls or fail with `EROFS` writing `~/.local/state/billion-context/bili.log`
+ * inside read-only sandboxes.
+ */
+const SESSION_PROXY_ENV_KEYS = [
+	"BILLION_CONTEXT_PROXY",
+	"BILLION_CONTEXT_ATTACH",
+	"BILI_PROVIDER_REWRITES",
+] as const;
+
+export function sanitizedSubprocessEnv(
+	base: NodeJS.ProcessEnv = process.env,
+	extra?: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+	const env = sanitizedGitEnv(base);
+	for (const key of SESSION_PROXY_ENV_KEYS) delete env[key];
+	env.BILLION_CONTEXT_PLUGIN = "0";
+	env.BILI_NATIVE_PI = "0";
+	if (extra) Object.assign(env, extra);
+	return env;
+}

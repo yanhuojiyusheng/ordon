@@ -220,6 +220,8 @@ export interface UnifiedTaskRecord {
 	startedAt?: number;
 	/** Epoch ms when the current execution or rework round began (reset on each `rework_task`). */
 	roundStartedAt?: number;
+	/** Cumulative milliseconds this task spent frozen under team pause during the current round (excluded from `[Time check]`). */
+	pausedDurationMs?: number;
 	/** Epoch ms of the latest persisted meaningful progress (`report(progress)`, `plan` update, or round start). */
 	lastProgressAt?: number;
 	/** Epoch ms of the latest delivery/turn-end transition into `pending_review` (cleared on rework). */
@@ -1188,6 +1190,7 @@ export function readTaskLedgerState(paths: OrdonPaths, options: LegacyLedgerFaul
 					"dependenciesSatisfiedAt",
 					"startedAt",
 					"roundStartedAt",
+					"pausedDurationMs",
 					"lastProgressAt",
 					"deliveredAt",
 					"reviewStartedAt",

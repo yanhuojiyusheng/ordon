@@ -431,6 +431,7 @@ async function prepareTaskWorkspace(
 					if (stepStartCommit) row.worktreeStartCommit = stepStartCommit;
 					if (row.startedAt === undefined) row.startedAt = startedAt;
 					row.roundStartedAt = startedAt;
+					delete row.pausedDurationMs;
 					row.lastProgressAt = Math.max(row.lastProgressAt ?? 0, startedAt);
 					markDirty();
 				});

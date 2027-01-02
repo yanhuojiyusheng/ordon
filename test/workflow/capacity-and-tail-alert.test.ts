@@ -2570,3 +2570,85 @@ it("runtime memberLongTaskAlertMs: injects 1h system steer only for ordinary emp
 		await rt.stopAndWait();
 	}
 });
+
+it("runtime memberLongTaskAlertMs: excludes paused duration across pause/resume and strips bili proxy env vars in sanitizedSubprocessEnv", async () => {
+	const { sanitizedSubprocessEnv } = await import("../../src/project/git-env.ts");
+	const cleanEnv = sanitizedSubprocessEnv({
+		PATH: "/usr/bin",
+		GIT_DIR: "/hijack",
+		BILLION_CONTEXT_PROXY: "http://127.0.0.1:18795",
+		BILLION_CONTEXT_ATTACH: "1",
+		BILI_PROVIDER_REWRITES: "magpie=local",
+		BILLION_CONTEXT_PLUGIN: "1",
+		BILI_NATIVE_PI: "1",
+	});
+	expect(cleanEnv.GIT_DIR).toBeUndefined();
+	expect(cleanEnv.BILLION_CONTEXT_PROXY).toBeUndefined();
+	expect(cleanEnv.BILLION_CONTEXT_ATTACH).toBeUndefined();
+	expect(cleanEnv.BILI_PROVIDER_REWRITES).toBeUndefined();
+	expect(cleanEnv.BILLION_CONTEXT_PLUGIN).toBe("0");
+	expect(cleanEnv.BILI_NATIVE_PI).toBe("0");
+
+	const dir = mkdtempSync(join(tmpdir(), "ordon-member-pause-nudge-"));
+	tmpDirs.push(dir);
+	const paths = ordonPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const memberInserts: Array<{ member: string; text: string; mode?: string }> = [];
+	const rt = new OrdonRuntime({
+		cwd: dir,
+		sessionId: "sess-member-pause-nudge",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	rt.pool.say = async () => {};
+	rt.pool.abort = async () => {};
+	rt.pool.insert = async (member: string, text: string, _deliveryId?: string, mode?: "steer" | "followUp") => {
+		memberInserts.push({ member, text, mode });
+		return "";
+	};
+	rt.pool.runTask = (_member, _prompt, _timeoutMs, signal) =>
+		new Promise((resolve) => {
+			if (signal?.aborted) resolve({ status: "failed", text: "", error: "cancelled" });
+			else signal?.addEventListener("abort", () => resolve({ status: "failed", text: "", error: "cancelled" }), { once: true });
+		});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		rt.updateConfig({ lowConcurrencyAlertMs: 0, memberLongTaskAlertMs: 60_000 });
+		await rt.createTask("w1", "Long refactor across pause");
+		await vi.advanceTimersByTimeAsync(0);
+		memberInserts.length = 0;
+
+		const nudgesForW1 = () => memberInserts.filter((m) => m.member === "w1" && m.text.includes("[Time check]"));
+
+		// Work actively for 20s, then pause for 4 hours (14_400_000 ms), then resume.
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(nudgesForW1()).toHaveLength(0);
+
+		const paused = await rt.pauseWork("quota recharge");
+		expect(paused.ok, paused.message).toBe(true);
+		await vi.advanceTimersByTimeAsync(4 * 3600_000);
+		expect(nudgesForW1()).toHaveLength(0);
+
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+
+		// Immediately after resume (and 39.9s of post-resume active work = 59.9s total active work), NO [Time check] may fire!
+		await vi.advanceTimersByTimeAsync(39_900);
+		expect(nudgesForW1()).toHaveLength(0);
+
+		// Crossing 60s of ACTIVE work fires the nudge reporting ~1m (not 4h) of active working time!
+		await vi.advanceTimersByTimeAsync(200);
+		expect(nudgesForW1()).toHaveLength(1);
+		expect(nudgesForW1()[0]!.text).toContain("1m");
+		expect(nudgesForW1()[0]!.text).not.toContain("4h");
+	} finally {
+		vi.useRealTimers();
+		await rt.stopAndWait();
+	}
+});

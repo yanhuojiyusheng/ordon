@@ -150,8 +150,8 @@ export class DeliveryController {
 	}
 	/** Armed per-employee single-task long-run system steer nudges (`worker` / `reviewer` / `explorer` only; never boss/managers). */
 	private readonly memberLongTaskTimers = new Map<string, { taskId: string; dueAt: number; cancel: () => void }>();
-	/** Last nudge timestamp keyed by `${member}|${taskId}` so repeats occur at most once per `memberLongTaskAlertMs`. */
-	private readonly memberLongTaskNudgedAt = new Map<string, number>();
+	/** Last nudge active-elapsed watermark keyed by `${member}|${taskId}` so repeats occur at most once per active `memberLongTaskAlertMs`. */
+	private readonly memberLongTaskNudged = new Map<string, { roundStartAt: number; activeElapsedMs: number }>();
 	/** `owner|taskId|version` of receipts whose sink call is in flight (taken from the batch, not yet settled): a replay must not queue a second copy. */
 	private readonly receiptsInFlight = new Set<string>();
 
@@ -436,11 +436,16 @@ export class DeliveryController {
 		if (!activeRec) return;
 		if (!this.host.pending.has(activeRec.taskId) && liveState !== "running") return;
 		const startAt = activeRec.roundStartedAt ?? activeRec.startedAt ?? activeRec.run?.started?.at ?? activeRec.createdAt;
-		const nudgeKey = `${member}|${activeRec.taskId}`;
-		const lastNudgedAt = this.memberLongTaskNudgedAt.get(nudgeKey);
-		const anchor = lastNudgedAt !== undefined && lastNudgedAt >= startAt ? lastNudgedAt : startAt;
+		const pausedMs = activeRec.pausedDurationMs ?? 0;
 		const now = Date.now();
-		const delay = Math.max(0, anchor + thresholdMs - now);
+		const activeElapsedMs = Math.max(0, now - startAt - pausedMs);
+		const nudgeKey = `${member}|${activeRec.taskId}`;
+		const lastNudge = this.memberLongTaskNudged.get(nudgeKey);
+		const nextDueElapsedMs =
+			lastNudge !== undefined && lastNudge.roundStartAt === startAt
+				? lastNudge.activeElapsedMs + thresholdMs
+				: thresholdMs;
+		const delay = Math.max(0, nextDueElapsedMs - activeElapsedMs);
 		const expectedGen = info.generation ?? 1;
 		const taskId = activeRec.taskId;
 		const timer = setTimeout(() => {
@@ -489,7 +494,8 @@ export class DeliveryController {
 		if (!this.host.pending.has(taskId) && liveState !== "running") return;
 		const now = Date.now();
 		const startAt = rec.roundStartedAt ?? rec.startedAt ?? rec.run?.started?.at ?? rec.createdAt;
-		const elapsedMs = Math.max(0, now - startAt);
+		const pausedMs = rec.pausedDurationMs ?? 0;
+		const elapsedMs = Math.max(0, now - startAt - pausedMs);
 		if (elapsedMs < thresholdMs) {
 			this.armMemberLongTaskNudge(member);
 			return;
@@ -501,11 +507,11 @@ export class DeliveryController {
 				: rec.workflowId
 			: taskId;
 		const text = `[Time check] You have been working on ${ref} for ${formatDuration(elapsedMs)} without delivering. Please wrap up and deliver() your completed findings/changes, or call report({ kind: "progress" | "blocker", ... }) to update your superior if you are blocked or need scope split.`;
-		if (this.memberLongTaskNudgedAt.size >= 256 && !this.memberLongTaskNudgedAt.has(nudgeKey)) {
-			const oldest = this.memberLongTaskNudgedAt.keys().next();
-			if (!oldest.done) this.memberLongTaskNudgedAt.delete(oldest.value);
+		if (this.memberLongTaskNudged.size >= 256 && !this.memberLongTaskNudged.has(nudgeKey)) {
+			const oldest = this.memberLongTaskNudged.keys().next();
+			if (!oldest.done) this.memberLongTaskNudged.delete(oldest.value);
 		}
-		this.memberLongTaskNudgedAt.set(nudgeKey, now);
+		this.memberLongTaskNudged.set(nudgeKey, { roundStartAt: startAt, activeElapsedMs: elapsedMs });
 		void this.host.pool.insert(member, messageFrom("ordon", text), undefined, "steer").then(
 			() => {
 				this.host.emitViz({

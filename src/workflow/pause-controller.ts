@@ -103,6 +103,7 @@ export class PauseController {
 
 	/** Whether the team has paused work (pause saves the current state; resume only wakes the members that were working and re-anchors their status blocks, idle members stay idle). */
 	paused = false;
+	pausedAt: number | undefined;
 	pausedReason: string | undefined;
 	/** Whether boss itself was paused along with the team (so `/ordon resume` wakes boss too). */
 	bossPaused = false;
@@ -165,6 +166,7 @@ export class PauseController {
 	/** Reset all in-memory pause state during shutdown (`stopScheduling`). */
 	resetOnStop(): void {
 		this.paused = false;
+		this.pausedAt = undefined;
 		this.pausedReason = undefined;
 		this.bossPaused = false;
 		this.bossFault = undefined;
@@ -352,6 +354,9 @@ export class PauseController {
 		// The pause reason is user/model-supplied text that reaches pause.json and the injected state block, so M13 redaction applies before it is kept anywhere.
 		const trimmedReason = reason?.trim();
 		const cleanReason = trimmedReason ? redactCommandSecrets(trimmedReason) : undefined;
+		if (!this.paused || this.pausedAt === undefined) {
+			this.pausedAt = Date.now();
+		}
 		this.paused = true;
 		this.pausedReason = cleanReason;
 		if (pauseBoss) this.bossPaused = true;
@@ -602,13 +607,36 @@ export class PauseController {
 				messageZh: `无法恢复：共享暂停文件删除失败（${cleared.error}）；团队保持暂停，未恢复任何工作。`,
 			};
 		}
+		const pauseStartedAt = this.pausedAt;
 		this.paused = false;
+		this.pausedAt = undefined;
 		this.pausedReason = undefined;
 		this.bossPaused = false;
 		this.bossFault = undefined;
 		this.pausedTasks = [];
 		this.pausedTalkMembers = [];
 		this.pausedTalkOwners.clear();
+
+		const resumedNow = Date.now();
+		if (pauseStartedAt !== undefined && resumedNow > pauseStartedAt) {
+			try {
+				this.host.taskStore.mutate((tasks, markDirty) => {
+					let changed = false;
+					for (const rec of tasks.values()) {
+						if (rec.state !== "active" && rec.state !== "queued") continue;
+						const anchor = rec.roundStartedAt ?? rec.startedAt ?? rec.run?.started?.at ?? rec.createdAt;
+						const overlapMs = Math.max(0, resumedNow - Math.max(anchor, pauseStartedAt));
+						if (overlapMs > 0) {
+							rec.pausedDurationMs = (rec.pausedDurationMs ?? 0) + overlapMs;
+							changed = true;
+						}
+					}
+					if (changed) markDirty();
+				});
+			} catch {
+				// Best-effort pause duration credit; never block resume.
+			}
+		}
 
 		const sessionId = this.host.options.sessionId;
 		// Session ownership: `pause.json` is shared by every foreground, so its snapshot may list tasks whose ledger row belongs to another
@@ -1141,6 +1169,7 @@ export class PauseController {
 				writeJsonAtomic(file, {
 					version: 1,
 					paused: this.paused,
+					...(this.pausedAt !== undefined ? { pausedAt: this.pausedAt } : {}),
 					...(this.pausedReason ? { reason: redactCommandSecrets(this.pausedReason) } : {}),
 					...(this.bossPaused ? { bossPaused: true } : {}),
 					...(this.bossFault ? { bossFault: sanitizeBossFault(this.bossFault) } : {}),
@@ -1303,6 +1332,7 @@ export class PauseController {
 		// foreground resumed (its resume removes the file), and a fresh pause would be overwritten by that stale snapshot.
 		if (!existsSync(file)) {
 			this.paused = false;
+			this.pausedAt = undefined;
 			this.pausedReason = undefined;
 			this.bossPaused = false;
 			this.bossFault = undefined;
@@ -1315,6 +1345,7 @@ export class PauseController {
 		if (pauseText === undefined) {
 			// A FIFO placeholder (or vanished file) reads as "nothing paused" without blocking.
 			this.paused = false;
+			this.pausedAt = undefined;
 			this.pausedReason = undefined;
 			this.bossPaused = false;
 			this.bossFault = undefined;
@@ -1327,6 +1358,8 @@ export class PauseController {
 			const raw = JSON.parse(pauseText) as {
 				version?: number;
 				paused?: unknown;
+				pausedAt?: unknown;
+				updatedAt?: unknown;
 				reason?: unknown;
 				bossPaused?: unknown;
 				bossFault?: unknown;
@@ -1368,6 +1401,13 @@ export class PauseController {
 			// the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
 			// fresh instance can resume everything the file lists. An explicit `paused: false` with empty live entries also clears stale in-memory state.
 			this.paused = raw.paused === true;
+			const rawPausedAt =
+				typeof raw.pausedAt === "number" && Number.isFinite(raw.pausedAt) && raw.pausedAt > 0
+					? Math.floor(raw.pausedAt)
+					: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+						? Math.floor(raw.updatedAt)
+						: undefined;
+			this.pausedAt = this.paused ? rawPausedAt : undefined;
 			// Redact on read as well: a pause.json written by an older build (or another foreground) may still carry a raw secret, and its reason is injected into context verbatim.
 			const rawReason = typeof raw.reason === "string" ? raw.reason.trim() : "";
 			this.pausedReason = rawReason ? redactCommandSecrets(rawReason) : undefined;
