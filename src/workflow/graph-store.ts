@@ -338,6 +338,7 @@ function cloneNullProtoDeep<T>(value: T): T {
 	const proto = Object.getPrototypeOf(value);
 	const out = (proto === null ? Object.create(null) : {}) as Record<string, unknown>;
 	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+		if (v === undefined) continue;
 		out[k] = cloneNullProtoDeep(v);
 	}
 	return out as T;
@@ -580,7 +581,11 @@ export function mutateWorkflowLedger<T>(
 			writeJsonAtomic(paths.workflows, clean);
 			const postWriteStamp = regularLedgerStamp(paths.workflows);
 			if (postWriteStamp && postWriteStamp !== "missing") {
-				rememberWorkflowLedgerCache(paths.workflows, postWriteStamp, clean);
+				try {
+					rememberWorkflowLedgerCache(paths.workflows, postWriteStamp, sanitizeLoadedLedger(clean, paths.workflows));
+				} catch {
+					workflowLedgerReadCache.delete(paths.workflows);
+				}
 			} else {
 				workflowLedgerReadCache.delete(paths.workflows);
 			}

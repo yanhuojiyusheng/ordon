@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { readDiskWorkflows } from "../../src/rack/member-tasks.ts";
 import {
+	clearWorkflowLedgerCache,
 	mutateWorkflowLedger,
 	readWorkflowLedger,
 	readWorkflowLedgerStrict,
@@ -180,12 +181,19 @@ it("stat-validated workflow ledger caches preserve null-prototype maps, isolate 
 			id: "wf-cache",
 			notes,
 			poolRoutes: routes,
+			roundsHistory: [validRound, { ...validRound, status: "bogus" }],
 		}) as unknown as (typeof ledger.workflows)[string];
 		markDirty();
 	});
 
-	// 1) Cache hit preserves null-prototype maps & M13 redaction across both Host and Rack readers.
+	// 1) Cache hit preserves null-prototype maps, M13 redaction, and exact disk-JSON property parity (no `undefined` own keys) across both Host and Rack readers.
 	const firstRead = readWorkflowLedgerStrict(fixture.paths);
+	const roundNodeFromWriteThrough = firstRead.workflows["wf-cache"]?.roundsHistory?.[0]?.nodeSummary?.[0];
+	expect(roundNodeFromWriteThrough).toBeDefined();
+	expect(roundNodeFromWriteThrough && "deliverableBrief" in roundNodeFromWriteThrough).toBe(false);
+	clearWorkflowLedgerCache();
+	const coldDiskRead = readWorkflowLedgerStrict(fixture.paths);
+	expect(firstRead).toEqual(coldDiskRead);
 	expect(Object.getPrototypeOf(firstRead.workflows)).toBeNull();
 	expect(Object.getPrototypeOf(firstRead.workflows["wf-cache"]?.notes)).toBeNull();
 	expect(Object.getPrototypeOf(firstRead.workflows["wf-cache"]?.poolRoutes)).toBeNull();

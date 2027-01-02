@@ -840,7 +840,9 @@ function redactColonSecrets(text: string): string {
 		const isStructuredAuth = key.toLowerCase() === "auth" && (quotedKey || structured);
 		if (!isCredentialKeyName(key, false) && !isStructuredAuth) continue;
 		const valueStart = match.index + match[0].length;
-		const mangledQuoted = /^\[REDACTED\][ \t]+("[^"\n]*"|'[^'\n]*')/.exec(text.slice(valueStart));
+		const mangledQuoted = text.startsWith("[REDACTED]", valueStart)
+			? /^\[REDACTED\][ \t]+("[^"\n]*"|'[^'\n]*')/.exec(text.slice(valueStart))
+			: null;
 		if (mangledQuoted) {
 			const quoted = mangledQuoted[1]!;
 			const quotedStart = valueStart + mangledQuoted[0].length - quoted.length;
