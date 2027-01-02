@@ -2181,7 +2181,10 @@ export function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowR
 	for (const round of wf.roundsHistory ?? []) {
 		for (const ns of round.nodeSummary) {
 			add(ns.assignedMember);
-			add(ns.target);
+			for (const att of ns.attempts ?? []) {
+				add(att.executor);
+				add(att.boundTarget);
+			}
 		}
 	}
 	return [...names];

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { SUBCOMMAND_LIST } from "../../src/extension/command-help.js";
@@ -258,7 +258,8 @@ describe("runtime-version introspection", () => {
 		expect(driftSnap.sourceHead).toBe(c1);
 
 		// Verify `loadHotReloadableFactory` bypasses Node's native ESM cache when `buildId` advances on disk.
-		const rootIndexMod = (await import("../../index.js")) as {
+		const rootIndexHref = pathToFileURL(join(ROOT, "index.js")).href;
+		const rootIndexMod = (await import(rootIndexHref)) as {
 			loadHotReloadableFactory: (rootDir: string) => Promise<(pi: { tag?: string }) => Promise<void> | void>;
 		};
 		const f1 = await rootIndexMod.loadHotReloadableFactory(repoDir);

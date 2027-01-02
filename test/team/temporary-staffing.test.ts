@@ -1502,18 +1502,23 @@ describe("Temporary members and temporary task-force departments", () => {
 
 		let blockRound2 = false;
 		rt.pool.runTask = async (member: string, _prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
-			if (member === "w_perm" && !blockRound2) {
-				writeFileSync(join(rt.worktrees.boundDirOf("w_perm") ?? dir, "app.ts"), "export const v = 2;\n", "utf8");
-			}
 			const open = rt.assignedTasksOf(member).find((t) => !t.reportedDone);
+			if (member === "w_perm" && !blockRound2) {
+				const wtPath =
+					(open?.worktreeId ? rt.worktreeList().find((w) => w.taskId === open.worktreeId)?.path : undefined) ?? dir;
+				writeFileSync(join(wtPath, "app.ts"), "export const v = 2;\n", "utf8");
+			}
 			if (open && !(blockRound2 && member === "rev_r2")) {
 				await rt.handleMemberRpc(member, {
 					kind: "deliver",
 					requestId: `del-${member}-${open.taskId}`,
 					generation: 1,
 					taskId: open.taskId,
-					fields: { summary: `${member} done` },
-					...(member.startsWith("rev_") ? { verdict: "pass" } : {}),
+					fields: {
+						summary: `${member} done`,
+						...(member.startsWith("rev_") ? { verdict: "pass" as const } : {}),
+					},
+					body: `${member} done`,
 				});
 			}
 			if (blockRound2 && member === "rev_r2") {
