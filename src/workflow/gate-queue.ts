@@ -93,10 +93,21 @@ export const DEFAULT_GATE_QUEUE_WARMUP_MS = 3_000;
 export const DEFAULT_GATE_QUEUE_POLL_MS = 2_500;
 /** Combined swap-in + swap-out I/O rate (bytes/sec) above which new admissions brake immediately to prevent thrashing. */
 export const DEFAULT_GATE_QUEUE_MAX_SWAP_BYTES_PER_SEC = 2 * 1024 * 1024;
-/** Startup memory reservation held per newly admitted active task while its RSS ramps up (capped at 12% of total RAM). */
+/** Default maximum startup memory reservation ceiling (bytes) when heavy RSS ramp-up is observed (capped at 12% of total RAM). */
 export const DEFAULT_STARTUP_MEM_RESERVE_BYTES = 1536 * 1024 * 1024;
+/** Neutral baseline provisional reserve for pressure-channel (`bash_admit`) launches when OS RAM drop is low. */
+export const DEFAULT_PRESSURE_BASE_MEM_RESERVE_BYTES = 192 * 1024 * 1024;
+/** Baseline provisional reserve for fixed-slot (`{ run }` / `bg_task`) launches before real RSS drop is observed. */
+const DEFAULT_FIXED_SLOT_BASE_MEM_RESERVE_BYTES = 512 * 1024 * 1024;
+/** Fast micro-stagger (ms) for adaptive pressure-channel admissions when CPU/RAM headroom is abundant and observed process drops are small. */
+export const ADAPTIVE_PRESSURE_FAST_WARMUP_MS = 120;
+/** Moderate stagger (ms) for adaptive pressure-channel admissions under medium host load. */
+export const ADAPTIVE_PRESSURE_MEDIUM_WARMUP_MS = 450;
 const STARTUP_MEM_RESERVE_HOLD_MS = 8_000;
 const STARTUP_MEM_RESERVE_WINDOW_MS = 15_000;
+const ADAPTIVE_LIGHT_RESERVE_HOLD_MS = 2_000;
+const ADAPTIVE_LIGHT_RESERVE_WINDOW_MS = 5_000;
+const HEAVY_OBSERVED_DROP_THRESHOLD_BYTES = 512 * 1024 * 1024;
 const STARTUP_MEM_RESERVE_MAX_RATIO = 0.12;
 const MIN_FREE_MEM_FLOOR_BYTES = 2 * 1024 * 1024 * 1024;
 const MEMORY_PRESSURE_CALLBACK_COOLDOWN_MS = 30_000;
@@ -322,9 +333,11 @@ interface QueuedWaiter {
 
 export class GateQueue {
 	private config: ResolvedGateQueueConfig;
+	private explicitWarmup: boolean;
 	private readonly cpuCountOverride?: number;
 	private readonly totalMemBytesOverride?: number;
 	private readonly startupMemReserveBytes: number;
+	private readonly explicitStartupMemReserve: boolean;
 	private readonly onMemoryPressure?: (sample: SystemLoadSnapshot) => void;
 	private readonly sampler: SystemLoadSampler;
 	private readonly sampleLoad: () => SystemLoadSnapshot;
@@ -340,6 +353,10 @@ export class GateQueue {
 	private lastPressureAdmitAt = 0;
 	private lastSample?: SystemLoadSnapshot;
 	private lastSampleAt = 0;
+	/** Available RAM observed immediately prior to the most recent admission (used to measure real physical RAM drop). */
+	private preAdmitAvailableBytes?: number;
+	/** Fast-attack / smooth-decay envelope of observed physical `MemAvailable` drops across admissions (domain-agnostic). */
+	private observedMemDropBytes = DEFAULT_PRESSURE_BASE_MEM_RESERVE_BYTES;
 	private lastMemoryPressureNotifyAt = 0;
 	private throttled = false;
 	private timer?: ReturnType<typeof setTimeout>;
@@ -348,10 +365,13 @@ export class GateQueue {
 	constructor(options: GateQueueOptions = {}) {
 		this.cpuCountOverride = options.cpuCount;
 		this.totalMemBytesOverride = options.totalMemBytes;
-		this.startupMemReserveBytes =
-			typeof options.startupMemReserveBytes === "number" && Number.isFinite(options.startupMemReserveBytes)
-				? Math.max(0, options.startupMemReserveBytes)
-				: DEFAULT_STARTUP_MEM_RESERVE_BYTES;
+		this.explicitStartupMemReserve =
+			typeof options.startupMemReserveBytes === "number" && Number.isFinite(options.startupMemReserveBytes);
+		this.startupMemReserveBytes = this.explicitStartupMemReserve
+			? Math.max(0, options.startupMemReserveBytes!)
+			: DEFAULT_STARTUP_MEM_RESERVE_BYTES;
+		this.explicitWarmup =
+			typeof options.config?.warmupMs === "number" && Number.isFinite(options.config.warmupMs);
 		this.onMemoryPressure = options.onMemoryPressure;
 		this.config = resolveGateQueueConfig(options.config, options.cpuCount, options.totalMemBytes);
 		this.sampler = new SystemLoadSampler();
@@ -361,6 +381,7 @@ export class GateQueue {
 	}
 
 	updateConfig(raw?: GateQueueConfig): void {
+		this.explicitWarmup = typeof raw?.warmupMs === "number" && Number.isFinite(raw.warmupMs);
 		this.config = resolveGateQueueConfig(raw, this.cpuCountOverride, this.totalMemBytesOverride);
 		this.evaluate();
 		this.evaluatePressure();
@@ -420,15 +441,16 @@ export class GateQueue {
 		if (this.running.size >= this.config.maxConcurrency) {
 			return undefined;
 		}
-		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
-		const elapsed = this.now() - lastAnyAdmit;
-		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
+		const requiredAfterFixed = this.config.warmupMs;
+		const requiredAfterPressure = this.effectivePressureWarmupMs();
+		const now = this.now();
+		if (
+			(this.lastAdmitAt > 0 && requiredAfterFixed > 0 && now - this.lastAdmitAt < requiredAfterFixed) ||
+			(this.lastPressureAdmitAt > 0 && requiredAfterPressure > 0 && now - this.lastPressureAdmitAt < requiredAfterPressure)
+		) {
 			return undefined;
 		}
-		const now = this.now();
-		const sample = this.sampleLoad();
-		this.lastSample = sample;
-		this.lastSampleAt = now;
+		const sample = this.recordSample(this.sampleLoad(), now);
 		if (!this.hasHeadroom(sample)) {
 			this.throttled = true;
 			return undefined;
@@ -512,31 +534,113 @@ export class GateQueue {
 	}
 
 	/**
-	 * Logical RAM reserved for active tasks still inside their initial RSS ramp-up window (`0..15s`),
+	 * Update `lastSample` and fold observed physical `MemAvailable` drops since the previous admission
+	 * into a domain-agnostic fast-attack / smooth-decay envelope (`observedMemDropBytes`).
+	 *
+	 * Lightweight workloads (translation scripts, curl, text search) keep the envelope near `192 MiB`,
+	 * whereas the first heavy compiler/test burst that drops `MemAvailable` by >0.5-1.5 GiB immediately
+	 * raises the reservation envelope to protect against OOM/swap thrashing.
+	 */
+	private recordSample(sample: SystemLoadSnapshot, atMs: number): SystemLoadSnapshot {
+		if (this.preAdmitAvailableBytes !== undefined) {
+			const drop = Math.max(0, this.preAdmitAvailableBytes - sample.availableMemBytes);
+			this.preAdmitAvailableBytes = undefined;
+			if (drop > this.observedMemDropBytes) {
+				this.observedMemDropBytes = Math.min(this.startupMemReserveBytes, drop);
+			} else {
+				const blended = Math.floor(this.observedMemDropBytes * 0.7 + drop * 0.3);
+				this.observedMemDropBytes = Math.max(DEFAULT_PRESSURE_BASE_MEM_RESERVE_BYTES, blended);
+			}
+		}
+		this.lastSample = sample;
+		this.lastSampleAt = atMs;
+		return sample;
+	}
+
+	/**
+	 * Compute the stagger delay (ms) for pressure-channel (`bash_admit`) admissions:
+	 * - Honors an explicit user/test `config.warmupMs` verbatim when configured.
+	 * - Otherwise scales dynamically from live physical OS headroom and observed memory drop:
+	 *   120ms under abundant CPU/RAM & light observed drops -> 450ms under moderate load -> full `warmupMs` under tight headroom or heavy observed drops.
+	 */
+	private effectivePressureWarmupMs(sample = this.lastSample): number {
+		if (this.explicitWarmup) return this.config.warmupMs;
+		if (!sample) return ADAPTIVE_PRESSURE_MEDIUM_WARMUP_MS;
+		const swapRate = sample.swapBytesPerSec ?? 0;
+		if (swapRate >= DEFAULT_GATE_QUEUE_MAX_SWAP_BYTES_PER_SEC * 0.5) {
+			return this.config.warmupMs;
+		}
+		const memHeadroom = sample.availableMemRatio - this.config.minFreeMemRatio;
+		const cpuLoadFraction = sample.cpuRatio / Math.max(0.1, this.config.maxCpuRatio);
+		if (
+			cpuLoadFraction < 0.6 &&
+			memHeadroom >= 0.15 &&
+			swapRate === 0 &&
+			this.observedMemDropBytes < 384 * 1024 * 1024
+		) {
+			return Math.min(this.config.warmupMs, ADAPTIVE_PRESSURE_FAST_WARMUP_MS);
+		}
+		if (
+			cpuLoadFraction < 0.85 &&
+			memHeadroom >= 0.06 &&
+			this.observedMemDropBytes < 768 * 1024 * 1024
+		) {
+			return Math.min(this.config.warmupMs, ADAPTIVE_PRESSURE_MEDIUM_WARMUP_MS);
+		}
+		return this.config.warmupMs;
+	}
+
+	/**
+	 * Logical RAM reserved for active tasks still inside their initial RSS ramp-up window,
 	 * preventing N simultaneous slow-ramp processes (`tsc`, `vitest`, `cargo`, etc.) from stampeding
-	 * past `MemAvailable` before their real memory allocations materialize. Completed tasks drop to 0
-	 * immediately upon `permit.release()`.
+	 * past `MemAvailable` before their real memory allocations materialize, without falsely reserving
+	 * 1.5 GiB × 15s for 50-100 lightweight member `bash` commands when observed memory drop is low.
+	 * Completed tasks drop to 0 immediately upon `permit.release()`.
 	 */
 	private pendingStartupMemoryReserveBytes(totalMemBytes: number): number {
 		if (this.startupMemReserveBytes <= 0 || totalMemBytes <= 0) return 0;
-		const perPermit = Math.min(this.startupMemReserveBytes, totalMemBytes * STARTUP_MEM_RESERVE_MAX_RATIO);
-		if (perPermit <= 0) return 0;
+		const maxPerPermit = Math.min(this.startupMemReserveBytes, totalMemBytes * STARTUP_MEM_RESERVE_MAX_RATIO);
+		if (maxPerPermit <= 0) return 0;
 		const now = this.now();
 		let reserved = 0;
-		const accumulate = (map: ReadonlyMap<GatePermit, number>): void => {
+		const accumulate = (
+			map: ReadonlyMap<GatePermit, number>,
+			perPermit: number,
+			holdMs: number,
+			windowMs: number,
+		): void => {
+			if (perPermit <= 0) return;
 			for (const startedAt of map.values()) {
 				const age = now - startedAt;
-				if (age < 0 || age >= STARTUP_MEM_RESERVE_WINDOW_MS) continue;
-				if (age <= STARTUP_MEM_RESERVE_HOLD_MS) {
+				if (age < 0 || age >= windowMs) continue;
+				if (age <= holdMs) {
 					reserved += perPermit;
 				} else {
-					const decaySpan = Math.max(1, STARTUP_MEM_RESERVE_WINDOW_MS - STARTUP_MEM_RESERVE_HOLD_MS);
-					reserved += perPermit * ((STARTUP_MEM_RESERVE_WINDOW_MS - age) / decaySpan);
+					const decaySpan = Math.max(1, windowMs - holdMs);
+					reserved += perPermit * ((windowMs - age) / decaySpan);
 				}
 			}
 		};
-		accumulate(this.running);
-		accumulate(this.pressureRunning);
+
+		if (this.explicitStartupMemReserve) {
+			accumulate(this.running, maxPerPermit, STARTUP_MEM_RESERVE_HOLD_MS, STARTUP_MEM_RESERVE_WINDOW_MS);
+			accumulate(this.pressureRunning, maxPerPermit, STARTUP_MEM_RESERVE_HOLD_MS, STARTUP_MEM_RESERVE_WINDOW_MS);
+			return reserved;
+		}
+
+		const fixedPerPermit = Math.min(
+			maxPerPermit,
+			Math.max(DEFAULT_FIXED_SLOT_BASE_MEM_RESERVE_BYTES, this.observedMemDropBytes),
+		);
+		const pressurePerPermit = Math.min(maxPerPermit, this.observedMemDropBytes);
+		const heavyObserved = this.observedMemDropBytes >= HEAVY_OBSERVED_DROP_THRESHOLD_BYTES;
+		accumulate(this.running, fixedPerPermit, STARTUP_MEM_RESERVE_HOLD_MS, STARTUP_MEM_RESERVE_WINDOW_MS);
+		accumulate(
+			this.pressureRunning,
+			pressurePerPermit,
+			heavyObserved ? STARTUP_MEM_RESERVE_HOLD_MS : ADAPTIVE_LIGHT_RESERVE_HOLD_MS,
+			heavyObserved ? STARTUP_MEM_RESERVE_WINDOW_MS : ADAPTIVE_LIGHT_RESERVE_WINDOW_MS,
+		);
 		return reserved;
 	}
 
@@ -585,6 +689,7 @@ export class GateQueue {
 			},
 		};
 		const admittedAt = this.now();
+		this.preAdmitAvailableBytes = this.lastSample?.availableMemBytes;
 		this.running.set(permit, admittedAt);
 		this.lastAdmitAt = admittedAt;
 		this.throttled = false;
@@ -607,6 +712,7 @@ export class GateQueue {
 			},
 		};
 		const admittedAt = this.now();
+		this.preAdmitAvailableBytes = this.lastSample?.availableMemBytes;
 		this.pressureRunning.set(permit, admittedAt);
 		this.lastPressureAdmitAt = admittedAt;
 		this.lastSampleAt = 0;
@@ -640,26 +746,34 @@ export class GateQueue {
 		const totalActive = this.running.size + this.pressureRunning.size;
 		// Hard non-starving floor: when zero gated/pressure commands are running, admit head immediately (0ms delay).
 		if (totalActive === 0) {
+			if (!this.lastSample) {
+				this.recordSample(this.sampleLoad(), this.now());
+			}
 			this.admitPressureHead();
 			if (this.pressureQueued.length > 0) {
-				this.scheduleNextPressure(Math.max(1, this.config.warmupMs));
+				this.scheduleNextPressure(Math.max(1, this.effectivePressureWarmupMs()));
 			} else {
 				this.clearPressureTimer();
 			}
 			return;
 		}
 
-		// Staggered slow-start window across both fixed-slot and pressure channels so simultaneous heavy bursts never stampede.
-		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
-		const elapsed = this.now() - lastAnyAdmit;
-		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
-			this.scheduleNextPressure(this.config.warmupMs - elapsed);
+		// Staggered slow-start window: honors explicit warmupMs when configured, or adapts dynamically to observed OS headroom.
+		const now = this.now();
+		const pressureWarmupMs = this.effectivePressureWarmupMs();
+		const waitAfterFixed =
+			this.lastAdmitAt > 0 ? (this.explicitWarmup ? this.config.warmupMs : pressureWarmupMs) - (now - this.lastAdmitAt) : 0;
+		const waitAfterPressure =
+			this.lastPressureAdmitAt > 0 ? pressureWarmupMs - (now - this.lastPressureAdmitAt) : 0;
+		const remainingWarmup = Math.max(waitAfterFixed, waitAfterPressure);
+		if (remainingWarmup > 0) {
+			this.scheduleNextPressure(remainingWarmup);
 			return;
 		}
 
 		// Sample OS CPU + MemAvailable (reusing a recent post-admit sample within 250ms for same-burst arrivals,
 		// while poll-timer wakeups always sample fresh so pressure drops are observed immediately).
-		const now = this.now();
+		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
 		const sample =
 			!forceFresh &&
 			this.lastSample &&
@@ -667,16 +781,11 @@ export class GateQueue {
 			this.lastSampleAt >= lastAnyAdmit &&
 			now - this.lastSampleAt < 250
 				? this.lastSample
-				: (() => {
-						const fresh = this.sampleLoad();
-						this.lastSample = fresh;
-						this.lastSampleAt = now;
-						return fresh;
-					})();
+				: this.recordSample(this.sampleLoad(), now);
 		if (this.hasHeadroom(sample)) {
 			this.admitPressureHead();
 			if (this.pressureQueued.length > 0) {
-				this.scheduleNextPressure(Math.max(1, this.config.warmupMs));
+				this.scheduleNextPressure(Math.max(1, this.effectivePressureWarmupMs(sample)));
 			} else {
 				this.clearPressureTimer();
 			}
@@ -763,19 +872,22 @@ export class GateQueue {
 			return;
 		}
 
-		// Staggered slow-start window across both fixed-slot and pressure channels so neither channel disturbs the other's CPU measurement window.
-		const lastAnyAdmit = Math.max(this.lastAdmitAt, this.lastPressureAdmitAt);
-		const elapsed = this.now() - lastAnyAdmit;
-		if (this.config.warmupMs > 0 && elapsed < this.config.warmupMs) {
+		// Staggered slow-start window: fixed-slot gates always respect full `warmupMs` after fixed-slot launches,
+		// while lightweight pressure launches only hold fixed-slot gates for `effectivePressureWarmupMs()` when adaptive.
+		const now = this.now();
+		const pressureWarmupMs = this.effectivePressureWarmupMs();
+		const waitAfterFixed = this.lastAdmitAt > 0 ? this.config.warmupMs - (now - this.lastAdmitAt) : 0;
+		const waitAfterPressure =
+			this.lastPressureAdmitAt > 0 ? pressureWarmupMs - (now - this.lastPressureAdmitAt) : 0;
+		const remainingWarmup = Math.max(waitAfterFixed, waitAfterPressure);
+		if (remainingWarmup > 0) {
 			this.throttled = false;
-			this.scheduleNext(this.config.warmupMs - elapsed);
+			this.scheduleNext(remainingWarmup);
 			return;
 		}
 
 		// Fresh load evaluation before admitting ONE more gate.
-		const sample = this.sampleLoad();
-		this.lastSample = sample;
-		this.lastSampleAt = this.now();
+		const sample = this.recordSample(this.sampleLoad(), now);
 		if (this.hasHeadroom(sample)) {
 			this.admitHead();
 			if (this.queued.length > 0 && this.running.size < this.config.maxConcurrency) {

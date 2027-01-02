@@ -6,6 +6,7 @@ import { mergeRawConfigs, patchConfigFile, pickConfig } from "../../src/project/
 import { ordonPaths } from "../../src/project/paths.ts";
 import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.ts";
 import {
+	ADAPTIVE_PRESSURE_FAST_WARMUP_MS,
 	computeCpuDeltaRatio,
 	defaultGateMaxConcurrency,
 	DEFAULT_GATE_QUEUE_MAX_SWAP_BYTES_PER_SEC,
@@ -531,5 +532,106 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 			expect(idx).toBeGreaterThanOrEqual(2);
 			expect(wtArgv.slice(idx - 2, idx + 2)).toEqual(["--size", String(128 * 1024 * 1024), "--tmpfs", "/tmp"]);
 		}
+	});
+
+	it("adapts pressure-channel stagger and provisional memory reserve from observed OS load so 30+ lightweight tasks admit rapidly while heavy RAM drops brake automatically", async () => {
+		vi.useFakeTimers();
+		let now = 10_000;
+		// 24 GiB host with 11 GiB MemAvailable (~45.8% free, well above 20% floor) and 15% CPU.
+		let currentLoad: SystemLoadSnapshot = {
+			cpuRatio: 0.15,
+			availableMemBytes: 11 * GIB,
+			availableMemRatio: 11 / 24,
+			totalMemBytes: 24 * GIB,
+			cpuCount: 16,
+			swapBytesPerSec: 0,
+		};
+
+		// Default adaptive queue (no explicit warmupMs or startupMemReserveBytes).
+		const queue = new GateQueue({
+			sampleLoad: () => currentLoad,
+			now: () => now,
+		});
+
+		const permits: GatePermit[] = [];
+		const enqueueBatch = (count: number, prefix: string) =>
+			Array.from({ length: count }, (_, idx) =>
+				queue.acquirePressureGate(`${prefix}-${idx + 1}`).then((p) => {
+					if (p) permits.push(p);
+					return p;
+				}),
+			);
+
+		// Enqueue 20 simultaneous lightweight tasks (e.g. parallel translation/research scripts with negligible RAM drop):
+		// Instead of stalling 20 * 3s = 60s and false-locking after 4 tasks (4 * 1.5 GiB = 6 GiB phantom reserve),
+		// all 20 tasks admit within ~2.4s at ADAPTIVE_PRESSURE_FAST_WARMUP_MS (120ms) intervals!
+		const batchPromises = enqueueBatch(20, "light");
+		await Promise.resolve();
+		expect(permits.length).toBe(1);
+
+		for (let step = 0; step < 20 && permits.length < 20; step += 1) {
+			now += ADAPTIVE_PRESSURE_FAST_WARMUP_MS;
+			await vi.advanceTimersByTimeAsync(ADAPTIVE_PRESSURE_FAST_WARMUP_MS);
+		}
+		expect(permits.length).toBe(20);
+		await Promise.all(batchPromises);
+		for (const p of permits.splice(0)) p.release();
+
+		// Now simulate a heavy build/compiler burst where Task #1 drops MemAvailable from 7.0 GiB -> 5.6 GiB (-1.4 GiB):
+		// The observed-drop envelope immediately expands to 1.4 GiB and stretches stagger to full 3000ms, braking Task #3 before MemAvailable crosses the 4.8 GiB (20%) floor!
+		currentLoad = {
+			cpuRatio: 0.4,
+			availableMemBytes: 7 * GIB,
+			availableMemRatio: 7 / 24,
+			totalMemBytes: 24 * GIB,
+			cpuCount: 16,
+			swapBytesPerSec: 0,
+		};
+		const heavyStarted: string[] = [];
+		const heavyPermits = new Map<string, GatePermit>();
+		const h1 = queue.acquirePressureGate("heavy-1").then((p) => {
+			if (p) {
+				heavyStarted.push("heavy-1");
+				heavyPermits.set("heavy-1", p);
+			}
+		});
+		const h2 = queue.acquirePressureGate("heavy-2").then((p) => {
+			if (p) {
+				heavyStarted.push("heavy-2");
+				heavyPermits.set("heavy-2", p);
+			}
+		});
+		const h3 = queue.acquirePressureGate("heavy-3").then((p) => {
+			if (p) {
+				heavyStarted.push("heavy-3");
+				heavyPermits.set("heavy-3", p);
+			}
+		});
+		await Promise.resolve();
+		expect(heavyStarted).toEqual(["heavy-1"]);
+
+		// Heavy-1 consumes 1.4 GiB (7.0 -> 5.6 GiB) and raises CPU to 0.55.
+		currentLoad = {
+			cpuRatio: 0.55,
+			availableMemBytes: 5.6 * GIB,
+			availableMemRatio: 5.6 / 24,
+			totalMemBytes: 24 * GIB,
+			cpuCount: 16,
+			swapBytesPerSec: 0,
+		};
+		// At 450ms (moderate stagger before the 1.4 GiB drop is sampled): sample observes the 1.4 GiB drop!
+		// Effective available = 5.6 - 1.4 (heavy-1 still in startup window) = 4.2 GiB < 4.8 GiB (20%) -> heavy-2 MUST brake!
+		now += 450;
+		await vi.advanceTimersByTimeAsync(450);
+		expect(heavyStarted).toEqual(["heavy-1"]);
+
+		// Even 3s later while heavy-1 is still ramping, heavy-2 and heavy-3 remain safely held.
+		now += 3_000;
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(heavyStarted).toEqual(["heavy-1"]);
+
+		for (const p of heavyPermits.values()) p.release();
+		queue.clear();
+		await Promise.all([h1, h2, h3]);
 	});
 });
