@@ -397,6 +397,7 @@ export async function finishWfForHost(
 				}
 				for (const nid of runsToAbort) hooks.acceptanceRunner.cancel(runKey(entry.wfId, nid));
 				if (wf.worktreeId && host.worktreeOf(wf.worktreeId)) {
+					await host.releaseWorktreeHolders(wf.worktreeId).catch(() => undefined);
 					const dropped = await host.settleWorktree(wf.worktreeId, "drop", { force: true });
 					if (!dropped.ok) {
 						// Fail closed: archiving a cancelled workflow releases its worktree ownership guard and strands the

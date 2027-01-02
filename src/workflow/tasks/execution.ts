@@ -1463,6 +1463,7 @@ export function settleTaskOutcomeForHost(
 		hooks.reconcileDependentTasks(taskId);
 	}
 	if (!host.closing && autoClosed) {
+		host.worktrees.cleanupScratchWorktrees((entry) => entry.ownerTaskId === taskId);
 		// Wake external edges for every auto-closed task, including a failed/undelivered step whose history row
 		// (already persisted above) has outcome "cancelled". Passing the "done" hint is deliberate: the external edge
 		// outcome is judged from the persisted history by `evaluateExternalEdge` (a cancelled row skips the edge), while

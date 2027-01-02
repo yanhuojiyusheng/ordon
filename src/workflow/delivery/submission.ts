@@ -1205,6 +1205,7 @@ export function deliverReportForHost(
 			},
 		);
 		if (mutation.applied && autoClosedHistory && !host.closing) {
+			host.worktrees.cleanupScratchWorktrees((entry) => entry.ownerTaskId === doneTaskId);
 			try {
 				appendTaskHistory(host.paths, autoClosedHistory);
 			} catch {

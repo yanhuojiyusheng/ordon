@@ -532,4 +532,103 @@ describe("paused workflow closeout persists temporary holds for the resume sweep
 		expect(team.members.apw).toBeUndefined();
 		expect(team.archived?.apw).toBeGreaterThan(0);
 	});
+
+	it("releases lingering member worktree holders on finish_wf(cancelled) and reclaims auto-closed scratch and stale integration snapshots", async () => {
+		const { existsSync, writeFileSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const { createWorktree } = await import("../../src/workflow/worktree.ts");
+
+		const dir = freshGitRepo("cancel-holder-and-orphans");
+		const { rt, waitRunning, deliverAs } = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bo", role: "worker" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		// 1) Launch a write workflow on `w1`, bind `w2` as a lingering directory holder on `wf1`'s worktree, then cancel `wf1`.
+		const releasedDirs: string[] = [];
+		rt.pool.releaseMemberDir = async (member: string) => {
+			releasedDirs.push(member);
+		};
+		const wf1Res = await rt.createWf("boss", { target: "w1", goal: "Edit app.ts", writeScope: ["app.ts"] });
+		expect(wf1Res.ok, wf1Res.message).toBe(true);
+		const wf1 = wf1Res.wfId!;
+		await waitRunning("w1");
+		const wf1Wt = rt.worktreeOf(wf1)!;
+		expect(wf1Wt).toBeDefined();
+		await rt.bindMemberWorktree("w2", wf1Wt);
+
+		const cancel1 = await rt.finishWf("boss", { wfId: wf1, outcome: "cancelled" });
+		expect(cancel1.ok, cancel1.message).toBe(true);
+		expect(rt.worktreeOf(wf1)).toBeUndefined();
+		expect(releasedDirs).toContain("w2");
+
+		// 2) Auto-closed workflow step cleans up its `scratch-<taskId>-*` worktree, and workflow closeout reclaims >2h idle `snap-*`.
+		const wf2Res = await rt.createWf("boss", {
+			nodes: {
+				s1: { target: "w1", goal: "Step 1" },
+				s2: { target: "w2", goal: "Verify Step 1", readOnly: true },
+			},
+			edges: ["s1 -> s2"],
+		});
+		expect(wf2Res.ok, wf2Res.message).toBe(true);
+		const wf2 = wf2Res.wfId!;
+		await waitRunning("w1");
+		const s1TaskId = readWorkflowLedger(rt.paths).workflows[wf2]!.nodes.s1!.taskId!;
+		const scratchId = `scratch-${s1TaskId}-exp1`;
+		const scratchRec = createWorktree({
+			root: dir,
+			taskId: scratchId,
+			owner: "w1",
+			ownerTaskId: s1TaskId,
+			kind: "scratch",
+			teamName: rt.paths.teamName,
+		});
+		expect(scratchRec.taskId).toBe(scratchId);
+		expect(rt.worktreeOf(scratchId)).toBeDefined();
+
+		// Seed a stale (>2h old) integration snapshot worktree record.
+		const snapId = "snap-stale1234";
+		const snapBaseRec = createWorktree({
+			root: dir,
+			taskId: snapId,
+			owner: "boss",
+			teamName: rt.paths.teamName,
+		});
+		expect(snapBaseRec.taskId).toBe(snapId);
+		const snapIndexFile = join(rt.paths.root, "worktree-index", `${snapId}.json`);
+		expect(existsSync(snapIndexFile)).toBe(true);
+		const snapRec = rt.worktreeOf(snapId)!;
+		writeFileSync(
+			snapIndexFile,
+			JSON.stringify({
+				...snapRec,
+				kind: "snapshot",
+				createdAt: Date.now() - 3 * 3600_000,
+				snapshotMeta: { mode: "squash", inputs: [{ id: "wf-old", commit: "0".repeat(40) }] },
+			}),
+			"utf8",
+		);
+
+		// Deliver s1 -> auto-closes s1 and immediately reclaims `scratchId`!
+		const del1 = deliverAs("w1", s1TaskId, "Step 1 complete");
+		expect(del1.ok, del1.text).toBe(true);
+		await waitRunning("w2");
+		expect(rt.worktreeOf(scratchId), "auto-closed step must reclaim its scratch-* worktree").toBeUndefined();
+
+		// Deliver s2 with pass -> workflow reaches awaiting_settlement; finishWf closeout sweeps the >2h stale `snap-*`!
+		const s2TaskId = readWorkflowLedger(rt.paths).workflows[wf2]!.nodes.s2!.taskId!;
+		const del2 = deliverAs("w2", s2TaskId, "Verified", "pass");
+		expect(del2.ok, del2.text).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(rt.paths).workflows[wf2]?.status === "awaiting_settlement",
+			5_000,
+			"wf2 awaiting settlement",
+		);
+		const fin2 = await rt.finishWf("boss", { wfId: wf2, outcome: "done" });
+		expect(fin2.ok, fin2.message).toBe(true);
+		expect(rt.worktreeOf(snapId)).toBeUndefined();
+		expect(rt.opsCounters().snapshotsCleaned).toBeGreaterThanOrEqual(1);
+	});
 });

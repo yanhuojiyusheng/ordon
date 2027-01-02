@@ -225,6 +225,8 @@ export async function releaseTemporaryParticipantsForWorkflow(
  * keeps any member still referenced by another open workflow, and passes this workflow id so its already-removed
  * ledger row never counts as an open reference), settle participant pools, then sweep deferred holds.
  */
+const STALE_INTEGRATION_SNAPSHOT_TTL_MS = 2 * 3600_000;
+
 async function cleanupWorkflowDrainSnapshots(
 	host: RuntimeHost,
 	wfId: string,
@@ -248,8 +250,25 @@ async function cleanupWorkflowDrainSnapshots(
 		}
 		return;
 	}
+	if (!host.stopped && !host.closing && !host.isPaused) {
+		host.worktrees.cleanupScratchWorktrees((entry) => {
+			if (entry.ownerTaskId) {
+				return !host.assignedTasks.has(entry.ownerTaskId) && !host.pending.has(entry.ownerTaskId);
+			}
+			return Boolean(entry.owner && !host.team.members[entry.owner]);
+		});
+	}
+	const now = Date.now();
 	for (const rec of listIndexedWorktrees(host.cwd, host.paths.teamName)) {
-		if (isSnapshotWorktree(rec) && !rec.snapshotMeta && rec.ownerTaskId === wfId) {
+		if (!isSnapshotWorktree(rec)) continue;
+		const isOwnedDrainSnap = !rec.snapshotMeta && rec.ownerTaskId === wfId;
+		const isStaleSnap =
+			!host.stopped &&
+			!host.closing &&
+			!host.isPaused &&
+			typeof rec.createdAt === "number" &&
+			now - rec.createdAt >= STALE_INTEGRATION_SNAPSHOT_TTL_MS;
+		if (isOwnedDrainSnap || isStaleSnap) {
 			await host.settleWorktree(rec.taskId, "drop", { force: true }).catch(() => {});
 		}
 	}

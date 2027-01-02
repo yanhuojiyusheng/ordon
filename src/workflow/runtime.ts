@@ -4142,13 +4142,21 @@ export class OrdonRuntime {
 			const wf = ownWorkflow(readWorkflowLedgerStrict(this.paths), taskId);
 			if (wf && wf.status !== "running") {
 				const seen = new Set<string>();
+				const pushStepId = (stepId: string | undefined): void => {
+					if (!stepId || seen.has(stepId)) return;
+					seen.add(stepId);
+					const stepPromise = this.taskPromises.get(stepId);
+					if (stepPromise) waitPromises.push(stepPromise.catch(() => {}));
+				};
 				for (const node of Object.values(wf.nodes)) {
-					const stepIds = [node.taskId, ...(node.historyTaskIds ?? [])];
-					for (const stepId of stepIds) {
-						if (!stepId || seen.has(stepId)) continue;
-						seen.add(stepId);
-						const stepPromise = this.taskPromises.get(stepId);
-						if (stepPromise) waitPromises.push(stepPromise.catch(() => {}));
+					pushStepId(node.taskId);
+					for (const hid of node.historyTaskIds ?? []) pushStepId(hid);
+				}
+				for (const d of wf.drainingTasks ?? []) pushStepId(d.taskId);
+				for (const round of wf.roundsHistory ?? []) {
+					for (const ns of round.nodeSummary) {
+						pushStepId(ns.taskId);
+						for (const hid of ns.historyTaskIds ?? []) pushStepId(hid);
 					}
 				}
 			}
