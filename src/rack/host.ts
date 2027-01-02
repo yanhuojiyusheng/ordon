@@ -1026,6 +1026,17 @@ export class RackProcess {
 		return this.spawned.size + this.spawning.size;
 	}
 
+	/** Whether `member` has a live session, an in-flight spawn/drop, or a pending crash-recovery replay in this process. */
+	hasActiveOrPendingSession(member: string): boolean {
+		return (
+			this.spawned.has(member) ||
+			this.spawning.has(member) ||
+			this.dropping.has(member) ||
+			this.pendingRecover.has(member) ||
+			this.busyMembers.has(member)
+		);
+	}
+
 	get memberCount(): number {
 		return this.assigned.size;
 	}
@@ -1041,10 +1052,13 @@ export class RackProcess {
 	unassign(member: string): void {
 		this.assigned.delete(member);
 		this.sessions.delete(member);
+		this.sessionUnavailable.delete(member);
 		this.spawned.delete(member);
 		this.markMemberIdle(member);
 		this.contexts.delete(member);
+		this.readOnlyTasks.delete(member);
 		this.writeScopes.delete(member);
+		this.pendingDistill.delete(member);
 		// The person is no longer in this rack; do not reconnect their session after a respawn.
 		this.pendingRecover.delete(member);
 		if (this.streamWatched.delete(member) && this.streamMode === "focused") {
@@ -2662,7 +2676,12 @@ export class RackPool implements Host {
 	 * consolidate `member` onto the warm rack instead of cold-spawning an extra Node OS process.
 	 */
 	private consolidateOntoWarmRack(member: string, current: RackProcess): RackProcess {
-		if (current.isUp || current.hasMember(member) || !this.rackMatchesMemberLane(current, member)) {
+		if (
+			current.isUp ||
+			current.hasMember(member) ||
+			(typeof current.hasActiveOrPendingSession === "function" && current.hasActiveOrPendingSession(member)) ||
+			!this.rackMatchesMemberLane(current, member)
+		) {
 			return current;
 		}
 		const allowBili = this.memberAllowsBili(member);
@@ -2680,14 +2699,20 @@ export class RackPool implements Host {
 					(other) =>
 						other !== member &&
 						!candidate.hasMember(other) &&
+						!(typeof candidate.hasActiveOrPendingSession === "function" && candidate.hasActiveOrPendingSession(other)) &&
 						!this.bindingChanges.has(other) &&
-						!this.hasPromptWaiterFor(other),
+						!this.hasPromptWaiterFor(other) &&
+						!this.pendingDrops.has(other) &&
+						!this.unverifiedDrops.has(other),
 				);
 				if (!placeholder) continue;
 				candidate.forgetDir?.(placeholder);
 				candidate.unassign(placeholder);
 				current.assign(placeholder);
 				this.memberRack.set(placeholder, current.name);
+				const placeholderUnavailable = this.memberSessionUnavailable.get(placeholder);
+				if (placeholderUnavailable) current.markSessionUnavailable?.(placeholder, placeholderUnavailable);
+				else current.clearSessionUnavailable?.(placeholder);
 			}
 			current.forgetDir?.(member);
 			current.unassign(member);
@@ -2781,7 +2806,9 @@ export class RackPool implements Host {
 				rack.markSessionUnavailable(member, refreshed.unavailable);
 			}
 		}
-		if (this.memberSessionUnavailable.get(member)) rack.markSessionUnavailable(member, this.memberSessionUnavailable.get(member) as string);
+		const latestUnavailable = this.memberSessionUnavailable.get(member);
+		if (latestUnavailable) rack.markSessionUnavailable(member, latestUnavailable);
+		else rack.clearSessionUnavailable?.(member);
 		const role = this.memberRole.get(member);
 		if (role) {
 			rack.rememberRole(member, role.role, role.systemPrompt, {

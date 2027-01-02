@@ -297,4 +297,75 @@ describe("RackPool memory reclamation", () => {
 		expect(largePool.rackOf("w75")).toBe(firstRackName);
 		await largePool.shutdownAndWait();
 	});
+
+	it("never evicts an in-flight spawning/recovering/pending-drop member during warm-rack consolidation and clears stale sessionUnavailable on rebind", async () => {
+		const pool = new RackPool({
+			cwd: process.cwd(),
+			rackSize: 2,
+			sessionsDir: "/tmp/ordon-consolidate-guard",
+			idleSessionEvictMs: 0,
+		});
+		for (const name of ["w1", "w2", "w3"]) {
+			pool.bindRole(name, "worker", "worker");
+			pool.bindSession(name, `/tmp/ordon-consolidate-guard/${name}.jsonl`);
+		}
+		const internal = pool as unknown as {
+			racks: Map<string, RackProcess>;
+			evictedIdleMembers: Set<string>;
+			memberRack: Map<string, string>;
+			consolidateOntoWarmRack: (member: string, current: RackProcess) => RackProcess;
+			ensureBoundMember: (member: string) => Promise<RackProcess>;
+		};
+		const warmRackName = pool.rackOf("w1")!;
+		const coldRackName = pool.rackOf("w3")!;
+		expect(warmRackName).toBe(pool.rackOf("w2"));
+		expect(warmRackName).not.toBe(coldRackName);
+		const warmRack = internal.racks.get(warmRackName)!;
+		const coldRack = internal.racks.get(coldRackName)!;
+		Object.defineProperty(warmRack, "isUp", { configurable: true, get: () => true });
+
+		// `w1` is currently mid-spawn (crash-recovery replay: `spawning` has `w1`, `spawned` is still empty),
+		// and `w2` has a pending crash-recovery replay (`pendingRecover` has `w2`): NEITHER may be treated as a cold placeholder!
+		const warmRaw = warmRack as unknown as {
+			spawning: Map<string, Promise<void>>;
+			pendingRecover: Set<string>;
+			sessionUnavailable: Map<string, string>;
+			spawnMember: (m: string) => Promise<void>;
+			pushTaskReadOnly: () => Promise<void>;
+			pushWriteScope: () => Promise<void>;
+		};
+		warmRaw.spawning.set("w1", Promise.resolve());
+		warmRaw.pendingRecover.add("w2");
+		expect(internal.consolidateOntoWarmRack("w3", coldRack).name).toBe(coldRackName);
+		expect(pool.rackOf("w1")).toBe(warmRackName);
+		expect(pool.rackOf("w2")).toBe(warmRackName);
+
+		// Once `w2` finishes / clears `pendingRecover`, `w2` IS a genuine cold placeholder while `w1` (still `spawning`) stays protected!
+		warmRaw.pendingRecover.delete("w2");
+		expect(internal.consolidateOntoWarmRack("w3", coldRack).name).toBe(warmRackName);
+		expect(pool.rackOf("w1")).toBe(warmRackName);
+		expect(pool.rackOf("w2")).toBe(coldRackName);
+		expect(pool.rackOf("w3")).toBe(warmRackName);
+
+		// Verify stale `sessionUnavailable` is cleared both on `unassign()` and when an evicted member heals via `bindSession` and re-binds onto the same rack.
+		warmRack.markSessionUnavailable("w3", "corrupt header");
+		expect(warmRaw.sessionUnavailable.get("w3")).toBe("corrupt header");
+		warmRack.unassign("w3");
+		expect(warmRaw.sessionUnavailable.has("w3")).toBe(false);
+
+		// Even if `warmRack.sessionUnavailable` held a stale entry while `w3` was evicted & healed in `bindSession`, `ensureBoundMember` clears it.
+		internal.memberRack.delete("w3");
+		internal.evictedIdleMembers.add("w3");
+		warmRack.markSessionUnavailable("w3", "stale pre-eviction reason");
+		pool.bindSession("w3", "/tmp/ordon-consolidate-guard/w3.jsonl", undefined);
+		warmRaw.spawning.clear();
+		warmRaw.spawnMember = async () => {};
+		warmRaw.pushTaskReadOnly = async () => {};
+		warmRaw.pushWriteScope = async () => {};
+		const boundRack = await internal.ensureBoundMember("w3");
+		expect(boundRack.name).toBe(warmRackName);
+		expect(warmRaw.sessionUnavailable.has("w3")).toBe(false);
+
+		await pool.shutdownAndWait();
+	});
 });
