@@ -552,4 +552,29 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 			),
 		).toBeUndefined();
 	});
+
+	it("allows $ORDON_TMP_DIR scratch writes and read-only cross-worktree git archive to stdout while blocking tampering or foreign -o/--exec/--remote", () => {
+		const repo = "/repo";
+		const ownWt = "/repo/.pi/ordon/teams/pr/worktrees/wf-12345678";
+		const deptWt = "/repo/.pi/ordon/teams/pr/departments/dept-wire/worktree";
+
+		for (const allowed of [
+			'mkdir -p "$ORDON_TMP_DIR/rowena-final-r9" && echo ok && ls -d "$ORDON_TMP_DIR/rowena-final-r9"',
+			'rm -rf "$ORDON_TMP_DIR/rev10109x-10122" && mkdir -p "$ORDON_TMP_DIR/rev10109x-10122"',
+			"mkdir -p /tmp/rev10109 && git -C /repo archive 9ff1ef72f | tar -x -C /tmp/rev10109",
+			`WT=${deptWt}\nD=/tmp/rowena-t1\nrm -rf $D; mkdir -p $D\ngit -C $WT archive 23ab79c3e | tar -x -C $D`,
+		]) {
+			expect(containsCrossWorktreeWriteCommand(allowed, ownWt, repo), allowed).toBe(false);
+		}
+
+		for (const blocked of [
+			'ORDON_TMP_DIR=/repo/src; mkdir -p "$ORDON_TMP_DIR/evil"',
+			"git -C /repo archive -o /repo/leak.tar HEAD",
+			"git -C /repo archive --output=/repo/leak.tar HEAD",
+			"git -C /repo archive --remote=ssh://example.com/repo HEAD",
+			"git -C /repo archive --exec=evil HEAD",
+		]) {
+			expect(containsCrossWorktreeWriteCommand(blocked, ownWt, repo), blocked).toBe(true);
+		}
+	});
 });

@@ -928,6 +928,7 @@ export function inspectShellCommand(
 	initialExecutableEnv?: ReadonlyMap<string, string>,
 	initialGitAliasOverlay?: GitAliasOverlay,
 	parsedProgram?: ShellProgram,
+	initialVars?: ReadonlyMap<string, string>,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const usePreparsed = Boolean(parsedProgram && parsedProgram.source === command);
@@ -940,7 +941,7 @@ export function inspectShellCommand(
 	const shellState: ShellInspectState = sharedState ?? {
 		cwd: baseCwd,
 		dirStack: [],
-		vars: new Map<string, string>(),
+		vars: initialVars ? new Map<string, string>(initialVars) : new Map<string, string>(),
 		executableGitEnv: seedExecutableGitEnv(initialExecutableEnv),
 		gitAliasOverlay: initialGitAliasOverlay ?? newGitAliasOverlay(),
 	};
@@ -970,6 +971,8 @@ export function inspectShellCommand(
 						strictXargs,
 						shellState.executableGitEnv,
 						shellState.gitAliasOverlay,
+						undefined,
+						shellVars,
 					)
 				) {
 					return true;
@@ -2214,6 +2217,17 @@ export function gitSubcommandHasCommandExecutionOption(sub: string, args: string
 				return true;
 			}
 		}
+		if (lower === "archive") {
+			if (!arg.startsWith("--")) continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (
+				matchLongOptionPrefixName(name, "--exec", 4) ||
+				matchLongOptionPrefixName(name, "--remote", 5)
+			) {
+				return true;
+			}
+		}
 	}
 	return false;
 }
@@ -2222,7 +2236,7 @@ export function isReadOnlyGitAction(sub: string | undefined, args: string[]): bo
 	if (!sub) return true;
 	const lower = sub.toLowerCase();
 	if (gitSubcommandHasCommandExecutionOption(lower, args)) return false;
-	if (CROSS_WT_GIT_READONLY_SUBCOMMANDS.has(lower)) return true;
+	if (CROSS_WT_GIT_READONLY_SUBCOMMANDS.has(lower) || lower === "archive") return true;
 	if (lower === "worktree") {
 		const action = args.find((a) => a && !a.startsWith("-"));
 		return action === "list";

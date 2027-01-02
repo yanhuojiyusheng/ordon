@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { commandBasename } from "../../workflow/shell-lex.ts";
 import type { ShellProgram } from "../../workflow/shell-program.ts";
 import { canonicalExistingPath, normalizePathSlashes, resolveWorktreeMainRoot } from "./path-policy.ts";
@@ -2117,6 +2117,10 @@ function containsCrossWorktreeWriteCommandWithContext(
 	parsedProgram?: ShellProgram,
 ): boolean {
 	if (!command || depth > 4) return false;
+	const effectiveRepoRoot = repoRoot ?? resolveWorktreeMainRoot(baseCwd);
+	const seededVars = effectiveRepoRoot
+		? new Map<string, string>([["ORDON_TMP_DIR", join(effectiveRepoRoot, ".pi", "ordon", "tmp")]])
+		: undefined;
 	return inspectShellCommand(
 		command,
 		depth,
@@ -2306,6 +2310,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 		undefined,
 		undefined,
 		parsedProgram,
+		seededVars,
 	);
 }
 
