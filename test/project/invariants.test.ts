@@ -214,4 +214,68 @@ describe("runtime-version introspection", () => {
 		expect(nestedId.extensionRepoRoot).toBeUndefined();
 		expect(nestedId.loadedCommit).toBeUndefined();
 	});
+
+	it("honors stamped dist/project/build-meta.json commit identity and hot-reloads rebuilt dist modules across native V8 ESM cache", async () => {
+		const repoDir = freshTemplateRepo("runtime-build-meta", {
+			branch: "master",
+			files: {
+				"package.json": JSON.stringify({ name: "ordon-fixture", version: "0.9.2", type: "module" }),
+				"a.ts": "export const a = 1;\n",
+			},
+			userEmail: "test@example.com",
+			userName: "Test",
+			commitMessage: "c0",
+		});
+		const git = (args: string[]) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" }).trim();
+		const c0 = git(["rev-parse", "HEAD"]);
+
+		// Simulate `pnpm build` stamping c0 into `dist/project/build-meta.json`, then advancing repo HEAD to c1 without rebuilding.
+		mkdirSync(join(repoDir, "dist", "project"), { recursive: true });
+		writeFileSync(
+			join(repoDir, "dist", "project", "build-meta.json"),
+			JSON.stringify({ buildId: "build-1", loadedCommit: c0, loadedDirty: false }),
+			"utf8",
+		);
+		writeFileSync(join(repoDir, "dist", "sub.js"), 'export const VERSION_TAG = "gen-1";\n', "utf8");
+		writeFileSync(
+			join(repoDir, "dist", "index.js"),
+			'import { VERSION_TAG } from "./sub.js";\nexport default function(box) { box.tag = VERSION_TAG; }\n',
+			"utf8",
+		);
+
+		writeFileSync(join(repoDir, "a.ts"), "export const a = 2;\n", "utf8");
+		git(["add", "a.ts"]);
+		git(["commit", "-m", "c1"]);
+		const c1 = git(["rev-parse", "HEAD"]);
+
+		const distId = captureLoadedRuntimeIdentity({ extensionRoot: repoDir, loadedFrom: "dist" });
+		expect(distId.loadedCommit).toBe(c0);
+		expect(distId.loadedDirty).toBe(false);
+		const driftSnap = inspectRuntimeVersion(distId, { fresh: true });
+		expect(driftSnap.drifted).toBe(true);
+		expect(driftSnap.driftState).toBe("ahead");
+		expect(driftSnap.aheadCommits).toBe(1);
+		expect(driftSnap.sourceHead).toBe(c1);
+
+		// Verify `loadHotReloadableFactory` bypasses Node's native ESM cache when `buildId` advances on disk.
+		const rootIndexMod = (await import("../../index.js")) as {
+			loadHotReloadableFactory: (rootDir: string) => Promise<(pi: { tag?: string }) => Promise<void> | void>;
+		};
+		const f1 = await rootIndexMod.loadHotReloadableFactory(repoDir);
+		const box1: { tag?: string } = {};
+		await f1(box1);
+		expect(box1.tag).toBe("gen-1");
+
+		// Mutate nested `dist/sub.js` and bump `buildId` (simulating `pnpm build` followed by Pi `/reload`).
+		writeFileSync(join(repoDir, "dist", "sub.js"), 'export const VERSION_TAG = "gen-2-reloaded";\n', "utf8");
+		writeFileSync(
+			join(repoDir, "dist", "project", "build-meta.json"),
+			JSON.stringify({ buildId: "build-2", loadedCommit: c1, loadedDirty: false }),
+			"utf8",
+		);
+		const f2 = await rootIndexMod.loadHotReloadableFactory(repoDir);
+		const box2: { tag?: string } = {};
+		await f2(box2);
+		expect(box2.tag).toBe("gen-2-reloaded");
+	});
 });

@@ -77,6 +77,39 @@ function readPackageVersion(extensionRoot: string): string {
 	return "unknown";
 }
 
+interface BuildMetaRecord {
+	buildId?: string;
+	loadedCommit?: string;
+	loadedDirty?: boolean;
+}
+
+const hotReloadGlobal = globalThis as typeof globalThis & {
+	__piOrdonCanonicalExtensionRoot?: string;
+};
+
+function readDistBuildMeta(candidatePaths: readonly string[]): BuildMetaRecord | undefined {
+	for (const metaPath of candidatePaths) {
+		if (!existsSync(metaPath)) continue;
+		try {
+			const parsed = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+			const loadedCommit =
+				typeof parsed.loadedCommit === "string" && /^[0-9a-f]{40,64}$/i.test(parsed.loadedCommit.trim())
+					? parsed.loadedCommit.trim()
+					: undefined;
+			const loadedDirty = typeof parsed.loadedDirty === "boolean" ? parsed.loadedDirty : undefined;
+			const buildId = typeof parsed.buildId === "string" && parsed.buildId.trim() ? parsed.buildId.trim() : undefined;
+			return {
+				...(buildId ? { buildId } : {}),
+				...(loadedCommit ? { loadedCommit } : {}),
+				...(loadedDirty !== undefined ? { loadedDirty } : {}),
+			};
+		} catch {
+			// Ignore malformed build metadata and fall back to git probe.
+		}
+	}
+	return undefined;
+}
+
 /**
  * Capture the extension's loaded version and Git commit once from a module URL or directory.
  * Exported so unit tests can exercise arbitrary temporary repositories without mocking.
@@ -88,12 +121,18 @@ export function captureLoadedRuntimeIdentity(options?: {
 }): LoadedRuntimeIdentity {
 	let extensionRoot = options?.extensionRoot;
 	let loadedFrom = options?.loadedFrom;
+	const selfFilePath = fileURLToPath(options?.moduleUrl ?? import.meta.url);
 	if (!extensionRoot) {
-		const filePath = fileURLToPath(options?.moduleUrl ?? import.meta.url);
 		// `<root>/src/project/runtime-version.ts` or `<root>/dist/project/runtime-version.js`
-		extensionRoot = resolve(dirname(filePath), "..", "..");
+		const inferredRoot = resolve(dirname(selfFilePath), "..", "..");
+		const canonicalOverride =
+			options?.moduleUrl === undefined ? hotReloadGlobal.__piOrdonCanonicalExtensionRoot : undefined;
+		extensionRoot =
+			!hasExtensionGitDir(inferredRoot) && canonicalOverride && hasExtensionGitDir(canonicalOverride)
+				? canonicalOverride
+				: inferredRoot;
 		if (!loadedFrom) {
-			const normalized = filePath.replace(/\\/g, "/");
+			const normalized = selfFilePath.replace(/\\/g, "/");
 			loadedFrom = normalized.includes("/dist/") ? "dist" : "src";
 		}
 	}
@@ -105,6 +144,22 @@ export function captureLoadedRuntimeIdentity(options?: {
 	const extensionRepoRoot = runGitProbe(extensionRoot, ["rev-parse", "--show-toplevel"]);
 	if (!extensionRepoRoot) {
 		return { packageVersion, loadedFrom: effectiveLoadedFrom, extensionRoot };
+	}
+	if (effectiveLoadedFrom === "dist") {
+		const metaCandidates = options?.extensionRoot
+			? [join(extensionRoot, "dist", "project", "build-meta.json")]
+			: [join(dirname(selfFilePath), "build-meta.json"), join(extensionRoot, "dist", "project", "build-meta.json")];
+		const stamped = readDistBuildMeta(metaCandidates);
+		if (stamped?.loadedCommit) {
+			return {
+				packageVersion,
+				loadedFrom: effectiveLoadedFrom,
+				extensionRoot,
+				extensionRepoRoot,
+				loadedCommit: stamped.loadedCommit,
+				...(stamped.loadedDirty !== undefined ? { loadedDirty: stamped.loadedDirty } : {}),
+			};
+		}
 	}
 	const loadedCommit = runGitProbe(extensionRepoRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
 	if (!loadedCommit) {
