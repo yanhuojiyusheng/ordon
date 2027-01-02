@@ -155,6 +155,10 @@ export function commitRosterChangeForHost(
 	apply: (disk: Team) => void,
 	afterSave?: (disk: Team) => void,
 ): Error | undefined {
+	// Flush any debounced member usage / activeMs before reading & mutating `team.json`,
+	// so departures (including temporary auto-release) never lose their final turn's billing
+	// and `Object.assign(host.team, next)` never rolls back un-flushed watermarks.
+	host.flushPendingMemberUsage?.();
 	const paths = host.paths;
 	let cleanupError: Error | undefined;
 	const next = withStateLock(paths, () => {

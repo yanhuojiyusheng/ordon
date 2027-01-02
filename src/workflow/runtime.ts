@@ -806,6 +806,7 @@ export class OrdonRuntime {
 			reload: () => rt.reload(),
 			save: () => rt.save(),
 			markRosterSaved: () => rt.markRosterSaved(),
+			flushPendingMemberUsage: () => rt.usage.flushPendingMemberUsage(),
 			wire: (member) => rt.wire(member),
 			rebind: (name, roleDistill) => rt.rebind(name, roleDistill),
 			assertOpen: (target) => rt.assertOpen(target),
@@ -1933,6 +1934,8 @@ export class OrdonRuntime {
 		if (nextTeamKey !== this.teamStatKey) {
 			this.team = this.loadRoster();
 			if (migrateDirect(this.team)) alignDepartments(this.team);
+			// Re-overlay still-unflushed debounced member usage / activeMs so a disk reload never regresses memory watermarks.
+			this.usage.reapplyPendingMemberUsageInMemory(this.team);
 			this.teamStatKey = nextTeamKey;
 		}
 		this.reconcileFocus();
@@ -1965,6 +1968,7 @@ export class OrdonRuntime {
 	 */
 	save(): void {
 		try {
+			this.usage.flushPendingMemberUsage();
 			saveTeam(this.paths, this.team);
 		} catch (error) {
 			throw new Error(`Cannot save the roster: ${(error as Error).message}`);
@@ -2980,7 +2984,9 @@ export class OrdonRuntime {
 			}
 		}
 		if (isMutatingMemberRpc(request)) {
-			this.clearMemberRpcShapeRepliesFor(member, generation);
+			// Clear cached shape replies across all members (not just caller): another member/superior mutating a
+			// shared board/workflow/roster must prevent stale 15s shape replays by any member.
+			this.clearAllMemberRpcShapeReplies();
 		}
 		const pending = this.executeMemberRpc(actor, request);
 		this.memberRpcInFlight.set(shape, pending);
@@ -3085,11 +3091,8 @@ export class OrdonRuntime {
 		return entry.reply;
 	}
 
-	private clearMemberRpcShapeRepliesFor(member: string, generation: number): void {
-		const prefix = `${member}#${generation}\u0000`;
-		for (const key of [...this.memberRpcShapeReplies.keys()]) {
-			if (key.startsWith(prefix)) this.memberRpcShapeReplies.delete(key);
-		}
+	private clearAllMemberRpcShapeReplies(): void {
+		this.memberRpcShapeReplies.clear();
 	}
 
 	private rememberMemberRpcShapeReply(shape: string, reply: MemberRpcReply, now = Date.now()): void {
@@ -3243,7 +3246,11 @@ export class OrdonRuntime {
 			getTaskText: (options) => this.getTaskText(options),
 			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
 			deliverReceipt: (route, text, meta) => this.delivery.deliverReceipt(route, text, meta),
-			onChange: () => this.options.onChange?.(),
+			onChange: () => {
+				// Any workflow/gate state transition (including `{ run }` gate pass/fail) invalidates cached shape replies.
+				this.clearAllMemberRpcShapeReplies();
+				this.options.onChange?.();
+			},
 		};
 	}
 
@@ -3252,6 +3259,7 @@ export class OrdonRuntime {
 		params: BossCreateWfParams | MemberCreateWfParams,
 		options?: { actorGeneration?: number },
 	): Promise<CreateWfResult> {
+		if (params.preview !== true) this.clearAllMemberRpcShapeReplies();
 		return createWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
@@ -3260,6 +3268,7 @@ export class OrdonRuntime {
 		params: BossUpdateWfParams | MemberUpdateWfParams,
 		options?: { actorGeneration?: number },
 	): Promise<UpdateWfResult> {
+		this.clearAllMemberRpcShapeReplies();
 		return updateWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
@@ -3268,6 +3277,7 @@ export class OrdonRuntime {
 		params: BossFinishWfParams | MemberFinishWfParams,
 		options?: { actorGeneration?: number },
 	): Promise<FinishWfResult> {
+		if (params.preview !== true) this.clearAllMemberRpcShapeReplies();
 		return finishWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
@@ -5202,6 +5212,7 @@ export class OrdonRuntime {
 	}
 
 	writeBoard(content: string): string {
+		this.clearAllMemberRpcShapeReplies();
 		return this.boards.writeBoard(content);
 	}
 
@@ -5210,6 +5221,7 @@ export class OrdonRuntime {
 	}
 
 	writeDepartmentBoard(department: string, content: string): string {
+		this.clearAllMemberRpcShapeReplies();
 		return this.boards.writeDepartmentBoard(department, content);
 	}
 
@@ -5222,6 +5234,7 @@ export class OrdonRuntime {
 		mutation: BoardMutationInput,
 		actor = "boss",
 	): WorkflowBoardWriteResult {
+		this.clearAllMemberRpcShapeReplies();
 		return this.boards.mutateWorkflowBoard(wfId, mutation, actor);
 	}
 

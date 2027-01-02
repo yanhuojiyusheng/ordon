@@ -59,14 +59,9 @@ function runGitProbe(cwd: string, args: readonly string[]): string | undefined {
 	}
 }
 
-function hasGitAncestor(startDir: string): boolean {
-	let cur = resolve(startDir);
-	while (true) {
-		if (existsSync(join(cur, ".git"))) return true;
-		const parent = dirname(cur);
-		if (parent === cur) return false;
-		cur = parent;
-	}
+function hasExtensionGitDir(extensionRoot: string): boolean {
+	// Only treat the extension's own root as a source checkout (never walk upward into `$HOME/.git` dotfiles repos).
+	return existsSync(join(resolve(extensionRoot), ".git"));
 }
 
 function readPackageVersion(extensionRoot: string): string {
@@ -104,7 +99,7 @@ export function captureLoadedRuntimeIdentity(options?: {
 	}
 	const effectiveLoadedFrom: "src" | "dist" = loadedFrom ?? "src";
 	const packageVersion = readPackageVersion(extensionRoot);
-	if (!hasGitAncestor(extensionRoot)) {
+	if (!hasExtensionGitDir(extensionRoot)) {
 		return { packageVersion, loadedFrom: effectiveLoadedFrom, extensionRoot };
 	}
 	const extensionRepoRoot = runGitProbe(extensionRoot, ["rev-parse", "--show-toplevel"]);
@@ -132,8 +127,32 @@ export function captureLoadedRuntimeIdentity(options?: {
 	};
 }
 
-/** Process-wide immutable identity captured once when this module is loaded. */
-export const LOADED_RUNTIME_IDENTITY: LoadedRuntimeIdentity = captureLoadedRuntimeIdentity();
+let cachedLoadedRuntimeIdentity: LoadedRuntimeIdentity | undefined;
+
+/** Lazily capture the process-wide loaded runtime identity on first inspection (zero Git probes at module import time). */
+export function getLoadedRuntimeIdentity(): LoadedRuntimeIdentity {
+	if (!cachedLoadedRuntimeIdentity) {
+		cachedLoadedRuntimeIdentity = captureLoadedRuntimeIdentity();
+	}
+	return cachedLoadedRuntimeIdentity;
+}
+
+/** Lazy process-wide immutable identity proxy (zero work at import; materializes once on first property read). */
+export const LOADED_RUNTIME_IDENTITY: LoadedRuntimeIdentity = new Proxy({} as LoadedRuntimeIdentity, {
+	get(_target, prop, receiver) {
+		return Reflect.get(getLoadedRuntimeIdentity(), prop, receiver);
+	},
+	has(_target, prop) {
+		return Reflect.has(getLoadedRuntimeIdentity(), prop);
+	},
+	ownKeys() {
+		return Reflect.ownKeys(getLoadedRuntimeIdentity());
+	},
+	getOwnPropertyDescriptor(_target, prop) {
+		const desc = Object.getOwnPropertyDescriptor(getLoadedRuntimeIdentity(), prop);
+		return desc ? { ...desc, configurable: true } : undefined;
+	},
+});
 
 let cachedLiveInspect:
 	| { key: string; at: number; snapshot: RuntimeVersionSnapshot }
@@ -154,7 +173,7 @@ export function formatRuntimeDriftDelta(snap: Pick<RuntimeVersionSnapshot, "drif
  * Purely objective: never assumes the user's workspace is the extension repository, and never triggers reloads.
  */
 export function inspectRuntimeVersion(
-	identity: LoadedRuntimeIdentity = LOADED_RUNTIME_IDENTITY,
+	identity: LoadedRuntimeIdentity = getLoadedRuntimeIdentity(),
 	options: { fresh?: boolean } = {},
 ): RuntimeVersionSnapshot {
 	const { packageVersion, loadedFrom, extensionRepoRoot, loadedCommit, loadedDirty } = identity;

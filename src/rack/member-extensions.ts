@@ -11,7 +11,7 @@
  */
 
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PROVIDER_REGISTER_RE = /\bregister(?:Native)?Provider\s*\(/;
@@ -97,7 +97,21 @@ function readRegularSnippet(filePath: string, maxBytes: number): { stamp: string
 	}
 }
 
-function resolveLocalModuleTarget(fromFile: string, specifier: string): string | undefined {
+/** Find the package root directory containing `rootFile` (nearest ancestor with `package.json`, else `dirname(rootFile)`). */
+function resolveExtensionPackageRoot(rootFile: string): string {
+	let cur = dirname(rootFile);
+	for (let hops = 0; hops < 6; hops += 1) {
+		if (existsSync(join(cur, "package.json"))) return cur;
+		const parent = dirname(cur);
+		if (parent === cur) break;
+		// Stop before escaping above a `node_modules` directory.
+		if (basename(parent) === "node_modules" || basename(cur) === "node_modules") break;
+		cur = parent;
+	}
+	return dirname(rootFile);
+}
+
+function resolveLocalModuleTarget(fromFile: string, specifier: string, extensionRootDir: string): string | undefined {
 	let candidate: string;
 	if (specifier.startsWith("file://")) {
 		try {
@@ -110,8 +124,16 @@ function resolveLocalModuleTarget(fromFile: string, specifier: string): string |
 	} else {
 		return undefined;
 	}
-	// Never traverse into third-party node_modules trees during static extension inspection.
-	if (candidate.replace(/\\/g, "/").includes("/node_modules/")) return undefined;
+	// Never traverse into nested third-party `node_modules/` dependencies, while still allowing
+	// `npm:`-installed extensions whose OWN root already lives under `.../node_modules/<pkg>/`.
+	const relFromRoot = relative(extensionRootDir, candidate).replace(/\\/g, "/");
+	if (
+		relFromRoot === "node_modules" ||
+		relFromRoot.startsWith("node_modules/") ||
+		relFromRoot.includes("/node_modules/")
+	) {
+		return undefined;
+	}
 
 	const candidatesToTry: string[] = [candidate];
 	// Handle TypeScript NodeNext `.js` specifiers pointing to `.ts` sibling sources.
@@ -136,7 +158,7 @@ function resolveLocalModuleTarget(fromFile: string, specifier: string): string |
 	return undefined;
 }
 
-function extractLocalImportTargets(fromFile: string, source: string): string[] {
+function extractLocalImportTargets(fromFile: string, source: string, extensionRootDir: string): string[] {
 	const targets: string[] = [];
 	const seen = new Set<string>();
 	LOCAL_SPECIFIER_RE.lastIndex = 0;
@@ -144,7 +166,7 @@ function extractLocalImportTargets(fromFile: string, source: string): string[] {
 	while (match !== null) {
 		const spec = match[1];
 		if (spec) {
-			const resolved = resolveLocalModuleTarget(fromFile, spec);
+			const resolved = resolveLocalModuleTarget(fromFile, spec, extensionRootDir);
 			if (resolved && resolved !== fromFile && !seen.has(resolved)) {
 				seen.add(resolved);
 				targets.push(resolved);
@@ -177,6 +199,7 @@ export function detectProviderExtensionFile(filePath: string): boolean {
 	if (cached && isCacheEntryFresh(cached)) {
 		return cached.isProvider;
 	}
+	const extensionRootDir = resolveExtensionPackageRoot(rootFile);
 	const visited = new Set<string>();
 	const fileStamps: Array<{ path: string; stamp: string }> = [];
 	const queue: Array<{ path: string; depth: number }> = [{ path: rootFile, depth: 0 }];
@@ -194,7 +217,7 @@ export function detectProviderExtensionFile(filePath: string): boolean {
 			break;
 		}
 		if (current.depth < PROVIDER_MAX_DEPTH) {
-			for (const nextPath of extractLocalImportTargets(current.path, snippet.text)) {
+			for (const nextPath of extractLocalImportTargets(current.path, snippet.text, extensionRootDir)) {
 				if (!visited.has(nextPath)) {
 					queue.push({ path: nextPath, depth: current.depth + 1 });
 				}
@@ -314,7 +337,11 @@ function displayNameForExtensionSpec(raw: string): string {
 	const norm = cleaned.replace(/\\/g, "/");
 	const parts = norm.split("/").filter(Boolean);
 	if (parts.length === 0) return "";
-	const last = parts[parts.length - 1]!;
+	let last = parts[parts.length - 1]!;
+	// Strip npm version suffix (`@scope/ext@1.2.3` -> `ext`, `pkg@2.0.0` -> `pkg`) and git `.git` suffix (`repo.git` -> `repo`).
+	const atIdx = last.indexOf("@");
+	if (atIdx > 0) last = last.slice(0, atIdx);
+	if (last.toLowerCase().endsWith(".git")) last = last.slice(0, -4);
 	const ext = extname(last);
 	if (ext === ".ts" || ext === ".js" || ext === ".mjs" || ext === ".cjs") {
 		const stem = last.slice(0, -ext.length);

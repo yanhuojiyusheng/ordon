@@ -146,13 +146,18 @@ describe("mode-gated boss tool activation", () => {
 		}
 	});
 
-	it("strips stale Ordon boss tools restored from an earlier session transcript when starting outside Ordon mode", async () => {
+	it("defers stripping restored Ordon boss tools until before_agent_start so async MCP pending tools are never cleared at session_start", async () => {
 		const { dir } = freshProject("ordon-tools-strip-restored");
 		const harness = createFakePi(["read", "bash", "create_wf", "get_wf", "hire", "codemode"]);
 		const ctx = createFakeTuiCtx(dir);
 
 		try {
 			await harness.emit("session_start", { reason: "startup" }, ctx);
+			// Must NOT call setActiveTools during session_start outside Ordon mode (protects Pi's `_pendingToolNames`).
+			expect(harness.setActiveCalls()).toBe(0);
+
+			// Before Turn 1 starts outside Ordon mode, stale restored Ordon tools are stripped cleanly.
+			await harness.emit("before_agent_start", { systemPromptOptions: { sections: {} } }, ctx);
 			expect(harness.getActive()).toEqual(["read", "bash", "codemode"]);
 			expect(harness.setActiveCalls()).toBe(1);
 		} finally {
@@ -209,6 +214,36 @@ describe("mode-gated boss tool activation", () => {
 
 			await harness.runOrdon("exit", ctx);
 			expect(harness.getActive()).toEqual(["read", "bash", "codemode"]);
+		} finally {
+			await harness.emit("session_shutdown", { reason: "exit" }, ctx);
+		}
+	});
+
+	it("preserves codemode on exit when an MCP tool declares exposure: 'codemode' and never hijacks plain Pi API errors after /ordon exit", async () => {
+		const { dir } = freshProject("ordon-tools-mcp-codemode-and-exit-errors");
+		const harness = createFakePi(["read", "bash"]);
+		// Register a codemode-exposed MCP tool in Pi's catalog before entering Ordon.
+		harness.registeredTools.push({ name: "mcp__github__search", exposure: "codemode" } as never);
+		const ctx = createFakeTuiCtx(dir);
+
+		try {
+			await harness.emit("session_start", { reason: "startup" }, ctx);
+			await harness.runOrdon("attach", ctx);
+			expect(harness.getActive()).toContain("codemode");
+
+			await harness.runOrdon("exit", ctx);
+			expect(harness.getActive()).toContain("codemode");
+			expect(harness.getActive()).not.toContain("create_wf");
+
+			// Outside Ordon mode, an assistant 402 error must NOT trigger Ordon's Boss retry or fault notice.
+			const beforeTimeline = harness.timeline.length;
+			await harness.emit(
+				"message_end",
+				{ message: { role: "assistant", stopReason: "error", errorMessage: "402 insufficient_balance" } },
+				ctx,
+			);
+			await harness.emit("agent_settled", {}, ctx);
+			expect(harness.timeline.length).toBe(beforeTimeline);
 		} finally {
 			await harness.emit("session_shutdown", { reason: "exit" }, ctx);
 		}

@@ -443,6 +443,8 @@ export interface RuntimeHost {
 	save(): void;
 	/** /** The roster was just written by `saveTeamNow()`: refresh only the stat cache, so the next reload does not parse it again. */
 	markRosterSaved(): void;
+	/** Flush any debounced member usage / activeMs deltas to `team.json` before roster mutations or departures. */
+	flushPendingMemberUsage?(): void;
 	wire(member: Member): void;
 	rebind(name: string, roleDistill?: RoleDistillSpec): Promise<string>;
 	assertOpen(target: string): void;

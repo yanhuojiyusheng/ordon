@@ -283,7 +283,15 @@ describe("high-concurrency TUI & host responsiveness optimizations", () => {
 		saveTeam(paths, team);
 
 		const rt = new OrdonRuntime({ cwd: dir, usageFlushMs: 60_000, deliverToBoss: () => {} });
-		const usageAcct = (rt as unknown as { usage: { absorbUsage: (m: string, ev: unknown, gen?: number) => void } }).usage;
+		const usageAcct = (
+			rt as unknown as {
+				usage: {
+					absorbUsage: (m: string, ev: unknown, gen?: number) => void;
+					persistMemberActiveMs: (m: string, ms: number) => void;
+					persistBossTiming: (input: { totalActiveMs?: number; lastEventAt?: number }) => void;
+				};
+			}
+		).usage;
 		usageAcct.absorbUsage(
 			"w1",
 			{ kind: "usage", usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, total: 1200 }, cost: 0.01 },
@@ -295,18 +303,30 @@ describe("high-concurrency TUI & host responsiveness optimizations", () => {
 			1,
 		);
 
-		// In-memory usage is immediately up to date while team.json has not been synchronously rewritten yet.
+		// Settled-turn persistMemberActiveMs must share the debounced batch (never rolling back pending usage/watermark).
+		usageAcct.persistMemberActiveMs("w1", 5_000);
 		expect(rt.usageOf("w1").usage.total).toBe(1200);
 		expect(rt.usageOf("w2").usage.total).toBe(2300);
 		expect(loadTeam(paths).members.w1?.usage?.total ?? 0).toBe(0);
 
-		// Stopping flushes the batched deltas atomically to team.json.
+		// A Boss timing write merges pending member usage + activeMs in the same lock instead of overwriting them.
+		usageAcct.persistBossTiming({ totalActiveMs: 1_000, lastEventAt: Date.now() });
+		expect(rt.usageOf("w1").usage.total).toBe(1200);
+		expect(loadTeam(paths).members.w1?.usage?.total).toBe(1200);
+		expect(loadTeam(paths).members.w1?.totalActiveMs).toBe(5_000);
+
+		// Additional pending usage before stop flushes cleanly on stop.
+		usageAcct.absorbUsage(
+			"w2",
+			{ kind: "usage", usage: { input: 2500, output: 500, cacheRead: 0, cacheWrite: 0, total: 3000 }, cost: 0.03 },
+			1,
+		);
 		rt.stop();
 		const diskTeam = loadTeam(paths);
 		expect(diskTeam.members.w1?.usage?.total).toBe(1200);
-		expect(diskTeam.members.w2?.usage?.total).toBe(2300);
+		expect(diskTeam.members.w2?.usage?.total).toBe(3000);
 		expect(diskTeam.members.w1?.cost).toBeCloseTo(0.01, 6);
-		expect(diskTeam.members.w2?.cost).toBeCloseTo(0.02, 6);
+		expect(diskTeam.members.w2?.cost).toBeCloseTo(0.03, 6);
 	});
 
 	it("OrdonUI coalesces Boss-page passive refresh bursts to 1s before even computing bossPanelSignature()", () => {

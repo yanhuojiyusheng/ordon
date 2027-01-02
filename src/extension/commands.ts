@@ -2487,6 +2487,7 @@ export function handleSwitchCommand(restText: string, deps: OrdonCommandDeps): v
 		notify(ctx, humanText(lang, result), "error");
 		return;
 	}
+	deps.onFocusChange?.(runtime.focus);
 	ui.refresh();
 	notify(ctx,
 		result.who === "boss"

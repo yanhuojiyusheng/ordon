@@ -64,10 +64,25 @@ describe("member-extensions filtering and Provider auto-detection", () => {
 			writeFileSync(cycleB, `import "./cycle-a";\nexport const x = 1;\n`, "utf8");
 			writeFileSync(tuiPlugin, `export default function (pi) { pi.registerTool({ name: "ask_user" }); }\n`, "utf8");
 
+			// Multi-file npm:-installed Provider extension living inside `.../node_modules/@scope/my-prov/`.
+			const npmPkgDir = join(dir, "npm", "node_modules", "@scope", "my-prov");
+			const npmNestedDep = join(npmPkgDir, "node_modules", "third-party");
+			mkdirSync(npmNestedDep, { recursive: true });
+			writeFileSync(join(npmPkgDir, "package.json"), JSON.stringify({ name: "@scope/my-prov" }), "utf8");
+			const npmEntry = join(npmPkgDir, "index.js");
+			const npmHelper = join(npmPkgDir, "provider.js");
+			writeFileSync(npmEntry, `import { register } from "./provider.js";\nexport default (pi) => register(pi);\n`, "utf8");
+			writeFileSync(npmHelper, `export function register(pi) { pi.registerProvider("npm-prov", {}); }\n`, "utf8");
+			const npmSafeEntry = join(npmPkgDir, "safe.js");
+			writeFileSync(npmSafeEntry, `import "./node_modules/third-party/dep.js";\nexport default () => {};\n`, "utf8");
+			writeFileSync(join(npmNestedDep, "dep.js"), `export const x = () => pi.registerProvider("nested-dep", {});\n`, "utf8");
+
 			expect(detectProviderExtensionFile(directProvider)).toBe(true);
 			expect(detectProviderExtensionFile(reexportProvider)).toBe(true);
 			expect(detectProviderExtensionFile(largeBundle)).toBe(true);
 			expect(detectProviderExtensionFile(modularEntry)).toBe(true);
+			expect(detectProviderExtensionFile(npmEntry)).toBe(true);
+			expect(detectProviderExtensionFile(npmSafeEntry)).toBe(false);
 			expect(detectProviderExtensionFile(cycleA)).toBe(false);
 			expect(detectProviderExtensionFile(tuiPlugin)).toBe(false);
 
@@ -182,7 +197,11 @@ describe("config.memberExtensions layering and null clearing", () => {
 			writeFileSync(
 				join(agentDir, "settings.json"),
 				JSON.stringify({
-					packages: ["npm:@juicesharp/rpiv-ask-user-question", "/opt/billion-context"],
+					packages: [
+						"npm:@juicesharp/rpiv-ask-user-question@1.2.3",
+						"git:https://github.com/org/my-git-ext.git",
+						"/opt/billion-context",
+					],
 				}),
 				"utf8",
 			);
@@ -192,6 +211,7 @@ describe("config.memberExtensions layering and null clearing", () => {
 			const discovered = discoverGlobalExtensionOptions(agentDir, undefined, isBiliPackageSource);
 			expect(discovered).toEqual([
 				{ name: "rpiv-ask-user-question", kind: "extension", source: "global" },
+				{ name: "my-git-ext", kind: "extension", source: "global" },
 				{ name: "billion-context", kind: "bili", source: "global" },
 				{ name: "context-loom", kind: "extension", source: "global" },
 				{ name: "magpie", kind: "provider", source: "global" },

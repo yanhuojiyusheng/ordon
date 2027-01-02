@@ -305,6 +305,18 @@ function memberKey(member: string, generation: number): string {
  * 3. increments left ownerless when a `worker` ran a `queued` task early or an earlier task closed out early no longer evaporate silently but are
  * collected exactly at the later `report(done)` / `settleDeliveredReport` settlement.
  */
+function maxSnapshot(a: UsageSnapshot, b: UsageSnapshot): UsageSnapshot {
+	const input = Math.max(a.usage.input, b.usage.input);
+	const output = Math.max(a.usage.output, b.usage.output);
+	const cacheRead = Math.max(a.usage.cacheRead, b.usage.cacheRead);
+	const cacheWrite = Math.max(a.usage.cacheWrite, b.usage.cacheWrite);
+	const total = Math.max(a.usage.total, b.usage.total, input + output + cacheRead + cacheWrite);
+	return {
+		usage: { input, output, cacheRead, cacheWrite, total },
+		cost: Math.max(a.cost, b.cost),
+	};
+}
+
 export class TaskUsageTracker {
 	private readonly members = new Map<string, MemberUsageState>();
 	private readonly taskToMember = new Map<string, string>();
@@ -585,8 +597,8 @@ export class TaskUsageTracker {
 		if (state.active.size > 0) {
 			this.syncState(state, current, now);
 		} else if (!state.reported.has(taskId)) {
-   // Before a new task starts alone, with no active task and no own early-report cache, align the watermark so stop/idle leftovers are not absorbed.
-			state.watermark = cloneSnapshot(current);
+   // Before a new task starts alone, with no active task and no own early-report cache, align the watermark monotonically so stop/idle leftovers are not absorbed and a stale snapshot can never regress the watermark.
+			state.watermark = maxSnapshot(state.watermark, current);
 			state.watermarkAt = now;
 			state.lastReportedTaskId = undefined;
 		}
@@ -598,7 +610,7 @@ export class TaskUsageTracker {
 		const state = this.ensureMember(meta.member, meta.generation, current, now);
 		this.syncState(state, current, now);
 		if (state.active.size === 0) {
-			state.watermark = cloneSnapshot(current);
+			state.watermark = maxSnapshot(state.watermark, current);
 			state.watermarkAt = now;
 			state.lastReportedTaskId = undefined;
 		}

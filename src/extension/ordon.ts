@@ -611,6 +611,7 @@ export interface OrdonCommandDeps {
 	/** Return all skills currently loaded by Pi (for `/ordon settings` per-role/level skill selection). */
 	getAvailableSkills?(): readonly import("../tui/settings.js").AvailableSkillOption[];
 	getAvailableExtensions?(): readonly import("../tui/settings.js").AvailableExtensionOption[];
+	onFocusChange?(focus: string | undefined): void;
 }
 
 /**
@@ -1682,6 +1683,10 @@ export default function (pi: ExtensionAPI) {
 			if (!Array.isArray(active)) return;
 			const all = pi.getAllTools?.();
 			const registered = Array.isArray(all) ? new Set(all.map((tool) => tool.name)) : undefined;
+			// Preserve `codemode` whenever another extension/MCP server exposes `exposure: "codemode"` tools.
+			const mcpNeedsCodemode =
+				Array.isArray(all) &&
+				all.some((tool) => (tool as { exposure?: unknown }).exposure === "codemode");
 			const next = [...active];
 			let changed = false;
 
@@ -1696,15 +1701,17 @@ export default function (pi: ExtensionAPI) {
 				if (wantCodemode) {
 					if (registered?.has("codemode") && !next.includes("codemode")) {
 						next.push("codemode");
-						activatedBossCodemode = true;
+						if (!mcpNeedsCodemode) activatedBossCodemode = true;
 						changed = true;
 					}
 				} else if (activatedBossCodemode) {
 					activatedBossCodemode = false;
-					const idx = next.indexOf("codemode");
-					if (idx !== -1) {
-						next.splice(idx, 1);
-						changed = true;
+					if (!mcpNeedsCodemode) {
+						const idx = next.indexOf("codemode");
+						if (idx !== -1) {
+							next.splice(idx, 1);
+							changed = true;
+						}
 					}
 				}
 			} else {
@@ -1717,10 +1724,12 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (activatedBossCodemode) {
 					activatedBossCodemode = false;
-					const idx = next.indexOf("codemode");
-					if (idx !== -1) {
-						next.splice(idx, 1);
-						changed = true;
+					if (!mcpNeedsCodemode) {
+						const idx = next.indexOf("codemode");
+						if (idx !== -1) {
+							next.splice(idx, 1);
+							changed = true;
+						}
 					}
 				}
 			}
@@ -1739,6 +1748,10 @@ export default function (pi: ExtensionAPI) {
 			active,
 			() => lastCtx,
 			(inMode) => {
+				if (!inMode) {
+					cancelBossProviderRetry();
+					cancelBossWait();
+				}
 				syncBossTools(inMode, inMode && active.config.codemode !== false);
 			},
 			() => Boolean(viewController?.isOpen || costController?.isOpen || bgController?.isOpen),
@@ -2371,7 +2384,12 @@ export default function (pi: ExtensionAPI) {
 		runtime?.setDefaultModel(bossModel);
 		viewFeed.setBossModel(bossModel.model, bossModel.thinkingLevel);
 		const inModeNow = Boolean(ui?.inMode);
-		syncBossTools(inModeNow, inModeNow && runtime?.config.codemode !== false);
+		// Only activate tools at `session_start` when already in Ordon mode (adding tools preserves Pi's `_pendingToolNames`).
+		// Outside Ordon mode, defer stripping stale restored Ordon tools until `before_agent_start` so `pi --continue`
+		// never clears `_pendingToolNames` while async MCP servers are still connecting.
+		if (inModeNow) {
+			syncBossTools(true, runtime?.config.codemode !== false);
+		}
 		const teamPaths = runtime?.paths ?? ordonPaths(ctx.cwd, resolveSessionTeam(ctx.cwd));
 		const hasPaused =
 			runtime?.isPaused ||
@@ -2415,12 +2433,12 @@ export default function (pi: ExtensionAPI) {
 		// the verdict logic lives in `draftToolGate()` (exported for unit tests, so the hook itself is not left untested).
 		const blocked = runtime?.blockedFromEditing();
 		if (blocked) {
-			// A sandbox is only meaningful for bash (`bwrap … -- sh -c`): powershell runs on Windows,
+			// A sandbox is only meaningful for bash and bg_task (`bwrap … -- sh -c`): powershell runs on Windows,
 			// which has neither bwrap nor a posix shell, so only the allowlist tier applies there.
 			const gate = draftToolGate(record, {
 				blocked,
 				cwd: runtime?.cwd,
-				shellGate: (command) => runtime?.shellGate(command, name === "bash" && runtime.sandboxed) ?? { allow: false },
+				shellGate: (command) => runtime?.shellGate(command, (name === "bash" || name === "bg_task") && runtime.sandboxed) ?? { allow: false },
 			});
 			if (gate) return gate;
 			return undefined;
@@ -2661,6 +2679,9 @@ export default function (pi: ExtensionAPI) {
 					currentTeam: () => resolveSessionTeam(ctx.cwd),
 					switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
 					getAvailableSkills: () => collectAvailableSkills(pi.getCommands()),
+					onFocusChange: (focus) => {
+						if (focus) cancelBossProviderRetry();
+					},
 				});
 			} finally {
 				// The recovery runtime is local (never registered as the session runtime): close its pool so a degraded command leaves nothing latched behind.
@@ -3012,7 +3033,7 @@ export default function (pi: ExtensionAPI) {
 		// - Pi's AgentSession already retries 429/5xx/network, so those pause immediately once exhausted;
 		// - For auth/quota errors (402/401/403) that Pi does not auto-retry, retry up to 3 times with exponential
 		//   backoff (2s -> 4s -> 8s) before auto-pausing the team so transient billing/proxy hiccups self-heal.
-		if (settledOutcome?.stopReason === "error" && runtime && !runtime.isClosing) {
+		if (settledOutcome?.stopReason === "error" && ui?.inMode && runtime && !runtime.isClosing) {
 			const fault = classifyBossFault(settledOutcome.errorMessage);
 			const lang = currentLang(runtime.config);
 			const faultLabel = formatBossFaultLabel(fault, lang);
@@ -3024,6 +3045,7 @@ export default function (pi: ExtensionAPI) {
 			if (
 				fault.kind === "auth_quota" &&
 				!runtime.isPaused &&
+				!runtime.focus &&
 				bossProviderRetryAttempt < DEFAULT_PROVIDER_RETRY_DELAYS_MS.length
 			) {
 				const delayMs = DEFAULT_PROVIDER_RETRY_DELAYS_MS[bossProviderRetryAttempt] ?? 2_000;
@@ -3044,7 +3066,7 @@ export default function (pi: ExtensionAPI) {
 				cancelBossProviderRetry(false);
 				bossProviderRetryTimer = setTimeout(() => {
 					bossProviderRetryTimer = undefined;
-					if (!runtime || runtime.isClosing || runtime.isPaused) return;
+					if (!ui?.inMode || !runtime || runtime.isClosing || runtime.isPaused || runtime.focus) return;
 					if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
 					if (typeof ctx.hasPendingMessages === "function" && ctx.hasPendingMessages()) return;
 					markBossWaking();
@@ -3199,6 +3221,7 @@ export default function (pi: ExtensionAPI) {
 		if (ctx) rebindStaleRuntime?.(ctx);
 		lastBossAssistantOutcome = undefined;
 		cancelBossWait();
+		cancelBossProviderRetry();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
 		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
@@ -3207,7 +3230,9 @@ export default function (pi: ExtensionAPI) {
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
 		const inModeNow = Boolean(ui?.inMode);
-		syncBossTools(inModeNow, inModeNow && runtime?.config.codemode !== false);
+		if (inModeNow) {
+			syncBossTools(true, runtime?.config.codemode !== false);
+		}
 		const trace = bossTrace.onBranchSummary(event?.summaryEntry, {
 			sessionId: ctx?.sessionManager?.getSessionId?.(),
 		});

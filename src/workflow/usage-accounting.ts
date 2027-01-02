@@ -320,48 +320,101 @@ export class UsageAccountant {
 		string,
 		{ member: string; generation?: number; incoming: MemberUsage; incomingCost: number }
 	>();
+	private readonly pendingActiveMsFlushes = new Map<
+		string,
+		{ member: string; generation: number; totalActiveMs: number }
+	>();
 	private usageFlushTimer: ReturnType<typeof setTimeout> | undefined;
 
-	/** Flush any debounced member usage deltas to `team.json` in a single atomic locked batch. */
+	/** Apply pending debounced member usage & activeMs snapshots into `team` (used both in-lock before `saveTeamNow` and in-memory after `loadRoster`). */
+	private applyPendingSnapshotsToTeam(
+		team: Team,
+		usageItems: ReadonlyArray<{ member: string; generation?: number; incoming: MemberUsage; incomingCost: number }>,
+		activeMsItems: ReadonlyArray<{ member: string; generation: number; totalActiveMs: number }>,
+	): boolean {
+		let updated = false;
+		for (const item of usageItems) {
+			const entry = team.members[item.member];
+			if (!entry || (item.generation !== undefined && (entry.generation ?? 1) !== item.generation)) continue;
+			const prevTotal = normalizeUsage(entry.usage);
+			const prevCost = entry.cost ?? 0;
+			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
+			const delta = usageDelta(watermark.usage, item.incoming);
+			const costDelta = Math.max(0, item.incomingCost - watermark.cost);
+			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) continue;
+			entry.usage = sumUsage(prevTotal, delta);
+			entry.cost = prevCost + costDelta;
+			entry.usageWatermark = {
+				usage: maxUsage(watermark.usage, item.incoming),
+				cost: Math.max(watermark.cost, item.incomingCost),
+			};
+			updated = true;
+		}
+		for (const item of activeMsItems) {
+			const entry = team.members[item.member];
+			if (!entry || (entry.generation ?? 1) !== item.generation) continue;
+			const merged = Math.max(entry.totalActiveMs ?? 0, item.totalActiveMs);
+			if (merged === (entry.totalActiveMs ?? 0)) continue;
+			entry.totalActiveMs = merged;
+			updated = true;
+		}
+		return updated;
+	}
+
+	/** Re-apply still-unflushed in-memory usage & activeMs onto a freshly loaded roster so `syncRosterFromDisk()` never rolls them back. */
+	reapplyPendingMemberUsageInMemory(team: Team): void {
+		if (this.pendingUsageFlushes.size === 0 && this.pendingActiveMsFlushes.size === 0) return;
+		this.applyPendingSnapshotsToTeam(
+			team,
+			[...this.pendingUsageFlushes.values()],
+			[...this.pendingActiveMsFlushes.values()],
+		);
+	}
+
+	private clearPersistedPendingEntries(
+		appliedUsage: ReadonlyArray<[string, { member: string; generation?: number; incoming: MemberUsage; incomingCost: number }]>,
+		appliedActiveMs: ReadonlyArray<[string, { member: string; generation: number; totalActiveMs: number }]>,
+	): void {
+		for (const [key, snapshot] of appliedUsage) {
+			const cur = this.pendingUsageFlushes.get(key);
+			if (cur === snapshot) this.pendingUsageFlushes.delete(key);
+		}
+		for (const [key, snapshot] of appliedActiveMs) {
+			const cur = this.pendingActiveMsFlushes.get(key);
+			if (cur === snapshot) this.pendingActiveMsFlushes.delete(key);
+		}
+	}
+
+	/** Flush any debounced member usage and active-time deltas to `team.json` in a single atomic locked batch. */
 	flushPendingMemberUsage(): void {
 		if (this.usageFlushTimer) {
 			clearTimeout(this.usageFlushTimer);
 			this.usageFlushTimer = undefined;
 		}
-		if (this.pendingUsageFlushes.size === 0) return;
-		const batch = [...this.pendingUsageFlushes.values()];
-		this.pendingUsageFlushes.clear();
+		if (this.pendingUsageFlushes.size === 0 && this.pendingActiveMsFlushes.size === 0) return;
+		const usageEntries = [...this.pendingUsageFlushes.entries()];
+		const activeMsEntries = [...this.pendingActiveMsFlushes.entries()];
 		try {
 			let updated = false;
 			const next = withStateLock(this.host.paths, () => {
 				const team = loadTeam(this.host.paths);
-				for (const item of batch) {
-					const entry = team.members[item.member];
-					if (!entry || (item.generation !== undefined && (entry.generation ?? 1) !== item.generation)) continue;
-					const prevTotal = normalizeUsage(entry.usage);
-					const prevCost = entry.cost ?? 0;
-					const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
-					const delta = usageDelta(watermark.usage, item.incoming);
-					const costDelta = Math.max(0, item.incomingCost - watermark.cost);
-					if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) continue;
-					entry.usage = sumUsage(prevTotal, delta);
-					entry.cost = prevCost + costDelta;
-					entry.usageWatermark = {
-						usage: maxUsage(watermark.usage, item.incoming),
-						cost: Math.max(watermark.cost, item.incomingCost),
-					};
-					updated = true;
-				}
+				updated = this.applyPendingSnapshotsToTeam(
+					team,
+					usageEntries.map(([, v]) => v),
+					activeMsEntries.map(([, v]) => v),
+				);
 				if (!updated) return undefined;
 				saveTeamNow(this.host.paths, team);
 				return team;
 			});
+			this.clearPersistedPendingEntries(usageEntries, activeMsEntries);
 			if (updated && next) {
 				Object.assign(this.host.team, next);
+				this.reapplyPendingMemberUsageInMemory(this.host.team);
 				this.host.markRosterSaved();
 			}
 		} catch {
-			// Best-effort batched persistence; in-memory usage remains intact and the next flush or shutdown will retry.
+			// Best-effort batched persistence: keep entries queued so the next flush or shutdown retries.
 		}
 	}
 
@@ -417,18 +470,33 @@ export class UsageAccountant {
 			updated = true;
 			activeEntry = entry;
 		} else {
-			if (this.pendingUsageFlushes.size > 0) this.flushPendingMemberUsage();
+			const usageEntries = [...this.pendingUsageFlushes.entries()];
+			const activeMsEntries = [...this.pendingActiveMsFlushes.entries()];
+			let mergedPending = false;
 			const next = withStateLock(this.host.paths, () => {
 				const team = loadTeam(this.host.paths);
+				mergedPending = this.applyPendingSnapshotsToTeam(
+					team,
+					usageEntries.map(([, v]) => v),
+					activeMsEntries.map(([, v]) => v),
+				);
 				const entry = team.members[member];
-				if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) return undefined;
+				if (!entry || (generation !== undefined && (entry.generation ?? 1) !== generation)) {
+					if (!mergedPending) return undefined;
+					saveTeamNow(this.host.paths, team);
+					return team;
+				}
 
 				const prevTotal = normalizeUsage(entry.usage);
 				const prevCost = entry.cost ?? 0;
 				const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
 				const delta = usageDelta(watermark.usage, incoming);
 				const costDelta = Math.max(0, incomingCost - watermark.cost);
-				if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
+				if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) {
+					if (!mergedPending) return undefined;
+					saveTeamNow(this.host.paths, team);
+					return team;
+				}
 
 				prevSnapshot = { usage: prevTotal, cost: prevCost };
 				absorbedDelta = { usage: delta, cost: costDelta };
@@ -446,8 +514,9 @@ export class UsageAccountant {
 				updated = true;
 				return team;
 			});
+			this.clearPersistedPendingEntries(usageEntries, activeMsEntries);
 
-			if (updated && next) {
+			if ((updated || mergedPending) && next) {
 				Object.assign(this.host.team, next);
 				this.host.markRosterSaved();
 				activeEntry = next.members[member];
@@ -626,26 +695,53 @@ export class UsageAccountant {
 		};
 	}
 
-	/** Persist a member's cumulative active time to team.json (monotonic, plus a generation check so an old generation cannot pollute a same-name new one). */
+	/** Persist a member's cumulative active time to team.json (monotonic, plus a generation check; shares the debounced `usageFlushMs` batch when enabled). */
 	persistMemberActiveMs(name: string, totalActiveMs: number): void {
 		if (this.host.closing || !name || name === "boss") return;
 		if (!Number.isFinite(totalActiveMs) || totalActiveMs <= 0) return;
 		const local = this.host.team.members[name];
 		if (!local || totalActiveMs <= (local.totalActiveMs ?? 0)) return;
 		const expectedGeneration = local.generation ?? 1;
+		local.totalActiveMs = totalActiveMs;
+		const flushMs = this.host.usageFlushMs ?? 0;
+		if (flushMs > 0) {
+			const key = `${name}\0${expectedGeneration}`;
+			const prev = this.pendingActiveMsFlushes.get(key);
+			this.pendingActiveMsFlushes.set(key, {
+				member: name,
+				generation: expectedGeneration,
+				totalActiveMs: prev ? Math.max(prev.totalActiveMs, totalActiveMs) : totalActiveMs,
+			});
+			this.scheduleMemberUsageFlush(flushMs);
+			return;
+		}
+		const usageEntries = [...this.pendingUsageFlushes.entries()];
+		const activeMsEntries = [...this.pendingActiveMsFlushes.entries()];
 		try {
 			const next = withStateLock(this.host.paths, () => {
 				const team = loadTeam(this.host.paths);
+				const mergedPending = this.applyPendingSnapshotsToTeam(
+					team,
+					usageEntries.map(([, v]) => v),
+					activeMsEntries.map(([, v]) => v),
+				);
 				const diskMember = team.members[name];
-				if (!diskMember || (diskMember.generation ?? 1) !== expectedGeneration) return undefined;
-				const merged = Math.max(diskMember.totalActiveMs ?? 0, totalActiveMs);
-				if (merged === (diskMember.totalActiveMs ?? 0)) return undefined;
-				diskMember.totalActiveMs = merged;
+				let activeChanged = false;
+				if (diskMember && (diskMember.generation ?? 1) === expectedGeneration) {
+					const merged = Math.max(diskMember.totalActiveMs ?? 0, totalActiveMs);
+					if (merged !== (diskMember.totalActiveMs ?? 0)) {
+						diskMember.totalActiveMs = merged;
+						activeChanged = true;
+					}
+				}
+				if (!mergedPending && !activeChanged) return undefined;
 				saveTeamNow(this.host.paths, team);
 				return team;
 			}, { timeoutMs: 0 });
+			this.clearPersistedPendingEntries(usageEntries, activeMsEntries);
 			if (next) {
 				Object.assign(this.host.team, next);
+				this.reapplyPendingMemberUsageInMemory(this.host.team);
 				this.host.markRosterSaved();
 			}
 		} catch {
@@ -653,7 +749,7 @@ export class UsageAccountant {
 		}
 	}
 
-	/** Persist the foreground boss's cumulative active time and latest timestamp to team.json. */
+	/** Persist the foreground boss's cumulative active time and latest timestamp to team.json (merging any pending member usage/activeMs in the same lock). */
 	persistBossTiming(input: { totalActiveMs?: number; lastEventAt?: number }): void {
 		const nextActive = typeof input.totalActiveMs === "number" && Number.isFinite(input.totalActiveMs) && input.totalActiveMs > 0
 			? input.totalActiveMs
@@ -664,19 +760,30 @@ export class UsageAccountant {
 		const curActive = this.host.team.bossActiveMs ?? 0;
 		const curLast = this.host.team.bossLastEventAt ?? 0;
 		if (nextActive <= curActive && nextLast <= curLast) return;
+		const usageEntries = [...this.pendingUsageFlushes.entries()];
+		const activeMsEntries = [...this.pendingActiveMsFlushes.entries()];
 		try {
 			const next = withStateLock(this.host.paths, () => {
 				const team = loadTeam(this.host.paths);
+				const mergedPending = this.applyPendingSnapshotsToTeam(
+					team,
+					usageEntries.map(([, v]) => v),
+					activeMsEntries.map(([, v]) => v),
+				);
 				const mergedActive = Math.max(team.bossActiveMs ?? 0, nextActive);
 				const mergedLast = Math.max(team.bossLastEventAt ?? 0, nextLast);
-				if (mergedActive === (team.bossActiveMs ?? 0) && mergedLast === (team.bossLastEventAt ?? 0)) return undefined;
+				const bossChanged =
+					mergedActive !== (team.bossActiveMs ?? 0) || mergedLast !== (team.bossLastEventAt ?? 0);
+				if (!mergedPending && !bossChanged) return undefined;
 				if (mergedActive > 0) team.bossActiveMs = mergedActive;
 				if (mergedLast > 0) team.bossLastEventAt = mergedLast;
 				saveTeamNow(this.host.paths, team);
 				return team;
 			});
+			this.clearPersistedPendingEntries(usageEntries, activeMsEntries);
 			if (next) {
 				Object.assign(this.host.team, next);
+				this.reapplyPendingMemberUsageInMemory(this.host.team);
 				this.host.markRosterSaved();
 			}
 		} catch {
@@ -734,9 +841,16 @@ export class UsageAccountant {
 		}
 
 		let next: Team | undefined;
+		const usageEntries = [...this.pendingUsageFlushes.entries()];
+		const activeMsEntries = [...this.pendingActiveMsFlushes.entries()];
 		try {
 			next = withStateLock(this.host.paths, () => {
 				const team = loadTeam(this.host.paths);
+				this.applyPendingSnapshotsToTeam(
+					team,
+					usageEntries.map(([, v]) => v),
+					activeMsEntries.map(([, v]) => v),
+				);
 				const prevTotal = normalizeUsage(team.bossUsage);
 				const prevCost = team.bossCost ?? 0;
 				const sessions: NonNullable<Team["bossSessions"]> = bareRecord(team.bossSessions);
@@ -765,6 +879,7 @@ export class UsageAccountant {
 				saveTeamNow(this.host.paths, team);
 				return team;
 			});
+			this.clearPersistedPendingEntries(usageEntries, activeMsEntries);
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) throw error;
 			if (options?.throwOnBusy) throw error;
@@ -776,6 +891,7 @@ export class UsageAccountant {
 		}
 
 		Object.assign(this.host.team, next);
+		this.reapplyPendingMemberUsageInMemory(this.host.team);
 		this.host.markRosterSaved();
 		return {
 			usage: normalizeUsage(this.host.team.bossUsage),

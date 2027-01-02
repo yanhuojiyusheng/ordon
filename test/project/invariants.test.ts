@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -205,5 +205,13 @@ describe("runtime-version introspection", () => {
 		// Live module identity matches this repository's package.json version.
 		const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
 		expect(LOADED_RUNTIME_IDENTITY.packageVersion).toBe(pkg.version);
+
+		// Packaged install nested under a parent `.git` repo (e.g. `$HOME/.git` dotfiles) must NOT walk upward.
+		const nestedPkg = join(repoDir, "nested-install");
+		mkdirSync(nestedPkg, { recursive: true });
+		writeFileSync(join(nestedPkg, "package.json"), JSON.stringify({ name: "ordon", version: "0.9.9" }), "utf8");
+		const nestedId = captureLoadedRuntimeIdentity({ extensionRoot: nestedPkg, loadedFrom: "dist" });
+		expect(nestedId.extensionRepoRoot).toBeUndefined();
+		expect(nestedId.loadedCommit).toBeUndefined();
 	});
 });
