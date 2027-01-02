@@ -1135,7 +1135,7 @@ it("extension: boss 429/network error auto-pauses active members (not Esc or ret
 		installOrdon(pi as unknown as Parameters<typeof installOrdon>[0]);
 		const ordonCmd = commands.get("ordon")?.handler;
 		expect(ordonCmd).toBeDefined();
-		await ordonCmd?.("status", ctx);
+		await ordonCmd?.("start", ctx);
 		const rt = captured[0];
 		expect(rt).toBeDefined();
 		if (!rt) throw new Error("runtime not started");

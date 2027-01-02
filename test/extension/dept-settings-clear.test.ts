@@ -255,8 +255,8 @@ it("/ordon settings: in-place hot apply at runtime, quick CLI read/write, three-
 			expect(rt.config.memberCompaction.bili, "Enter in the interactive panel toggles bili immediately").toBe(true);
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
-			// Navigate straight down to maxTeamSize (index 2 -> index 13, eleven down presses)
-			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
+			// Navigate straight down to maxTeamSize (index 2 -> index 14, twelve down presses)
+			for (let i = 0; i < 12; i += 1) comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("团队人数硬上限"), "the cursor must land on the maxTeamSize item").toBeTruthy();
 			// Right steps +5 (15 -> 20), left steps -5 (20 -> 15)
 			comp.handleInput("\x1b[C");
@@ -287,8 +287,8 @@ it("/ordon settings: in-place hot apply at runtime, quick CLI read/write, three-
 			comp.handleInput("\x1b[D");
 			expect(rt.config.directSpanRemindThreshold, "the left arrow must step -1 (8 -> 7)").toBe(7);
 
-			// Up to the role and tiered-manager model (index 15 -> index 10, five up presses), Enter opens the multi-tier manager submenu
-			for (let i = 0; i < 5; i += 1) comp.handleInput("\x1b[A");
+			// Up to the role and tiered-manager model (six up presses), Enter opens the multi-tier manager submenu
+			for (let i = 0; i < 6; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");
 			expect(

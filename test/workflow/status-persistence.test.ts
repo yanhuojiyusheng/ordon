@@ -65,11 +65,12 @@ describe("status-tool-update-persist", () => {
 			expect(persisted?.currentToolName, "a remote reader still sees which tool is running").toBe("bash");
 			expect(persisted?.lastEventAt ?? 0, "the throttled write still carries a recent liveness timestamp").toBeLessThanOrEqual(clock);
 
-			// A real state event always writes immediately, even right after a suppressed heartbeat.
-			clock += 1_000;
+			// Mid-run tool_end stays throttled within the 2s write window to avoid 10+ concurrent tool loops stalling the foreground,
+			// and persists as soon as the 2s throttle window elapses (or immediately on a state transition like waiting/settled).
+			clock += 2_000;
 			inode = statSync(file).ino;
 			tracker.observe("w1", { kind: "tool_end", tool: "bash", isError: false });
-			expect(writeCount(file, inode), "ending the tool must write the fresh state at once").toBe(1);
+			expect(writeCount(file, inode), "ending the tool after the throttle window must write the fresh state").toBe(1);
 			expect(getStatus(paths, "w1")?.currentToolName).toBeUndefined();
 		} finally {
 			nowSpy.mockRestore();

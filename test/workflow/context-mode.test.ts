@@ -349,7 +349,8 @@ it("profile views display live session context telemetry and soft hints fire onl
 		incomingModules: ["tui"],
 	});
 	expect(hint).toContain("8 tasks in session");
-	expect(hint).toContain('contextMode: "fresh" or "distilled"');
+	expect(hint).toContain("idle teammate");
+	expect(hint).not.toContain("contextMode");
 	expect(
 		evaluateDispatchContextHint({
 			target: "Hai(hai)",
@@ -474,7 +475,8 @@ it("E2E: rework_task(contextMode) keeps taskId & worktree, refuses on streaming 
 		files: ["src/tui/panel.ts"],
 	});
 	expect(t1.contextHint).toContain("7 tasks in session");
-	expect(t1.contextHint).toContain('contextMode: "fresh" or "distilled"');
+	expect(t1.contextHint).toContain("idle teammate");
+	expect(t1.contextHint).not.toContain("contextMode");
 	await waitUntil(() => gates.has("hai"), 5_000, "hai t1 start");
 	const originalWorktreePath = rt.worktreeOf(t1.taskId)?.path;
 	expect(originalWorktreePath).toBeTruthy();

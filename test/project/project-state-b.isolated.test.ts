@@ -780,12 +780,14 @@ it("Pause persistence + releasing waitBarriers, PlanEntry isolation by teamName,
 		rt2.pool.insert = async (who, text) => { woken.push({ who, text }); return ""; };
 		try {
 			expect(rt2.isPaused, "the paused state should survive a restart, never vanish").toBeTruthy();
-			expect(rt2.flushReplayedBoss() === true && replayed.some((r) => r.text.includes("receipt pending before gate-1")), `a restart should replay the persisted boss buffer: ${JSON.stringify(replayed)}`).toBeTruthy();
-			expect(!existsSync(join(paths.root, "boss-buffer.json")), "boss-buffer.json should be cleaned up after the replay load").toBeTruthy();
+			expect(rt2.flushReplayedBoss(), "while still paused, reload/restart must NOT leak buffered receipts to Boss before resume").toBe(false);
+			expect(replayed, "no boss deliveries should fire while paused").toEqual([]);
 
 			rt2.tracker.markPaused("w1");
 			const resumed = await rt2.resumeWork();
 			expect(resumed.ok && !rt2.isPaused, `resume should succeed: ${resumed.message}`).toBeTruthy();
+			expect(rt2.flushReplayedBoss() === true && replayed.some((r) => r.text.includes("receipt pending before gate-1")), `after resume, flushReplayedBoss should replay the persisted boss buffer: ${JSON.stringify(replayed)}`).toBeTruthy();
+			expect(!existsSync(join(paths.root, "boss-buffer.json")), "boss-buffer.json should be cleaned up after resume replays it").toBeTruthy();
 			expect(woken.some((w) => w.who === "w1"), `resume should wake the talk-only member w1 paused before the restart: ${JSON.stringify(woken)}`).toBeTruthy();
 			expect(!existsSync(join(paths.root, "pause-state.json")), "pause-state.json should be cleaned up after resume").toBeTruthy();
 		} finally {

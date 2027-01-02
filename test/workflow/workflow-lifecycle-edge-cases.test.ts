@@ -744,7 +744,8 @@ describe("workflow-rework-dept-pool", () => {
 			expect(blockedSkip.ok, "boss rework targeting a seated department's pool without overrideManager must fail closed").toBe(false);
 			expect(blockedSkip.message).toMatch(/Refused to skip levels/i);
 			expect(blockedSkip.message).toContain("engpool");
-			expect(blockedSkip.message).toContain("overrideManager: true");
+			expect(blockedSkip.message).toContain("Lin(m1)");
+			expect(blockedSkip.message).not.toContain("overrideManager: true");
 			expect(wf()?.status).toBe("blocked");
 
 			// Boss rework must resolve `engpool` in the workflow's department scope (eng), not the boss root scope ("").

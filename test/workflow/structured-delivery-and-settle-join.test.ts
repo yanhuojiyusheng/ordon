@@ -31,7 +31,12 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "con
 	throw new Error(`Timed out waiting for: ${label}`);
 }
 
-type GateFn = (outcome: { status: "done" | "failed"; text: string; error?: string }) => void;
+type GateFn = (outcome: {
+	status: "done" | "failed";
+	text: string;
+	error?: string;
+	timeoutContext?: { kind: "idle" | "max" | "overall"; elapsedSeconds: number };
+}) => void;
 
 function makeHarness(
 	tag: string,
@@ -72,7 +77,12 @@ function makeHarness(
 		const list = promptsByMember.get(member) ?? [];
 		list.push(prompt);
 		promptsByMember.set(member, list);
-		return await new Promise<{ status: "done" | "failed"; text: string; error?: string }>((resolve) => {
+		return await new Promise<{
+			status: "done" | "failed";
+			text: string;
+			error?: string;
+			timeoutContext?: { kind: "idle" | "max" | "overall"; elapsedSeconds: number };
+		}>((resolve) => {
 			let settled = false;
 			const gate: GateFn = (outcome) => {
 				if (settled) return;
@@ -122,7 +132,7 @@ function makeHarness(
 		});
 	};
 
-	const finishTurn = (member: string, outcome: { status: "done" | "failed"; text: string; error?: string } = { status: "done", text: "done" }) => {
+	const finishTurn = (member: string, outcome: Parameters<GateFn>[0] = { status: "done", text: "done" }) => {
 		gates.get(member)?.shift()?.(outcome);
 	};
 
@@ -337,7 +347,7 @@ describe("structured delivery (outputSchema + deliver.data) and join: 'settle'",
 
 		// 3) Branch modB fails at runtime (timeout/crash) -> `join: "settle"` absorbs the read-only failure,
 		//    does NOT block the workflow, and advances to `agg` with modA's structured data!
-		h.finishTurn("e2", { status: "failed", text: "", error: "timed out" });
+		h.finishTurn("e2", { status: "failed", text: "", error: "timed out", timeoutContext: { kind: "overall", elapsedSeconds: 30 } });
 		await waitFor(() => Boolean(h.gates.get("r1")?.length), 5_000, "aggregator activated via settle join");
 
 		const wfAfterJoin = readWorkflowLedger(h.paths).workflows[wfId]!;
@@ -402,7 +412,7 @@ describe("structured delivery (outputSchema + deliver.data) and join: 'settle'",
 			"both branches running",
 		);
 		// Fail branch a first: join must stay waiting while b is still running.
-		h.finishTurn("e1", { status: "failed", text: "", error: "branch a timed out" });
+		h.finishTurn("e1", { status: "failed", text: "", error: "branch a timed out", timeoutContext: { kind: "overall", elapsedSeconds: 30 } });
 		await waitFor(
 			() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.a?.state === "failed",
 			5_000,
@@ -412,7 +422,7 @@ describe("structured delivery (outputSchema + deliver.data) and join: 'settle'",
 		expect(readWorkflowLedger(h.paths).workflows[wfId]?.nodes.m?.state).toBe("waiting");
 
 		// Now fail branch b too: 0/2 passed -> settle join fails and blocks the workflow cleanly.
-		h.finishTurn("e2", { status: "failed", text: "", error: "branch b timed out" });
+		h.finishTurn("e2", { status: "failed", text: "", error: "branch b timed out", timeoutContext: { kind: "overall", elapsedSeconds: 30 } });
 		await waitFor(
 			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "blocked",
 			5_000,
