@@ -20,10 +20,11 @@ import {
 	probeRef,
 	probeWorktreeBranch,
 	resolveWorktreeBranchIdentity,
+	reviewBaseOf,
 	shouldKeepWorktree,
 } from "./git-ops.js";
 import { resolveIntegrationMergeTarget, simulateGitMergeTree } from "../worktree-integration-preview.js";
-import { isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
+import { isAnyOrdonManagedBranch, isDepartmentWorktree, isScratchWorktree, isSnapshotWorktree } from "./paths.js";
 import {
 	STATE_PATHSPECS,
 	type MergeTargetPlan,
@@ -869,11 +870,11 @@ export function validateExportBranchName(
 			reasonZh: `无效的 exportBranch「${branch}」：请传普通分支名（如 "2026-12-31_fix-bug"），不要传 HEAD、以 - 开头或带 refs/ 前缀。`,
 		};
 	}
-	if (branch.startsWith("ordon-team/")) {
+	if (isAnyOrdonManagedBranch(branch)) {
 		return {
 			ok: false,
-			reason: `invalid exportBranch "${branch}": "ordon-team/" is reserved for Ordon internal worktree branches.`,
-			reasonZh: `无效的 exportBranch「${branch}」："ordon-team/" 为 Ordon 内部工作树分支保留前缀。`,
+			reason: `invalid exportBranch "${branch}": "ordon/" and "ordon-team/" are reserved for Ordon internal worktree branches.`,
+			reasonZh: `无效的 exportBranch「${branch}」："ordon/" 与 "ordon-team/" 为 Ordon 内部工作树分支保留前缀。`,
 		};
 	}
 	const fmt = git(root, ["check-ref-format", "--branch", branch]);
@@ -954,7 +955,9 @@ export function exportWorktreeToBranch(
 	const identity = resolveWorktreeBranchIdentity(record);
 	if (!identity.ok) return { ok: false, reason: identity.reason, reasonZh: identity.reasonZh };
 
-	const baseCandidate = record.baseCommit?.trim() || (record.base ? `refs/heads/${record.base}` : "");
+	// Prefer `reviewBaseOf(record)` (live merge-base with the baseline branch) so a synced worktree exports
+	// only its own changes parented on the synced baseline rather than bundling upstream commits into the PR diff.
+	const baseCandidate = reviewBaseOf(record) || record.baseCommit?.trim() || (record.base ? `refs/heads/${record.base}` : "");
 	const baseRes = baseCandidate ? git(record.root, ["rev-parse", "--verify", "--quiet", `${baseCandidate}^{commit}`]) : { ok: false, stdout: "", stderr: "" };
 	const baseOid = baseRes.ok ? baseRes.stdout.trim() : "";
 	if (!baseOid) {

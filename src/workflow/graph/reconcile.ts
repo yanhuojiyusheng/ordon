@@ -14,7 +14,7 @@ import { appendCrashLog } from "../../project/crash-log.js";
 import { isWorkflowQuiescent, type GraphWorkflowRecord } from "../graph-model.js";
 import { mutateWorkflowLedger, ownNode, ownWorkflow, readWorkflowLedgerDegraded, readWorkflowLedgerStrict } from "../graph-store.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../runtime-types.js";
-import { readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
+import { readPendingWorktreeMergeMarker, readTaskHistoryMap, type TaskHistoryRecord } from "../task-history.js";
 import { checkpointSharedWorktreeForStep } from "../worktree-coordinator.js";
 import {
 	buildTaskHistoryMap,
@@ -95,9 +95,17 @@ export function reconcileTerminalWorkflowForHost(
 			);
 			return false;
 		}
+		let recoveredMergedAt: number | undefined;
+		if (status === "completed") {
+			const pendingMarker =
+				readPendingWorktreeMergeMarker(host.paths, wf.id) ??
+				(wf.worktreeId ? readPendingWorktreeMergeMarker(host.paths, wf.worktreeId) : undefined);
+			recoveredMergedAt = pendingMarker?.mergedAt;
+		}
 		const archived = archiveWorkflow(host, wf, status, {
 			reason: terminalArchiveReasonOf(wf),
 			finishedAt: wf.updatedAt,
+			...(recoveredMergedAt !== undefined ? { mergedAt: recoveredMergedAt } : {}),
 		});
 		if (!archived.ok) {
 			host.onWarning(`workflow ${wf.id} is ${status} but its archive could not be completed: ${archived.message}; it stays in the ledger for a later retry`);

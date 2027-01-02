@@ -4366,7 +4366,7 @@ export class OrdonRuntime {
 		message: string;
 		messageZh?: string;
 	}> {
-		const res = this.worktrees.linearMergeDepartmentWorktree(taskId, {
+		const res = await this.worktrees.linearMergeDepartmentWorktree(taskId, {
 			...options,
 			...(this.mainWriterMember ? { mainWriter: this.mainWriterMember } : {}),
 			isMemberActive: (member) => this.isMemberActiveForSettlement(member),
@@ -4417,7 +4417,7 @@ export class OrdonRuntime {
 			// Standing department kept open with all units landed: safely realign the department branch baseline
 			// to target HEAD when zero child worktrees and zero active residents exist (eliminates ghost ahead branches).
 			try {
-				const aligned = this.worktrees.realignDepartmentWorktree(taskId, res.targetDir, {
+				const aligned = await this.worktrees.realignDepartmentWorktree(taskId, res.targetDir, {
 					isMemberActive: (member) => this.isMemberActiveForSettlement(member),
 				});
 				if (aligned.ok && aligned.alignedTo) {

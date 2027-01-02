@@ -21,7 +21,7 @@ import { readRegularFileSync } from "./report.ts";
  * `.pi/` directories never fail `git add -A` while nested state directories at any depth are also excluded.
  */
 export const PROJECT_PATHS = [
-	".",
+	":(top)",
 	...STATE_PATHS.flatMap((path) => [`:(top,exclude,glob)**/${path}`, `:(top,exclude,glob)**/${path}/**`]),
 ];
 
@@ -75,7 +75,7 @@ export const GIT_DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
 export const GIT_DEFAULT_TIMEOUT_MS = 60_000;
 
 const ORDON_MANAGED_WORKTREE_ROOT_RE =
-	/^(.*)[\\/]\.pi[\\/]ordon[\\/](?:teams[\\/][^\\/]+[\\/])?(?:worktrees|members[\\/][^\\/]+[\\/]worktrees)[\\/][^\\/]+$/;
+	/^(.*)[\\/](?:\.pi[\\/]ordon|\.ordon)[\\/](?:teams[\\/][^\\/]+[\\/])?(?:(?:worktrees|members[\\/][^\\/]+[\\/]worktrees)[\\/][^\\/]+|departments[\\/][^\\/]+[\\/]worktree)$/;
 const WORKTREE_GITDIR_LINE_RE = /^gitdir:\s*(.+?)\s*$/m;
 
 function isPathInsideDir(root: string, candidate: string): boolean {

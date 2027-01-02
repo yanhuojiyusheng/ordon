@@ -222,11 +222,53 @@ function copyBinShim(srcBin: string, resolved: string, dstBin: string): boolean 
 	}
 }
 
-/** Project `.bin` entries: Windows `.cmd`/`.ps1` shims are copied with `.pnpm` path remapping first, the rest are symlinked with workspace redirection support. */
+/**
+ * Whether a regular `.bin` entry is a small text shim whose resolution depends on its own location
+ * (e.g. pnpm's POSIX `basedir=$(dirname ...)` shell shims referencing `../<workspace-pkg>` or `../.pnpm/...`).
+ * Such shims must be copied into the worktree so `$0`/`$basedir` resolves inside the worktree's remapped
+ * `node_modules` instead of following a symlink back into the main repo, whereas static binaries and
+ * location-independent scripts can remain symlinks.
+ */
+function isRelativeTextBinShim(filePath: string): boolean {
+	try {
+		const st = statSync(filePath);
+		if (!st.isFile() || st.size === 0 || st.size > 128 * 1024) return false;
+		const read = readRegularFileDetailedSync(filePath);
+		if (!read.ok || read.bytes.includes(0)) return false;
+		const text = read.bytes.toString("utf8");
+		return (
+			/\$\{?basedir\b/i.test(text) ||
+			/\bdirname\b/.test(text) ||
+			/BASH_SOURCE/.test(text) ||
+			/%(?:~)?dp0%/i.test(text) ||
+			/(?:^|["'\s/\\])\.\.[/\\]/.test(text)
+		);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Project `.bin` entries:
+ * - Relative-path text shim files (pnpm generates shell shims on POSIX and `.cmd`/`.ps1` shims on Windows as regular
+ *   files, not symlinks): copy with `.pnpm` path remapping so `$basedir/../<workspace-pkg>` resolves inside the
+ *   worktree's remapped workspace packages instead of following a symlink back into the main repo's stale sources.
+ * - Symlinked `.bin` entries (npm/yarn/bun) and location-independent binaries/scripts: symlink directly to the
+ *   workspace-remapped target.
+ */
 function projectBinEntry(srcBin: string, dstBin: string, binName: string, repoReal: string, checkoutReal: string): boolean {
 	const resolved = resolveProjectedTarget(srcBin, repoReal, checkoutReal);
 	if (!resolved) return false;
-	if (process.platform === "win32" && /\.(?:cmd|ps1|bat)$/i.test(binName)) {
+	let srcIsRegularFile = false;
+	try {
+		srcIsRegularFile = lstatSync(srcBin).isFile();
+	} catch {
+		srcIsRegularFile = false;
+	}
+	if (
+		(process.platform === "win32" && /\.(?:cmd|ps1|bat)$/i.test(binName)) ||
+		(srcIsRegularFile && isRelativeTextBinShim(resolved))
+	) {
 		if (copyBinShim(srcBin, resolved, dstBin)) return true;
 	}
 	if (createSafeSymlink(resolved, dstBin)) return true;

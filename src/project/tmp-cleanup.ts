@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withWorktreeLockRegistry } from "./lock.js";
@@ -44,8 +44,17 @@ export interface SweepStaleTempResult {
 	errors: number;
 }
 
+function canonicalExistingPath(target: string): string {
+	const resolved = resolve(target);
+	try {
+		return realpathSync.native(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
 function isExcludedPath(candidate: string, excludedResolved: readonly string[]): boolean {
-	const resolved = resolve(candidate);
+	const resolved = canonicalExistingPath(candidate);
 	for (const ex of excludedResolved) {
 		if (resolved === ex || ex.startsWith(`${resolved}${sep}`) || resolved.startsWith(`${ex}${sep}`)) {
 			return true;
@@ -251,7 +260,7 @@ export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepSt
 	const prefixes = options.prefixes ?? MANAGED_TMP_PREFIXES;
 	const excludedResolved = [process.cwd(), ...(options.exclude ?? [])]
 		.filter((item): item is string => typeof item === "string" && item.length > 0)
-		.map((item) => resolve(item));
+		.map((item) => canonicalExistingPath(item));
 
 	let entries: string[];
 	try {
@@ -390,18 +399,21 @@ interface ProjectTmpEntryMeta {
 	scanComplete: boolean;
 }
 
-/** Identity of a per-resource lock (`worktree-<id>.sqlite` → `<id>`); `undefined` for non-locks and resident global locks. */
+/** Identity of a per-worktree lock (`worktree-<id>.sqlite` / `worktree-git-<id>.sqlite` → `<id>`); `undefined` for resident global locks. */
 function projectLockIdentity(lockName: string): string | undefined {
-	if (!lockName.endsWith(".sqlite") || RESIDENT_PROJECT_LOCKS.has(lockName)) return undefined;
+	if (!lockName.endsWith(".sqlite") || lockName === WORKTREE_LOCK_REGISTRY_FILE) return undefined;
+	if (RESIDENT_PROJECT_LOCKS.has(lockName)) return undefined;
 	if (RESIDENT_PROJECT_LOCK_PREFIXES.some((prefix) => lockName.startsWith(prefix))) return undefined;
-	let identity = lockName.slice(0, -".sqlite".length);
+	const stem = lockName.slice(0, -".sqlite".length);
+	// Only match explicit per-worktree lock prefixes so resident global locks (`verification.sqlite`, `boards.sqlite`,
+	// `member-profiles.sqlite`, `ops-counters.sqlite`, `pending-worktree-merges.sqlite`, …) are never probed with BEGIN EXCLUSIVE.
 	for (const prefix of PROJECT_LOCK_PREFIXES) {
-		if (identity.startsWith(prefix)) {
-			identity = identity.slice(prefix.length);
-			break;
+		if (stem.startsWith(prefix)) {
+			const identity = stem.slice(prefix.length);
+			return identity.length >= PROJECT_LOCK_MIN_IDENTITY ? identity.toLowerCase() : undefined;
 		}
 	}
-	return identity.length >= PROJECT_LOCK_MIN_IDENTITY ? identity.toLowerCase() : undefined;
+	return undefined;
 }
 
 /** Whether a temp entry name identifies the same resource as a lock identity (equal or containing the lock identity). */

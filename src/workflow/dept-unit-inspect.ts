@@ -8,10 +8,10 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv } from "../project/git-env.ts";
 import type { GraphWorkflowHistoryRecord } from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
-import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
+import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS, verifyLinkedWorktreeGitIntegrity } from "./worktree-git-state.ts";
 import type { WorktreeRecord } from "./worktree.ts";
 import { simulateGitMergeTree, type IntegrationCheckVerdict } from "./worktree-integration-preview.ts";
 
@@ -31,10 +31,14 @@ export interface UnitGitResult {
 }
 
 export function runGit(cwd: string, args: readonly string[], input?: string): UnitGitResult {
+	const integrity = verifyLinkedWorktreeGitIntegrity(cwd);
+	if (!integrity.ok) {
+		return { status: null, stdout: "", stderr: integrity.reason };
+	}
 	try {
 		const res = spawnSync("git", args, {
 			cwd,
-			env: sanitizedGitEnv(),
+			env: safeHostGitEnv(),
 			encoding: "utf8",
 			maxBuffer: GIT_MAX_BUFFER,
 			timeout: GIT_TIMEOUT_MS,
@@ -695,8 +699,9 @@ export function inspectDepartmentDeliveryUnits(options: {
 		};
 	}
 
-	const verifiedLandedByUnitId = new Map<string, string>();
+	const verifiedLandingsByUnitId = new Map<string, Array<{ sourceCommit: string; targetCommit: string }>>();
 	const verifiedLandedBySourceCommit = new Map<string, string>();
+	const verifiedSourcesByTargetCommit = new Map<string, Set<string>>();
 	const verifiedBranchLandings: Array<{ sourceCommit: string; targetCommit: string }> = [];
 	const staleLandingByUnitId = new Map<string, string>();
 	const staleLandingBySourceCommit = new Map<string, string>();
@@ -717,8 +722,16 @@ export function inspectDepartmentDeliveryUnits(options: {
 				continue;
 			}
 			verifiedLandedBySourceCommit.set(landing.sourceCommit, landing.targetCommit);
+			let targetSources = verifiedSourcesByTargetCommit.get(landing.targetCommit);
+			if (!targetSources) {
+				targetSources = new Set<string>();
+				verifiedSourcesByTargetCommit.set(landing.targetCommit, targetSources);
+			}
+			targetSources.add(landing.sourceCommit);
 			if (landing.unitId && landing.scope !== "branch") {
-				verifiedLandedByUnitId.set(landing.unitId, landing.targetCommit);
+				const list = verifiedLandingsByUnitId.get(landing.unitId) ?? [];
+				list.push({ sourceCommit: landing.sourceCommit, targetCommit: landing.targetCommit });
+				verifiedLandingsByUnitId.set(landing.unitId, list);
 			}
 			if (landing.scope === "branch") {
 				verifiedBranchLandings.push({ sourceCommit: landing.sourceCommit, targetCommit: landing.targetCommit });
@@ -743,7 +756,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		const mergeBase = gitTrim(targetDir, ["merge-base", baseHead, deptHead]);
 		if (mergeBase && mergeBase !== baseHead) baseScanFrom = mergeBase;
 	}
-	const trailerLandedByUnitId = new Map<string, string>();
+	const trailerLandedByUnitId = new Map<string, string[]>();
 	if (baseScanFrom && baseScanFrom !== baseHead) {
 		const baseBodies = runGit(targetDir, [
 			"log",
@@ -762,7 +775,9 @@ export function inspectDepartmentDeliveryUnits(options: {
 				const msgBody = trimmed.slice(sepIdx + 1);
 				if (!commitSha) continue;
 				for (const id of extractUnitTrailers(msgBody)) {
-					if (!trailerLandedByUnitId.has(id)) trailerLandedByUnitId.set(id, commitSha);
+					const list = trailerLandedByUnitId.get(id) ?? [];
+					if (!list.includes(commitSha)) list.push(commitSha);
+					trailerLandedByUnitId.set(id, list);
 				}
 			}
 		}
@@ -770,7 +785,16 @@ export function inspectDepartmentDeliveryUnits(options: {
 	const baseLandedScan = baseScanFrom
 		? collectBaseLandedScan(targetDir, baseScanFrom, baseHead)
 		: { diffRecency: new Map<string, string>(), pathRecency: new Map<string, { sha: string; order: number }>() };
-	const baseHeadTree = gitTrim(targetDir, ["rev-parse", "--verify", `${baseHead}^{tree}`]);
+	const commitTreeCache = new Map<string, string | null>();
+	const resolveCommitTree = (commitSha: string): string | undefined => {
+		if (commitTreeCache.has(commitSha)) return commitTreeCache.get(commitSha) ?? undefined;
+		const tree = gitTrim(targetDir, ["rev-parse", "--verify", `${commitSha}^{tree}`]);
+		commitTreeCache.set(commitSha, tree ?? null);
+		return tree;
+	};
+	const baseHeadTree = resolveCommitTree(baseHead);
+	const isAncestorCommit = (maybeAncestor: string, descendant: string): boolean =>
+		runGit(targetDir, ["merge-base", "--is-ancestor", maybeAncestor, descendant]).status === 0;
 
 	const logRes = runGit(targetDir, [
 		"log",
@@ -834,25 +858,108 @@ export function inspectDepartmentDeliveryUnits(options: {
 		let landed = false;
 		let evidence: DeliveryUnitEvidence | undefined;
 
-		const receiptTarget =
-			verifiedLandedBySourceCommit.get(sha) ??
-			verifiedLandedByUnitId.get(unitId) ??
-			verifiedLandedByUnitId.get(sha) ??
-			verifiedLandedByUnitId.get(shortSha);
-		if (receiptTarget) {
+		// Verify whether `sha`'s tree delta is already contained in a candidate target commit (or `baseHead`).
+		// Used when a landing receipt or trailer matches by `unitId` alone with a different commit SHA so round-2
+		// rework commits reusing the same `wfId` are never mistakenly marked as already landed.
+		const coverageCache = new Map<string, boolean>();
+		const isUnitDeltaCoveredBy = (candidateCommit: string): boolean => {
+			const cached = coverageCache.get(candidateCommit);
+			if (cached !== undefined) return cached;
+			const commitTree = resolveCommitTree(candidateCommit);
+			if (!commitTree) {
+				coverageCache.set(candidateCommit, false);
+				return false;
+			}
+			const sim = simulateGitMergeTree(targetDir, candidateCommit, sha, parent1);
+			const covered = sim.verdict === "clean" && sim.treeSha === commitTree;
+			coverageCache.set(candidateCommit, covered);
+			return covered;
+		};
+
+		const exactReceiptTarget = verifiedLandedBySourceCommit.get(sha);
+		if (exactReceiptTarget) {
 			landed = true;
 			evidence = {
 				confidence: "confirmed",
 				source: "landing-receipt",
-				commit: receiptTarget,
+				commit: exactReceiptTarget,
 				verified: true,
 			};
 		}
 		if (!landed) {
-			const trailerTarget =
-				trailerLandedByUnitId.get(unitId) ??
-				trailerLandedByUnitId.get(sha) ??
-				trailerLandedByUnitId.get(shortSha);
+			const exactKeyReceipts = verifiedLandingsByUnitId.get(sha) ?? verifiedLandingsByUnitId.get(shortSha);
+			let unitReceiptTarget = exactKeyReceipts?.[0]?.targetCommit;
+			if (!unitReceiptTarget) {
+				for (const receipt of verifiedLandingsByUnitId.get(unitId) ?? []) {
+					if (receipt.sourceCommit === sha) {
+						unitReceiptTarget = receipt.targetCommit;
+						break;
+					}
+					if (isAncestorCommit(receipt.targetCommit, sha)) {
+						// `sha` was committed after `receipt.targetCommit` was synced in; only treat as landed if no-op on base.
+						if (isUnitDeltaCoveredBy(baseHead)) {
+							unitReceiptTarget = receipt.targetCommit;
+							break;
+						}
+						continue;
+					}
+					if (
+						isAncestorCommit(sha, receipt.sourceCommit) ||
+						isUnitDeltaCoveredBy(receipt.targetCommit) ||
+						isUnitDeltaCoveredBy(baseHead)
+					) {
+						unitReceiptTarget = receipt.targetCommit;
+						break;
+					}
+				}
+			}
+			if (unitReceiptTarget) {
+				landed = true;
+				evidence = {
+					confidence: "confirmed",
+					source: "landing-receipt",
+					commit: unitReceiptTarget,
+					verified: true,
+				};
+			}
+		}
+		if (!landed) {
+			const exactTrailerTargets = trailerLandedByUnitId.get(sha) ?? trailerLandedByUnitId.get(shortSha);
+			let trailerTarget = exactTrailerTargets?.[0];
+			if (!trailerTarget) {
+				for (const candidateTarget of trailerLandedByUnitId.get(unitId) ?? []) {
+					// A commit created strictly after `candidateTarget` was merged/synced into the department branch
+					// (e.g. round-2 rework reusing the same `Ordon-Unit` trailer) cannot have been landed by its own ancestor.
+					if (isAncestorCommit(candidateTarget, sha)) {
+						if (isUnitDeltaCoveredBy(baseHead)) {
+							trailerTarget = candidateTarget;
+							break;
+						}
+						continue;
+					}
+					// If landing receipts already record which source commit(s) produced `candidateTarget`, require `sha`
+					// to match/precede one of those source commits or have its tree delta covered by `candidateTarget`/`baseHead`.
+					const knownSources = verifiedSourcesByTargetCommit.get(candidateTarget);
+					if (knownSources) {
+						let matchesReceipt = knownSources.has(sha);
+						if (!matchesReceipt) {
+							for (const src of knownSources) {
+								if (isAncestorCommit(sha, src)) {
+									matchesReceipt = true;
+									break;
+								}
+							}
+						}
+						if (matchesReceipt || isUnitDeltaCoveredBy(candidateTarget) || isUnitDeltaCoveredBy(baseHead)) {
+							trailerTarget = candidateTarget;
+							break;
+						}
+						continue;
+					}
+					trailerTarget = candidateTarget;
+					break;
+				}
+			}
 			if (trailerTarget) {
 				landed = true;
 				evidence = {

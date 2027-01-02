@@ -296,13 +296,7 @@ export class WorktreeCoordinator {
 		return precheckSettle(this.state, taskId, action, options);
 	}
 
-	/** Execute merge / drop safely under serialized settlement order. */
-	async settleWorktree(
-		taskId: string,
-		action: "merge" | "drop",
-		run: () => WorktreeReply,
-		options: Parameters<typeof executeSettleWorktree>[4] = {},
-	): Promise<WorktreeReply> {
+	private async serializeSettlement<T>(fn: () => Promise<T> | T): Promise<T> {
 		const prev = this.settleChain;
 		let release!: () => void;
 		this.settleChain = new Promise<void>((resolve) => {
@@ -311,11 +305,21 @@ export class WorktreeCoordinator {
 		this.activeSettles += 1;
 		try {
 			await prev;
-			return await executeSettleWorktree(this.state, taskId, action, run, options);
+			return await fn();
 		} finally {
 			this.activeSettles = Math.max(0, this.activeSettles - 1);
 			release();
 		}
+	}
+
+	/** Execute merge / drop safely under serialized settlement order. */
+	async settleWorktree(
+		taskId: string,
+		action: "merge" | "drop",
+		run: () => WorktreeReply,
+		options: Parameters<typeof executeSettleWorktree>[4] = {},
+	): Promise<WorktreeReply> {
+		return this.serializeSettlement(() => executeSettleWorktree(this.state, taskId, action, run, options));
 	}
 
 	/** Structured list: callers that act on an empty-looking list must inspect `probeFailures` instead of assuming there are no worktrees. */
@@ -423,8 +427,8 @@ export class WorktreeCoordinator {
 			isReadOnlyResident?: (member: string) => boolean;
 			snapshotVerification?: SnapshotMergeVerification;
 		} = {},
-	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
-		return linearMergeDepartmentWorktree(this.state, taskId, options);
+	): Promise<LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string }> {
+		return this.serializeSettlement(() => linearMergeDepartmentWorktree(this.state, taskId, options));
 	}
 
 	/** Resident members currently bound to `dir`. */
@@ -445,9 +449,12 @@ export class WorktreeCoordinator {
 	realignDepartmentWorktree(
 		taskId: string,
 		targetDir: string,
-		options: { isMemberActive?: (member: string) => boolean } = {},
-	): { ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string } {
-		return realignDepartmentWorktree(this.state, taskId, targetDir, options);
+		options: {
+			isMemberActive?: (member: string) => boolean;
+			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
+		} = {},
+	): Promise<{ ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string }> {
+		return this.serializeSettlement(() => realignDepartmentWorktree(this.state, taskId, targetDir, options));
 	}
 
 	mergeWorktree(

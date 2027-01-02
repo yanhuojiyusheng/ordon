@@ -30,6 +30,7 @@ import {
 	worktreeLockFile,
 	type WorktreeRecord,
 } from "../worktree.js";
+import { bindMemberWorktree } from "./coordinator-locks.js";
 import {
 	DEPARTMENT_CREATE_POLL_MS,
 	DEPARTMENT_CREATE_WAIT_MS,
@@ -585,12 +586,15 @@ export function listDepartmentDeliveryReports(
  * Skips conservatively (leaving `landings` provenance intact) whenever any child worktree depends
  * on the department branch, any resident member is active, or the exclusive source lock is busy.
  */
-export function realignDepartmentWorktree(
+export async function realignDepartmentWorktree(
 	state: CoordinatorState,
 	taskId: string,
 	targetDir: string,
-	options: { isMemberActive?: (member: string) => boolean } = {},
-): { ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string } {
+	options: {
+		isMemberActive?: (member: string) => boolean;
+		shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
+	} = {},
+): Promise<{ ok: boolean; alignedTo?: string; reason?: string; reasonZh?: string }> {
 	const record = state.worktreeOf(taskId);
 	if (!record || !isDepartmentWorktree(record)) {
 		return { ok: false, reason: "not a department worktree", reasonZh: "不是部门工作树" };
@@ -602,8 +606,9 @@ export function realignDepartmentWorktree(
 			reasonZh: "仍有下级工作树基于该部门分支，跳过基线对齐",
 		};
 	}
+	const holders = state.holdersOf(record.path);
 	if (options.isMemberActive) {
-		const activeHolders = state.holdersOf(record.path).filter((member) => options.isMemberActive!(member));
+		const activeHolders = holders.filter((member) => options.isMemberActive!(member));
 		if (activeHolders.length > 0) {
 			return {
 				ok: false,
@@ -612,31 +617,60 @@ export function realignDepartmentWorktree(
 			};
 		}
 	}
-	const sourceLockPath = worktreeLockFile(record.stateRoot ?? state.cwd, record.taskId, state.paths.teamName);
-	let release: (() => void) | undefined;
-	try {
-		release = acquireWorktreeLock(sourceLockPath, "exclusive");
-	} catch (error) {
-		if (error instanceof ProjectBusyError) {
-			return { ok: false, reason: "department worktree is busy", reasonZh: "部门工作树正忙" };
+	// Release idle resident members' shared Host+Rack locks before acquiring the exclusive worktree lock
+	// (otherwise a seated idle manager always causes SQLITE_BUSY self-lock), and rebind them in `finally`.
+	const released: string[] = [];
+	const rebindReleased = async (): Promise<void> => {
+		if (released.length === 0) return;
+		const latest = state.worktreeOf(taskId);
+		if (!latest || !existsSync(latest.path)) return;
+		for (const member of released) {
+			if (state.boundWorktrees.has(member)) continue;
+			if (options.shouldRebind && !options.shouldRebind(member, latest)) continue;
+			await bindMemberWorktree(state, member, latest).catch(() => {});
 		}
-		throw error;
-	}
-	try {
-		const current = state.worktreeOf(taskId);
-		if (!current || !isDepartmentWorktree(current)) {
-			return { ok: false, reason: "department worktree record changed", reasonZh: "部门工作树记录已变化" };
-		}
-		if (dependentWorktrees(state, taskId).length > 0) {
+	};
+	for (const member of holders) {
+		const warn = await state.releaseWorktree(member);
+		if (warn) {
+			await rebindReleased();
 			return {
 				ok: false,
-				reason: "dependent child worktrees still branch off this department worktree",
-				reasonZh: "仍有下级工作树基于该部门分支，跳过基线对齐",
+				reason: `failed to release resident member ${member} before baseline alignment: ${warn}`,
+				reasonZh: `基线对齐前释放驻留成员 ${member} 占用失败：${warn}`,
 			};
 		}
-		return realignDepartmentWorktreeToBase(current, targetDir, { teamName: state.paths.teamName });
+		released.push(member);
+	}
+	try {
+		const sourceLockPath = worktreeLockFile(record.stateRoot ?? state.cwd, record.taskId, state.paths.teamName);
+		let release: (() => void) | undefined;
+		try {
+			release = acquireWorktreeLock(sourceLockPath, "exclusive");
+		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				return { ok: false, reason: "department worktree is busy", reasonZh: "部门工作树正忙" };
+			}
+			throw error;
+		}
+		try {
+			const current = state.worktreeOf(taskId);
+			if (!current || !isDepartmentWorktree(current)) {
+				return { ok: false, reason: "department worktree record changed", reasonZh: "部门工作树记录已变化" };
+			}
+			if (dependentWorktrees(state, taskId).length > 0) {
+				return {
+					ok: false,
+					reason: "dependent child worktrees still branch off this department worktree",
+					reasonZh: "仍有下级工作树基于该部门分支，跳过基线对齐",
+				};
+			}
+			return realignDepartmentWorktreeToBase(current, targetDir, { teamName: state.paths.teamName });
+		} finally {
+			release();
+		}
 	} finally {
-		release();
+		await rebindReleased();
 	}
 }
 

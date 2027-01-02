@@ -1149,7 +1149,8 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	if (diff.ok && diff.stdout) {
 		for (const file of splitNul(diff.stdout)) found.add(file);
 	}
-	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
+	// `--full-name` keeps untracked paths repo-root-relative so they match `git diff --name-only` even when `dir` is a monorepo subdirectory.
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...PROJECT_PATHS]);
 	if (untracked.ok && untracked.stdout) {
 		for (const file of splitNul(untracked.stdout)) found.add(file);
 	}
@@ -1196,7 +1197,8 @@ export function inspectStepChangedFilesForWriteScope(
 		if (diff.stdout) {
 			for (const file of splitNul(diff.stdout)) found.add(file);
 		}
-		const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
+		// `--full-name` keeps untracked paths repo-root-relative so they match `git diff --name-only` even when `dir` is a monorepo subdirectory.
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...PROJECT_PATHS]);
 		if (!untracked.ok) {
 			return { ok: false, reason: `git ls-files failed: ${untracked.stderr || untracked.errorCode || "unknown error"}` };
 		}
@@ -1271,7 +1273,8 @@ export function inspectStepChangedFilesForWriteScope(
 			}
 		}
 	}
-	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...PROJECT_PATHS]);
+	// `--full-name` keeps untracked paths repo-root-relative so they match `git diff --name-only` even when `dir` is a monorepo subdirectory.
+	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...PROJECT_PATHS]);
 	if (!untracked.ok) {
 		return { ok: false, reason: `git ls-files failed: ${untracked.stderr || untracked.errorCode || "unknown error"}` };
 	}

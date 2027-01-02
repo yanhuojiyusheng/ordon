@@ -1376,8 +1376,19 @@ export async function runIntegrationCandidateChecks(
 		}
 
 		// Step 2: Apply uncommitted tracked changes (staged + unstaged) from the frozen worker worktree via 3-way apply.
+		// Fail closed whenever `git diff` fails, times out, or exceeds the buffer cap (never run tests on a partial tree).
 		const uncommittedPatch = runGitBuffer(options.worktreePath, ["diff", "--binary", wtHead, "--", ...PROJECT_PATHS]);
-		if (uncommittedPatch && uncommittedPatch.length > 0) {
+		if (uncommittedPatch === undefined) {
+			return {
+				aborted: false,
+				status: "failed",
+				baseSha: currentBaseSha,
+				results: [],
+				errorMessage:
+					"failed to capture uncommitted worktree diff (git diff error, timeout, or exceeded 16 MiB buffer); refusing to run integration checks on an incomplete tree",
+			};
+		}
+		if (uncommittedPatch.length > 0) {
 			try {
 				execFileSync("git", ["apply", "--3way", "--whitespace=nowarn"], {
 					cwd: tmpDir,
@@ -1398,7 +1409,7 @@ export async function runIntegrationCandidateChecks(
 			}
 		}
 
-		// Step 3: Overlay untracked non-state files from the frozen worker worktree.
+		// Step 3: Overlay untracked non-state files from the frozen worker worktree (fail closed on git ls-files failure).
 		const untrackedRaw = runGitText(options.worktreePath, [
 			"ls-files",
 			"--others",
@@ -1407,6 +1418,16 @@ export async function runIntegrationCandidateChecks(
 			"--",
 			...PROJECT_PATHS,
 		]);
+		if (untrackedRaw === undefined) {
+			return {
+				aborted: false,
+				status: "failed",
+				baseSha: currentBaseSha,
+				results: [],
+				errorMessage:
+					"failed to enumerate untracked files in worktree (git ls-files error or timeout); refusing to run integration checks on an incomplete tree",
+			};
+		}
 		if (untrackedRaw) {
 			const srcRoot = resolve(options.worktreePath);
 			const dstRoot = resolve(tmpDir);
@@ -1516,6 +1537,24 @@ export async function runIntegrationCandidateChecks(
 			results: run.results,
 		};
 	} finally {
+		// Record our own ephemeral worktree's git admin dir BEFORE removing `tmpDir` so fallback cleanup
+		// removes ONLY this ephemeral admin entry (never calling unscoped `git worktree prune`, which could
+		// delete the user's own offline external worktrees).
+		let ownGitAdminDir: string | undefined;
+		try {
+			const dotGit = join(tmpDir, ".git");
+			if (existsSync(dotGit) && lstatSync(dotGit).isFile()) {
+				const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotGit, "utf8"));
+				if (m?.[1]) {
+					const resolvedAdmin = resolve(tmpDir, m[1]);
+					if (/[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.test(resolvedAdmin)) {
+						ownGitAdminDir = resolvedAdmin;
+					}
+				}
+			}
+		} catch {
+			// Best effort.
+		}
 		try {
 			execFileSync("git", ["worktree", "remove", "--force", tmpDir], {
 				cwd: options.targetDir,
@@ -1529,15 +1568,12 @@ export async function runIntegrationCandidateChecks(
 			} catch {
 				// Best effort.
 			}
-			try {
-				execFileSync("git", ["worktree", "prune"], {
-					cwd: options.targetDir,
-					timeout: GIT_EXEC_TIMEOUT_MS,
-					stdio: ["ignore", "ignore", "ignore"],
-					env: gitEnv,
-				});
-			} catch {
-				// Best effort.
+			if (ownGitAdminDir && existsSync(ownGitAdminDir)) {
+				try {
+					rmSync(ownGitAdminDir, { recursive: true, force: true });
+				} catch {
+					// Best effort.
+				}
 			}
 		}
 		try {

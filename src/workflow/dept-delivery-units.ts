@@ -12,6 +12,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { STATE_PATHS } from "../project/state-paths.js";
 import {
 	deliveryEvidenceOf,
 	extractUnitTrailers,
@@ -579,6 +580,11 @@ export function linearMergeDepartmentUnits(options: {
 	let squashCommitShort = "";
 	let squashCommitCreated = false;
 
+	const unstageStatePaths = (): void => {
+		// Strip any `.pi/ordon/**` / `.ordon/**` entries staged by `cherry-pick --no-commit` without touching live working-tree state files.
+		runGit(targetDir, ["reset", "HEAD", "--", ...STATE_PATHS]);
+	};
+
 	if (mergeMode === "squash") {
 		// Replay every selected unit sequentially onto `headBefore` (so stacked edits across multiple units touch
 		// the same files cleanly without index conflicts), then collapse into ONE single squash commit carrying
@@ -597,6 +603,7 @@ export function linearMergeDepartmentUnits(options: {
 					`选择性 squash 合并在重放单元 ${unit.unitId}（${unit.shortSha}）时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
 				);
 			}
+			unstageStatePaths();
 			const stagedDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
 			if (stagedDiff.status === 0) {
 				runGit(targetDir, ["reset", "--mixed", "HEAD"]);
@@ -612,6 +619,7 @@ export function linearMergeDepartmentUnits(options: {
 					`选择性 squash 合并在暂存单元 ${unit.unitId} 时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
 				);
 			}
+			unstageStatePaths();
 		}
 
 		if (anyChange) {
@@ -687,6 +695,7 @@ export function linearMergeDepartmentUnits(options: {
 					`重放单元 ${unit.unitId}（${unit.shortSha}）时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
 				);
 			}
+			unstageStatePaths();
 			const stagedDiff = runGit(targetDir, ["diff", "--cached", "--quiet", "--", ...PROJECT_PATHS]);
 			if (stagedDiff.status === 0) {
 				// Empty net delta (already equivalent on base); clear any CHERRY_PICK_HEAD cleanly and continue.
@@ -717,6 +726,7 @@ export function linearMergeDepartmentUnits(options: {
 					`提交单元 ${unit.unitId} 时失败，已将 ${report.baseBranch} 干净回滚至 ${headBefore.slice(0, 7)}：\n${detail}`,
 				);
 			}
+			unstageStatePaths();
 			const newSha = gitTrim(targetDir, ["rev-parse", "--short", "HEAD"]) ?? "";
 			const fullSha = gitTrim(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
 			if (fullSha) {

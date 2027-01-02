@@ -17,14 +17,20 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { sanitizedGitEnv } from "../project/git-env.ts";
+import { safeHostGitEnv } from "../project/git-env.ts";
 import { markManagedTempDir } from "../project/tmp-owner.ts";
 import { redactCommandSecrets } from "./report.ts";
 import {
 	formatDeliveryTreeProvenanceLines,
 	type DeliveryTreeProvenance,
 } from "./tree-provenance.ts";
-import { dirtyProjectFiles, ignoredLocalOverwritePaths, pendingGitState, PROJECT_PATHS } from "./worktree-git-state.ts";
+import {
+	dirtyProjectFiles,
+	ignoredLocalOverwritePaths,
+	pendingGitState,
+	PROJECT_PATHS,
+	verifyLinkedWorktreeGitIntegrity,
+} from "./worktree-git-state.ts";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.ts";
 
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
@@ -46,7 +52,11 @@ interface GitRunResult {
 }
 
 function runGit(cwd: string, args: readonly string[], extraEnv?: Record<string, string>): GitRunResult {
-	const env = extraEnv ? { ...sanitizedGitEnv(), ...extraEnv } : sanitizedGitEnv();
+	const integrity = verifyLinkedWorktreeGitIntegrity(cwd);
+	if (!integrity.ok) {
+		return { status: null, stdout: "", stderr: integrity.reason };
+	}
+	const env = safeHostGitEnv(process.env, extraEnv);
 	const res = spawnSync("git", args, {
 		cwd,
 		env,

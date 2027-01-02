@@ -14,6 +14,7 @@ import {
 	readWorkflowLedgerStrict,
 } from "../graph-store.js";
 import type { RuntimeHost } from "../runtime-types.js";
+import { readPendingWorktreeMergeMarker } from "../task-history.js";
 import { readAllTaskVerifications } from "../verification-store.js";
 import { computeActorReadScope } from "../wf-read-model.js";
 import {
@@ -275,9 +276,19 @@ export async function finishWfForHost(
 					});
 					continue;
 				}
+				// Recover persisted `mergedAt` from `pending-worktree-merges.json` if an earlier merge landed
+				// before crashing prior to ledger archival.
+				let recoveredMergedAt: number | undefined;
+				if (wf.status === "completed") {
+					const pendingMarker =
+						readPendingWorktreeMergeMarker(host.paths, wf.id) ??
+						(wf.worktreeId ? readPendingWorktreeMergeMarker(host.paths, wf.worktreeId) : undefined);
+					recoveredMergedAt = pendingMarker?.mergedAt;
+				}
 				const archivedNow = archiveWorkflow(host, wf, wf.status, {
 					reason: terminalArchiveReasonOf(wf),
 					finishedAt: wf.updatedAt,
+					...(recoveredMergedAt !== undefined ? { mergedAt: recoveredMergedAt } : {}),
 				});
 				if (!archivedNow.ok) {
 					results.push({

@@ -575,9 +575,24 @@ export function resolveFinishMergePlan(
 		}
 	}
 
-	const matchesOwned = (u: DepartmentDeliveryUnit): boolean => {
+	const unitWfIdsOf = (u: DepartmentDeliveryUnit): string[] => {
 		const ids = [u.unitId, ...(u.wfId ? [u.wfId] : []), ...extractUnitTrailers(u.body)];
-		if (ids.some((id) => lineage.ownedWfIds.has(id))) return true;
+		return [...new Set(ids.filter((id) => id.startsWith("wf-")))];
+	};
+
+	const mixedUnits: Array<{ unit: DepartmentDeliveryUnit; foreignWfIds: string[] }> = [];
+	const matchesOwned = (u: DepartmentDeliveryUnit): boolean => {
+		const wfIds = unitWfIdsOf(u);
+		if (wfIds.length > 0) {
+			const hasOwned = wfIds.some((id) => lineage.ownedWfIds.has(id));
+			const foreign = wfIds.filter((id) => !lineage.ownedWfIds.has(id));
+			if (hasOwned && foreign.length > 0) {
+				mixedUnits.push({ unit: u, foreignWfIds: foreign });
+				return false;
+			}
+			return hasOwned;
+		}
+		const ids = [u.unitId, ...(u.wfId ? [u.wfId] : []), ...extractUnitTrailers(u.body)];
 		// When a nested child department landed via legacy `--no-ff` (`Ordon-Unit: dept-child`), attribute it
 		// only if no other open workflow shares this department branch.
 		if (otherOpenWfsOnDept.length === 0 && ids.some((id) => childDeptOwnedIds.has(id))) return true;
@@ -599,6 +614,21 @@ export function resolveFinishMergePlan(
 		} else {
 			unattributedUnits.push(unit);
 		}
+	}
+
+	if (mixedUnits.length > 0) {
+		const desc = mixedUnits
+			.map(({ unit, foreignWfIds }) => `${unit.shortSha} (mixes ${wf.id} with foreign ${foreignWfIds.join(", ")})`)
+			.join("; ");
+		const descZh = mixedUnits
+			.map(({ unit, foreignWfIds }) => `${unit.shortSha}（混合了 ${wf.id} 与未归属的 ${foreignWfIds.join("、")}）`)
+			.join("；");
+		blockedReasons.push(
+			`Department branch ${deptWorktree.taskId} contains mixed-trailer commit(s) combining owned and unowned workflows (${desc}); refusing to merge unaccepted sibling work into ${wf.id}.`,
+		);
+		blockedReasonsZh.push(
+			`部门分支 ${deptWorktree.taskId} 存在混合多个 Ordon-Unit 的提交（${descZh}），拒绝在 ${wf.id} 中夹带未验收的兄弟工作流。`,
+		);
 	}
 
 	const ambiguousUnits: DepartmentDeliveryUnit[] = [];
