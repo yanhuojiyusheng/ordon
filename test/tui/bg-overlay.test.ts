@@ -659,4 +659,56 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 		expect(plainStatus.text).toContain("Owner: Mira");
 		expect(plainStatus.text).toContain("beta-gate-ok");
 	});
+
+	it("suppresses redundant TUI redraws from unrelated viewFeed pokes when bg task state and output have not changed", async () => {
+		const fake = makeFakeTui(24);
+		let onUpdateCb: (() => void) | undefined;
+		let currentTasks: BgTaskView[] = [
+			makeBgTask({
+				id: "bg-1",
+				owner: "boss",
+				command: "pnpm check",
+				status: "passed",
+				startedAt: 90_000,
+				finishedAt: 95_000,
+				lastOutputAt: 95_000,
+				exitCode: 0,
+			}),
+		];
+		let currentLines = ["all good"];
+		const bridge: BgOverlayHostBridge = {
+			getCtx: () => undefined,
+			getTasks: () => currentTasks,
+			readOutput: () => ({ lines: currentLines, totalLines: currentLines.length, truncated: false }),
+			ownerLabel: (o) => o,
+			getViewConfig: () => ({ language: "en" }),
+			getLanguage: () => "en",
+			subscribe: (cb) => {
+				onUpdateCb = cb;
+				return () => {
+					onUpdateCb = undefined;
+				};
+			},
+		};
+
+		const comp = new BgOverlayComponent(fake.tui, fakeTheme("dark"), bridge, () => {});
+		try {
+			comp.render(100);
+			expect(fake.renders).toBe(0);
+
+			// Unrelated feed pokes (e.g. background member LLM streaming deltas) must NOT request full-screen TUI redraws.
+			for (let i = 0; i < 10; i += 1) onUpdateCb?.();
+			await new Promise((r) => setTimeout(r, 320));
+			expect(fake.renders).toBe(0);
+
+			// Actual output/task mutations trigger a coalesced redraw promptly.
+			currentLines = ["all good", "new output line"];
+			currentTasks = [{ ...currentTasks[0]!, lastOutputAt: 96_000 }];
+			onUpdateCb?.();
+			await new Promise((r) => setTimeout(r, 320));
+			expect(fake.renders).toBe(1);
+		} finally {
+			comp.dispose();
+		}
+	});
 });

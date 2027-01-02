@@ -28,7 +28,10 @@ import { Canvas, type CellStyle, sanitizeCellText } from "./view/canvas.js";
 import { createPalette, type ViewPalette, type ViewThemeLike } from "./view/palette.js";
 import type { ViewConfig } from "./view/types.js";
 
-const LIVE_POLL_MS = 200;
+/** Minimum interval between reactive redraws when background task state or output changes. */
+const LIVE_CHANGE_POLL_MS = 250;
+/** Passive elapsed-clock tick while tasks are running/queued (matches OrdonUI 1s passive cadence so half-screen overlays do not re-layout multi-thousand-message chat transcripts at 5fps). */
+const LIVE_CLOCK_TICK_MS = 1_000;
 const SPLIT_MIN_WIDTH = 60;
 const MAX_OUTPUT_LINES = 2_000;
 
@@ -150,7 +153,7 @@ function statusVisual(
 	const ascii = palette.ascii;
 	switch (status) {
 		case "queued": {
-			const pulse = Math.floor(now / 700) % 2 === 0;
+			const pulse = Math.floor(now / 1_000) % 2 === 0;
 			return {
 				icon: ascii ? "~" : pulse ? "◌" : "○",
 				label: pickLang(lang, COPY.statusQueued),
@@ -158,7 +161,7 @@ function statusVisual(
 			};
 		}
 		case "running": {
-			const pulse = Math.floor(now / 400) % 2 === 0;
+			const pulse = Math.floor(now / 1_000) % 2 === 0;
 			return {
 				icon: ascii ? "*" : pulse ? "●" : "◉",
 				label: pickLang(lang, COPY.statusRunning),
@@ -565,7 +568,9 @@ export class BgOverlayComponent implements Component {
 	private readonly unsub: (() => void) | undefined;
 
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	private probeTimer: ReturnType<typeof setTimeout> | undefined;
 	private lastRenderAt = 0;
+	private lastStateSig: string | undefined;
 	private disposed = false;
 	private focus: BgOverlayFocus = "list";
 	private selectedId: string | undefined;
@@ -608,14 +613,59 @@ export class BgOverlayComponent implements Component {
 		});
 	}
 
+	private computeStateSignature(
+		tasks: readonly BgTaskView[],
+		queueSnapshot: GateQueueSnapshot | undefined,
+		selectedId: string | undefined,
+		output: BgTaskOutputSlice,
+	): string {
+		const qSig = queueSnapshot
+			? `${queueSnapshot.runningCount}/${queueSnapshot.queuedCount}/${queueSnapshot.maxConcurrency}/${queueSnapshot.pressureRunningCount ?? 0}/${queueSnapshot.pressureQueuedCount ?? 0}`
+			: "";
+		const lastLine = output.lines.length > 0 ? (output.lines[output.lines.length - 1] ?? "") : "";
+		const parts: string[] = [
+			qSig,
+			selectedId ?? "",
+			`${output.totalLines}:${output.lines.length}:${output.truncated ? 1 : 0}:${lastLine}`,
+		];
+		for (const t of tasks) {
+			parts.push(
+				`${t.id}\x1f${t.status}\x1f${t.queuePosition ?? ""}\x1f${t.startedAt}\x1f${t.lastOutputAt}\x1f${t.finishedAt ?? ""}\x1f${t.exitCode ?? ""}\x1f${t.taintedByMerge ? 1 : 0}`,
+			);
+		}
+		return parts.join("\x1e");
+	}
+
+	private probeAndRequestRenderIfChanged(): void {
+		if (this.disposed) return;
+		try {
+			const tasks = this.bridge.getTasks();
+			const effectiveSelectedId =
+				tasks.length === 0
+					? undefined
+					: this.selectedId && tasks.some((t) => t.id === this.selectedId)
+						? this.selectedId
+						: tasks[0]!.id;
+			const output = effectiveSelectedId
+				? this.bridge.readOutput(effectiveSelectedId, MAX_OUTPUT_LINES)
+				: { lines: [], totalLines: 0, truncated: false };
+			const queueSnapshot = this.bridge.getQueueSnapshot?.();
+			const sig = this.computeStateSignature(tasks, queueSnapshot, effectiveSelectedId, output);
+			if (sig === this.lastStateSig) return;
+		} catch {
+			// Fall through and let `render()` display any read fault cleanly.
+		}
+		this.tui.requestRender();
+	}
+
 	private scheduleRender(): void {
-		if (this.disposed || this.timer) return;
-		const wait = Math.max(0, LIVE_POLL_MS - (Date.now() - this.lastRenderAt));
-		this.timer = setTimeout(() => {
-			this.timer = undefined;
-			if (!this.disposed) this.tui.requestRender();
+		if (this.disposed || this.probeTimer) return;
+		const wait = Math.max(0, LIVE_CHANGE_POLL_MS - (Date.now() - this.lastRenderAt));
+		this.probeTimer = setTimeout(() => {
+			this.probeTimer = undefined;
+			this.probeAndRequestRenderIfChanged();
 		}, wait);
-		this.timer.unref?.();
+		this.probeTimer.unref?.();
 	}
 
 	selectTask(taskId: string, focusOutput = true): void {
@@ -639,6 +689,8 @@ export class BgOverlayComponent implements Component {
 		this.disposed = true;
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = undefined;
+		if (this.probeTimer) clearTimeout(this.probeTimer);
+		this.probeTimer = undefined;
 		this.unsub?.();
 	}
 
@@ -677,6 +729,7 @@ export class BgOverlayComponent implements Component {
 			const palette = this.cachedPalette.palette;
 			const metricsOut = { ...this.lastMetrics };
 			const queueSnapshot = this.bridge.getQueueSnapshot?.();
+			this.lastStateSig = this.computeStateSignature(tasks, queueSnapshot, this.selectedId, output);
 			const lines = renderBgOverlayLines(width, height, palette, {
 				tasks,
 				...(queueSnapshot ? { queueSnapshot } : {}),
@@ -700,7 +753,7 @@ export class BgOverlayComponent implements Component {
 				this.timer = setTimeout(() => {
 					this.timer = undefined;
 					if (!this.disposed) this.tui.requestRender();
-				}, LIVE_POLL_MS);
+				}, LIVE_CLOCK_TICK_MS);
 				this.timer.unref?.();
 			} else if (!hasRunning && this.timer) {
 				clearTimeout(this.timer);
