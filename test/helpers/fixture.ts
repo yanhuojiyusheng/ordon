@@ -124,6 +124,13 @@ export interface TemplateRepoOptions {
 	commitMessage?: string;
 }
 
+/** Base temp directory for test fixtures: isolates under `ORDON_TEST_TMP_ROOT` when Vitest globalSetup provisioned one. */
+export function testTmpRoot(): string {
+	const envRoot = process.env.ORDON_TEST_TMP_ROOT?.trim();
+	if (envRoot && existsSync(envRoot)) return envRoot;
+	return tmpdir();
+}
+
 function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 	const branch = options.branch ?? "main";
 	const allowEmpty = Boolean(options.allowEmpty);
@@ -145,7 +152,7 @@ function ensureTemplateRepo(options: TemplateRepoOptions = {}): string {
 
 	const stagingDir = sharedDir
 		? mkdtempSync(join(sharedRoot!, `.tmp-${hash}-${process.pid}-`))
-		: mkdtempSync(join(tmpdir(), `ordon-git-tpl-${process.pid}-`));
+		: mkdtempSync(join(testTmpRoot(), `ordon-git-tpl-${process.pid}-`));
 	for (const [relPath, content] of Object.entries(files)) {
 		const abs = join(stagingDir, relPath);
 		mkdirSync(dirname(abs), { recursive: true });
@@ -224,7 +231,7 @@ export function copyTemplateRepoInto(destDir: string, options: TemplateRepoOptio
  * 6 synchronous `git` child processes). Cleaned up automatically by `afterEach` via `trackTempDir`.
  */
 export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}): string {
-	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), `ordon-${tag}-`)));
+	const dir = realpathSync.native(mkdtempSync(join(testTmpRoot(), `ordon-${tag}-`)));
 	copyTemplateRepoInto(dir, options);
 	return trackTempDir(dir);
 }
@@ -234,7 +241,7 @@ export function freshTemplateRepo(tag: string, options: TemplateRepoOptions = {}
  * up automatically when the test ends.
  */
 export function freshProject(tag: string): { dir: string; paths: OrdonPaths; team: Team } {
-	const dir = trackTempDir(realpathSync.native(mkdtempSync(join(tmpdir(), `ordon-${tag}-`))));
+	const dir = trackTempDir(realpathSync.native(mkdtempSync(join(testTmpRoot(), `ordon-${tag}-`))));
 	const paths = ordonPaths(dir);
 	ensureDirs(paths);
 	return { dir, paths, team: loadTeam(paths) };

@@ -143,7 +143,7 @@ describe("RackPool memory reclamation", () => {
 		await pool.shutdownAndWait();
 	});
 
-	it("evicts long-idle standing sessions while preserving host registrations, and skips busy or worktree-bound members", async () => {
+	it("evicts long-idle standing sessions (including worktree-bound managers) while preserving host registrations and skipping busy members", async () => {
 		const pool = new RackPool({
 			cwd: process.cwd(),
 			rackSize: 6,
@@ -155,6 +155,8 @@ describe("RackPool memory reclamation", () => {
 		attachFakeRack(pool, rack, ["idle-w", "busy-w", "wt-w"]);
 		pool.bindSession("idle-w", "/tmp/ordon-mem-test/idle-w.jsonl");
 		pool.bindGeneration("idle-w", 1);
+		pool.bindSession("wt-w", "/tmp/ordon-mem-test/wt-w.jsonl");
+		pool.bindGeneration("wt-w", 1);
 		rack.busy.add("busy-w");
 		(pool as unknown as { memberDirs: Map<string, { cwd: string }> }).memberDirs.set("wt-w", { cwd: "/tmp/wt" });
 
@@ -164,13 +166,69 @@ describe("RackPool memory reclamation", () => {
 		scheduleIdle("wt-w");
 
 		await new Promise((r) => setTimeout(r, 60));
-		expect(rack.dropped, "only the truly idle non-worktree member should be evicted").toEqual(["idle-w"]);
+		expect(rack.dropped.sort(), "both idle non-worktree and idle worktree-bound members should be evicted").toEqual([
+			"idle-w",
+			"wt-w",
+		]);
 		expect(pool.sessionOf("idle-w"), "host-side session registration must survive idle eviction for transparent reopen").toBe(
 			"/tmp/ordon-mem-test/idle-w.jsonl",
 		);
+		expect(pool.sessionOf("wt-w"), "worktree-bound member session registration must survive idle eviction").toBe(
+			"/tmp/ordon-mem-test/wt-w.jsonl",
+		);
+		expect(pool.memberDir("wt-w"), "worktree-bound member directory registration must survive idle eviction").toBe("/tmp/wt");
 		expect(rack.assigned.has("busy-w"), "busy member must stay assigned").toBe(true);
-		expect(rack.assigned.has("wt-w"), "worktree-bound member must stay assigned").toBe(true);
+		expect(rack.assigned.has("wt-w"), "idle worktree-bound member should be unassigned from rack").toBe(false);
 		expect(rack.shutdowns, "non-empty rack must stay alive").toBe(0);
+		await pool.shutdownAndWait();
+	});
+
+	it("evicts sufficiently idle members early under memory pressure and waits for in-flight eviction dispose in releaseMemberDir", async () => {
+		let resolveDrop!: (ok: boolean) => void;
+		const dropGate = new Promise<boolean>((resolve) => {
+			resolveDrop = resolve;
+		});
+		const pool = new RackPool({
+			cwd: process.cwd(),
+			rackSize: 6,
+			sessionsDir: "/tmp/ordon-mem-test",
+			emptyRackReapMs: 25,
+			idleSessionEvictMs: 60_000,
+		});
+		const rack = makeFakeRack("rack-pressure", {
+			dropImpl: (member) => (member === "mgr-1" ? dropGate : Promise.resolve(true)),
+		});
+		attachFakeRack(pool, rack, ["mgr-1", "fresh-w", "busy-w"]);
+		rack.busy.add("busy-w");
+		(pool as unknown as { memberDirs: Map<string, { cwd: string }> }).memberDirs.set("mgr-1", { cwd: "/tmp/dept-wt" });
+
+		const scheduleIdle = (pool as unknown as { scheduleIdleSessionEvict: (m: string) => void }).scheduleIdleSessionEvict.bind(pool);
+		scheduleIdle("mgr-1");
+		scheduleIdle("fresh-w");
+		scheduleIdle("busy-w");
+		// Backdate mgr-1 so it exceeds the 60s pressure threshold while fresh-w remains recently idle.
+		(pool as unknown as { memberIdleSince: Map<string, number> }).memberIdleSince.set("mgr-1", Date.now() - 120_000);
+
+		const evicted = pool.evictIdleSessionsUnderPressure(60_000);
+		expect(evicted).toBe(1);
+		expect(rack.dropped).toEqual(["mgr-1"]);
+		expect(rack.assigned.has("fresh-w")).toBe(true);
+		expect(rack.assigned.has("busy-w")).toBe(true);
+
+		// While mgr-1's dispose is still in flight, releaseMemberDir MUST wait for dispose confirmation instead of
+		// returning confirmed:true before the child process closes its SQLite checkout lock.
+		let released = false;
+		const releasePromise = pool.releaseMemberDir("mgr-1", "/tmp/dept-wt").then((res) => {
+			released = true;
+			return res;
+		});
+		await new Promise((r) => setTimeout(r, 20));
+		expect(released).toBe(false);
+
+		resolveDrop(true);
+		const res = await releasePromise;
+		expect(res).toEqual({ confirmed: true });
+		expect(pool.memberDir("mgr-1")).toBeUndefined();
 		await pool.shutdownAndWait();
 	});
 });

@@ -1461,6 +1461,7 @@ export class RackProcess {
 			// ensure must refuse to bind it elsewhere until a retry actually lands.
 			if (disposed) {
 				this.spawned.delete(name);
+				this.dirs.delete(name);
 				this.markMemberIdle(name);
 				if (this.sessions.get(name) === dropped) this.sessions.delete(name);
 			}
@@ -2244,6 +2245,8 @@ export class RackPool implements Host {
 	private readonly emptyRackTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	/** Per-member idle timers evicting long-inactive in-memory sessions (history stays intact in session.jsonl). */
 	private readonly idleSessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	/** Timestamp (epoch ms) when each standing member entered idle state; used for pressure-driven early eviction. */
+	private readonly memberIdleSince = new Map<string, number>();
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
 	/**
@@ -2801,6 +2804,15 @@ export class RackPool implements Host {
 				rack?.forgetDir(member);
 				this.memberDirs.delete(member);
 			};
+			// If an idle-eviction or generation-change dispose is still in flight (or previously failed) on an old rack,
+			// wait for that dispose to confirm closing its child-side checkout SQLite lock before confirming directory release.
+			if (this.pendingDrops.has(member) || this.unverifiedDrops.has(member)) {
+				try {
+					await this.verifyDroppedSessions(member);
+				} catch (error) {
+					return { confirmed: false, reason: (error as Error).message };
+				}
+			}
 			if (!rack) {
 				this.memberDirs.delete(member);
 				return { confirmed: true };
@@ -3088,9 +3100,11 @@ export class RackPool implements Host {
 
 	private cancelIdleSessionEvict(member: string): void {
 		const timer = this.idleSessionTimers.get(member);
-		if (!timer) return;
-		clearTimeout(timer);
-		this.idleSessionTimers.delete(member);
+		if (timer) {
+			clearTimeout(timer);
+			this.idleSessionTimers.delete(member);
+		}
+		this.memberIdleSince.delete(member);
 	}
 
 	private hasPromptWaiterFor(member: string): boolean {
@@ -3100,37 +3114,66 @@ export class RackPool implements Host {
 		return false;
 	}
 
+	private tryEvictIdleMember(member: string): boolean {
+		if (this.closed) return false;
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (!rack || !rack.isUp) return false;
+		if (
+			rack.isMemberBusy(member) ||
+			this.hasPromptWaiterFor(member) ||
+			this.pendingDrops.has(member) ||
+			this.unverifiedDrops.has(member) ||
+			this.bindingChanges.has(member)
+		) {
+			return false;
+		}
+		this.cancelIdleSessionEvict(member);
+		// Preserve host-side `memberDirs`, `memberSession`, `memberRole`, `memberContexts`, and `generations` so
+		// standing members (including department managers bound to a worktree) transparently re-open `session.jsonl`
+		// and re-attach their checkout lock on the next prompt, while freeing the rack process's in-memory session RSS
+		// (and letting empty rack child processes exit after `emptyRackReapMs`).
+		rack.unassign(member);
+		this.memberRack.delete(member);
+		this.scheduleMemberDrop(member, rack);
+		return true;
+	}
+
 	/**
 	 * Reclaim RAM from standing members that have been completely idle longer than the upstream prompt-cache TTL
-	 * (default 10m > 5m cache TTL). Keeps all host-side registrations (`memberSession`, `memberRole`, `memberContexts`,
-	 * `generations`) intact so the next prompt seamlessly reopens `session.jsonl` on demand.
+	 * (default 10m > 5m cache TTL). Keeps all host-side registrations (`memberDirs`, `memberSession`, `memberRole`,
+	 * `memberContexts`, `generations`) intact so the next prompt seamlessly reopens `session.jsonl` on demand.
 	 */
 	private scheduleIdleSessionEvict(member: string): void {
 		this.cancelIdleSessionEvict(member);
 		const delayMs = this.options.idleSessionEvictMs ?? 10 * 60_000;
 		if (delayMs <= 0 || this.closed) return;
+		this.memberIdleSince.set(member, Date.now());
 		const timer = setTimeout(() => {
 			this.idleSessionTimers.delete(member);
-			if (this.closed) return;
-			const rackName = this.memberRack.get(member);
-			const rack = rackName ? this.racks.get(rackName) : undefined;
-			if (!rack || !rack.isUp) return;
-			if (
-				rack.isMemberBusy(member) ||
-				this.hasPromptWaiterFor(member) ||
-				this.pendingDrops.has(member) ||
-				this.unverifiedDrops.has(member) ||
-				this.bindingChanges.has(member) ||
-				this.memberDirs.has(member)
-			) {
-				return;
-			}
-			rack.unassign(member);
-			this.memberRack.delete(member);
-			this.scheduleMemberDrop(member, rack);
+			this.tryEvictIdleMember(member);
 		}, delayMs);
 		timer.unref?.();
 		this.idleSessionTimers.set(member, timer);
+	}
+
+	/**
+	 * Proactively evict standing members that have been completely idle for at least `minIdleMs` (default 60s)
+	 * when the host is under OS memory/swap pressure, returning their rack process RSS immediately.
+	 */
+	evictIdleSessionsUnderPressure(minIdleMs = 60_000): number {
+		if (this.closed) return 0;
+		const now = Date.now();
+		const threshold = Math.max(0, minIdleMs);
+		const candidates: string[] = [];
+		for (const [member, idleSince] of this.memberIdleSince) {
+			if (now - idleSince >= threshold) candidates.push(member);
+		}
+		let evicted = 0;
+		for (const member of candidates) {
+			if (this.tryEvictIdleMember(member)) evicted += 1;
+		}
+		return evicted;
 	}
 
 	/**
@@ -3767,6 +3810,7 @@ export class RackPool implements Host {
 		this.emptyRackTimers.clear();
 		for (const timer of this.idleSessionTimers.values()) clearTimeout(timer);
 		this.idleSessionTimers.clear();
+		this.memberIdleSince.clear();
 		for (const permit of this.promptPermits.values()) permit.abort(new Error("rack pool is closed"));
 		this.promptPermits.clear();
 		for (const rack of this.racks.values()) this.failWaiters("rack pool is closed", rack.name);

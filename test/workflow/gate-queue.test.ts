@@ -8,12 +8,17 @@ import { AcceptanceRunner } from "../../src/workflow/acceptance-runner.ts";
 import {
 	computeCpuDeltaRatio,
 	defaultGateMaxConcurrency,
+	DEFAULT_GATE_QUEUE_MAX_SWAP_BYTES_PER_SEC,
 	GateQueue,
 	parseProcMemAvailableBytes,
+	parseProcMemSwapRatio,
+	parseProcStatCpuTicks,
+	parseProcVmstatSwapPages,
 	resolveGateQueueConfig,
 	type GatePermit,
 	type SystemLoadSnapshot,
 } from "../../src/workflow/gate-queue.ts";
+import { sandboxCommand, worktreeSandboxCommand } from "../../src/workflow/readonly.ts";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -376,6 +381,155 @@ describe("GateQueue (domain-agnostic load-aware staggered FIFO scheduler)", () =
 			expect(saved.gateQueue).toEqual({ maxConcurrency: 1, maxCpuRatio: 0.9, warmupMs: 3000 });
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("parses Linux /proc/stat (counting iowait/softirq as busy), /proc/vmstat swap pages, and RAM-aware defaultGateMaxConcurrency", () => {
+		const stat1 = "cpu  100 0 50 800 30 0 20 0 0 0\ncpu0 50 0 25 400 15 0 10 0 0 0\n";
+		const stat2 = "cpu  110 0 70 820 130 0 70 0 0 0\n";
+		const t1 = parseProcStatCpuTicks(stat1);
+		const t2 = parseProcStatCpuTicks(stat2);
+		expect(t1).toEqual({ idle: 800, total: 1000 });
+		expect(t2).toEqual({ idle: 820, total: 1200 });
+		// Delta total=200, idle=20 -> busy=180 (includes +100 iowait and +50 softirq) -> 0.90!
+		expect(computeCpuDeltaRatio(t1, t2!)).toBeCloseTo(0.9, 5);
+
+		expect(parseProcVmstatSwapPages("nr_free_pages 123\npswpin 400\npswpout 1200\n")).toEqual({
+			pswpin: 400,
+			pswpout: 1200,
+		});
+		expect(parseProcMemSwapRatio("SwapTotal: 8000000 kB\nSwapFree: 2000000 kB\n")).toBeCloseTo(0.75, 5);
+
+		// RAM-aware defaultGateMaxConcurrency keeps 24 GiB hosts conservative even with 16+ CPU cores.
+		expect(defaultGateMaxConcurrency(16, 8 * GIB)).toBe(1);
+		expect(defaultGateMaxConcurrency(16, 16 * GIB)).toBe(2);
+		expect(defaultGateMaxConcurrency(16, 24 * GIB)).toBe(4);
+		expect(defaultGateMaxConcurrency(16, 48 * GIB)).toBe(6);
+	});
+
+	it("reserves startup memory for recently admitted tasks to prevent slow-ramp bursts and brakes immediately on swap thrashing", async () => {
+		vi.useFakeTimers();
+		let now = 10_000;
+		const pressureNotices: SystemLoadSnapshot[] = [];
+		// 24 GiB host with 6.0 GiB MemAvailable (25% free >= 20% threshold), low CPU, zero swap initially.
+		let currentLoad: SystemLoadSnapshot = {
+			cpuRatio: 0.25,
+			availableMemBytes: 6 * GIB,
+			availableMemRatio: 6 / 24,
+			totalMemBytes: 24 * GIB,
+			cpuCount: 16,
+			swapBytesPerSec: 0,
+		};
+
+		const queue = new GateQueue({
+			config: { maxConcurrency: 6, maxCpuRatio: 0.75, minFreeMemRatio: 0.2, warmupMs: 2_000, pollMs: 2_000 },
+			startupMemReserveBytes: 1.5 * GIB,
+			sampleLoad: () => currentLoad,
+			onMemoryPressure: (s) => pressureNotices.push(s),
+			now: () => now,
+		});
+
+		const started: string[] = [];
+		const permits = new Map<string, GatePermit>();
+		const enqueuePressure = (key: string) =>
+			queue.acquirePressureGate(key).then((p) => {
+				if (p) {
+					started.push(key);
+					permits.set(key, p);
+				}
+			});
+
+		// Burst of 3 heavy bash commands arrives together.
+		const p1 = enqueuePressure("b1");
+		const p2 = enqueuePressure("b2");
+		const p3 = enqueuePressure("b3");
+		await Promise.resolve();
+		expect(started).toEqual(["b1"]);
+
+		// After warmup (2s), b1 is still inside its 8s startup reservation window (reserves 1.5 GiB).
+		// Effective available RAM = 6.0 - 1.5 = 4.5 GiB < 20% of 24 GiB (4.8 GiB) -> b2 MUST wait instead of stampeding!
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(started).toEqual(["b1"]);
+		expect(pressureNotices.length).toBe(1);
+
+		// Once b1 finishes and releases its permit, its reservation drops to 0 and b2 starts immediately!
+		permits.get("b1")!.release();
+		await Promise.resolve();
+		expect(started).toEqual(["b1", "b2"]);
+
+		// Now raise available RAM to 14 GiB (plenty) BUT simulate swap thrashing (10 MiB/s > 2 MiB/s threshold):
+		// b3 MUST still brake on swap I/O!
+		currentLoad = {
+			cpuRatio: 0.2,
+			availableMemBytes: 14 * GIB,
+			availableMemRatio: 14 / 24,
+			totalMemBytes: 24 * GIB,
+			cpuCount: 16,
+			swapBytesPerSec: DEFAULT_GATE_QUEUE_MAX_SWAP_BYTES_PER_SEC * 5,
+		};
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(started).toEqual(["b1", "b2"]);
+
+		// When swap I/O subsides, b3 is admitted cleanly.
+		currentLoad = { ...currentLoad, swapBytesPerSec: 0 };
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(started).toEqual(["b1", "b2", "b3"]);
+
+		permits.get("b2")!.release();
+		permits.get("b3")!.release();
+		await Promise.all([p1, p2, p3]);
+	});
+
+	it("shares the non-starving floor across fixed-slot and pressure channels so { run } gates do not dogpile on busy bash commands", async () => {
+		vi.useFakeTimers();
+		let now = 5_000;
+		const saturated = makeLoad({ cpuRatio: 0.9, availableMemRatio: 0.1 });
+		const queue = new GateQueue({
+			config: { maxConcurrency: 4, maxCpuRatio: 0.75, minFreeMemRatio: 0.2, warmupMs: 1_000, pollMs: 1_000 },
+			sampleLoad: () => saturated,
+			now: () => now,
+		});
+
+		const bashPermit = await queue.acquirePressureGate("bash:1");
+		expect(bashPermit).not.toBeNull();
+
+		// Host is saturated while bash:1 is running: tryAcquireImmediate and acquire must wait instead of piling on.
+		expect(queue.tryAcquireImmediate("run:1")).toBeUndefined();
+		let runStarted = false;
+		const runPromise = queue.acquire("run:1").then((p) => {
+			if (p) runStarted = true;
+			return p;
+		});
+		await Promise.resolve();
+		expect(runStarted).toBe(false);
+
+		now += 2_000;
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(runStarted).toBe(false);
+
+		// Once bash:1 finishes, totalActive drops to 0 and run:1 starts immediately.
+		bashPermit!.release();
+		const runPermit = await runPromise;
+		expect(runStarted).toBe(true);
+		runPermit!.release();
+	});
+
+	it("emits --size before --tmpfs /tmp in bwrap sandbox commands when tmpfsSizeBytes is set", () => {
+		if (process.platform !== "linux") return;
+		const roArgv = sandboxCommand("true", "/", { tmpfsSizeBytes: 256 * 1024 * 1024 });
+		if (roArgv) {
+			const idx = roArgv.findIndex((a, i) => a === "--tmpfs" && roArgv[i + 1] === "/tmp");
+			expect(idx).toBeGreaterThanOrEqual(2);
+			expect(roArgv.slice(idx - 2, idx + 2)).toEqual(["--size", String(256 * 1024 * 1024), "--tmpfs", "/tmp"]);
+		}
+		const wtArgv = worktreeSandboxCommand("true", process.cwd(), { tmpfsSizeBytes: 128 * 1024 * 1024 });
+		if (wtArgv) {
+			const idx = wtArgv.findIndex((a, i) => a === "--tmpfs" && wtArgv[i + 1] === "/tmp");
+			expect(idx).toBeGreaterThanOrEqual(2);
+			expect(wtArgv.slice(idx - 2, idx + 2)).toEqual(["--size", String(128 * 1024 * 1024), "--tmpfs", "/tmp"]);
 		}
 	});
 });

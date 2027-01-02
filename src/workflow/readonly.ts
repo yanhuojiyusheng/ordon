@@ -1071,8 +1071,52 @@ export const READ_ONLY_HINT =
  */
 const NODE_MODULES_EPHEMERAL_SUBDIRS = [".vite-temp", ".vite", ".cache"] as const;
 const MAX_NODE_MODULES_MOUNTS = 4;
+/** Cap sandbox `/tmp` tmpfs size (512 MiB) so runaway writes to `/tmp` never consume 50% of host physical RAM. */
+export const BWRAP_TMPFS_MAX_BYTES = 512 * 1024 * 1024;
 
 let tmpOverlayVerdict: { bwrap: string; ok: boolean } | undefined;
+let tmpfsSizeVerdict: { bwrap: string; ok: boolean } | undefined;
+
+/* Probes whether the local bwrap supports `--size BYTES` before `--tmpfs` (bubblewrap >= 0.5.0). */
+function supportsTmpfsSize(bwrap: string): boolean {
+	if (tmpfsSizeVerdict?.bwrap === bwrap) return tmpfsSizeVerdict.ok;
+	let ok = false;
+	try {
+		execFileSync(
+			bwrap,
+			[
+				"--ro-bind", "/", "/",
+				"--dev", "/dev",
+				"--proc", "/proc",
+				"--size", "67108864",
+				"--tmpfs", "/tmp",
+				"--chdir", "/",
+				"--die-with-parent",
+				"--",
+				"true",
+			],
+			{ stdio: "ignore", timeout: 5_000 },
+		);
+		ok = true;
+	} catch {
+		ok = false;
+	}
+	tmpfsSizeVerdict = { bwrap, ok };
+	return ok;
+}
+
+function buildTmpfsTmpArgs(bwrap: string, mountTmpfs: boolean, tmpfsSizeBytes?: number): string[] {
+	if (!mountTmpfs) return [];
+	if (tmpfsSizeBytes !== undefined) {
+		const clamped = Number.isFinite(tmpfsSizeBytes) && tmpfsSizeBytes > 0 ? Math.floor(tmpfsSizeBytes) : 0;
+		return clamped > 0
+			? ["--size", String(clamped), "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+			: ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"];
+	}
+	return supportsTmpfsSize(bwrap)
+		? ["--size", String(BWRAP_TMPFS_MAX_BYTES), "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"]
+		: ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"];
+}
 
 /* Probes whether the local bwrap supports unprivileged `--tmp-overlay` (bubblewrap >= 0.9 + kernel unprivileged overlayfs). */
 function supportsTmpOverlay(bwrap: string): boolean {
@@ -1653,6 +1697,7 @@ export function sandboxCommand(
 	cwd?: string,
 	options?: {
 		useTmpOverlay?: boolean;
+		tmpfsSizeBytes?: number;
 		projectRoot?: string;
 		homeDir?: string;
 		agentDir?: string;
@@ -1710,7 +1755,7 @@ export function sandboxCommand(
   // missing subdirectory inside the fresh tmpfs. When `target` lives in a subdirectory under `/tmp`, `--tmpfs /tmp` is
   // still mounted and followed immediately by `--ro-bind` of the project/cwd subdir so `/tmp` stays writable while the
   // cwd stays visible and read-only. Only when `target` is literally `/tmp` (or TMPDIR root) is `--tmpfs /tmp` omitted.
-		...(mountTmpfs ? ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"] : []),
+		...buildTmpfsTmpArgs(bwrap, mountTmpfs, options?.tmpfsSizeBytes),
 		...rebindMounts,
 		...credMasks,
 		...(target !== "/" ? ["--setenv", "npm_config_userconfig", "/dev/null"] : []),
@@ -2004,6 +2049,7 @@ export function worktreeSandboxCommand(
 	ownWorktreeDir: string,
 	options?: {
 		useTmpOverlay?: boolean;
+		tmpfsSizeBytes?: number;
 		projectRoot?: string;
 		writableGitDir?: string;
 		ownWorktreesDir?: string;
@@ -2072,7 +2118,7 @@ export function worktreeSandboxCommand(
 		"--proc", "/proc",
 		"--unshare-pid",
 		"--unshare-ipc",
-		...(mountTmpfs ? ["--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp"] : []),
+		...buildTmpfsTmpArgs(bwrap, mountTmpfs, options?.tmpfsSizeBytes),
 		...rebindMounts,
 		...credMasks,
 		"--setenv", "npm_config_userconfig", "/dev/null",

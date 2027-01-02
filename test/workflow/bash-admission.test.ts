@@ -228,20 +228,21 @@ describe("GateQueue.acquirePressureGate", () => {
 	});
 
 	it("does not consume fixed maxConcurrency slots reserved for { run } / bg_task", async () => {
-		const nowMs = 1_000;
+		let nowMs = 1_000;
 		const queue = new GateQueue({
 			config: { maxConcurrency: 2, warmupMs: 0, pollMs: 50, maxCpuRatio: 0.9, minFreeMemRatio: 0.1 },
-			sampleLoad: () => makeLoad({ cpuRatio: 0.1, availableMemRatio: 0.7 }),
+			sampleLoad: () => makeLoad({ cpuRatio: 0.1, availableMemRatio: 0.7, availableMemBytes: 11 * 1024 * 1024 * 1024 }),
 			now: () => nowMs,
 		});
 
-		// Hold 4 pressure leases (e.g. long-running low-CPU commands).
+		// Hold 4 pressure leases (e.g. long-running low-CPU commands past their initial startup ramp-up window).
 		const p1 = await queue.acquirePressureGate("bash:w1:bl-1");
 		const p2 = await queue.acquirePressureGate("bash:w2:bl-2");
 		const p3 = await queue.acquirePressureGate("bash:w3:bl-3");
 		const p4 = await queue.acquirePressureGate("bash:w4:bl-4");
 		expect(queue.pressureRunningCount).toBe(4);
 		expect(queue.snapshot().runningCount).toBe(0);
+		nowMs += 20_000;
 
 		// Fixed-slot callers still receive their full maxConcurrency = 2 slots immediately.
 		const s1 = await queue.acquire("gate-1");

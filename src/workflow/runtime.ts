@@ -475,7 +475,13 @@ export class OrdonRuntime {
 		this.paths = ordonPaths(options.cwd, options.teamName);
 		const loaded = options.recovery ? { config: DEFAULT_CONFIG } : loadConfigForHost(this.paths);
 		this.config = loaded.config;
-		this.gateQueue = new GateQueue({ config: this.config.gateQueue });
+		this.gateQueue = new GateQueue({
+			config: this.config.gateQueue,
+			onMemoryPressure: () => {
+				// Reclaim idle rack sessions (>= 60s inactive) when the host hits memory or swap pressure.
+				this.pool?.evictIdleSessionsUnderPressure(60_000);
+			},
+		});
 		this.acceptanceRunner = new AcceptanceRunner({ gateQueue: this.gateQueue });
 		this.configNotice = options.recovery ? undefined : (loaded as { globalError?: GlobalConfigNotice }).globalError;
 		this.defaultModel = options.defaultModel;
