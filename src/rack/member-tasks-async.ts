@@ -23,8 +23,8 @@ import {
 const WORKER_IDLE_TIMEOUT_MS = 60_000;
 /** Default per-request timeout for off-thread Git-probing `get_wf` queries before recycling a wedged worker. */
 export const DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS = 20_000;
-/** Default maximum concurrent/queued off-thread `get_wf` requests per Rack process before applying backpressure. */
-export const DEFAULT_MEMBER_TASKS_MAX_PENDING_JOBS = 16;
+/** Default maximum concurrent/queued off-thread `get_wf` requests per Rack process before applying backpressure (sized for dense 24-member racks). */
+export const DEFAULT_MEMBER_TASKS_MAX_PENDING_JOBS = 64;
 
 export interface ReadMemberTasksAsyncOptions {
 	/** Per-request timeout in ms before recycling the wedged worker (default `DEFAULT_MEMBER_TASKS_WORKER_TIMEOUT_MS`). */

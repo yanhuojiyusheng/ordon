@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RackPool, type RackProcess } from "../../src/rack/host.js";
+import { RackPool, rackSpawnEnv, type RackProcess } from "../../src/rack/host.js";
 
 type FakeRack = {
 	name: string;
@@ -230,5 +230,71 @@ describe("RackPool memory reclamation", () => {
 		expect(res).toEqual({ confirmed: true });
 		expect(pool.memberDir("mgr-1")).toBeUndefined();
 		await pool.shutdownAndWait();
+	});
+
+	it("keeps evicted idle members unassigned across repeated bindSession() reloads, scales 80-worker capacity into <=4 racks, caps PI_CODEMODE_MAX_WORKERS at 6, and consolidates scattered active workers onto warm racks", async () => {
+		expect(rackSpawnEnv(1, {}).PI_CODEMODE_MAX_WORKERS).toBe("2");
+		expect(rackSpawnEnv(6, {}).PI_CODEMODE_MAX_WORKERS).toBe("6");
+		expect(rackSpawnEnv(24, {}).PI_CODEMODE_MAX_WORKERS).toBe("6");
+		expect(rackSpawnEnv(24, { PI_CODEMODE_MAX_WORKERS: "10" }).PI_CODEMODE_MAX_WORKERS).toBe("10");
+
+		const pool = new RackPool({
+			cwd: process.cwd(),
+			rackSize: 6,
+			sessionsDir: "/tmp/ordon-scale-test",
+			emptyRackReapMs: 30,
+			idleSessionEvictMs: 20,
+		});
+		const rack1 = makeFakeRack("rack-1");
+		attachFakeRack(pool, rack1, ["w-evict"]);
+		pool.bindRole("w-evict", "worker", "worker");
+		pool.bindSession("w-evict", "/tmp/ordon-scale-test/w-evict.jsonl");
+
+		const scheduleIdle = (pool as unknown as { scheduleIdleSessionEvict: (m: string) => void }).scheduleIdleSessionEvict.bind(pool);
+		scheduleIdle("w-evict");
+		await new Promise((r) => setTimeout(r, 35));
+		expect(pool.rackOf("w-evict")).toBeUndefined();
+
+		// Routine `wire()` -> `bindSession()` after eviction MUST NOT re-pin `w-evict` onto a rack or block empty-rack reaping.
+		pool.bindSession("w-evict", "/tmp/ordon-scale-test/w-evict-updated.jsonl");
+		expect(pool.rackOf("w-evict")).toBeUndefined();
+		expect(pool.sessionOf("w-evict")).toBe("/tmp/ordon-scale-test/w-evict-updated.jsonl");
+		await new Promise((r) => setTimeout(r, 40));
+		expect(rack1.shutdowns).toBe(1);
+		await pool.shutdownAndWait();
+
+		// Scale test: 80 registered workers pack into 4 worker racks (20/rack) instead of 14 racks,
+		// and an active worker on a cold rack consolidates onto an already-warm rack with cold placeholders.
+		const largePool = new RackPool({
+			cwd: process.cwd(),
+			rackSize: 6,
+			sessionsDir: "/tmp/ordon-80-test",
+			idleSessionEvictMs: 0,
+		});
+		for (let i = 1; i <= 80; i += 1) {
+			largePool.bindRole(`w${i}`, "worker", "worker");
+			largePool.bindSession(`w${i}`, `/tmp/ordon-80-test/w${i}.jsonl`);
+		}
+		// Place all 80 workers: capacity scales to ceil(80 / 4) = 20 -> strictly 4 racks!
+		expect(largePool.rackNames().length).toBe(4);
+
+		// Simulate rack #1 being warm (`isUp = true`) with only 1 live spawned member (`w1`) and 19 cold placeholders,
+		// while `w75` sits on cold rack #4 (`isUp = false`): consolidating `w75` moves it onto warm rack #1 without booting rack #4!
+		const internal = largePool as unknown as {
+			racks: Map<string, RackProcess>;
+			consolidateOntoWarmRack: (member: string, current: RackProcess) => RackProcess;
+		};
+		const firstRackName = largePool.rackOf("w1")!;
+		const fourthRackName = largePool.rackOf("w75")!;
+		expect(firstRackName).not.toBe(fourthRackName);
+		const firstRack = internal.racks.get(firstRackName)!;
+		const fourthRack = internal.racks.get(fourthRackName)!;
+		Object.defineProperty(firstRack, "isUp", { configurable: true, get: () => true });
+		(firstRack as unknown as { spawned: Set<string> }).spawned.add("w1");
+
+		const consolidated = internal.consolidateOntoWarmRack("w75", fourthRack);
+		expect(consolidated.name).toBe(firstRackName);
+		expect(largePool.rackOf("w75")).toBe(firstRackName);
+		await largePool.shutdownAndWait();
 	});
 });

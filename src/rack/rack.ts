@@ -432,8 +432,8 @@ const memberReadOnlyTasks = new Map<string, boolean>();
 const memberWriteScopes = new Map<string, WriteScopeEntry[]>();
 /** Task id whose isolated task worktree has just been delivered and must stay frozen while awaiting review (auto-cleared once `tasks.json` flips back to `active`/`queued` on rework). */
 const memberDeliveredFrozenTasks = new Map<string, string>();
-// The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
-const memberLive = new LiveContext({ maxTrackedSessions: 128 });
+// Large teams (50-100+ members with rehires/dense racks) may host dozens of sessions per rack: keep a generous LRU ceiling so active members never evict each other; `memberLive.clear(name)` releases them when stopped.
+const memberLive = new LiveContext({ maxTrackedSessions: 256 });
 let closingSessions: Promise<void> | undefined;
 let inputClosed = false;
 

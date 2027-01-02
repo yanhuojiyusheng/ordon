@@ -424,9 +424,10 @@ export function rackSpawnEnv(
 ): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
 	const parsed = existing !== undefined ? Number(existing) : Number.NaN;
+	// Bound auto-derived codemode QuickJS workers to [2, 6] per rack so dense 20-24 member racks do not spawn 24 worker threads.
 	const workers = Number.isInteger(parsed) && parsed > 0
 		? parsed
-		: Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6));
+		: Math.min(6, Math.max(2, Math.floor(Number.isFinite(rackSize) ? rackSize : 6)));
 	const hostSdk = resolveHostCodingAgentEntry(entryScript, baseEnv);
 	const hasProxyEnv = Boolean(
 		baseEnv.HTTP_PROXY?.trim() ||
@@ -1014,6 +1015,15 @@ export class RackProcess {
 
 	get spawnedNames(): string[] {
 		return [...this.spawned];
+	}
+
+	get assignedNames(): string[] {
+		return [...this.assigned];
+	}
+
+	/** Number of live or currently-spawning sessions inside the running child process. */
+	get liveMemberCount(): number {
+		return this.spawned.size + this.spawning.size;
 	}
 
 	get memberCount(): number {
@@ -2414,6 +2424,27 @@ export class RackPool implements Host {
 	private recoverHandlers: Array<(member: string) => void> = [];
 	private streamMode: "all" | "focused" = "all";
 	private watchedStreamMembers: string[] = [];
+	/** Members evicted while idle; prevents routine `wire()` -> `bindSession()` reloads from re-pinning them onto racks before their next real turn. */
+	private readonly evictedIdleMembers = new Set<string>();
+
+	/**
+	 * Effective per-rack capacity for `(allowBili, roleTier)`:
+	 * - Honors explicit small `rackSize < 6` configs strictly (e.g. unit-test multi-rack isolation).
+	 * - Keeps `manager` tier at `this.options.rackSize` so orchestration processes stay lightly loaded.
+	 * - Scales `worker` tier capacity smoothly up to `24` as the registered lane population grows (e.g. 60-100 members -> 4-5 racks instead of 17).
+	 */
+	private effectiveRackCapacity(allowBili: boolean, roleTier: RackRoleTier): number {
+		const base = Math.max(1, Math.floor(this.options.rackSize));
+		if (base < 6 || roleTier === "manager") return base;
+		const knownMembers = new Set<string>([...this.memberRole.keys(), ...this.memberSession.keys()]);
+		let laneTotal = 0;
+		for (const name of knownMembers) {
+			if (this.memberAllowsBili(name) === allowBili && this.memberRoleTier(name) === roleTier) {
+				laneTotal += 1;
+			}
+		}
+		return Math.max(base, Math.min(24, Math.ceil(laneTotal / 4)));
+	}
 
 	/** Broadcast adaptive streaming mode (`"all"` vs `"focused"`) to all live racks, filtering watched members per rack. */
 	setStreamMode(mode: "all" | "focused", watched: readonly string[]): void {
@@ -2450,23 +2481,40 @@ export class RackPool implements Host {
 		return this.place(member);
 	}
 
-	/** Assign the member to a rack: fill existing processes in the same `(allowBili, roleTier)` lane first, otherwise create a new one by rotating on rackSize. */
+	/** Assign the member to a rack: fill existing processes in the same `(allowBili, roleTier)` lane (preferring already-warm processes) first, otherwise create a new one by rotating on effective lane capacity. */
 	private place(member: string): RackProcess {
 		const allowBili = this.memberAllowsBili(member);
 		const roleTier = this.memberRoleTier(member);
+		const capacity = this.effectiveRackCapacity(allowBili, roleTier);
+		let coldCandidate: RackProcess | undefined;
 		for (const rack of this.racks.values()) {
-			if (rack.allowBili === allowBili && rack.roleTier === roleTier && rack.memberCount < this.options.rackSize) {
-				this.cancelEmptyRackReap(rack.name);
-				rack.assign(member);
-				this.memberRack.set(member, rack.name);
-				if (this.streamMode === "focused" && this.watchedStreamMembers.includes(member)) {
-					rack.setStreamMode(
-						this.streamMode,
-						this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === rack.name),
-					);
+			if (rack.allowBili === allowBili && rack.roleTier === roleTier && rack.memberCount < capacity) {
+				if (rack.isUp) {
+					this.cancelEmptyRackReap(rack.name);
+					rack.assign(member);
+					this.memberRack.set(member, rack.name);
+					if (this.streamMode === "focused" && this.watchedStreamMembers.includes(member)) {
+						rack.setStreamMode(
+							this.streamMode,
+							this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === rack.name),
+						);
+					}
+					return rack;
 				}
-				return rack;
+				coldCandidate ??= rack;
 			}
+		}
+		if (coldCandidate) {
+			this.cancelEmptyRackReap(coldCandidate.name);
+			coldCandidate.assign(member);
+			this.memberRack.set(member, coldCandidate.name);
+			if (this.streamMode === "focused" && this.watchedStreamMembers.includes(member)) {
+				coldCandidate.setStreamMode(
+					this.streamMode,
+					this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === coldCandidate.name),
+				);
+			}
+			return coldCandidate;
 		}
 		const name = roleTier === "manager" ? `rack-mgr-${++this.seq}` : `rack-${++this.seq}`;
 		const rack = new RackProcess(
@@ -2608,12 +2656,69 @@ export class RackPool implements Host {
 		});
 	}
 
+	/**
+	 * When `member` sits on a not-yet-booted (`!current.isUp`) rack while an already-running warm rack in the exact
+	 * same `(allowBili, roleTier)` lane has spare live capacity (either free slots or unspawned cold placeholders),
+	 * consolidate `member` onto the warm rack instead of cold-spawning an extra Node OS process.
+	 */
+	private consolidateOntoWarmRack(member: string, current: RackProcess): RackProcess {
+		if (current.isUp || current.hasMember(member) || !this.rackMatchesMemberLane(current, member)) {
+			return current;
+		}
+		const allowBili = this.memberAllowsBili(member);
+		const roleTier = this.memberRoleTier(member);
+		const capacity = this.effectiveRackCapacity(allowBili, roleTier);
+		for (const candidate of this.racks.values()) {
+			if (candidate === current || !candidate.isUp) continue;
+			if (candidate.allowBili !== allowBili || candidate.roleTier !== roleTier) continue;
+			const liveCount = typeof candidate.liveMemberCount === "number" ? candidate.liveMemberCount : candidate.memberCount;
+			if (liveCount >= capacity) continue;
+			if (candidate.memberCount >= capacity) {
+				// Evict one cold, never-spawned placeholder from `candidate` onto `current` so active members pack densely.
+				const assignedList = typeof candidate.assignedNames === "object" ? candidate.assignedNames : [];
+				const placeholder = assignedList.find(
+					(other) =>
+						other !== member &&
+						!candidate.hasMember(other) &&
+						!this.bindingChanges.has(other) &&
+						!this.hasPromptWaiterFor(other),
+				);
+				if (!placeholder) continue;
+				candidate.forgetDir?.(placeholder);
+				candidate.unassign(placeholder);
+				current.assign(placeholder);
+				this.memberRack.set(placeholder, current.name);
+			}
+			current.forgetDir?.(member);
+			current.unassign(member);
+			if (current.memberCount === 0 && !current.isUp) {
+				this.cancelEmptyRackReap(current.name);
+				this.racks.delete(current.name);
+			}
+			this.cancelEmptyRackReap(candidate.name);
+			candidate.assign(member);
+			this.memberRack.set(member, candidate.name);
+			if (this.streamMode === "focused") {
+				for (const r of [current, candidate]) {
+					if (!this.racks.has(r.name)) continue;
+					r.setStreamMode(
+						this.streamMode,
+						this.watchedStreamMembers.filter((m) => this.memberRack.get(m) === r.name),
+					);
+				}
+			}
+			return candidate;
+		}
+		return current;
+	}
+
 	private async ensureBoundMember(member: string): Promise<RackProcess> {
 		// Fail closed on an unverified/new-generation dispose: a timed-out `dispose` leaves the old process possibly still owning this session file,
 		// and a second writer would double-write it (parent-chain fork). Wait for an in-flight drop and retry an unverified one; only bind once
 		// the dispose provably landed (or the old process is gone with its rack record).
 		await this.verifyDroppedSessions(member);
-		let rack = this.rackFor(member);
+		this.evictedIdleMembers.delete(member);
+		let rack = this.consolidateOntoWarmRack(member, this.rackFor(member));
 		let readiness: { rebind: boolean; migrate: boolean } | undefined;
 		const memberReadiness = async (): Promise<{ rebind: boolean; migrate: boolean }> => {
 			if (readiness === undefined) {
@@ -2970,6 +3075,11 @@ export class RackPool implements Host {
 		this.memberSession.set(member, sessionFile);
 		if (unavailable) this.memberSessionUnavailable.set(member, unavailable);
 		else this.memberSessionUnavailable.delete(member);
+		if (this.evictedIdleMembers.has(member) && !this.memberRack.has(member)) {
+			// Do not re-assign an evicted idle member during routine roster reloads (`wire()`); `ensureBoundMember` replays
+			// `memberSession` and `memberSessionUnavailable` lazily onto a warm rack when the member next runs.
+			return;
+		}
 		const rack = this.rackFor(member);
 		if (unavailable) rack.markSessionUnavailable(member, unavailable);
 		else rack.clearSessionUnavailable(member);
@@ -3129,6 +3239,7 @@ export class RackPool implements Host {
 			return false;
 		}
 		this.cancelIdleSessionEvict(member);
+		this.evictedIdleMembers.add(member);
 		// Preserve host-side `memberDirs`, `memberSession`, `memberRole`, `memberContexts`, and `generations` so
 		// standing members (including department managers bound to a worktree) transparently re-open `session.jsonl`
 		// and re-attach their checkout lock on the next prompt, while freeing the rack process's in-memory session RSS
@@ -3139,14 +3250,26 @@ export class RackPool implements Host {
 		return true;
 	}
 
+	private computeDefaultIdleEvictMs(member: string): number {
+		let liveCount = 0;
+		for (const rack of this.racks.values()) {
+			if (!rack.isUp) continue;
+			liveCount += typeof rack.liveMemberCount === "number" ? rack.liveMemberCount : rack.memberCount;
+		}
+		const isExplorer = this.memberRole.get(member)?.role === "explorer";
+		if (liveCount > 36) return isExplorer ? 30_000 : 75_000;
+		if (liveCount > 16) return isExplorer ? 60_000 : 180_000;
+		return 10 * 60_000;
+	}
+
 	/**
 	 * Reclaim RAM from standing members that have been completely idle longer than the upstream prompt-cache TTL
-	 * (default 10m > 5m cache TTL). Keeps all host-side registrations (`memberDirs`, `memberSession`, `memberRole`,
-	 * `memberContexts`, `generations`) intact so the next prompt seamlessly reopens `session.jsonl` on demand.
+	 * (default 10m for small teams, tightening automatically at 17+ / 37+ concurrent live sessions so 50-100 member
+	 * runs recycle idle heaps before hitting swap). Keeps all host-side registrations intact for transparent reopen.
 	 */
 	private scheduleIdleSessionEvict(member: string): void {
 		this.cancelIdleSessionEvict(member);
-		const delayMs = this.options.idleSessionEvictMs ?? 10 * 60_000;
+		const delayMs = this.options.idleSessionEvictMs ?? this.computeDefaultIdleEvictMs(member);
 		if (delayMs <= 0 || this.closed) return;
 		this.memberIdleSince.set(member, Date.now());
 		const timer = setTimeout(() => {
@@ -3771,6 +3894,7 @@ export class RackPool implements Host {
 	/** Clear the member's assignment and dispose its in-rack session (used when firing / auto-releasing) without touching its session file. */
 	forget(member: string): void {
 		this.cancelIdleSessionEvict(member);
+		this.evictedIdleMembers.delete(member);
 		const rackName = this.memberRack.get(member);
 		const rack = rackName ? this.racks.get(rackName) : undefined;
 		rack?.unassign(member);
