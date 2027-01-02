@@ -637,6 +637,47 @@ describe("write-scope", () => {
 			expect(manualStaged.files, "manual staged edit to a cleanly auto-merged file must be attributed").toContain("shared.ts");
 		}
 	});
+
+	it("inspectStepChangedFilesForWriteScope excludes upstream baseline fast-forwards and completed sync merges while catching worker edits", () => {
+		const dir = freshGitRepo("wt-upstream-fastforward-and-sync");
+		const oldBase = gitIn(dir, "rev-parse", "HEAD");
+
+		// Simulate upstream `master` advancing with out-of-scope files (`AGENTS.md`, `hermes-plugin/init.py`).
+		mkdirSync(join(dir, "hermes-plugin"), { recursive: true });
+		writeFileSync(join(dir, "AGENTS.md"), "# Upstream Agents\n", "utf8");
+		writeFileSync(join(dir, "hermes-plugin", "init.py"), "x = 1\n", "utf8");
+		gitIn(dir, "add", "-A");
+		gitIn(dir, "commit", "-m", "upstream master advance");
+
+		// Case 1: Worker ports onto the fast-forwarded upstream `master` commit and edits only `src.ts` (while `baseRef` is still `oldBase`).
+		gitIn(dir, "checkout", "-b", "wt-ported");
+		writeFileSync(join(dir, "src.ts"), "export const ported = true;\n", "utf8");
+		gitIn(dir, "add", "src.ts");
+		gitIn(dir, "commit", "-m", "worker port on new master");
+
+		const portedCheck = inspectStepChangedFilesForWriteScope(dir, oldBase, { upstreamBaseBranch: "master" });
+		expect(portedCheck).toEqual({ ok: true, files: ["src.ts"] });
+
+		// Case 2: Multi-round branch forked at `oldBase`, made a prior round commit, then synced `master` cleanly and added a Round-2 edit.
+		gitIn(dir, "checkout", "-b", "wt-synced", oldBase);
+		writeFileSync(join(dir, "round1.ts"), "export const r1 = 1;\n", "utf8");
+		gitIn(dir, "add", "round1.ts");
+		gitIn(dir, "commit", "-m", "round 1 commit");
+		const round2Start = gitIn(dir, "rev-parse", "HEAD");
+
+		gitIn(dir, "merge", "--no-ff", "-m", "sync upstream master", "master");
+		writeFileSync(join(dir, "src.ts"), "export const r2 = 2;\n", "utf8");
+		gitIn(dir, "add", "src.ts");
+		gitIn(dir, "commit", "-m", "round 2 fix");
+
+		const syncedCheck = inspectStepChangedFilesForWriteScope(dir, round2Start, { upstreamBaseBranch: "master" });
+		expect(syncedCheck).toEqual({ ok: true, files: ["src.ts"] });
+
+		// Security check: if the worker actually touches `AGENTS.md` on top of the sync, it MUST still be caught!
+		writeFileSync(join(dir, "AGENTS.md"), "# Worker Tampered\n", "utf8");
+		const tamperedCheck = inspectStepChangedFilesForWriteScope(dir, round2Start, { upstreamBaseBranch: "master" });
+		expect(tamperedCheck).toEqual({ ok: true, files: ["AGENTS.md", "src.ts"] });
+	});
 });
 
 describe("write-scope-overlap", () => {

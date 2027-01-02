@@ -468,7 +468,10 @@ export function deliverReportForHost(
 				: [];
 		const stepWriteScopeCheck =
 			hasPreIsolatedWt && preIsolatedWt && !routeTask?.readOnly
-				? inspectStepChangedFilesForWriteScope(preIsolatedWt.path, routeTask?.worktreeStartCommit)
+				? inspectStepChangedFilesForWriteScope(preIsolatedWt.path, routeTask?.worktreeStartCommit, {
+						...(preIsolatedWt.base ? { upstreamBaseBranch: preIsolatedWt.base } : {}),
+						rootDir: preIsolatedWt.root || host.cwd,
+					})
 				: undefined;
 		// Delivery stats for a department manager come from its actual department worktree (it has no isolated task worktree),
 		// while writeScope enforcement and the inline receipt diff stay bound to isolated task worktrees only.

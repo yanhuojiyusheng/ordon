@@ -1162,23 +1162,147 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
  * `git merge-tree --write-tree` porcelain (never mutates the working tree or index). Returns `undefined` when the
  * probe cannot produce a tree OID so callers fail closed to a conservative diff.
  */
-function autoMergeTreeOid(dir: string): string | undefined {
+function autoMergeTreeForCommits(dir: string, leftRef: string, rightRef: string): string | undefined {
 	// `merge-tree --write-tree` exits 0 for a clean merge and 1 for a conflicted merge; in both cases the auto-merged
 	// tree OID is the first stdout line (conflict stage and message lines follow it). Any other exit is a probe failure.
 	// No `--no-renames` flag exists on `merge-tree` (`-X no-renames` would diverge from the real `git merge` index), so
 	// rely on the default strategy matching the merge that produced the pending state.
-	const probe = git(dir, ["merge-tree", "--write-tree", "HEAD", "MERGE_HEAD"]);
+	const probe = git(dir, ["merge-tree", "--write-tree", leftRef, rightRef]);
 	if (!probe.ok && probe.status !== 1) return undefined;
 	const firstLine = probe.stdout.split("\n", 1)[0]?.trim() ?? "";
 	return /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(firstLine) ? firstLine : undefined;
 }
 
+function autoMergeTreeOid(dir: string): string | undefined {
+	return autoMergeTreeForCommits(dir, "HEAD", "MERGE_HEAD");
+}
+
+export interface WriteScopeInspectOptions {
+	/** Declared upstream baseline branch of the worktree (e.g. `master` or `ordon-team/<team>/dept-<name>`). */
+	upstreamBaseBranch?: string;
+	/** Canonical root checkout directory so fast-forwarded root `HEAD` commits are also recognized as trusted upstream baseline. */
+	rootDir?: string;
+}
+
+function resolveTrustedUpstreamCommits(dir: string, options?: WriteScopeInspectOptions): string[] {
+	if (!options) return [];
+	const out = new Set<string>();
+	const hexRe = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+	if (options.upstreamBaseBranch?.trim()) {
+		const b = options.upstreamBaseBranch.trim();
+		const ref = b.startsWith("refs/") ? b : `refs/heads/${b}`;
+		const res = git(dir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+		const sha = res.ok ? res.stdout.trim() : "";
+		if (hexRe.test(sha)) out.add(sha);
+	}
+	if (options.rootDir?.trim()) {
+		const res = git(options.rootDir.trim(), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+		const sha = res.ok ? res.stdout.trim() : "";
+		if (hexRe.test(sha)) out.add(sha);
+	}
+	return [...out];
+}
+
+function advanceStartThroughUpstreamBaseline(
+	dir: string,
+	baseRef: string,
+	trustedUpstreamCommits: readonly string[],
+): string {
+	if (trustedUpstreamCommits.length === 0) return baseRef;
+	const baseRes = git(dir, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]);
+	const baseOid = baseRes.ok ? baseRes.stdout.trim() : "";
+	if (!baseOid) return baseRef;
+	let current = baseOid;
+	for (const upOid of trustedUpstreamCommits) {
+		const mbRes = git(dir, ["merge-base", "HEAD", upOid]);
+		const mb = mbRes.ok ? mbRes.stdout.trim() : "";
+		if (!mb || mb === current) continue;
+		if (git(dir, ["merge-base", "--is-ancestor", current, mb]).ok) {
+			current = mb;
+		}
+	}
+	return current;
+}
+
+function collectCommittedWriteScopeFiles(
+	dir: string,
+	startRef: string,
+	trustedUpstreamCommits: readonly string[],
+	found: Set<string>,
+): { ok: true } | { ok: false; reason: string } {
+	if (trustedUpstreamCommits.length > 0) {
+		const revList = git(dir, ["rev-list", "--parents", `${startRef}..HEAD`, "--not", ...trustedUpstreamCommits]);
+		if (!revList.ok) {
+			return {
+				ok: false,
+				reason: `git rev-list ${startRef}..HEAD failed: ${revList.stderr || revList.errorCode || "unknown error"}`,
+			};
+		}
+		const lines = revList.stdout
+			.split("\n")
+			.map((l) => l.trim())
+			.filter(Boolean);
+		const hasMergeCommit = lines.some((l) => l.split(/\s+/).length >= 3);
+		if (hasMergeCommit) {
+			const isTrustedUpstream = (oid: string): boolean =>
+				trustedUpstreamCommits.some((up) => oid === up || git(dir, ["merge-base", "--is-ancestor", oid, up]).ok);
+			for (const line of lines) {
+				const parts = line.split(/\s+/);
+				const sha = parts[0]!;
+				const parents = parts.slice(1);
+				if (parents.length === 0) continue;
+				const p1 = parents[0]!;
+				let compareBase = p1;
+				if (parents.length === 2 && isTrustedUpstream(parents[1]!)) {
+					const autoTree = autoMergeTreeForCommits(dir, p1, parents[1]!);
+					if (autoTree) compareBase = autoTree;
+				}
+				const dt = git(dir, [
+					"diff-tree",
+					"-r",
+					"--name-only",
+					"--no-commit-id",
+					"--no-renames",
+					"-z",
+					compareBase,
+					sha,
+					"--",
+					...PROJECT_PATHS,
+				]);
+				if (!dt.ok) {
+					return {
+						ok: false,
+						reason: `git diff-tree ${compareBase}..${sha} failed: ${dt.stderr || dt.errorCode || "unknown error"}`,
+					};
+				}
+				if (dt.stdout) {
+					for (const file of splitNul(dt.stdout)) found.add(file);
+				}
+			}
+			return { ok: true };
+		}
+	}
+	const committedDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", startRef, "HEAD", "--", ...PROJECT_PATHS]);
+	if (!committedDiff.ok) {
+		return {
+			ok: false,
+			reason: `git diff ${startRef}..HEAD failed: ${committedDiff.stderr || committedDiff.errorCode || "unknown error"}`,
+		};
+	}
+	if (committedDiff.stdout) {
+		for (const file of splitNul(committedDiff.stdout)) found.add(file);
+	}
+	return { ok: true };
+}
+
 /**
  * Fail-closed probe of files modified by the current workflow step for `writeScope` validation.
  *
- * - Normal state: combines `git diff <baseRef|HEAD>` + untracked files; fails closed (`ok: false`) if any git probe errors.
+ * - Normal state: combines committed step changes (`effectiveBase..HEAD`, excluding pure upstream baseline fast-forwards
+ *   and cleanly auto-merged upstream sync commits) + working-tree/staged diffs (`HEAD`) + untracked files; fails closed
+ *   (`ok: false`) if any git probe errors.
  * - In-progress sync merge (`MERGE_HEAD`): includes unmerged conflicts, unstaged working-tree edits, untracked files,
- *   prior step commits (`baseRef..HEAD`), AND staged (`git add`) content that differs from the auto-merged tree of
+ *   prior step commits (`effectiveBase..HEAD`), AND staged (`git add`) content that differs from the auto-merged tree of
  *   `HEAD` + `MERGE_HEAD` (catching conflict resolutions and out-of-scope staged edits while excluding files that git
  *   cleanly auto-merged, even when both sides changed non-adjacent lines before `baseRef`). If the auto-merge probe
  *   fails it falls back to the conservative staged-vs-both-sides intersection so staged edits are never missed.
@@ -1186,19 +1310,34 @@ function autoMergeTreeOid(dir: string): string | undefined {
 export function inspectStepChangedFilesForWriteScope(
 	dir: string,
 	baseRef?: string,
+	options?: WriteScopeInspectOptions,
 ): { ok: true; files: string[] } | { ok: false; reason: string } {
+	const trustedUpstream = baseRef ? resolveTrustedUpstreamCommits(dir, options) : [];
+	const effectiveBase = baseRef ? advanceStartThroughUpstreamBaseline(dir, baseRef, trustedUpstream) : undefined;
 	const pending = pendingState(dir);
 	if (pending?.kind !== "merge") {
 		const found = new Set<string>();
-		const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
-		if (!diff.ok) {
-			return { ok: false, reason: `git diff failed: ${diff.stderr || diff.errorCode || "unknown error"}` };
-		}
-		if (diff.stdout) {
-			for (const file of splitNul(diff.stdout)) found.add(file);
+		if (effectiveBase) {
+			const committedRes = collectCommittedWriteScopeFiles(dir, effectiveBase, trustedUpstream, found);
+			if (!committedRes.ok) return committedRes;
+			const headDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", ...PROJECT_PATHS]);
+			if (!headDiff.ok) {
+				return { ok: false, reason: `git diff failed: ${headDiff.stderr || headDiff.errorCode || "unknown error"}` };
+			}
+			if (headDiff.stdout) {
+				for (const file of splitNul(headDiff.stdout)) found.add(file);
+			}
+		} else {
+			const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", "HEAD", "--", ...PROJECT_PATHS]);
+			if (!diff.ok) {
+				return { ok: false, reason: `git diff failed: ${diff.stderr || diff.errorCode || "unknown error"}` };
+			}
+			if (diff.stdout) {
+				for (const file of splitNul(diff.stdout)) found.add(file);
+			}
 		}
 		// `--full-name` keeps untracked paths repo-root-relative so they match `git diff --name-only` even when `dir` is a monorepo subdirectory.
-	const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...PROJECT_PATHS]);
+		const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ...PROJECT_PATHS]);
 		if (!untracked.ok) {
 			return { ok: false, reason: `git ls-files failed: ${untracked.stderr || untracked.errorCode || "unknown error"}` };
 		}
@@ -1209,17 +1348,9 @@ export function inspectStepChangedFilesForWriteScope(
 	}
 
 	const found = new Set<string>(pending.conflicting);
-	if (baseRef) {
-		const committedDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", baseRef, "HEAD", "--", ...PROJECT_PATHS]);
-		if (!committedDiff.ok) {
-			return {
-				ok: false,
-				reason: `git diff ${baseRef}..HEAD failed: ${committedDiff.stderr || committedDiff.errorCode || "unknown error"}`,
-			};
-		}
-		if (committedDiff.stdout) {
-			for (const file of splitNul(committedDiff.stdout)) found.add(file);
-		}
+	if (effectiveBase) {
+		const committedRes = collectCommittedWriteScopeFiles(dir, effectiveBase, trustedUpstream, found);
+		if (!committedRes.ok) return committedRes;
 	}
 	const wtDiff = git(dir, ["diff", "--name-only", "--no-renames", "-z", "--", ...PROJECT_PATHS]);
 	if (!wtDiff.ok) {
