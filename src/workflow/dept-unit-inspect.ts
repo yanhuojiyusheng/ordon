@@ -824,25 +824,31 @@ export function isCleanSyncMergeCommit(
 	return false;
 }
 
-export function inspectDepartmentDeliveryUnits(options: {
-	targetDir: string;
-	deptRecord: Pick<WorktreeRecord, "taskId" | "path" | "branch" | "landings">;
-	departmentName: string;
-	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
-}): DepartmentDeliveryReport {
-	const { targetDir, deptRecord, departmentName, wfHistory } = options;
+export function resolveDepartmentInspectRefs(
+	targetDir: string,
+	deptRecord: Pick<WorktreeRecord, "path" | "branch">,
+): { baseBranch: string; baseHead?: string; deptHead?: string; combinedProbeHit: boolean } {
 	const deptRef = deptRecord.branch ? `refs/heads/${deptRecord.branch}` : undefined;
 	let baseBranch: string | undefined;
 	let baseHead: string | undefined;
 	let deptHead: string | undefined;
+	let combinedProbeHit = false;
 	if (deptRef) {
-		const combined = runGit(targetDir, ["rev-parse", "--abbrev-ref", "HEAD", "HEAD^{commit}", `${deptRef}^{commit}`]);
+		// `--abbrev-ref` in `git rev-parse` affects every subsequent revision argument (turning peeled `^{commit}` specs into empty lines),
+		// so commit-peeled OIDs must precede `--abbrev-ref HEAD`.
+		const combined = runGit(targetDir, ["rev-parse", "HEAD^{commit}", `${deptRef}^{commit}`, "--abbrev-ref", "HEAD"]);
 		if (combined.status === 0) {
 			const lines = combined.stdout.trim().split(/\r?\n/).map((line) => line.trim());
-			if (lines.length === 3 && lines[0] && HEX_COMMIT_OID_RE.test(lines[1] ?? "") && HEX_COMMIT_OID_RE.test(lines[2] ?? "")) {
-				baseBranch = lines[0];
-				baseHead = lines[1];
-				deptHead = lines[2];
+			if (
+				lines.length === 3 &&
+				HEX_COMMIT_OID_RE.test(lines[0] ?? "") &&
+				HEX_COMMIT_OID_RE.test(lines[1] ?? "") &&
+				Boolean(lines[2])
+			) {
+				baseHead = lines[0];
+				deptHead = lines[1];
+				baseBranch = lines[2];
+				combinedProbeHit = true;
 			}
 		}
 	}
@@ -857,6 +863,17 @@ export function inspectDepartmentDeliveryUnits(options: {
 			(deptRef ? gitTrim(targetDir, ["rev-parse", "--verify", `${deptRef}^{commit}`]) : undefined) ??
 			(existsSync(deptRecord.path) ? gitTrim(deptRecord.path, ["rev-parse", "--verify", "HEAD^{commit}"]) : undefined);
 	}
+	return { baseBranch, baseHead, deptHead, combinedProbeHit };
+}
+
+export function inspectDepartmentDeliveryUnits(options: {
+	targetDir: string;
+	deptRecord: Pick<WorktreeRecord, "taskId" | "path" | "branch" | "landings">;
+	departmentName: string;
+	wfHistory?: ReadonlyMap<string, GraphWorkflowHistoryRecord>;
+}): DepartmentDeliveryReport {
+	const { targetDir, deptRecord, departmentName, wfHistory } = options;
+	const { baseBranch, baseHead, deptHead } = resolveDepartmentInspectRefs(targetDir, deptRecord);
 
 	if (!baseHead || !deptHead) {
 		return {

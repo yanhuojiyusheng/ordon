@@ -12,7 +12,7 @@ import {
 	serializeDepartmentUnitsForJson,
 	type DepartmentDeliveryReport,
 } from "../../src/workflow/dept-delivery-units.js";
-import { parseDiffSections } from "../../src/workflow/dept-unit-inspect.js";
+import { parseDiffSections, resolveDepartmentInspectRefs } from "../../src/workflow/dept-unit-inspect.js";
 import type { GraphWorkflowHistoryRecord } from "../../src/workflow/graph-model.js";
 import { readWorkflowLedgerStrict } from "../../src/workflow/graph-store.js";
 import { OrdonRuntime } from "../../src/workflow/runtime.js";
@@ -3685,6 +3685,17 @@ describe("selective department squash merge & manager commit Ordon-Unit auto-tra
 
 	it("memoizes commit-graph delivery unit reports safely while keeping dirtyWorkingTree and wfHistory updates live", () => {
 		const { dir, deptWt } = setupDepartmentWithThreeUnits();
+		const probedRefs = resolveDepartmentInspectRefs(dir, deptWt);
+		expect(probedRefs.combinedProbeHit).toBe(true);
+		expect(probedRefs.baseBranch).toBeTruthy();
+		expect(probedRefs.baseHead).toMatch(/^[0-9a-f]{40,64}$/);
+		expect(probedRefs.deptHead).toMatch(/^[0-9a-f]{40,64}$/);
+
+		const fallbackRefs = resolveDepartmentInspectRefs(dir, { path: deptWt.path, branch: "nonexistent-dept-branch" });
+		expect(fallbackRefs.combinedProbeHit).toBe(false);
+		expect(fallbackRefs.baseHead).toBe(probedRefs.baseHead);
+		expect(fallbackRefs.deptHead).toBe(probedRefs.deptHead);
+
 		const first = inspectDepartmentDeliveryUnits({
 			targetDir: dir,
 			deptRecord: deptWt,
