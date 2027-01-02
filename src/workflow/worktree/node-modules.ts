@@ -222,27 +222,43 @@ function copyBinShim(srcBin: string, resolved: string, dstBin: string): boolean 
 	}
 }
 
+const MAX_BIN_SHIM_CACHE = 512;
+const relativeTextBinShimCache = new Map<string, { stamp: string; isRelativeShim: boolean }>();
+
 /**
  * Whether a regular `.bin` entry is a small text shim whose resolution depends on its own location
  * (e.g. pnpm's POSIX `basedir=$(dirname ...)` shell shims referencing `../<workspace-pkg>` or `../.pnpm/...`).
  * Such shims must be copied into the worktree so `$0`/`$basedir` resolves inside the worktree's remapped
  * `node_modules` instead of following a symlink back into the main repo, whereas static binaries and
  * location-independent scripts can remain symlinks.
+ *
+ * Results are cached per `(dev, ino, mtimeNs, size)` so projecting 50+ parallel worktrees inspects each
+ * main-repo `.bin` entry at most once instead of reading hundreds of files per worktree.
  */
 function isRelativeTextBinShim(filePath: string): boolean {
 	try {
-		const st = statSync(filePath);
-		if (!st.isFile() || st.size === 0 || st.size > 128 * 1024) return false;
+		const st = statSync(filePath, { bigint: true });
+		if (!st.isFile() || st.size === 0n || st.size > 128n * 1024n) return false;
+		const stamp = `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+		const cached = relativeTextBinShimCache.get(filePath);
+		if (cached && cached.stamp === stamp) return cached.isRelativeShim;
 		const read = readRegularFileDetailedSync(filePath);
 		if (!read.ok || read.bytes.includes(0)) return false;
 		const text = read.bytes.toString("utf8");
-		return (
+		const isRelativeShim =
 			/\$\{?basedir\b/i.test(text) ||
 			/\bdirname\b/.test(text) ||
 			/BASH_SOURCE/.test(text) ||
 			/%(?:~)?dp0%/i.test(text) ||
-			/(?:^|["'\s/\\])\.\.[/\\]/.test(text)
-		);
+			/(?:^|["'\s/\\])\.\.[/\\]/.test(text);
+		relativeTextBinShimCache.delete(filePath);
+		relativeTextBinShimCache.set(filePath, { stamp, isRelativeShim });
+		while (relativeTextBinShimCache.size > MAX_BIN_SHIM_CACHE) {
+			const oldest = relativeTextBinShimCache.keys().next().value;
+			if (oldest === undefined) break;
+			relativeTextBinShimCache.delete(oldest);
+		}
+		return isRelativeShim;
 	} catch {
 		return false;
 	}

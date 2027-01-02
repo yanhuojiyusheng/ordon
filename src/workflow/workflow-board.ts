@@ -140,7 +140,25 @@ export class WorkflowBoardService {
 		member: Member,
 		visibleRows: readonly AssignedTaskRecord[],
 		wfLedger: GraphWorkflowLedger,
+		boardCache?: Map<string, string>,
 	): MemberBoardContext {
+		const readRootCached = (): string => {
+			if (!boardCache) return this.readBoard();
+			const hit = boardCache.get("");
+			if (hit !== undefined) return hit;
+			const val = this.readBoard();
+			boardCache.set("", val);
+			return val;
+		};
+		const readDeptCached = (d: string): string => {
+			if (!boardCache) return this.readDepartmentBoard(d);
+			const key = `dept:${d}`;
+			const hit = boardCache.get(key);
+			if (hit !== undefined) return hit;
+			const val = this.readDepartmentBoard(d);
+			boardCache.set(key, val);
+			return val;
+		};
 		const dept = departmentOf(member);
 		const isHead = Boolean(dept && member.role === "manager" && departmentBy(this.host.team, dept)?.manager === member.name);
 		let board: string;
@@ -149,19 +167,19 @@ export class WorkflowBoardService {
 		let parentBoardLabel: string | undefined;
 		let parentBoardPath: string | undefined;
 		if (!dept) {
-			board = this.readBoard();
+			board = readRootCached();
 			boardPath = this.host.paths.board;
 		} else {
-			board = this.readDepartmentBoard(dept);
+			board = readDeptCached(dept);
 			boardPath = departmentBoardFile(this.host.paths, dept);
 			if (isHead) {
 				const parentDept = parentOf(this.host.team, dept);
 				if (parentDept) {
-					parentBoard = this.readDepartmentBoard(parentDept);
+					parentBoard = readDeptCached(parentDept);
 					parentBoardLabel = `superior "${parentDept}" board`;
 					parentBoardPath = departmentBoardFile(this.host.paths, parentDept);
 				} else {
-					parentBoard = this.readBoard();
+					parentBoard = readRootCached();
 					parentBoardLabel = "root board";
 					parentBoardPath = this.host.paths.board;
 				}

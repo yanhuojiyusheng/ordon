@@ -1313,12 +1313,35 @@ export async function executeEffects(
 			const launched = launchRun(host, hooks, wfId, run.nodeId, run.triggerSender);
 			if (launched.failure) blocked.push(launched.failure);
 		}
-		for (const item of fx.dispatch) {
-			const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
-			if (dispatched.failure) blocked.push(dispatched.failure);
-			else if (!host.isPaused) dispatchedCount += 1;
-			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
-			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+		if (fx.dispatch.length <= 1) {
+			for (const item of fx.dispatch) {
+				const dispatched = await dispatchAgent(host, hooks, wfId, item, options);
+				if (dispatched.failure) blocked.push(dispatched.failure);
+				else if (!host.isPaused) dispatchedCount += 1;
+				if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
+				if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+			}
+		} else {
+			const DISPATCH_BATCH_CONCURRENCY = 8;
+			const dispatchedResults: Array<Awaited<ReturnType<typeof dispatchAgent>>> = new Array(fx.dispatch.length);
+			let nextIdx = 0;
+			const workerCount = Math.min(DISPATCH_BATCH_CONCURRENCY, fx.dispatch.length);
+			await Promise.all(
+				Array.from({ length: workerCount }, async () => {
+					while (nextIdx < fx.dispatch.length) {
+						const idx = nextIdx;
+						nextIdx += 1;
+						dispatchedResults[idx] = await dispatchAgent(host, hooks, wfId, fx.dispatch[idx]!, options);
+					}
+				}),
+			);
+			for (const dispatched of dispatchedResults) {
+				if (!dispatched) continue;
+				if (dispatched.failure) blocked.push(dispatched.failure);
+				else if (!host.isPaused) dispatchedCount += 1;
+				if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
+				if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+			}
 		}
 		for (const item of fx.siblingNotices) {
 			if (host.isPaused) break;

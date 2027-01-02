@@ -1438,4 +1438,48 @@ describe("writable verdict gate routing", () => {
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
+
+	it("dispatches 60 concurrent parallel read-only pipelines across a 60-member pool with zero duplicate claims and fast board-cached context broadcast", async () => {
+		const members = Array.from({ length: 60 }, (_, idx) => ({
+			name: `e${idx + 1}`,
+			codename: `Exp${idx + 1}`,
+			role: "explorer" as const,
+		}));
+		const h = makeHarness("ordon-wf-60-concurrency-", members);
+		const poolCreated = await h.rt.handlePoolAction("boss", {
+			action: "create",
+			name: "research-pool",
+			role: "explorer",
+			members: members.map((m) => m.name),
+		});
+		expect(poolCreated.ok, poolCreated.message).toBe(true);
+
+		const nodes: Record<string, { target: string; goal: string; readOnly: boolean }> = {};
+		for (let i = 1; i <= 60; i += 1) {
+			nodes[`shard_${i}`] = {
+				target: "research-pool",
+				goal: `Investigate independent shard #${i}`,
+				readOnly: true,
+			};
+		}
+
+		const created = await h.rt.createWf("boss", {
+			title: "60-shard parallel investigation",
+			nodes,
+		});
+		expect(created.ok, created.message).toBe(true);
+		expect(created.wfIds?.length).toBe(60);
+
+		// Wait until all 60 distinct pool members have claimed and started their respective tasks in parallel.
+		await waitFor(() => h.runPrompts.length === 60, 10_000, "all 60 pool members running");
+		const claimedMembers = new Set(h.runPrompts.map((item) => item.member));
+		expect(claimedMembers.size).toBe(60);
+
+		// Verify context broadcast across 60 live members + 60 active workflows completes cleanly.
+		h.rt.broadcastMemberContexts(false);
+
+		const cancelItems = created.wfIds!.map((id) => ({ wfId: id, outcome: "cancelled" as const }));
+		const settled = await h.rt.finishWf("boss", { items: cancelItems });
+		expect(settled.ok, settled.message).toBe(true);
+	});
 });

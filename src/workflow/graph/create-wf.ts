@@ -1256,6 +1256,12 @@ export async function createWfForHost(
 	const allParallelNotes: string[] = [];
 	let allSingleReceipts = true;
 
+	const preparedComponents: Array<{
+		wfId: string;
+		wf: GraphWorkflowRecord;
+		fx: ReturnType<typeof newEffects>;
+		compIsSingle: boolean;
+	}> = [];
 	for (let i = 0; i < components.length; i += 1) {
 		const comp = components[i]!;
 		const wfId = componentWfIds[i]!;
@@ -1285,22 +1291,59 @@ export async function createWfForHost(
 			isSingleShortcut: compIsSingle,
 			now,
 		});
-		const fx = newEffects();
-		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			ledger.workflows[wfId] = wf;
-			const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
-			advanceInLock(ctx, wf, fx, true);
-			markDirty();
-		});
-		clearAutoReleasePendingForWorkflow(host, wf);
-		const fxOut = await executeEffects(host, hooks, wfId, fx, {
-			inline: true,
-			actor,
-			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
-		});
+		preparedComponents.push({ wfId, wf, fx: newEffects(), compIsSingle });
+	}
+
+	// Commit all independent workflow components in a single atomic `workflows.json` transaction instead of K separate writes.
+	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const ctx = createTransitionCtx(host, ledger, wfHistoryMap, taskHistoryMap, now);
+		for (const item of preparedComponents) {
+			ledger.workflows[item.wfId] = item.wf;
+			advanceInLock(ctx, item.wf, item.fx, true);
+		}
+		if (preparedComponents.length > 0) markDirty();
+	});
+	for (const item of preparedComponents) {
+		clearAutoReleasePendingForWorkflow(host, item.wf);
+	}
+
+	const fxOutputs: Array<Awaited<ReturnType<typeof executeEffects>>> = new Array(preparedComponents.length);
+	if (preparedComponents.length <= 1) {
+		for (let i = 0; i < preparedComponents.length; i += 1) {
+			const item = preparedComponents[i]!;
+			fxOutputs[i] = await executeEffects(host, hooks, item.wfId, item.fx, {
+				inline: true,
+				actor,
+				...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+			});
+		}
+	} else {
+		const COMPONENT_DISPATCH_CONCURRENCY = 8;
+		let nextCompIdx = 0;
+		const workerCount = Math.min(COMPONENT_DISPATCH_CONCURRENCY, preparedComponents.length);
+		await Promise.all(
+			Array.from({ length: workerCount }, async () => {
+				while (nextCompIdx < preparedComponents.length) {
+					const idx = nextCompIdx;
+					nextCompIdx += 1;
+					const item = preparedComponents[idx]!;
+					fxOutputs[idx] = await executeEffects(host, hooks, item.wfId, item.fx, {
+						inline: true,
+						actor,
+						...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+					});
+				}
+			}),
+		);
+	}
+
+	const finalLedger = readWorkflowLedgerStrict(host.paths);
+	for (let i = 0; i < preparedComponents.length; i += 1) {
+		const { wfId, wf, compIsSingle } = preparedComponents[i]!;
+		const fxOut = fxOutputs[i]!;
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
-		const snap = ownWorkflow(readWorkflowLedgerStrict(host.paths), wfId);
+		const snap = ownWorkflow(finalLedger, wfId);
 		createdIds.push(wfId);
 		if (compIsSingle) {
 			const onlyRecord = snap ?? wf;

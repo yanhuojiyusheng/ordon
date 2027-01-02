@@ -3612,6 +3612,8 @@ export class OrdonRuntime {
 			wfLedger?: ReturnType<typeof readWorkflowLedgerDegraded>["ledger"];
 			statuses?: MemberStatus[];
 			historyById?: { value?: ReadonlyMap<string, { title?: string; text: string }> };
+			boardCache?: Map<string, string>;
+			tasksByTarget?: ReadonlyMap<string, readonly AssignedTaskRecord[]>;
 			skipReloadTasks?: boolean;
 		},
 	): MemberContextBlock | null {
@@ -3648,12 +3650,13 @@ export class OrdonRuntime {
 		const wfLedger =
 			shared?.wfLedger ??
 			readWorkflowLedgerDegraded(this.paths, { onFault: (msg) => this.options.onWarning?.(msg) }).ledger;
-		const visibleRows = this.assignedTasksOf(name)
+		const ownTasks = shared?.tasksByTarget ? (shared.tasksByTarget.get(name) ?? []) : this.assignedTasksOf(name);
+		const visibleRows = ownTasks
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
 			// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are hidden from the target until activated.
 			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation));
-		const boardCtx = this.boards.resolveMemberBoardContext(member, visibleRows, wfLedger);
+		const boardCtx = this.boards.resolveMemberBoardContext(member, visibleRows, wfLedger, shared?.boardCache);
 		const { board, boardPath, parentBoard, parentBoardLabel, parentBoardPath, workflowBoards } = boardCtx;
 		const tasks: MemberTaskEntry[] = visibleRows.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
@@ -3715,13 +3718,24 @@ export class OrdonRuntime {
 	broadcastMemberContexts(reanchor = false): void {
 		const memberNames = Object.keys(this.team.members);
 		if (memberNames.length === 0) return;
-		// Read shared ledgers ONCE per broadcast instead of O(M) repeated full-file JSON parses across 40+ members.
+		// Read shared ledgers, index tasks by target in O(T), and cache board reads ONCE per broadcast
+		// instead of O(M * T) scans and O(M) repeated board/JSON file reads across 50-100+ members.
 		this.tasks.reloadAssignedTasks();
 		const wfLedger = readWorkflowLedgerDegraded(this.paths, {
 			onFault: (msg) => this.options.onWarning?.(msg),
 		}).ledger;
 		const statuses = this.tracker.all();
-		const shared = { wfLedger, statuses, historyById: {}, skipReloadTasks: true };
+		const boardCache = new Map<string, string>();
+		const tasksByTarget = new Map<string, AssignedTaskRecord[]>();
+		for (const rec of this.assignedTasks.values()) {
+			let list = tasksByTarget.get(rec.target);
+			if (!list) {
+				list = [];
+				tasksByTarget.set(rec.target, list);
+			}
+			list.push(rec);
+		}
+		const shared = { wfLedger, statuses, historyById: {}, boardCache, tasksByTarget, skipReloadTasks: true };
 		for (const name of memberNames) {
 			const ctx = this.memberContextOf(name, reanchor, shared);
 			void this.pool.setContext(name, ctx).catch(() => {});
