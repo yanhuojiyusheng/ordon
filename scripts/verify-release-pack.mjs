@@ -20,10 +20,13 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 export const REQUIRED_PROMPTS = [
 	"dist/prompts/boss.md",
+	"dist/prompts/member.md",
 	"dist/prompts/manager.md",
 	"dist/prompts/worker.md",
 	"dist/prompts/reviewer.md",
 	"dist/prompts/explorer.md",
+	"dist/prompts/org-axioms.md",
+	"dist/prompts/wf-controls.md",
 ];
 
 /** Compiled Rack entry points: the spawned rack subprocess and its member-tasks worker thread. */

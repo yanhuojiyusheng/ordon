@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import { discoverRackDependencyClosure, RACK_ENTRIES, REQUIRED_TARBALL_FILES, validateTarballPaths, verifyCompiledRack } from "../../scripts/verify-release-pack.mjs";
 import { trackTempDir } from "../helpers/fixture.ts";
 
-const PROMPT_ROLES = ["boss", "manager", "worker", "reviewer", "explorer"];
+const PROMPT_FILES = ["boss", "member", "manager", "worker", "reviewer", "explorer", "org-axioms", "wf-controls"];
 
 function makeDistFixture(mutate?: (dir: string) => void): string {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "ordon-verify-pack-")));
@@ -24,10 +24,10 @@ function makeDistFixture(mutate?: (dir: string) => void): string {
 	writeFileSync(join(dir, "README.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "README.zh-CN.md"), "# fixture\n", "utf8");
 	writeFileSync(join(dir, "CHANGELOG.md"), "# fixture\n", "utf8");
-	writeFileSync(join(dir, "index.js"), 'export { default } from "./dist/index.js";\n', "utf8");
-	writeFileSync(join(dir, "dist", "index.js"), "export default function () {}\n", "utf8");
-	for (const role of PROMPT_ROLES) {
-		writeFileSync(join(dir, "dist", "prompts", `${role}.md`), `# ${role}\n`, "utf8");
+	writeFileSync(join(dir, "index.js"), 'export { default, parseOrdonCommand, runOrdonCommand } from "./dist/index.js";\n', "utf8");
+	writeFileSync(join(dir, "dist", "index.js"), "export default function () {}\nexport function parseOrdonCommand() {}\nexport function runOrdonCommand() {}\n", "utf8");
+	for (const prompt of PROMPT_FILES) {
+		writeFileSync(join(dir, "dist", "prompts", `${prompt}.md`), `# ${prompt}\n`, "utf8");
 	}
 	writeFileSync(
 		join(dir, "dist", "rack", "bounded-close.js"),

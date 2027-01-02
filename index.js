@@ -1,1 +1,1 @@
-export { default } from "./dist/index.js";
+export { default, parseOrdonCommand, runOrdonCommand } from "./dist/index.js";

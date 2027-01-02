@@ -49,7 +49,7 @@ type DeliverDetails =
 const verificationItemSchema = Type.Object({
 	name: Type.String({ minLength: 1 }),
 	result: stringEnum(["passed", "failed", "skipped"]),
-	reproducedBeforeFix: Type.Optional(Type.Boolean({ description: "Failed before fix and passed after" })),
+	reproducedBeforeFix: Type.Optional(Type.Boolean({ description: "Confirmed failing before change and passing after" })),
 	detail: Type.Optional(Type.String()),
 });
 
@@ -66,7 +66,7 @@ const parameters = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "Task ID (auto-binds when holding 1 open task)" })),
 	summary: Type.String({ minLength: 1, description: "1-3 concise sentences: core outcome or verdict upfront" }),
 	verdict: Type.Optional(stringEnum(["pass", "fail"], { description: "Explicit pass/fail for evaluation/review tasks" })),
-	rootCause: Type.Optional(Type.String({ description: "1-2 sentences on underlying cause (when diagnosing)" })),
+	rootCause: Type.Optional(Type.String({ description: "1-2 sentences on underlying cause or key rationale (optional)" })),
 	reworkResponse: Type.Optional(Type.String({ description: "Required on v2+ rework: point-by-point response to feedback" })),
 	changes: Type.Optional(Type.String({ description: "Concise changes/locations (path:line) or inspected evidence" })),
 	verification: Type.Optional(

@@ -42,7 +42,7 @@ pi -e ./ordon/src/index.ts # 或直接从本地源码运行（编译版先执行
      ✓ Git 仓库（main）
      ✓ Worktree 隔离支持
      ✓ 团队配置（团队：default，内置默认）
-     ✓ 运行时版本（v0.8.12）
+     ✓ 运行时版本（v0.9.2）
      ✓ Worker 模型已就绪（默认继承当前 Pi 会话模型）
      ✓ Explorer 模型已就绪（默认继承当前 Pi 会话模型）
      ✓ 只读执行沙箱可用（bwrap）
@@ -167,7 +167,7 @@ boss 和所有成员在有在途工作流/成员任务、运行中的 `bg_task`�
 boss 与所有成员均维护各自的 `[ORDON ACTIVE …]` 动态状态块，采用**尾部锚定 + 跨轮原地冻结**（仅在编制/计划/黑板/目标/告警等慢变 scope 变化、压缩或切分支时删老块并在新尾部重锚），既不会每个请求都在历史中段留下一墙重复块，也最大程度保住 GPT/OpenAI 等隐式前缀缓存。
 
 - **boss**：统一采用 `[TEAM]` → `[BOARD]` → `[GOAL]`/`[TASKS]` → `[PLAN]` → `[NOW]` 排布：稳定编制 `[TEAM]`（一级直属与在任部长完整列出，在任部长麾下的二级普通员工折叠为 `worker×N · reviewer×M` 角色统计以收敛越级冲动，不含实时忙闲、工具名与在途工单）、`[BOARD]`（根看板 800 字内）、`[GOAL]`（未建根单时）或 `[TASKS]`（自身根任务精简游标）、`[PLAN]`（未完结步骤，零重锚），以及**事件驱动**的 `[NOW]`（仅在空团队、待批/拒批、缺根任务、团队暂停或成员卡死告警时按需出现，常态平稳期自动隐去）；实时忙闲、全量在途/待验收工单与成员 `k/N` 步骤进度按需由 `get_wf()` 拉取。
-- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]`/`[FACTS]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走强 `scope`；在任部长同时看到上级看板 800 字内走强 `scope` + 本部门 `.pi/ordon/teams/<name>/boards/<dept>.md` 400 字内走 `lazyScope`，自改本部门看板零缓存穿透）、`[NOTES]` / `[FACTS]`、`[TASKS]`（无任务时显示 `No tasks for now; you may stay idle.`）及 `[PLAN]`。
+- **成员**：采用同构的 `[CWD]` → `[TEAM]` → `[BOARD]` → `[NOTES]` → `[TASKS]` → `[PLAN]` 排布：按角色裁剪的稳定 `[TEAM]` 名单（不含 boss 与同事实时态）、分层 `[BOARD]`（叶子成员只看直属上级看板 800 字内并走 `lazyScope`；在任部长同时看到上级看板 800 字内 + 本部门 `.pi/ordon/teams/<name>/boards/<dept>.md` 400 字内并均走 `lazyScope`，看板改写对在途下级零前缀缓存穿透）、`[NOTES]`、`[TASKS]`（无任务时显示 `No tasks for now; you may stay idle.`）及 `[PLAN]`。
 - **死守前缀缓存（`plan` 零重锚）**：日常调用 `plan` 更新步骤、后台成员瞬态切换工具（`tool_end` / `request_end`）、成员忙闲状态翻转及 boss 开停轮**均不触发重锚**；仅在压缩、恢复、重拉或任务新建/修订/结单本就重锚时，才顺带在 `[TASKS]` 下方附出未完结的 `[PLAN]` 段。成员吐字时聚焦日志随之刷新（100ms 节流）。
 
 ## 协作原语与回执怎么回来
@@ -229,7 +229,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 /ordon worktree prune [--all-teams] [--include-squashed] [--dry-run] # 安全清理失效（空/已合并/目录缺失）worktree 与已合入孤儿分支（含已注销团队）；“已合并”按 base..HEAD 提交计数判定，不碰脏/未合入目录（空提交、净零改动、手工 squash 的独有历史默认保留，加 --include-squashed 可清理净改动与 HEAD 中某个 squash 提交完全一致的孤儿分支，--dry-run 仅预览）
 ```
 
-- **已完成事实与上下文统一由动态状态块承载**：同任务内任一成员完工后，系统自动从 git 提取本轮真实改动文件（排除 `.pi/ordon*`）连同紧凑结论沉淀到 `.pi/ordon/teams/<name>/facts.json`（含待合并 worktree 分支标记；合入后自动清除标注并按实际合入根刷新状态根地图 `<paths.root>/map.md` 代码骨架（嵌套部门合入同样刷新，boss 直接写盘后重刷），新开任务自动清空）。共享黑板 `board.md`、有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）与 `facts.json` 统一进入成员的 `[ORDON ACTIVE]` 状态块（`[BOARD]` / `[NOTES]` / `[FACTS]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/ordon compact <成员|all> [说明]` 手动压缩。
+- **共享上下文统一由动态状态块承载**：共享黑板 `board.md`（及部门看板 `boards/<dept>.md`）与有界裁剪的交接笔记 `members/<dir>/notes.md`（默认上限 4000 字，头插最新条目并裁切最早条目）统一进入成员的 `[ORDON ACTIVE]` 状态块（`[BOARD]` / `[NOTES]`），按慢变 scope 尾部锚定并跨轮原地冻结，不在派活正文里重复粘贴。跨任务复用成员会话过长时可用 `/ordon compact <成员|all> [说明]` 手动压缩。
 
 - **主目录已有写任务时排队，支持显式 `isolate: true` 并行，并可通过 `writeScope` 精确管控写范围**：单个写任务已经在主目录开工，后来未传 `isolate` 的写任务等它收工再按当时的并行情况选择工作目录；跨轮或跨部门交错派活时，可在 `create_wf` 中显式传 `isolate: true` 直接为该写任务分配独立 git worktree，无需等待主目录写者。派活时可声明 `writeScope`（统一使用字符串简写：精确路径、带尾部斜杠的目录前缀如 `src/dir/`、Glob 模式如 `test/team/approval*.test.ts`、显式文件/目录前缀 `"file:.gitignore"` / `"dir:.github"`，以及符号级修改意图 `"src/workflow/runtime-tasks.ts#resetMemberProfiles"` / `"path#sym1,sym2"`；与 `readOnly: true` 互斥，而 `files` 仅作只读参考指针不触发写冲突预警）：系统会全仓扫描所有在途写任务及未合入的 `pending_review` 隔离 worktree（跨部门隐藏非直属下级人名），存在路径/符号重叠时返回非阻断的 `[Potential write overlap]` 提醒（命中符号重叠时直接标出冲突符号），若两个任务在同一文件声明了互不相交的 `symbols` 则降级为轻量提示 `[Same-file parallel (disjoint symbols)]`；运行期仍机械硬拦成员对 `writeScope` 之外路径的 `write`/`edit` 改写，并在 `deliver` 时对隔离工作树真实 diff 做闭环兜底（确需扩界时由成员报 `blocker`，上级通过 `update_wf` 实时放宽）。部门内 `worker` 的写任务不走主目录：所属部门已有部门主分支（或由本部门部长派活时懒建）就一律从部门主分支切出隔离 worktree，由部长验收后合入部门主分支。
 - **惰性退出隔离会话**：隔离任务完成后，成员通过 `release-dir` 立即释放 worktree 会话与 checkout 锁（方便立刻验收/合并），不再在主目录急切重建空转会话；下次派活再按目标目录惰性启动，同 rack 内共享 `ModelRuntime` 减少冷启开销。
@@ -292,7 +292,7 @@ worktree({ action: "list" | "show" | "merge" | "drop" | "prune", id?, ids?, deta
 
 通过正交组合即可覆盖熟悉模块的长期开发者（`worker + continue + permanent`）、干净上下文开发或返工重置（`worker + fresh + permanent`）、保留项目地图的开发者（`worker + distilled + permanent`）、临时突击开发（`worker + fresh + temporary`）、独立补丁复审（`reviewer + fresh + permanent`）以及全新视角/陌生项目探索（`explorer + distilled/fresh + permanent/temporary`），无需无限膨胀角色数量。
 
-- **干净房间独立验收（`create_wf({ target: <explorer>, independent: true })`）**：仅限 explorer（含 explorer 池）的只读全新视角验收。由 boss 发起时遍历实时账本与完整任务历史（`task-history.jsonl`）继承全局根需求；由部门部长发起时锚定到该部长自身承接的部门任务契约（`parent`），不会越过部门任务去拿 boss 的全局根需求，从而避免因兄弟部门尚未合并而误判失败。已记录的上下文、验收标准与约束会清晰透传，未记录项不输出多余占位。禁用 `isolate`/`writeScope` 与 `contextMode: "continue"`，始终强制 `pipe: "none"` 并重置 explorer 会话上下文，且不继承任何既往审查结论、修复建议、`[BOARD]` 或 `[FACTS]`。
+- **干净房间独立验收（`create_wf({ target: <explorer>, independent: true })`）**：仅限 explorer（含 explorer 池）的只读全新视角验收。由 boss 发起时遍历实时账本与完整任务历史（`task-history.jsonl`）继承全局根需求；由部门部长发起时锚定到该部长自身承接的部门任务契约（`parent`），不会越过部门任务去拿 boss 的全局根需求，从而避免因兄弟部门尚未合并而误判失败。已记录的上下文、验收标准与约束会清晰透传，未记录项不输出多余占位。始终强制 `pipe: "none"` 并重置 explorer 会话上下文，禁用 `writeScope`，且不继承任何既往审查结论、修复建议或 `[BOARD]` 内容。
 
 - **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 ordon 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `pool` / `create_wf` / `update_wf` / `finish_wf` / `worktree` / `bg_task` / `board` / `note` / `talk` / `deliver` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_wf` 对 `codemode` 脚本开放。可在全局 `~/.pi/ordon/config.json` 或项目 `.pi/ordon/config.json` 中设 `"codemode": false` 关闭。
 - **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` / `explorer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。

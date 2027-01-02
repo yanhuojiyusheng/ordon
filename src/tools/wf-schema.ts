@@ -613,7 +613,7 @@ export const bossFinishWfParametersSchema = Type.Object({
 	),
 	exportBranch: Type.Optional(
 		Type.String({
-			description: "done: export accepted pipeline worktree commits onto a new standalone local branch (e.g. '2026-12-31_fix-bug') based on its baseline without modifying the current root branch, then clean up the worktree and settle as completed (mutually exclusive with merge: true; ideal for 1-bug-1-PR workflows)",
+			description: "done: export accepted pipeline worktree commits onto a new standalone local branch (e.g. 'feat/topic-slug') based on its baseline without modifying the current root branch, then clean up the worktree and settle as completed (mutually exclusive with merge: true; ideal for isolated 1-task-1-branch deliveries)",
 		}),
 	),
 	dropIgnored: Type.Optional(

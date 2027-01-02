@@ -194,7 +194,7 @@ function statusVisual(
 
 interface CachedBgWrappedOutput {
 	taskId: string;
-	linesRef: readonly string[];
+	lines: readonly string[];
 	lineCount: number;
 	firstLine: string | undefined;
 	lastLine: string | undefined;
@@ -206,6 +206,16 @@ interface CachedBgWrappedOutput {
 }
 
 let cachedBgWrappedOutput: CachedBgWrappedOutput | undefined;
+
+function sameLineContents(a: readonly string[], b: readonly string[]): boolean {
+	if (a === b) return true;
+	const len = a.length;
+	if (len !== b.length) return false;
+	for (let i = 0; i < len; i += 1) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
 
 function buildWrappedBgOutput(
 	taskId: string,
@@ -220,14 +230,14 @@ function buildWrappedBgOutput(
 	if (
 		cachedBgWrappedOutput &&
 		cachedBgWrappedOutput.taskId === taskId &&
-		cachedBgWrappedOutput.linesRef === output.lines &&
 		cachedBgWrappedOutput.lineCount === lineCount &&
 		cachedBgWrappedOutput.firstLine === firstLine &&
 		cachedBgWrappedOutput.lastLine === lastLine &&
 		cachedBgWrappedOutput.truncated === output.truncated &&
 		cachedBgWrappedOutput.innerW === innerW &&
 		cachedBgWrappedOutput.lang === lang &&
-		cachedBgWrappedOutput.palette === palette
+		cachedBgWrappedOutput.palette === palette &&
+		sameLineContents(cachedBgWrappedOutput.lines, output.lines)
 	) {
 		return cachedBgWrappedOutput.rows;
 	}
@@ -243,7 +253,7 @@ function buildWrappedBgOutput(
 	}
 	cachedBgWrappedOutput = {
 		taskId,
-		linesRef: output.lines,
+		lines: [...output.lines],
 		lineCount,
 		firstLine,
 		lastLine,

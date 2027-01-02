@@ -262,19 +262,47 @@ function gitQuick(dir: string, args: string[]): { ok: boolean; stdout: string } 
 	}
 }
 
-/** Capture a bounded, non-throwing Git branch/commit/dirty snapshot of `dir` (returns `{ isGit: false }` outside git). */
+/** Capture a bounded, non-throwing Git branch/commit/dirty snapshot of `dir` in a single `git status --porcelain=v2` call (returns `{ isGit: false }` outside git or before initial commit). */
 export function captureBgGitSnapshot(dir: string): BgGitSnapshot {
 	if (!dir || !existsSync(dir)) return { isGit: false };
-	const full = gitQuick(dir, ["rev-parse", "HEAD"]);
-	if (!full.ok || !full.stdout.trim()) return { isGit: false };
-	const fullCommit = full.stdout.trim();
-	const shortRes = gitQuick(dir, ["rev-parse", "--short=8", "HEAD"]);
-	const commit = shortRes.ok && shortRes.stdout.trim() ? shortRes.stdout.trim() : fullCommit.slice(0, 8);
-	const branchRes = gitQuick(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
-	const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : "HEAD";
-	const statusRes = gitQuick(dir, ["status", "--porcelain", "-uall", "--", ...PROJECT_PATHS]);
-	const dirty = statusRes.ok ? statusRes.stdout.trim().length > 0 : undefined;
-	return { isGit: true, branch, commit, fullCommit, ...(dirty !== undefined ? { dirty } : {}) };
+	const res = gitQuick(dir, ["status", "--porcelain=v2", "--branch", "-uall", "--", ...PROJECT_PATHS]);
+	if (!res.ok) return { isGit: false };
+	let fullCommit = "";
+	let branch = "HEAD";
+	let dirty = false;
+	for (const line of res.stdout.split(/\r?\n/)) {
+		if (!line) continue;
+		if (line.startsWith("# branch.oid ")) {
+			const oid = line.slice("# branch.oid ".length).trim();
+			if (oid && oid !== "(initial)") fullCommit = oid;
+		} else if (line.startsWith("# branch.head ")) {
+			const head = line.slice("# branch.head ".length).trim();
+			if (head && head !== "(detached)") branch = head;
+		} else if (!line.startsWith("# ")) {
+			dirty = true;
+		}
+	}
+	if (!fullCommit) return { isGit: false };
+	const commit = fullCommit.slice(0, 8);
+	return { isGit: true, branch, commit, fullCommit, dirty };
+}
+
+const BG_GIT_SNAPSHOT_CACHE_TTL_MS = 1_500;
+const BG_GIT_SNAPSHOT_CACHE_MAX_ENTRIES = 64;
+const bgGitSnapshotCache = new Map<string, { at: number; snapshot: BgGitSnapshot }>();
+
+/** Short-TTL cached wrapper for read-only `list()` / `status()` queries so N tasks in the same repo share 1 git call. */
+function captureBgGitSnapshotCached(dir: string, now = Date.now()): BgGitSnapshot {
+	const cached = bgGitSnapshotCache.get(dir);
+	if (cached && now - cached.at < BG_GIT_SNAPSHOT_CACHE_TTL_MS) {
+		return cached.snapshot;
+	}
+	const snapshot = captureBgGitSnapshot(dir);
+	if (bgGitSnapshotCache.size >= BG_GIT_SNAPSHOT_CACHE_MAX_ENTRIES) {
+		bgGitSnapshotCache.clear();
+	}
+	bgGitSnapshotCache.set(dir, { at: now, snapshot });
+	return snapshot;
 }
 
 /** Compare two commits in `dir` to report clean forward commit count vs diverged/rewritten history. */
@@ -2188,7 +2216,7 @@ export class BgTaskManager {
 				if (isBgTaskActiveStatus(task.status)) {
 					gitNote = ` · @${task.startCommit}${task.taintedByMerge ? " (tainted)" : ""}`;
 				} else {
-					const live = captureBgGitSnapshot(task.dir);
+					const live = captureBgGitSnapshotCached(task.dir, now);
 					const cmp = live.isGit
 						? compareBgGitCommits(task.dir, task.startFullCommit, live.fullCommit)
 						: { ahead: task.aheadCommits, diverged: task.diverged === true };
