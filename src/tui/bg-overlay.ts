@@ -570,6 +570,7 @@ export class BgOverlayComponent implements Component {
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private probeTimer: ReturnType<typeof setTimeout> | undefined;
 	private lastRenderAt = 0;
+	private lastProbeAt = 0;
 	private lastStateSig: string | undefined;
 	private disposed = false;
 	private focus: BgOverlayFocus = "list";
@@ -619,18 +620,36 @@ export class BgOverlayComponent implements Component {
 		selectedId: string | undefined,
 		output: BgTaskOutputSlice,
 	): string {
+		const qActive = Boolean(
+			queueSnapshot &&
+				(queueSnapshot.runningCount > 0 ||
+					queueSnapshot.queuedCount > 0 ||
+					(queueSnapshot.pressureRunningCount ?? 0) > 0 ||
+					(queueSnapshot.pressureQueuedCount ?? 0) > 0),
+		);
+		const qSampleSig =
+			qActive && queueSnapshot?.lastSample
+				? `${Math.round(queueSnapshot.lastSample.cpuRatio * 100)}:${(queueSnapshot.lastSample.availableMemBytes / (1024 * 1024 * 1024)).toFixed(1)}`
+				: "";
 		const qSig = queueSnapshot
-			? `${queueSnapshot.runningCount}/${queueSnapshot.queuedCount}/${queueSnapshot.maxConcurrency}/${queueSnapshot.pressureRunningCount ?? 0}/${queueSnapshot.pressureQueuedCount ?? 0}`
+			? `${queueSnapshot.runningCount}/${queueSnapshot.queuedCount}/${queueSnapshot.maxConcurrency}/${queueSnapshot.pressureRunningCount ?? 0}/${queueSnapshot.pressureQueuedCount ?? 0}/${qSampleSig}`
 			: "";
-		const lastLine = output.lines.length > 0 ? (output.lines[output.lines.length - 1] ?? "") : "";
+		const lineCount = output.lines.length;
+		const firstLine = lineCount > 0 ? (output.lines[0] ?? "") : "";
+		const prevLine = lineCount > 1 ? (output.lines[lineCount - 2] ?? "") : "";
+		const lastLine = lineCount > 0 ? (output.lines[lineCount - 1] ?? "") : "";
+		let totalChars = 0;
+		for (let i = 0; i < lineCount; i += 1) {
+			totalChars += output.lines[i]!.length;
+		}
 		const parts: string[] = [
 			qSig,
 			selectedId ?? "",
-			`${output.totalLines}:${output.lines.length}:${output.truncated ? 1 : 0}:${lastLine}`,
+			`${output.totalLines}:${lineCount}:${totalChars}:${output.truncated ? 1 : 0}:${firstLine}\x1f${prevLine}\x1f${lastLine}`,
 		];
 		for (const t of tasks) {
 			parts.push(
-				`${t.id}\x1f${t.status}\x1f${t.queuePosition ?? ""}\x1f${t.startedAt}\x1f${t.lastOutputAt}\x1f${t.finishedAt ?? ""}\x1f${t.exitCode ?? ""}\x1f${t.taintedByMerge ? 1 : 0}`,
+				`${t.id}\x1f${t.status}\x1f${t.queuePosition ?? ""}\x1f${t.startedAt}\x1f${t.lastOutputAt}\x1f${t.finishedAt ?? ""}\x1f${t.exitCode ?? ""}\x1f${t.taintedByMerge ? 1 : 0}\x1f${t.cancelledReason ?? ""}`,
 			);
 		}
 		return parts.join("\x1e");
@@ -638,6 +657,7 @@ export class BgOverlayComponent implements Component {
 
 	private probeAndRequestRenderIfChanged(): void {
 		if (this.disposed) return;
+		this.lastProbeAt = Date.now();
 		try {
 			const tasks = this.bridge.getTasks();
 			const effectiveSelectedId =
@@ -660,7 +680,8 @@ export class BgOverlayComponent implements Component {
 
 	private scheduleRender(): void {
 		if (this.disposed || this.probeTimer) return;
-		const wait = Math.max(0, LIVE_CHANGE_POLL_MS - (Date.now() - this.lastRenderAt));
+		const lastCheckedAt = Math.max(this.lastRenderAt, this.lastProbeAt);
+		const wait = Math.max(0, LIVE_CHANGE_POLL_MS - (Date.now() - lastCheckedAt));
 		this.probeTimer = setTimeout(() => {
 			this.probeTimer = undefined;
 			this.probeAndRequestRenderIfChanged();
@@ -699,6 +720,7 @@ export class BgOverlayComponent implements Component {
 	render(width: number): string[] {
 		const now = Date.now();
 		this.lastRenderAt = now;
+		this.lastProbeAt = now;
 		const height = bgOverlayHeight(this.tui.terminal?.rows || 24);
 		const cfg = this.bridge.getViewConfig();
 		const ascii = Boolean(cfg?.ascii);
@@ -748,7 +770,14 @@ export class BgOverlayComponent implements Component {
 			this.listScroll = metricsOut.listScroll;
 			this.outputScroll = metricsOut.effectiveOutputScroll;
 
-			const hasRunning = tasks.some((t) => t.status === "running" || t.status === "queued");
+			const hasQueueActive = Boolean(
+				queueSnapshot &&
+					(queueSnapshot.runningCount > 0 ||
+						queueSnapshot.queuedCount > 0 ||
+						(queueSnapshot.pressureRunningCount ?? 0) > 0 ||
+						(queueSnapshot.pressureQueuedCount ?? 0) > 0),
+			);
+			const hasRunning = tasks.some((t) => t.status === "running" || t.status === "queued") || hasQueueActive;
 			if (hasRunning && !this.disposed && !this.timer) {
 				this.timer = setTimeout(() => {
 					this.timer = undefined;
@@ -762,6 +791,7 @@ export class BgOverlayComponent implements Component {
 
 			return lines;
 		} catch (error) {
+			this.lastStateSig = undefined;
 			return errorScreenLines(
 				width,
 				height,

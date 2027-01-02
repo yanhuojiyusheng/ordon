@@ -660,9 +660,13 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 		expect(plainStatus.text).toContain("beta-gate-ok");
 	});
 
-	it("suppresses redundant TUI redraws from unrelated viewFeed pokes when bg task state and output have not changed", async () => {
+	it("suppresses redundant TUI redraws from unrelated viewFeed pokes, throttles suppressed probes to LIVE_CHANGE_POLL_MS, recovers after transient read errors, and refreshes on queue CPU/Mem telemetry changes", async () => {
 		const fake = makeFakeTui(24);
 		let onUpdateCb: (() => void) | undefined;
+		let getTasksCalls = 0;
+		let shouldThrow = false;
+		let cpuRatio = 0.2;
+		let pressureRunningCount = 0;
 		let currentTasks: BgTaskView[] = [
 			makeBgTask({
 				id: "bg-1",
@@ -678,7 +682,26 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 		let currentLines = ["all good"];
 		const bridge: BgOverlayHostBridge = {
 			getCtx: () => undefined,
-			getTasks: () => currentTasks,
+			getTasks: () => {
+				getTasksCalls += 1;
+				if (shouldThrow) throw new Error("transient disk read busy");
+				return currentTasks;
+			},
+			getQueueSnapshot: () => ({
+				runningCount: 0,
+				queuedCount: 0,
+				maxConcurrency: 4,
+				pressureRunningCount,
+				pressureQueuedCount: 0,
+				throttled: false,
+				lastSample: {
+					cpuRatio,
+					availableMemBytes: 8 * 1024 * 1024 * 1024,
+					availableMemRatio: 0.5,
+					totalMemBytes: 16 * 1024 * 1024 * 1024,
+					cpuCount: 8,
+				},
+			}),
 			readOutput: () => ({ lines: currentLines, totalLines: currentLines.length, truncated: false }),
 			ownerLabel: (o) => o,
 			getViewConfig: () => ({ language: "en" }),
@@ -695,18 +718,48 @@ describe("BgTaskManager team-wide read APIs and /ordon bg command", () => {
 		try {
 			comp.render(100);
 			expect(fake.renders).toBe(0);
+			const callsAfterInitialRender = getTasksCalls;
 
-			// Unrelated feed pokes (e.g. background member LLM streaming deltas) must NOT request full-screen TUI redraws.
-			for (let i = 0; i < 10; i += 1) onUpdateCb?.();
-			await new Promise((r) => setTimeout(r, 320));
+			// Wait past 250ms after initial render, then fire a burst of 20 staggered pokes over ~120ms:
+			// suppressed probes MUST update `lastProbeAt` and coalesce (at most 1-2 probes, never 20 unthrottled 0ms probes!).
+			await new Promise((r) => setTimeout(r, 270));
+			for (let i = 0; i < 20; i += 1) {
+				onUpdateCb?.();
+				await new Promise((r) => setTimeout(r, 5));
+			}
+			await new Promise((r) => setTimeout(r, 280));
 			expect(fake.renders).toBe(0);
+			expect(getTasksCalls - callsAfterInitialRender).toBeLessThanOrEqual(3);
+
+			// Transient read fault renders error screen and clears `lastStateSig`, so recovery back to the original state still redraws!
+			shouldThrow = true;
+			const errScreen = comp.render(100).join("\n");
+			expect(errScreen).toContain("Failed to read background tasks");
+			shouldThrow = false;
+			onUpdateCb?.();
+			await new Promise((r) => setTimeout(r, 300));
+			expect(fake.renders).toBe(1);
+			comp.render(100);
+
+			// Queue pressure CPU/Mem change while `pressureRunningCount > 0` triggers a redraw even when `tasks` did not change.
+			pressureRunningCount = 2;
+			onUpdateCb?.();
+			await new Promise((r) => setTimeout(r, 300));
+			expect(fake.renders).toBe(2);
+			comp.render(100);
+
+			cpuRatio = 0.75;
+			onUpdateCb?.();
+			await new Promise((r) => setTimeout(r, 300));
+			expect(fake.renders).toBe(3);
+			comp.render(100);
 
 			// Actual output/task mutations trigger a coalesced redraw promptly.
 			currentLines = ["all good", "new output line"];
 			currentTasks = [{ ...currentTasks[0]!, lastOutputAt: 96_000 }];
 			onUpdateCb?.();
 			await new Promise((r) => setTimeout(r, 320));
-			expect(fake.renders).toBe(1);
+			expect(fake.renders).toBe(4);
 		} finally {
 			comp.dispose();
 		}
